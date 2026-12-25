@@ -1,0 +1,778 @@
+mod common;
+use bineditor_tool_core::*;
+use common::{Temp, hex_record};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Seek, SeekFrom, Write},
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+const A: &str = ":01100000AA45\n:01100300BB31\n:00000001FF\n";
+const B: &str = ":02100000AA1133\n:0210010011FFDD\n:00000001FF\n";
+const C: &str = ":01000000AA55\n:02000004FFFFFC\n:01FFFF00FF02\n:00000001FF\n";
+const D: &str = ":020000021234B6\n:01001000559A\n:020000040001F9\n:010010006689\n:00000001FF\n";
+
+fn range(start: u64, end: u64) -> ByteRange {
+    ByteRange::new(start, end).unwrap()
+}
+fn data(start: u64, bytes: &[u8]) -> Fragment {
+    Fragment::Data {
+        start,
+        bytes: bytes.to_vec(),
+    }
+}
+fn gap(start: u64, len: u64) -> Fragment {
+    Fragment::Gap { start, len }
+}
+fn open(p: &Path) -> Document {
+    Document::open(p, OpenOptions::default()).unwrap()
+}
+fn explicit(format: Format) -> OpenOptions {
+    OpenOptions {
+        format: FormatChoice::Explicit(format),
+        read_only: false,
+    }
+}
+fn error(p: &Path) -> Error {
+    Document::open(p, OpenOptions::default())
+        .err()
+        .expect("must reject")
+}
+
+#[test] // 01–03, 06
+fn byte_ranges_and_permissions_preserve_actual_bytes() {
+    let t = Temp::new();
+    let p = t.write("十 Bytes.bin", (0..10).collect::<Vec<_>>());
+    let orig = fs::metadata(&p).unwrap().modified().unwrap();
+    let mut doc = open(&p);
+    assert_eq!(doc.permission(), Permission::Editable);
+    assert_eq!(doc.storage_kind(), StorageKind::Contiguous);
+    for (unit, expected) in [
+        (AddressUnit::Byte, 9),
+        (AddressUnit::TwoBytes, 4),
+        (AddressUnit::FourBytes, 2),
+        (AddressUnit::Byte, 9),
+    ] {
+        assert_eq!(unit.display_address(9).address, expected);
+        assert_eq!(
+            doc.read_range(doc.bounds()).unwrap(),
+            vec![data(0, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])]
+        );
+    }
+    assert_eq!(
+        doc.bounds()
+            .displayed_groups(AddressUnit::FourBytes, 2, 2)
+            .unwrap(),
+        range(8, 10)
+    );
+    let groups = doc
+        .bounds()
+        .displayed_groups(AddressUnit::FourBytes, 1, 2)
+        .unwrap();
+    assert_eq!(groups, range(4, 10));
+    assert_eq!(
+        doc.read_range(groups).unwrap(),
+        vec![data(4, &[4, 5, 6, 7, 8, 9])]
+    );
+    assert!(matches!(
+        doc.bounds().displayed_groups(AddressUnit::FourBytes, 3, 3),
+        Err(Error::OutOfBounds { .. })
+    ));
+    assert!(matches!(
+        doc.bounds().displayed_groups(AddressUnit::FourBytes, 0, 3),
+        Err(Error::OutOfBounds { .. })
+    ));
+    assert!(matches!(ByteRange::new(2, 1), Err(Error::InvalidRange)));
+    assert!(matches!(
+        ByteRange::inclusive(3, 2),
+        Err(Error::InvalidRange)
+    ));
+    assert!(matches!(
+        ByteRange::inclusive(0, u64::MAX),
+        Err(Error::Overflow)
+    ));
+    assert!(matches!(
+        ByteRange::from_len(u64::MAX, 1),
+        Err(Error::Overflow)
+    ));
+    assert!(AddressUnit::TwoBytes.group_start(u64::MAX).is_err());
+    for n in [0, 3, 5] {
+        assert!(AddressUnit::try_from(n).is_err());
+    }
+    assert_eq!(doc.read_range(range(9, 10)).unwrap(), vec![data(9, &[9])]);
+    assert!(doc.read_range(range(10, 10)).unwrap().is_empty());
+    assert!(matches!(
+        doc.read_range(range(10, 11)),
+        Err(Error::OutOfBounds { .. })
+    ));
+    assert_eq!(fs::metadata(&p).unwrap().modified().unwrap(), orig);
+    assert_eq!(fs::read(&p).unwrap(), (0..10).collect::<Vec<_>>());
+    for (name, bytes) in [
+        ("empty.bin", vec![]),
+        ("one.bin", vec![255]),
+        ("raw.bin", vec![0, 10, 13, 128, 255]),
+        ("three.bin", vec![0x35, 0x46, 0xf7]),
+        ("three2.bin", vec![255, 3, 32]),
+    ] {
+        let p = t.write(name, &bytes);
+        for ro in [false, true] {
+            let mut d = Document::open(
+                &p,
+                OpenOptions {
+                    read_only: ro,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                d.permission(),
+                if ro {
+                    Permission::RequestedReadOnly
+                } else {
+                    Permission::Editable
+                }
+            );
+            assert_eq!(d.first_address(), (!bytes.is_empty()).then_some(0));
+            assert_eq!(d.last_address(), (bytes.len() as u64).checked_sub(1));
+            assert_eq!(
+                d.read_range(d.bounds()).unwrap(),
+                if bytes.is_empty() {
+                    vec![]
+                } else {
+                    vec![data(0, &bytes)]
+                }
+            );
+            assert_eq!(
+                d.source().fingerprint(),
+                Some(Sha256::digest(&bytes).into())
+            );
+        }
+        assert_eq!(fs::read(p).unwrap(), bytes);
+    }
+}
+
+#[test] // 04–05, 19
+fn explicit_format_and_open_failure_are_distinct() {
+    let t = Temp::new();
+    for name in [
+        "a.bin",
+        "a.BIN",
+        "a.hex",
+        "a.HeX",
+        "a.otp",
+        "a.fpga",
+        "a.rom",
+        "a.ihx",
+        "a.unknown",
+        "noext",
+    ] {
+        let p = t.write(name, A);
+        let result = Document::open(&p, OpenOptions::default());
+        if name.to_ascii_lowercase().ends_with(".bin") {
+            assert_eq!(result.unwrap().format(), Format::Binary);
+        } else if name.to_ascii_lowercase().ends_with(".hex") {
+            assert_eq!(result.unwrap().format(), Format::IntelHex);
+        } else {
+            assert!(matches!(result, Err(Error::FormatRequired)));
+        }
+    }
+    let mut h = Document::open(t.path("a.bin"), explicit(Format::IntelHex)).unwrap();
+    assert_eq!(
+        h.read_range(h.bounds()).unwrap(),
+        vec![data(0x1000, &[0xaa]), gap(0x1001, 2), data(0x1003, &[0xbb])]
+    );
+    let mut b = Document::open(t.path("a.hex"), explicit(Format::Binary)).unwrap();
+    assert_eq!(
+        b.read_range(b.bounds()).unwrap(),
+        vec![data(0, A.as_bytes())]
+    );
+    assert!(Document::open(t.path("a.otp"), explicit(Format::Binary)).is_ok());
+    assert!(matches!(
+        Document::open(t.path("a.fpga"), OpenOptions::default()),
+        Err(Error::FormatRequired)
+    ));
+    let bad = t.write("bad.bin", b"not a hex record");
+    assert!(matches!(
+        Document::open(bad, explicit(Format::IntelHex)),
+        Err(Error::Hex { .. })
+    ));
+    assert!(
+        matches!(error(&t.path("absent.bin")),Error::Io{source,..} if source.kind()==std::io::ErrorKind::NotFound)
+    );
+    fs::create_dir(t.path("folder.bin")).unwrap();
+    assert!(matches!(error(&t.path("folder.bin")), Error::Io { .. }));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = t.write("readonly.bin", [0xaa]);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(open(&p).defined_bytes(), 1);
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root may legitimately access this disposable file; otherwise must
+        // report PermissionDenied, independently of edit eligibility.
+        let outcome = Document::open(&p, OpenOptions::default());
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                matches!(outcome,Err(Error::Io{source,..}) if source.kind()==std::io::ErrorKind::PermissionDenied)
+            );
+        }
+    }
+}
+
+#[test] // 09–14, 25–27
+fn sparse_layout_and_provenance() {
+    let t = Temp::new();
+    let mut doc = open(&t.write("a.hex", A));
+    assert_eq!(doc.defined_bytes(), 2);
+    assert_eq!(doc.bounds(), range(0x1000, 0x1004));
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![data(0x1000, &[0xaa]), gap(0x1001, 2), data(0x1003, &[0xbb])]
+    );
+    assert_eq!(
+        doc.read_range(range(0x1001, 0x1003)).unwrap(),
+        vec![gap(0x1001, 2)]
+    );
+    assert!(doc.read_range(range(0x1000, 0x1000)).unwrap().is_empty());
+    assert!(doc.read_range(range(0x1004, 0x1004)).unwrap().is_empty());
+    assert!(matches!(
+        doc.read_range(range(0xfff, 0x1000)),
+        Err(Error::OutOfBounds { .. })
+    ));
+    let reordered = format!(
+        "{}{}{}{}{}",
+        ":01100300BB31\n",
+        ":01100000AA45\n",
+        ":01100000AA45\n",
+        hex_record(0x1004, 0, &[0xcc]),
+        ":00000001FF\n"
+    );
+    let mut doc = open(&t.write("reordered.hex", reordered));
+    assert_eq!(doc.defined_bytes(), 3);
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![
+            data(0x1000, &[0xaa]),
+            gap(0x1001, 2),
+            data(0x1003, &[0xbb, 0xcc])
+        ]
+    );
+    let mut doc = open(&t.write("b.hex", B));
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![data(0x1000, &[0xaa, 0x11, 0xff])]
+    );
+    assert_eq!(doc.defined_bytes(), 3);
+    for (text, addr, first, second) in [
+        (
+            A.replace(":00000001FF", ":01100000AB44\n:00000001FF"),
+            0x1000,
+            1,
+            3,
+        ),
+        (
+            B.replace(":0210010011FFDD", ":0210010012FFDC"),
+            0x1001,
+            1,
+            2,
+        ),
+        (
+            format!(
+                "{}{}{}{}",
+                hex_record(0x1000, 0, &[1]),
+                hex_record(0x1001, 0, &[2]),
+                hex_record(0x1001, 0, &[3]),
+                ":00000001FF\n"
+            ),
+            0x1001,
+            2,
+            3,
+        ),
+        (
+            format!(
+                "{}{}{}",
+                hex_record(0x1001, 0, &[2]),
+                hex_record(0x1000, 0, &[1, 3]),
+                ":00000001FF\n"
+            ),
+            0x1001,
+            1,
+            2,
+        ),
+    ] {
+        assert!(
+            matches!(error(&t.write("conflict.hex",text)),Error::Conflict{address,first_line,second_line} if (address,first_line,second_line)==(addr,first,second))
+        );
+    }
+    let mut doc = open(&t.write("c.hex", C));
+    assert_eq!(doc.bounds(), range(0, 1 << 32));
+    assert_eq!(doc.defined_bytes(), 2);
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![
+            data(0, &[0xaa]),
+            gap(1, 0xffff_fffe),
+            data(0xffff_ffff, &[0xff])
+        ]
+    );
+    assert!(matches!(
+        error(&t.write(
+            "overflow.hex",
+            C.replace(":01FFFF00FF02", ":02FFFF001122CD")
+        )),
+        Error::Hex {
+            line: 3,
+            reason: "data address exceeds 32-bit range"
+        }
+    ));
+    for variant in [
+        D.to_owned(),
+        D.replace(":01001000559A", ":0400000312345678E5\n:01001000559A"),
+        D.replace(":010010006689", ":04000005000123458E\n:010010006689"),
+        D.replace(":00000001FF", ":020000040000FA\n:01000000AA55\n:00000001FF"),
+    ] {
+        let mut doc = open(&t.write("d.hex", &variant));
+        assert_eq!(
+            doc.read_range(range(0x12350, 0x12351)).unwrap(),
+            vec![data(0x12350, &[0x55])]
+        );
+        assert_eq!(
+            doc.read_range(range(0x10010, 0x10011)).unwrap(),
+            vec![data(0x10010, &[0x66])]
+        );
+        let starts = doc.start_addresses().unwrap().records();
+        if variant.contains("0312345678") {
+            assert_eq!(
+                starts[0].address,
+                StartAddress::Segment {
+                    cs: 0x1234,
+                    ip: 0x5678
+                }
+            );
+        }
+        if variant.contains("0500012345") {
+            assert_eq!(starts[0].address, StartAddress::Linear(0x12345));
+        }
+        if variant.contains("020000040000FA") {
+            assert_eq!(doc.read_range(range(0, 1)).unwrap(), vec![data(0, &[0xaa])]);
+        }
+    }
+    let text = format!(
+        "{}{}:00000001FF",
+        hex_record(0, 0, &[1]).to_lowercase().replace('\n', "\r\n"),
+        hex_record(1, 0, &[2; 255])
+    );
+    let mut doc = open(&t.write("long.hex", text));
+    assert_eq!(doc.defined_bytes(), 256);
+    assert_eq!(
+        doc.read_range(range(254, 256)).unwrap(),
+        vec![data(254, &[2, 2])]
+    );
+    let mut doc = open(&t.write("empty.hex", "\n:00000001FF"));
+    assert!(doc.bounds().is_empty());
+    assert!(doc.read_range(doc.bounds()).unwrap().is_empty());
+    assert_eq!(doc.first_address(), None);
+    assert_eq!(doc.last_address(), None);
+    // Nonzero edge group intersections, not rounded-out data.
+    let mut doc = open(&t.write(
+        "edge.hex",
+        format!("{}:00000001FF", hex_record(3, 0, &[1, 2])),
+    ));
+    assert_eq!(
+        doc.bounds()
+            .displayed_groups(AddressUnit::FourBytes, 0, 1)
+            .unwrap(),
+        range(3, 5)
+    );
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![data(3, &[1, 2])]
+    );
+    let prefix = ":01100000AA45\n";
+    for (tail, reason) in [
+        ("01100300BB31\n:00000001FF", "missing colon"),
+        (":01100300BB3\n:00000001FF", "invalid record length"),
+        (":01100300ZZ31\n:00000001FF", "non-hexadecimal character"),
+        (":02100300BB31\n:00000001FF", "declared length mismatch"),
+        (":01100300BB30\n:00000001FF", "checksum mismatch"),
+        (":00000006FA\n:00000001FF", "unknown record type"),
+        (":00000101FE", "invalid record fields"),
+        (":0100000401FA\n:00000001FF", "invalid record fields"),
+    ] {
+        assert!(
+            matches!(error(&t.write("bad.hex",format!("{prefix}{tail}"))),Error::Hex{line:2,reason:r} if r==reason)
+        );
+    }
+    assert!(matches!(
+        error(&t.write("bad.hex", format!("{prefix}{}", "X".repeat(10000)))),
+        Error::Hex {
+            line: 2,
+            reason: "record too long"
+        }
+    ));
+    for tail in ["", ":00000001FF\n:00000001FF", ":00000001FF\n:01100000AA45"] {
+        assert!(matches!(
+            error(&t.write("bad.hex", format!("{prefix}{tail}"))),
+            Error::Hex { .. }
+        ));
+    }
+    assert!(matches!(
+        error(&t.write("bad.hex", "\n\n")),
+        Error::Hex {
+            line: 3,
+            reason: "missing EOF at end of input"
+        }
+    ));
+}
+
+#[test] // 15,16,24,30
+fn identity_fingerprint_and_released_memory_handles() {
+    let t = Temp::new();
+    let p = t.write("資料 a.bin", [1, 2, 3]);
+    let a = open(&p);
+    let same = t.path("hard.bin");
+    fs::hard_link(&p, &same).unwrap();
+    assert_eq!(a.source().identity(), open(&same).source().identity());
+    #[cfg(unix)]
+    {
+        let link = t.path("link.bin");
+        std::os::unix::fs::symlink(&p, &link).unwrap();
+        assert_eq!(a.source().identity(), open(&link).source().identity());
+    }
+    fs::create_dir(t.path("other")).unwrap();
+    assert_ne!(
+        a.source().identity(),
+        open(&t.write("other/資料 a.bin", [1, 2, 3]))
+            .source()
+            .identity()
+    );
+    assert_eq!(
+        a.source().identity(),
+        open(&t.path("./資料 a.bin")).source().identity()
+    );
+    let mut a = a;
+    fs::rename(&p, t.path("old.bin")).unwrap();
+    t.write("資料 a.bin", [9, 8, 7]);
+    assert_eq!(a.read_range(a.bounds()).unwrap(), vec![data(0, &[1, 2, 3])]);
+    assert_ne!(a.source().identity(), open(&p).source().identity());
+    let mut hashes = Vec::new();
+    for raw in [
+        A.to_owned(),
+        A.replace('\n', "\r\n"),
+        A.trim_end_matches('\n').to_owned(),
+    ] {
+        let p = t.write("sample.hex", &raw);
+        let mut d = open(&p);
+        let hash: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
+        assert_eq!(d.source().fingerprint(), Some(hash));
+        assert_eq!(
+            d.read_range(d.bounds()).unwrap(),
+            vec![data(0x1000, &[0xaa]), gap(0x1001, 2), data(0x1003, &[0xbb])]
+        );
+        hashes.push(hash);
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_count(&p), 0);
+        fs::remove_file(p).unwrap();
+    }
+    let hex = |hash: &[u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(
+        hex(&hashes[0]),
+        "5e335bba83bf46dbbf12308f4d747df78d31dba8c44e718134bc7886872956a5"
+    );
+    assert_eq!(
+        hex(&hashes[1]),
+        "c3c31162554f85d85463932d4f3e0bfb787439727fa8e11ea3ec1bd6a6ec4171"
+    );
+    assert_ne!(hashes[0], hashes[1]);
+    assert_ne!(hashes[1], hashes[2]);
+    let p = t.path("資料 a.bin");
+    let d = open(&p);
+    let baseline = d.source().fingerprint();
+    let modified = d.source().modified();
+    fs::write(&p, [4, 5, 6]).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(d.source().fingerprint(), baseline);
+    assert_ne!(d.source().fingerprint(), open(&p).source().fingerprint());
+    #[cfg(target_os = "linux")]
+    {
+        let paged = t.path("handles.bin");
+        fs::File::create(&paged)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        for _ in 0..24 {
+            let mut doc = open(&paged);
+            assert_eq!(fd_count(&paged), 1);
+            doc.read_range(range(0, 1)).unwrap();
+            assert_eq!(fd_count(&paged), 1);
+            drop(doc);
+            assert_eq!(fd_count(&paged), 0);
+            assert_eq!(fd_count(&p), 0);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fd_count(path: &Path) -> usize {
+    let canonical = fs::canonicalize(path).unwrap();
+    fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|f| fs::read_link(f.path()).ok())
+        .filter(|p| p == &canonical)
+        .count()
+}
+
+struct Hook<F> {
+    cancel: bool,
+    callback: F,
+    seen: Vec<Progress>,
+}
+impl<F: FnMut(Progress) -> bool> Control for Hook<F> {
+    fn cancelled(&mut self) -> bool {
+        self.cancel
+    }
+    fn progress(&mut self, p: Progress) {
+        self.seen.push(p);
+        self.cancel |= (self.callback)(p);
+    }
+}
+
+#[test] // 17–18,22,29–30
+fn progress_cancellation_source_change_and_recovery() {
+    let t = Temp::new();
+    let a = t.write("a.bin", [1, 2, 3]);
+    let mut a = open(&a);
+    let a_hash = a.source().fingerprint();
+    let b = t.write("b.bin", vec![0x55; PAGE_SIZE as usize + 1]);
+    let h = t.write("h.hex", A);
+    for (path, stage, processed) in [
+        (&b, Stage::Open, 0),
+        (&b, Stage::ReadSource, PAGE_SIZE),
+        (&h, Stage::ReadSource, 1),
+        (&h, Stage::OrganizeHex, 0),
+        (&h, Stage::VerifySource, 1),
+    ] {
+        let mut hook = Hook {
+            cancel: false,
+            seen: vec![],
+            callback: |p: Progress| p.stage == stage && p.processed >= processed,
+        };
+        assert!(matches!(
+            Document::open_with_control(path, OpenOptions::default(), &mut hook),
+            Err(Error::Cancelled)
+        ));
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_count(path), 0);
+        assert!(Document::open(path, OpenOptions::default()).is_ok());
+        assert_eq!(a.read_range(a.bounds()).unwrap(), vec![data(0, &[1, 2, 3])]);
+        assert_eq!(a.version(), 0);
+        assert_eq!(a.source().fingerprint(), a_hash);
+        assert_eq!(a.permission(), Permission::Editable);
+    }
+    for (p, stage) in [(&b, Stage::ReadSource), (&h, Stage::OrganizeHex)] {
+        let mut hook = Hook {
+            cancel: false,
+            seen: vec![],
+            callback: |_: Progress| false,
+        };
+        let _ = Document::open_with_control(p, OpenOptions::default(), &mut hook).unwrap();
+        let mut prior = 0;
+        for event in hook.seen.iter().filter(|x| x.stage == stage) {
+            assert!(event.processed >= prior);
+            assert!(event.total.is_none_or(|total| event.processed <= total));
+            prior = event.processed;
+        }
+    }
+    for kind in [0, 1, 2] {
+        let p = t.write("changing.bin", vec![0x55; PAGE_SIZE as usize + 1]);
+        let mut changed = false;
+        let mut hook = Hook {
+            cancel: false,
+            seen: vec![],
+            callback: |event: Progress| {
+                if !changed
+                    && ((kind == 0
+                        && event.stage == Stage::ReadSource
+                        && event.processed >= PAGE_SIZE)
+                        || (kind != 0
+                            && event.stage == Stage::VerifySource
+                            && event.processed == 1))
+                {
+                    changed = true;
+                    if kind == 0 {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&p)
+                            .unwrap()
+                            .set_len(0)
+                            .unwrap();
+                    } else if kind == 1 {
+                        fs::rename(&p, t.path("replaced.bin")).unwrap();
+                        fs::write(&p, vec![0x11; PAGE_SIZE as usize + 1]).unwrap();
+                    } else {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&p)
+                            .unwrap()
+                            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+                            .unwrap();
+                    }
+                }
+                false
+            },
+        };
+        assert!(matches!(
+            Document::open_with_control(&p, OpenOptions::default(), &mut hook),
+            Err(Error::SourceChanged | Error::SourceCheck(_) | Error::IncompleteRead { .. })
+        ));
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_count(&p), 0);
+        assert!(Document::open(&p, OpenOptions::default()).is_ok());
+    }
+    let empty = t.write("empty.bin", []);
+    let mut empty_hook = Hook {
+        cancel: false,
+        seen: vec![],
+        callback: |_: Progress| false,
+    };
+    assert!(
+        Document::open_with_control(&empty, OpenOptions::default(), &mut empty_hook)
+            .unwrap()
+            .bounds()
+            .is_empty()
+    );
+    assert!(
+        empty_hook
+            .seen
+            .iter()
+            .any(|p| p.stage == Stage::ReadSource && p.total == Some(0) && p.processed == 0)
+    );
+    // Real HEX changes during processing and final source verification; use a
+    // valid large source so the first callback precedes complete parsing.
+    for kind in 0..2 {
+        let p = t.write("change.hex", format!("{}{}", "\n".repeat(130000), A));
+        let mut changed = false;
+        let mut hook = Hook {
+            cancel: false,
+            seen: vec![],
+            callback: |event: Progress| {
+                if !changed
+                    && ((kind == 0 && event.stage == Stage::ReadSource && event.processed > 0)
+                        || (kind == 1
+                            && event.stage == Stage::VerifySource
+                            && event.processed == 1))
+                {
+                    changed = true;
+                    if kind == 0 {
+                        fs::OpenOptions::new()
+                            .write(true)
+                            .open(&p)
+                            .unwrap()
+                            .set_len(1)
+                            .unwrap();
+                    } else {
+                        fs::rename(&p, t.path("old.hex")).unwrap();
+                        fs::write(&p, A).unwrap();
+                    }
+                }
+                false
+            },
+        };
+        assert!(matches!(
+            Document::open_with_control(&p, OpenOptions::default(), &mut hook),
+            Err(Error::SourceChanged
+                | Error::SourceCheck(_)
+                | Error::IncompleteRead { .. }
+                | Error::Hex { .. })
+        ));
+        assert!(changed);
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_count(&p), 0);
+        fs::write(&p, A).unwrap();
+        assert_eq!(open(&p).defined_bytes(), 2);
+        assert_eq!(a.source().fingerprint(), a_hash);
+    }
+    // A corrupt B must not change retained A; successful retry of B is independent.
+    assert!(
+        Document::open(
+            t.write("bad.hex", A.replace("BB31", "BB30")),
+            OpenOptions::default()
+        )
+        .is_err()
+    );
+    assert_eq!(a.read_range(a.bounds()).unwrap(), vec![data(0, &[1, 2, 3])]);
+}
+
+#[test] // 23 actual sparse large file invalidation with read hits, misses, and cross-page
+fn paged_source_changes_never_return_cached_old_data() {
+    let t = Temp::new();
+    for kind in 0..5 {
+        let p = t.path("paged.bin");
+        let mut f = fs::File::create(&p).unwrap();
+        f.set_len(EDIT_LIMIT + 1).unwrap();
+        f.seek(SeekFrom::Start(PAGE_SIZE - 1)).unwrap();
+        f.write_all(&[0xaa, 0xbb]).unwrap();
+        drop(f);
+        let mut d = open(&p);
+        assert_eq!(d.storage_kind(), StorageKind::Paged);
+        assert_eq!(d.source().fingerprint(), None);
+        assert_eq!(
+            d.read_range(range(PAGE_SIZE - 1, PAGE_SIZE + 1)).unwrap(),
+            vec![data(PAGE_SIZE - 1, &[0xaa, 0xbb])]
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(fd_count(&p), 1);
+        match kind {
+            0 => fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(0)
+                .unwrap(),
+            1 => fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_len(EDIT_LIMIT + 2)
+                .unwrap(),
+            2 => {
+                let mut f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.write_all(&[1]).unwrap();
+                f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
+                    .unwrap();
+            }
+            3 => {
+                fs::rename(&p, t.path("old-paged.bin")).unwrap();
+                fs::File::create(&p)
+                    .unwrap()
+                    .set_len(EDIT_LIMIT + 1)
+                    .unwrap();
+            }
+            _ => fs::remove_file(&p).unwrap(),
+        }
+        for requested in [
+            range(0, 1),
+            range(3 * PAGE_SIZE, 3 * PAGE_SIZE + 1),
+            range(PAGE_SIZE - 1, PAGE_SIZE + 1),
+        ] {
+            assert!(matches!(
+                d.read_range(requested),
+                Err(Error::SourceChanged | Error::SourceCheck(_))
+            ));
+            assert_eq!(d.read_stats().cached_pages, 0);
+        }
+        drop(d);
+        if p.exists() {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+}

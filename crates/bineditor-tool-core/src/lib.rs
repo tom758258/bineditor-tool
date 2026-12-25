@@ -147,3 +147,16 @@ mod tests {
         );
     }
 }
+
+mod binary;
+mod document;
+mod intel_hex;
+mod source;
+
+pub use document::{
+    ByteRange, Control, Document, EDIT_LIMIT, Error, Format, FormatChoice, Fragment,
+    HEX_WORK_BUDGET, MAX_CACHED_PAGES, MAX_READ_BYTES, NoControl, OpenOptions, PAGE_SIZE,
+    Permission, Progress, ReadMode, ReadStats, Stage, StorageKind,
+};
+pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
+pub use source::{FileIdentity, SourceInfo};

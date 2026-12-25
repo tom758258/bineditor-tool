@@ -1,0 +1,171 @@
+use crate::Error;
+use std::{
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// An operating-system file identity, independent of its path or spelling.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct FileIdentity {
+    volume: u64,
+    index: u128,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Snapshot {
+    identity: FileIdentity,
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+#[cfg(unix)]
+fn identity(file: &File) -> std::io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok(FileIdentity {
+        volume: metadata.dev(),
+        index: metadata.ino().into(),
+    })
+}
+
+#[cfg(windows)]
+fn identity(file: &File) -> std::io::Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+    let mut result = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: the borrowed file owns a valid handle; the API initializes all fields on success.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            FileIdInfo,
+            result.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = unsafe { result.assume_init() };
+    Ok(FileIdentity {
+        volume: result.VolumeSerialNumber,
+        index: u128::from_le_bytes(result.FileId.Identifier),
+    })
+}
+
+fn snapshot(file: &File) -> std::io::Result<Snapshot> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(Snapshot {
+        identity: identity(file)?,
+        len: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+fn open_regular(path: &Path) -> std::io::Result<File> {
+    // Reject e.g. directories and FIFOs before opening. O_NONBLOCK also protects
+    // the Unix race between this check and opening a newly substituted FIFO.
+    if !fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// The original opening baseline. Does not retain an OS file handle.
+#[derive(Debug)]
+pub struct SourceInfo {
+    path: PathBuf,
+    canonical_path: PathBuf,
+    baseline: Snapshot,
+    fingerprint: Option<[u8; 32]>,
+}
+
+impl SourceInfo {
+    pub(crate) fn open(path: &Path) -> Result<(File, Self), Error> {
+        let path = std::path::absolute(path).map_err(|e| Error::io("resolve path", e))?;
+        let file = open_regular(&path).map_err(|e| Error::io("open source", e))?;
+        let baseline = snapshot(&file).map_err(|e| Error::io("identify source", e))?;
+        let canonical_path = fs::canonicalize(&path).map_err(|e| Error::io("resolve source", e))?;
+        let info = Self {
+            path,
+            canonical_path,
+            baseline,
+            fingerprint: None,
+        };
+        info.verify(&file)?;
+        Ok((file, info))
+    }
+
+    pub(crate) fn verify(&self, file: &File) -> Result<(), Error> {
+        let query = |f: &File| snapshot(f).map_err(Error::SourceCheck);
+        if query(file)? != self.baseline {
+            return Err(Error::SourceChanged);
+        }
+        for path in [&self.path, &self.canonical_path] {
+            let named = open_regular(path).map_err(Error::SourceCheck)?;
+            if query(&named)? != self.baseline {
+                return Err(Error::SourceChanged);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    pub fn identity(&self) -> FileIdentity {
+        self.baseline.identity
+    }
+
+    pub fn original_len(&self) -> u64 {
+        self.baseline.len
+    }
+
+    pub fn modified(&self) -> SystemTime {
+        self.baseline.modified
+    }
+
+    pub fn fingerprint(&self) -> Option<[u8; 32]> {
+        self.fingerprint
+    }
+
+    pub(crate) fn set_fingerprint(&mut self, digest: [u8; 32]) {
+        self.fingerprint = Some(digest);
+    }
+}
