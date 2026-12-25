@@ -3,11 +3,10 @@
 [繁體中文](README.zh-TW.md)
 
 A native Windows and Linux binary/Intel HEX editor under development. The
-current version (0.1.0) provides the phase-0 desktop address-conversion demonstration
-and phase-1 Core document opening, not file editing. The 10 synthetic bytes are held in memory; switching the
-display unit (1, 2, or 4 bytes/address) changes only grouping and address display.
-The window also demonstrates Traditional Chinese, fixed-width hexadecimal data,
-and system/light/dark themes. Nothing is saved on exit.
+current version (0.1.0) opens real BIN and Intel HEX files into a read-only
+workspace with independent tabs, sparse data display, exact byte navigation,
+and selection. Display grouping is 1, 2, or 4 bytes/address. No source can be
+modified or saved in this phase. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
 ## Development
 
@@ -23,7 +22,7 @@ Both packages use one Cargo workspace, version and root lockfile.
 - Rust stable with Cargo, rustfmt and Clippy (Edition 2024). eframe 0.38.1
   requires Rust 1.95 or newer; use the current stable toolchain.
 - Build on Windows x64: MSVC C++ build tools and Windows SDK. Build on Linux
-  x86_64 (Ubuntu 24.04): `build-essential` and `pkg-config`.
+  x86_64 (Ubuntu 24.04): `build-essential`, `pkg-config` and `libfontconfig1-dev`.
 - Native execution requires an available Windows desktop or Linux X11/Wayland
   session and a compatible WGPU graphics driver. A headless build does not
   verify the GUI. On Ubuntu 24.04, ensure the runtime libraries for the active
@@ -36,11 +35,18 @@ Both packages use one Cargo workspace, version and root lockfile.
     `mesa-vulkan-drivers` for Mesa/software Vulkan. For an EGL/OpenGL driver
     use the corresponding `libegl1` and `libgl1` runtime libraries; for
     Wayland with EGL also install `libwayland-egl1`.
+- Linux system font lookup requires `libfontconfig1` at runtime.
 - Linux System theme reads the desktop's XDG Settings portal over the session
   D-Bus (`xdg-desktop-portal` with the desktop's appropriate backend). It
   refreshes while System is selected; absent/no preference, unsupported
   values or a failed/slow query fall back to dark. Manual Light/Dark do not
-  depend on the portal. No Node.js, Python runtime, browser, WebView, or
+  depend on the portal. The native file picker uses the XDG FileChooser portal
+  with the desktop backend, or Zenity when the portal is unavailable. Install
+  `zenity` if using that fallback. Some dialog backends cannot distinguish
+  cancellation from service failure; a neutral retry message is shown. System
+  font fallback uses installed fonts for filename characters outside the
+  embedded UI subset (e.g. install `fonts-noto-cjk` on Ubuntu for CJK names).
+  No Node.js, Python runtime, browser, WebView, or
   application-specific background service is needed.
 
 From the root:
@@ -59,6 +65,7 @@ The bundled fonts need no runtime file installation.
 
 ```sh
 cargo test --locked -p bineditor-tool-core
+cargo test --locked -p bineditor-tool-desktop
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
@@ -128,12 +135,12 @@ the working-allocation ceiling.
 
 ## Limitations
 
-Desktop file opening, editing, saving, undo/redo, comparisons, settings, Help,
-packaging and release acceptance are later phases. Only Core tests open files;
-the Desktop demonstration continues to use synthetic bytes. No source-writing
-operation exists.
-The embedded Traditional Chinese font is a limited demonstration subset; full
-future UI and arbitrary filename coverage is not yet implemented.
+File editing, saving, undo/redo, comparisons, persistent settings, Help,
+packaging and release acceptance remain later phases. The workspace does not
+write sources or persist tabs/settings. Native dialog behavior depends on the
+platform; the embedded UI font covers shipped labels, while arbitrary path
+characters require matching system fonts. Background cancellation cannot
+interrupt pending OS I/O.
 
 ## License
 

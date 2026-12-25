@@ -112,6 +112,16 @@ pub struct SourceInfo {
 }
 
 impl SourceInfo {
+    /// Lightweight identity and metadata check, without parsing or retaining a handle.
+    pub fn probe(path: impl AsRef<Path>) -> Result<Self, Error> {
+        Self::open(path.as_ref()).map(|(_, info)| info)
+    }
+
+    /// Compare the opening snapshots, including identity and available change metadata.
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.baseline == other.baseline
+    }
+
     pub(crate) fn open(path: &Path) -> Result<(File, Self), Error> {
         let path = std::path::absolute(path).map_err(|e| Error::io("resolve path", e))?;
         let file = open_regular(&path).map_err(|e| Error::io("open source", e))?;

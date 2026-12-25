@@ -7,7 +7,8 @@ publish.workspace = true
 
 [dependencies]
 bineditor-tool-core = { path = "../../crates/bineditor-tool-core" }
-eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "x11", "wayland"] }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "x11", "wayland", "system_fonts"] }
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "pollster", "wayland"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 async-io = "2.6"

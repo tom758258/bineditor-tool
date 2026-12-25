@@ -1,0 +1,1263 @@
+use crate::{
+    TITLE,
+    grid::{self, GridOptions, GridState},
+    model::{self, AddressMode, Move, Radix, SpanMode},
+    workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
+};
+use bineditor_tool_core::{AddressUnit, ByteRange, Format, FormatChoice, OpenOptions, Stage};
+use eframe::egui::{
+    self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
+};
+use std::{
+    path::PathBuf,
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+const UNIT_OPTIONS: [(AddressUnit, &str); 3] = [
+    (AddressUnit::Byte, "1 Byte"),
+    (AddressUnit::TwoBytes, "2 Bytes"),
+    (AddressUnit::FourBytes, "4 Bytes"),
+];
+const THEME_OPTIONS: [(ThemePreference, &str); 3] = [
+    (ThemePreference::System, "系統 / System"),
+    (ThemePreference::Light, "淺色 / Light"),
+    (ThemePreference::Dark, "深色 / Dark"),
+];
+const FORMATS: [(FormatChoice, &str); 3] = [
+    (FormatChoice::Auto, "Auto"),
+    (FormatChoice::Explicit(Format::Binary), "Binary"),
+    (FormatChoice::Explicit(Format::IntelHex), "Intel HEX"),
+];
+const GRID_LABELS: [&str; 6] = [
+    "格線 / Grid lines",
+    "ASCII",
+    "懸停提示 / Hover",
+    "目前列 / Current row",
+    "欄標 / Columns",
+    "次欄號 / Byte subcolumns",
+];
+const COMMAND_LABELS: [&str; 8] = [
+    "開啟 / Open (Ctrl+O)",
+    "唯讀開啟 / Open read-only",
+    "關閉頁籤 / Close tab (Ctrl+W)",
+    "全部關閉 / Close all",
+    "跳至 / Go to (Ctrl+G)",
+    "選取範圍 / Select range (Ctrl+Shift+G)",
+    "全選 / Select all (Ctrl+A)",
+    "結束 / Exit",
+];
+
+pub(crate) fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert(
+        "ui".into(),
+        FontData::from_static(include_bytes!("../assets/BinEditorDemoSansTC-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "data".into(),
+        FontData::from_static(include_bytes!("../assets/BinEditorDemoMono-Regular.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Proportional, vec!["ui".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Monospace, vec!["data".into(), "ui".into()]);
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        for font in style.text_styles.values_mut() {
+            font.size = 14.0
+        }
+    });
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Open(bool),
+    Close(Close),
+    Cycle(bool),
+    Jump,
+    Range,
+    All,
+    Collapse,
+    Move(Move, bool),
+    Context,
+}
+
+#[derive(Debug)]
+struct NumberDialog {
+    id: DocumentId,
+    unit: AddressUnit,
+    bounds: ByteRange,
+    original: ByteRange,
+    range: bool,
+    radix: Radix,
+    mode: AddressMode,
+    span: SpanMode,
+    start: String,
+    end: String,
+    confirm: Option<ByteRange>,
+    expanded: bool,
+}
+impl NumberDialog {
+    fn new(tab: &crate::workspace::Tab, range: bool) -> Option<Self> {
+        let s = tab.position.selection?;
+        let original = s.range();
+        let unit = tab.position.unit;
+        let mode = if range {
+            AddressMode::Byte
+        } else {
+            AddressMode::Display
+        };
+        let start = if range {
+            original.start()
+        } else {
+            unit.display_address(s.cursor).address
+        };
+        Some(Self {
+            id: tab.id,
+            unit,
+            bounds: tab.position.bounds,
+            original,
+            range,
+            radix: Radix::Hex,
+            mode,
+            span: SpanMode::End,
+            start: format!("{start:X}"),
+            end: format!("{:X}", original.end() - 1),
+            confirm: None,
+            expanded: false,
+        })
+    }
+    fn calculate(&self) -> Result<ByteRange, String> {
+        let start =
+            model::parse(&self.start, self.radix).map_err(|e| format!("起點 / Start: {e}"))?;
+        if self.range {
+            let end = model::parse(&self.end, self.radix)
+                .map_err(|e| format!("終點或長度 / End or length: {e}"))?;
+            model::select(self.bounds, self.unit, self.mode, self.span, start, end)
+                .map_err(|e| format!("範圍無效 / Invalid range: {e}"))
+        } else {
+            let b = model::jump(self.bounds, self.unit, self.mode, start)
+                .map_err(|e| format!("位址無效 / Invalid address: {e}"))?;
+            ByteRange::from_len(b, 1).map_err(|e| e.to_string())
+        }
+    }
+    fn set_fields(&mut self, r: ByteRange) {
+        let a = if self.mode == AddressMode::Display {
+            self.unit.display_address(r.start()).address
+        } else {
+            r.start()
+        };
+        let z = if self.mode == AddressMode::Display {
+            self.unit.display_address(r.end() - 1).address
+        } else {
+            r.end() - 1
+        };
+        let format = |v| match self.radix {
+            Radix::Hex => format!("{v:X}"),
+            Radix::Dec => format!("{v}"),
+        };
+        self.start = format(a);
+        self.end = format(if self.span == SpanMode::Length {
+            z - a + 1
+        } else {
+            z
+        });
+    }
+}
+struct Picker {
+    join: JoinHandle<Option<PathBuf>>,
+    options: OpenOptions,
+    ignored: bool,
+}
+
+pub(crate) struct App {
+    ws: Workspace,
+    grid: GridState,
+    view: GridOptions,
+    theme: ThemePreference,
+    #[cfg(target_os = "linux")]
+    system_theme: crate::linux_theme::SystemTheme,
+    open_options: Option<OpenOptions>,
+    picker: Option<Picker>,
+    pending_open: Option<OpenRequest>,
+    number: Option<NumberDialog>,
+    focus_grid: bool,
+    was_focused: bool,
+    ime: bool,
+    keyboard_menu: bool,
+    picker_exit: bool,
+}
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        configure_fonts(ctx);
+        for (theme, bg, panel, accent, selected) in [
+            (
+                egui::Theme::Dark,
+                [23, 25, 26],
+                [33, 35, 37],
+                [102, 170, 243],
+                egui::Color32::BLACK,
+            ),
+            (
+                egui::Theme::Light,
+                [242, 243, 247],
+                [255, 255, 255],
+                [28, 112, 188],
+                egui::Color32::WHITE,
+            ),
+        ] {
+            let c = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
+            ctx.style_mut_of(theme, |style| {
+                style.visuals.panel_fill = c(bg);
+                style.visuals.widgets.inactive.bg_fill = c(panel);
+                style.visuals.selection.bg_fill = c(accent);
+                style.visuals.selection.stroke.color = selected;
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        ctx.set_theme(ThemePreference::System);
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let info = render_state.adapter.get_info();
+            eprintln!(
+                "{TITLE}: WGPU adapter: {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            )
+        }
+        Self::empty(ctx)
+    }
+    fn empty(_ctx: &egui::Context) -> Self {
+        Self {
+            ws: Workspace::default(),
+            grid: GridState::default(),
+            view: GridOptions::default(),
+            theme: ThemePreference::System,
+            #[cfg(target_os = "linux")]
+            system_theme: crate::linux_theme::SystemTheme::new(_ctx),
+            open_options: None,
+            picker: None,
+            pending_open: None,
+            number: None,
+            focus_grid: false,
+            was_focused: true,
+            ime: false,
+            keyboard_menu: false,
+            picker_exit: false,
+        }
+    }
+    fn modal(&self) -> bool {
+        self.open_options.is_some()
+            || self.picker.is_some()
+            || self.pending_open.is_some()
+            || self.number.is_some()
+            || self.ws.format_prompt.is_some()
+            || self.ws.close_prompt.is_some()
+            || self.ws.closing()
+            || self.picker_exit
+    }
+    fn execute(&mut self, command: Command, ctx: &egui::Context) {
+        if self.modal() {
+            return;
+        }
+        match command {
+            Command::Open(read_only) => {
+                if self.ws.queued.is_some() {
+                    self.ws.failure = Some(
+                        "已有等候開啟，請先撤回 / A request is waiting; withdraw it first".into(),
+                    );
+                    return;
+                }
+                self.open_options = Some(OpenOptions {
+                    format: FormatChoice::Auto,
+                    read_only,
+                });
+                self.grid.reset();
+            }
+            Command::Close(c) => {
+                self.grid.reset();
+                self.ws.request_close(c);
+                self.focus_grid = true
+            }
+            Command::Cycle(back) => {
+                self.ws.cycle(back);
+                self.grid.reset();
+                self.focus_grid = true
+            }
+            Command::Jump | Command::Range => {
+                self.number = self
+                    .ws
+                    .active_tab()
+                    .and_then(|t| NumberDialog::new(t, command == Command::Range));
+                self.grid.reset()
+            }
+            Command::All => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.all(t.visible_rows)
+                }
+            }
+            Command::Collapse => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.collapse()
+                }
+            }
+            Command::Move(m, shift) => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.key(m, shift, t.visible_rows)
+                }
+            }
+            Command::Context => {
+                self.grid.context_valid = self
+                    .ws
+                    .active_tab()
+                    .is_some_and(|t| t.position.selection.is_some());
+                self.keyboard_menu = true
+            }
+        }
+        ctx.request_repaint();
+    }
+    fn keys(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        for event in &events {
+            if let egui::Event::Ime(e) = event {
+                match e {
+                    egui::ImeEvent::Preedit { text, .. } => self.ime = !text.is_empty(),
+                    egui::ImeEvent::Commit(_) => self.ime = false,
+                    _ => {}
+                }
+            }
+        }
+        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let grid = ctx.memory(|m| m.has_focus(grid::grid_id()));
+        let mut consumed = Vec::new();
+        for event in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            {
+                let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+                let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+                let shift = modifiers.shift;
+                let cmd = if ctrl && !repeat {
+                    match (key, shift) {
+                        (Key::O, false) => Some(Command::Open(false)),
+                        (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
+                        (Key::Tab, _) => Some(Command::Cycle(shift)),
+                        (Key::G, false) => Some(Command::Jump),
+                        (Key::G, true) => Some(Command::Range),
+                        (Key::A, false) if grid => Some(Command::All),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let movement = if grid && (plain || ctrl) {
+                    match (key, ctrl) {
+                        (Key::ArrowLeft, false) => Some(Move::Left),
+                        (Key::ArrowRight, false) => Some(Move::Right),
+                        (Key::ArrowUp, false) => Some(Move::Up),
+                        (Key::ArrowDown, false) => Some(Move::Down),
+                        (Key::Home, false) => Some(Move::Home),
+                        (Key::End, false) => Some(Move::End),
+                        (Key::Home, true) => Some(Move::First),
+                        (Key::End, true) => Some(Move::Last),
+                        (Key::PageUp, false) => Some(Move::PageUp),
+                        (Key::PageDown, false) => Some(Move::PageDown),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let cmd = cmd.or(movement.map(|m| Command::Move(m, shift))).or({
+                    if grid && plain && !repeat {
+                        match (key, shift) {
+                            (Key::Escape, false) => Some(Command::Collapse),
+                            (Key::F10, true) => Some(Command::Context),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(c) = cmd {
+                    consumed.push((key, modifiers));
+                    self.execute(c, ctx);
+                    if self.modal() {
+                        break;
+                    }
+                } else if grid && !matches!(key, Key::Tab) {
+                    consumed.push((key, modifiers));
+                }
+            }
+        }
+        // Explicitly consume routed keys so a focused egui widget cannot also act.
+        ctx.input_mut(|i| {
+            for (key, mods) in consumed {
+                i.consume_key(mods, key);
+            }
+            if grid {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Paste(_)
+                            | egui::Event::PasteImage(_)
+                            | egui::Event::Text(_)
+                    )
+                });
+            }
+        });
+    }
+    fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        match thread::Builder::new()
+            .name("native-file-picker".into())
+            .spawn(move || {
+                let path = rfd::FileDialog::new()
+                    .set_title("Open BIN or Intel HEX / 開啟檔案")
+                    .pick_file();
+                repaint.request_repaint();
+                path
+            }) {
+            Ok(join) => {
+                self.picker = Some(Picker {
+                    join,
+                    options,
+                    ignored: false,
+                })
+            }
+            Err(e) => {
+                self.ws.failure = Some(format!("無法啟動選檔 / Cannot start file picker: {e}"))
+            }
+        }
+    }
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        if self.picker.as_ref().is_some_and(|p| p.join.is_finished()) {
+            let picker = self.picker.take().unwrap();
+            let result = picker.join.join();
+            self.focus_grid = true;
+            if !picker.ignored && !self.picker_exit {
+                match result {
+                    Ok(Some(path)) => {
+                        let r = OpenRequest::new(path, picker.options);
+                        if self.ws.opening() {
+                            self.pending_open = Some(r)
+                        } else {
+                            self.ws.launch_open(r, ctx)
+                        }
+                    }
+                    Ok(None) => {
+                        self.ws.notice =
+                            Some("未選取檔案；可再試 / No file selected; retry available".into())
+                    }
+                    Err(_) => {
+                        self.ws.failure = Some("選檔工作異常結束 / File picker failed".into())
+                    }
+                }
+            }
+            if self.picker_exit {
+                self.picker_exit = false;
+                self.ws.request_close(Close::Exit)
+            }
+        }
+        if self.picker.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100))
+        }
+    }
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        let mut command = None;
+        let any = self.ws.active.is_some();
+        let selection = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.position.selection.is_some());
+        let enabled = !self.modal();
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("檔案 / File", |ui| {
+                    for (i, c, available) in [
+                        (0, Command::Open(false), true),
+                        (1, Command::Open(true), true),
+                        (
+                            2,
+                            Command::Close(Close::Page(self.ws.active.unwrap_or(0))),
+                            any,
+                        ),
+                        (3, Command::Close(Close::All), any),
+                        (7, Command::Close(Close::Exit), true),
+                    ] {
+                        if ui
+                            .add_enabled(available, egui::Button::new(COMMAND_LABELS[i]))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("導覽 / Navigate", |ui| {
+                    for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                        if ui
+                            .add_enabled(selection, egui::Button::new(COMMAND_LABELS[i]))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("檢視 / View", |ui| {
+                    for (value, label) in [
+                        &mut self.view.lines,
+                        &mut self.view.ascii,
+                        &mut self.view.hover,
+                        &mut self.view.current_row,
+                        &mut self.view.columns,
+                        &mut self.view.sub_columns,
+                    ]
+                    .into_iter()
+                    .zip(GRID_LABELS)
+                    {
+                        ui.checkbox(value, label);
+                    }
+                    ui.separator();
+                    for (theme, label) in THEME_OPTIONS {
+                        ui.selectable_value(&mut self.theme, theme, label);
+                    }
+                });
+            })
+        });
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("開啟 / Open")
+                    .on_hover_text(COMMAND_LABELS[0])
+                    .clicked()
+                {
+                    command = Some(Command::Open(false))
+                }
+                if ui
+                    .add_enabled(selection, egui::Button::new("跳至 / Go to"))
+                    .on_hover_text(COMMAND_LABELS[4])
+                    .clicked()
+                {
+                    command = Some(Command::Jump)
+                }
+                if let Some(t) = self.ws.active_tab_mut() {
+                    egui::ComboBox::from_id_salt("address-unit")
+                        .selected_text(
+                            UNIT_OPTIONS
+                                .iter()
+                                .find(|(u, _)| *u == t.position.unit)
+                                .unwrap()
+                                .1,
+                        )
+                        .show_ui(ui, |ui| {
+                            for (unit, label) in UNIT_OPTIONS {
+                                if ui
+                                    .selectable_value(&mut t.position.unit, unit, label)
+                                    .clicked()
+                                {
+                                    self.focus_grid = true
+                                }
+                            }
+                        });
+                }
+            })
+        });
+        if let Some(c) = command {
+            self.execute(c, ui.ctx())
+        }
+    }
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        let mut select = None;
+        let mut close = None;
+        let enabled = !self.modal();
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("tab-strip")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for t in &self.ws.tabs {
+                            ui.push_id(t.id, |ui| {
+                                let r = ui
+                                    .selectable_label(self.ws.active == Some(t.id), t.name())
+                                    .on_hover_text(format!(
+                                        "{}\n{} · {:?} / {:?}",
+                                        t.path.to_string_lossy(),
+                                        t.state_label(),
+                                        t.format,
+                                        t.storage
+                                    ));
+                                if r.clicked() {
+                                    select = Some(t.id)
+                                }
+                                if r.middle_clicked() {
+                                    close = Some(t.id)
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button(COMMAND_LABELS[2]).clicked() {
+                                        close = Some(t.id);
+                                        ui.close()
+                                    }
+                                });
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text(COMMAND_LABELS[2])
+                                    .clicked()
+                                {
+                                    close = Some(t.id)
+                                }
+                            });
+                        }
+                    })
+                })
+        });
+        if let Some(id) = select {
+            self.ws.switch(id);
+            self.grid.reset();
+            self.focus_grid = true
+        }
+        if let Some(id) = close {
+            self.execute(Command::Close(Close::Page(id)), ui.ctx())
+        }
+    }
+    fn status(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = self.ws.failure.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                if ui.small_button("清除 / Dismiss").clicked() {
+                    self.ws.failure = None;
+                }
+            });
+        } else if let Some(notice) = &self.ws.notice {
+            ui.label(notice);
+        }
+        if let Some(t) = self.ws.active_tab()
+            && let Some(e) = t.error.clone()
+        {
+            let retry = !t.invalid;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                if retry && ui.button("重試讀取 / Retry read").clicked() {
+                    self.ws.retry_read()
+                }
+            });
+        }
+        if let Some(report) = self.ws.progress() {
+            let opening = report.opening;
+            let p = report.value;
+            let elapsed = report.elapsed;
+            let cancelled = report.cancelling;
+            let title = if opening {
+                "開啟中 / Opening"
+            } else {
+                "讀取中 / Reading"
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{title} · {} · {:.1}s",
+                    report.source,
+                    elapsed.as_secs_f64()
+                ));
+                if let Some(p) = p {
+                    let stage = match p.stage {
+                        Stage::Open => "開啟 / Open",
+                        Stage::ReadSource => "讀取來源 / Read source",
+                        Stage::OrganizeHex => "整理 HEX / Organize HEX",
+                        Stage::VerifySource => "查驗來源 / Verify source",
+                        Stage::ReadRange => "讀取範圍 / Read range",
+                    };
+                    ui.label(stage);
+                    if let Some(total) = p.total.filter(|v| *v > 0) {
+                        ui.add(
+                            egui::ProgressBar::new(
+                                (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                            )
+                            .text(format!("{} / {}", p.processed, total)),
+                        );
+                    } else {
+                        ui.label(format!("{}", p.processed));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !cancelled,
+                        egui::Button::new(if cancelled {
+                            "正在取消 / Cancelling"
+                        } else {
+                            "取消 / Cancel"
+                        }),
+                    )
+                    .clicked()
+                {
+                    if opening {
+                        self.ws.cancel_open()
+                    } else {
+                        self.ws.cancel_read()
+                    }
+                }
+            });
+        }
+        if self.ws.queued.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("一件等候 / One waiting");
+                if ui.button("撤回 / Withdraw").clicked() {
+                    self.ws.queued = None
+                }
+            });
+        }
+        ui.separator();
+        if let Some(t) = self.ws.active_tab() {
+            let unit = t.position.unit;
+            let display = |b| unit.display_address(b);
+            let dual = |n| format!("0x{n:X} ({n})");
+            ui.horizontal_wrapped(|ui| {
+                if let Some(s) = t.position.selection {
+                    let r = s.range();
+                    let a = display(r.start()).address;
+                    let z = display(r.end() - 1).address;
+                    ui.label(format!(
+                        "選取 / Selection {}～{} · {} 位址 / addresses · {} Bytes",
+                        dual(a),
+                        dual(z),
+                        dual(z - a + 1),
+                        dual(r.len())
+                    ));
+                    if t.format == Format::IntelHex {
+                        ui.label(format!(
+                            "已定義 / Defined: {}",
+                            t.selection_defined().map_or_else(
+                                || if t.invalid || t.error.is_some() {
+                                    "無法取得 / Unavailable".into()
+                                } else {
+                                    "計算中 / Calculating".into()
+                                },
+                                dual
+                            )
+                        ));
+                    }
+                } else {
+                    ui.label("空檔 / Empty file · 0 Bytes");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(byte) = self.grid.hover.or(t.position.selection.map(|s| s.cursor)) {
+                    let d = display(byte);
+                    let value = match t.cell(byte) {
+                        Cell::Data(v) => format!("{v:02X}"),
+                        Cell::Gap => "未定義 / Undefined".into(),
+                        Cell::Outside => "範圍外 / Outside".into(),
+                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
+                        Cell::Unavailable => "錯誤 / Error".into(),
+                        Cell::Pending => "讀取中 / Pending".into(),
+                    };
+                    ui.label(format!(
+                        "0x{:X} +{} · Byte {} · {value}",
+                        d.address,
+                        d.offset,
+                        dual(byte)
+                    ));
+                }
+                ui.label(t.state_label());
+            });
+        } else {
+            ui.label("無文件 / No document");
+            ui.label("唯讀工作區 / Read-only workspace");
+        }
+    }
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let escape = !self.ime && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if let Some(mut opts) = self.open_options.take() {
+            let mut action = None;
+            egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
+                ui.heading("開啟選項 / Open options");
+                ui.horizontal(|ui| {
+                    for (format, label) in FORMATS {
+                        ui.radio_value(&mut opts.format, format, label);
+                    }
+                });
+                ui.checkbox(&mut opts.read_only, "指定唯讀 / Read-only");
+                ui.horizontal(|ui| {
+                    if ui.button("選擇檔案 / Choose file").clicked() {
+                        action = Some(true)
+                    }
+                    if ui.button("取消 / Cancel").clicked() {
+                        action = Some(false)
+                    }
+                });
+            });
+            match action.or(escape.then_some(false)) {
+                Some(true) => self.open_picker(opts, ctx),
+                Some(false) => self.focus_grid = true,
+                None => self.open_options = Some(opts),
+            }
+            return;
+        }
+        if self.picker.is_some() {
+            egui::Modal::new(Id::unique("file-picker-pending")).show(ctx, |ui| {
+                ui.label("等待原生選檔 / Waiting for native file dialog");
+                if ui.button("撤回結果 / Discard result").clicked() {
+                    self.picker.as_mut().unwrap().ignored = true;
+                }
+                ui.label("請關閉原生視窗 / Close the native dialog to continue");
+            });
+            return;
+        }
+        if let Some(r) = self.pending_open.take() {
+            let mut selected = None;
+            egui::Modal::new(Id::unique("pending-open")).show(ctx, |ui| {
+                ui.heading("另一份正在開啟 / Another file is opening");
+                if ui.button("等待後開啟 / Wait then open").clicked() {
+                    selected = Some(1)
+                }
+                if ui
+                    .button("取消目前，再開啟 / Cancel current then open")
+                    .clicked()
+                {
+                    selected = Some(2)
+                }
+                if ui.button("返回 / Return").clicked() {
+                    selected = Some(0)
+                }
+            });
+            match selected.or(escape.then_some(0)) {
+                Some(1) => self.ws.launch_open(r, ctx),
+                Some(2) => {
+                    self.ws.cancel_open();
+                    self.ws.launch_open(r, ctx)
+                }
+                Some(_) => self.focus_grid = true,
+                None => self.pending_open = Some(r),
+            }
+            return;
+        }
+        if self.ws.format_prompt.is_some() {
+            let mut result = None;
+            egui::Modal::new(Id::unique("unknown-format")).show(ctx, |ui| {
+                ui.heading("請選擇格式 / Choose source format");
+                if ui.button("Binary").clicked() {
+                    result = Some(Some(Format::Binary))
+                }
+                if ui.button("Intel HEX").clicked() {
+                    result = Some(Some(Format::IntelHex))
+                }
+                if ui.button("取消 / Cancel").clicked() {
+                    result = Some(None)
+                }
+            });
+            if let Some(f) = result.or(escape.then_some(None)) {
+                self.ws.answer_format(f, ctx);
+                self.focus_grid = true
+            }
+            return;
+        }
+        if self.ws.close_prompt.is_some() {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
+                ui.heading("工作進行中 / Work in progress");
+                if ui.button("返回 / Return").clicked() {
+                    answer = Some(None)
+                }
+                if ui.button("等待後關閉 / Wait then close").clicked() {
+                    answer = Some(Some(false))
+                }
+                if ui
+                    .button("取消工作並關閉 / Cancel work then close")
+                    .clicked()
+                {
+                    answer = Some(Some(true))
+                }
+            });
+            if let Some(v) = answer.or(escape.then_some(None)) {
+                self.ws.answer_close(v);
+                self.focus_grid = true
+            }
+            return;
+        }
+        if self.ws.closing() && !self.ws.exit_ready {
+            egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
+                ui.spinner();
+                ui.label("等待工作收尾 / Waiting for work to finish");
+            });
+            return;
+        }
+        if let Some(mut d) = self.number.take() {
+            let mut action = None;
+            let original = d.calculate().ok();
+            let mut changed = false;
+            egui::Modal::new(Id::unique("number-dialog")).show(ctx, |ui| {
+                ui.heading(if d.range {
+                    "選取範圍 / Select range"
+                } else {
+                    "跳至 / Go to"
+                });
+                let before = (d.radix, d.mode, d.span);
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
+                    ui.radio_value(&mut d.radix, Radix::Dec, "DEC");
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut d.mode,
+                        AddressMode::Display,
+                        "顯示位址 / Display address",
+                    );
+                    ui.radio_value(&mut d.mode, AddressMode::Byte, "Byte 位址 / Byte address");
+                });
+                if d.range {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut d.span, SpanMode::End, "含尾終點 / Inclusive end");
+                        ui.radio_value(&mut d.span, SpanMode::Length, "長度 / Length");
+                    });
+                }
+                if before != (d.radix, d.mode, d.span) {
+                    if let Some(r) = original {
+                        d.set_fields(r);
+                        if d.range
+                            && before.1 == AddressMode::Byte
+                            && d.mode == AddressMode::Display
+                        {
+                            d.expanded = true;
+                        }
+                    }
+                    changed = true;
+                }
+                ui.label("起點 / Start");
+                let field = ui.text_edit_singleline(&mut d.start);
+                if !ui.memory(|m| m.focused().is_some()) {
+                    field.request_focus();
+                }
+                changed |= field.changed();
+                if d.range {
+                    ui.label(if d.span == SpanMode::End {
+                        "終點 / End"
+                    } else if d.mode == AddressMode::Byte {
+                        "長度 / Length (Bytes)"
+                    } else {
+                        "長度 / Length (addresses)"
+                    });
+                    changed |= ui.text_edit_singleline(&mut d.end).changed();
+                }
+                if changed {
+                    d.confirm = None
+                }
+                let calculated = d.calculate();
+                if let Ok(r) = calculated {
+                    ui.label(format!(
+                        "Byte 0x{:X}～0x{:X}, {} Bytes",
+                        r.start(),
+                        r.end() - 1,
+                        r.len()
+                    ));
+                    if d.expanded && r != d.original {
+                        ui.label(format!(
+                            "原選取 / Original: 0x{:X}～0x{:X}, {} Bytes",
+                            d.original.start(),
+                            d.original.end() - 1,
+                            d.original.len()
+                        ));
+                    }
+                } else if let Err(e) = &calculated {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            calculated.is_ok() && !self.ime,
+                            egui::Button::new(if d.confirm.is_some() {
+                                "確認擴大 / Confirm expansion"
+                            } else {
+                                "確定 / Apply"
+                            }),
+                        )
+                        .clicked()
+                        && let Ok(r) = calculated
+                    {
+                        if d.expanded && r != d.original && d.confirm != Some(r) {
+                            d.confirm = Some(r)
+                        } else {
+                            action = Some(Some(r))
+                        }
+                    }
+                    if ui.button("取消 / Cancel").clicked() {
+                        action = Some(None)
+                    }
+                });
+            });
+            if let Some(r) = action.or(escape.then_some(None)) {
+                if let Some(r) = r {
+                    if let Some(t) = self.ws.active_tab_mut().filter(|t| {
+                        t.id == d.id
+                            && t.position.unit == d.unit
+                            && t.position.bounds == d.bounds
+                            && t.position.selection.map(|s| s.range()) == Some(d.original)
+                    }) {
+                        t.position.choose_range(r, t.visible_rows)
+                    } else {
+                        self.ws.failure = Some("目標已變更 / Target changed".into())
+                    }
+                }
+                self.focus_grid = true
+            } else {
+                self.number = Some(d)
+            }
+        }
+    }
+}
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let before = self.ws.active;
+        self.ws.poll(&ctx);
+        if before != self.ws.active {
+            self.focus_grid = true;
+            self.grid.reset();
+        }
+        self.poll_picker(&ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.ws.exit_ready {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(picker) = &mut self.picker {
+                self.picker_exit = true;
+                picker.ignored = true;
+            } else if !self.ws.closing() {
+                self.open_options = None;
+                self.number = None;
+                self.pending_open = None;
+                self.ws.request_close(Close::Exit)
+            }
+        }
+        if self.ws.exit_ready {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.ws.refresh_active()
+        }
+        if !focused {
+            self.grid.reset();
+            self.ime = false;
+        }
+        self.was_focused = focused;
+        self.keys(&ctx);
+        let previous = self.theme;
+        egui::Panel::top("menu-and-tabs").show(ui, |ui| {
+            self.menu(ui);
+            self.tabs(ui)
+        });
+        #[cfg(target_os = "linux")]
+        self.system_theme
+            .update(&ctx, self.theme, previous != self.theme);
+        #[cfg(not(target_os = "linux"))]
+        if previous != self.theme {
+            ctx.set_theme(self.theme)
+        }
+        let narrow = ui.available_width() < 900.0;
+        let extra = self.ws.failure.is_some()
+            || self.ws.notice.is_some()
+            || self.ws.progress().is_some()
+            || self.ws.queued.is_some()
+            || self.ws.active_tab().is_some_and(|t| t.error.is_some());
+        let min_status = if narrow { 88.0 } else { 55.0 }
+            + if extra {
+                if narrow { 42.0 } else { 27.0 }
+            } else {
+                0.0
+            };
+        egui::Panel::bottom("status")
+            .min_size(min_status)
+            .show(ui, |ui| self.status(ui));
+        let interactive = !self.modal();
+        let mut command = None;
+        let mut rows = 1;
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if let Some(t) = self.ws.active_tab_mut() {
+                let (response, n) = grid::draw(
+                    ui,
+                    t,
+                    &mut self.grid,
+                    &self.view,
+                    interactive,
+                    interactive && std::mem::take(&mut self.focus_grid),
+                );
+                rows = n;
+                let popup = egui::Popup::context_menu(&response);
+                let popup = if std::mem::take(&mut self.keyboard_menu) {
+                    popup
+                        .open_memory(Some(egui::SetOpenCommand::Bool(true)))
+                        .anchor(response.rect.center())
+                } else {
+                    popup
+                };
+                popup.show(|ui| {
+                    for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                        if ui
+                            .add_enabled(
+                                interactive && self.grid.context_valid,
+                                egui::Button::new(COMMAND_LABELS[i]),
+                            )
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
+                });
+            } else {
+                ui.centered_and_justified(|ui| {
+                    if ui
+                        .add_enabled(
+                            interactive,
+                            egui::Button::new("開啟 BIN 或 Intel HEX / Open BIN or Intel HEX"),
+                        )
+                        .clicked()
+                    {
+                        command = Some(Command::Open(false))
+                    }
+                });
+            }
+        });
+        if let Some(c) = command {
+            self.execute(c, &ctx)
+        }
+        self.ws.demand_view(rows, &ctx);
+        if self.modal() {
+            self.dialogs(&ctx)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::FontId;
+    #[test]
+    fn font_coverage_and_equal_data_width() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        ctx.fonts_mut(|f| {
+            let ui=FontId::proportional(14.0);
+            for label in COMMAND_LABELS.into_iter()
+                .chain(GRID_LABELS)
+                .chain(UNIT_OPTIONS.map(|(_, text)|text))
+                .chain(THEME_OPTIONS.map(|(_, text)|text))
+                .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                assert!(f.has_glyphs(&ui,label),"{label}");
+            }
+            let mono=FontId::monospace(14.0);
+            let width=f.glyph_width(&mono,'0');
+            for byte in b' '..=b'~' {
+                let ch=char::from(byte);
+                assert!(f.has_glyph(&mono,ch));
+                assert!((f.glyph_width(&mono,ch)-width).abs()<0.001);
+            }
+        });
+    }
+    #[test]
+    fn actual_key_events_respect_modal_and_repeat_routing() {
+        let temp = crate::workspace::tests::Temp::new();
+        let dir = &temp.0;
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        for (name, data) in [("a.bin", vec![1; 18]), ("b.bin", vec![2; 18])] {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            app.ws
+                .launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+            let max = std::time::Instant::now() + Duration::from_secs(5);
+            while app.ws.opening() {
+                app.ws.poll(&ctx);
+                assert!(std::time::Instant::now() < max);
+                thread::yield_now()
+            }
+        }
+        let original = app.ws.active.unwrap();
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let run = |app: &mut App, mut events: Vec<egui::Event>| {
+            let releases: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    } => Some(egui::Event::Key {
+                        key: *key,
+                        physical_key: *physical_key,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: *modifiers,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            events.extend(releases);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    app.keys(ui.ctx())
+                },
+            );
+            output.textures_delta.clear();
+        };
+        run(&mut app, vec![key(Key::G, ctrl, false)]);
+        assert!(app.number.is_some());
+        run(
+            &mut app,
+            vec![
+                key(Key::W, ctrl, false),
+                key(Key::Tab, ctrl, false),
+                key(Key::A, ctrl, false),
+            ],
+        );
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active, Some(original));
+        app.number = None;
+        run(&mut app, vec![key(Key::Tab, ctrl, false)]);
+        assert_ne!(app.ws.active, Some(original));
+        run(
+            &mut app,
+            vec![key(Key::W, ctrl, false), key(Key::W, ctrl, true)],
+        );
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.ws.active, Some(original));
+        let before = app.ws.active_tab().unwrap().position.selection;
+        run(
+            &mut app,
+            vec![
+                egui::Event::Paste("AA".into()),
+                egui::Event::Text("FF".into()),
+                key(Key::Delete, Modifiers::NONE, false),
+            ],
+        );
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, before);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), vec![2; 18]);
+        app.ws.request_close(Close::All);
+    }
+}

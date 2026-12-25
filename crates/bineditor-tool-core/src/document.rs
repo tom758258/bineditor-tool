@@ -525,6 +525,17 @@ impl Document {
     pub fn defined_bytes(&self) -> u64 {
         self.defined
     }
+    /// Count defined bytes in a checked interval without copying data or gaps.
+    pub fn defined_in(&self, range: ByteRange, control: &mut dyn Control) -> Result<u64, Error> {
+        range.within(self.bounds)?;
+        check_cancel(control)?;
+        match &self.storage {
+            Storage::Sparse(s) if range != self.bounds => s.count_defined(range, control),
+            Storage::Sparse(_) => Ok(self.defined),
+            _ => Ok(range.len()),
+        }
+    }
+
     pub fn version(&self) -> u64 {
         0
     }

@@ -1,4 +1,4 @@
-# Embedded demonstration fonts
+# Embedded fonts
 
 The application code is MIT-licensed; the two embedded font subsets are licensed
 under SIL Open Font License 1.1. Their upstream license texts are in this directory
@@ -10,15 +10,16 @@ as the original fonts. No system-font installation or runtime file access is req
 | `BinEditorDemoSansTC-Regular.ttf` | [Noto Sans TC, version 2.004-H2](https://github.com/google/fonts/blob/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf) | [OFL](NotoSansTC-OFL.txt) |
 | `BinEditorDemoMono-Regular.ttf` | [JetBrains Mono Regular, version 2.304](https://github.com/JetBrains/JetBrainsMono/blob/cd5227bd1f61dff3bbd6c814ceaf7ffd95e947d9/fonts/ttf/JetBrainsMono-Regular.ttf) | [OFL](JetBrainsMono-OFL.txt) |
 
-The Noto Sans TC variable font was instantiated at weight 400 and subset to
-printable ASCII (U+0020–U+007E) plus the Traditional Chinese characters and
-fullwidth punctuation used in the phase-0 UI. JetBrains Mono Regular was subset to printable ASCII. Both
-subsets were made with FontTools 4.61.1 and given distinct family names
-(`BinEditor Demo Sans TC` and `BinEditor Demo Mono`). The UI subset covers the
-demonstration only, not arbitrary Chinese filenames or the future full
-editor; later phases must extend the licensed coverage for their actual text.
+The Noto Sans TC variable font is instantiated at weight 400 and subset with
+FontTools 4.61.1 to printable ASCII, phase-2 UI labels, punctuation (including
+the gap/pending markers), and representative Traditional Chinese filenames.
+The family is renamed `BinEditor UI Sans TC`. JetBrains Mono Regular retains
+its original renamed printable ASCII subset, `BinEditor Demo Mono`. Fixed-width
+ASCII data uses this font first; symbols and additional path characters use the
+UI subset and eframe's native system-font fallback. Arbitrary characters need
+an appropriate system font; there is no guarantee every Unicode glyph is installed.
 
-上述兩份內嵌字型為依 SIL OFL 1.1 授權修改、重新命名的示範子集，原始授權
-文字與固定來源見表。介面字型限階段 0 的繁體中文字、全形標點與可列印 ASCII；
-資料字型限可列印 ASCII。後續加入檔案名稱或其他內容時，須擴充實際字元覆蓋，
-不可將本示範子集當成完整中文字庫。
+上述兩份內嵌字型為依 SIL OFL 1.1 授權修改、重新命名的子集，固定來源及授權見表。
+Noto Sans TC 採 400 字重，涵蓋可列印 ASCII、階段 2 標籤、空缺與等待標記及
+代表性繁中檔名。JetBrains Mono 保留 ASCII 等寬子集。其他路徑字元由 eframe
+原生系統字型回退，須在系統安裝適當字型，不保證所有 Unicode 字元皆可呈現。

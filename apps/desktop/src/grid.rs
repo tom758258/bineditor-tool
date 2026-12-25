@@ -1,0 +1,606 @@
+//! Integer-row viewport: only visible 16-byte rows are laid out or painted.
+use crate::workspace::{Cell, Tab};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2,
+};
+
+#[derive(Clone)]
+pub(crate) struct GridOptions {
+    pub lines: bool,
+    pub ascii: bool,
+    pub hover: bool,
+    pub current_row: bool,
+    pub columns: bool,
+    pub sub_columns: bool,
+}
+impl Default for GridOptions {
+    fn default() -> Self {
+        Self {
+            lines: true,
+            ascii: true,
+            hover: true,
+            current_row: true,
+            columns: true,
+            sub_columns: true,
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct GridState {
+    dragging: bool,
+    last_scroll: f64,
+    pub hover: Option<u64>,
+    pub context_valid: bool,
+}
+impl GridState {
+    pub fn reset(&mut self) {
+        self.dragging = false;
+        self.hover = None;
+        self.context_valid = false
+    }
+}
+#[derive(Clone, Copy)]
+struct Layout {
+    rect: Rect,
+    left: f32,
+    cell: f32,
+    ascii_cell: f32,
+    group_gap: f32,
+    unit: u64,
+    header: f32,
+    line: f32,
+    row: f32,
+    ascii: bool,
+    below: bool,
+    offset: f32,
+}
+impl Layout {
+    fn hex_width(self) -> f32 {
+        16.0 * self.cell + (16 / self.unit - 1) as f32 * self.group_gap
+    }
+    fn hex_x(self, col: u64) -> f32 {
+        self.rect.left() + self.left - self.offset
+            + col as f32 * self.cell
+            + (col / self.unit) as f32 * self.group_gap
+    }
+    fn ascii_x(self, col: u64) -> f32 {
+        self.rect.left() + self.left - self.offset
+            + if self.below {
+                0.0
+            } else {
+                self.hex_width() + 12.0
+            }
+            + col as f32 * self.ascii_cell
+    }
+    fn data_width(self) -> f32 {
+        if self.ascii && !self.below {
+            self.hex_width() + 12.0 + 16.0 * self.ascii_cell
+        } else {
+            self.hex_width()
+        }
+    }
+    fn row_y(self, row: u64) -> f32 {
+        self.rect.top() + self.header + row as f32 * self.row
+    }
+    fn hit(self, p: Pos2, tab: &Tab, rows: u64) -> Option<u64> {
+        if !self.rect.contains(p)
+            || p.x < self.rect.left() + self.left
+            || p.y < self.rect.top() + self.header
+        {
+            return None;
+        }
+        let y = p.y - self.rect.top() - self.header;
+        let row = (y / self.row).floor() as u64;
+        if row >= rows {
+            return None;
+        }
+        let ascii_row = self.below && y - row as f32 * self.row >= self.line;
+        for col in 0..16 {
+            let hx = self.hex_x(col);
+            let ax = self.ascii_x(col);
+            if (!ascii_row && p.x >= hx && p.x < hx + self.cell)
+                || (self.ascii
+                    && (!self.below || ascii_row)
+                    && p.x >= ax
+                    && p.x < ax + self.ascii_cell)
+            {
+                let byte = tab
+                    .position
+                    .top
+                    .checked_add(row)?
+                    .checked_mul(16)?
+                    .checked_add(col)?;
+                return tab.position.contains(byte).then_some(byte);
+            }
+        }
+        None
+    }
+}
+pub(crate) fn grid_id() -> Id {
+    Id::unique("binary-data-grid")
+}
+fn glyph(cell: Cell, ascii: bool) -> String {
+    match cell {
+        Cell::Data(b) if ascii => {
+            if (0x20..=0x7e).contains(&b) {
+                char::from(b).into()
+            } else {
+                "·".into()
+            }
+        }
+        Cell::Data(b) => format!("{b:02X}"),
+        Cell::Gap => "—".into(),
+        Cell::Outside => "".into(),
+        Cell::Pending => "…".into(),
+        Cell::Unavailable => "×".into(),
+    }
+}
+
+pub(crate) fn draw(
+    ui: &mut egui::Ui,
+    tab: &mut Tab,
+    state: &mut GridState,
+    options: &GridOptions,
+    interactive: bool,
+    focus: bool,
+) -> (Response, u64) {
+    let previous = (tab.position.selection, tab.position.top, state.hover);
+    let font = FontId::monospace(14.0);
+    let char_width = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(7.0);
+    let unit = tab.position.unit.bytes();
+    let digits = format!("{:X}", tab.position.bounds.end().saturating_sub(1) / unit)
+        .len()
+        .max(8);
+    let left = (digits as f32 + 2.0) * char_width + 12.0;
+    let cell = char_width * 2.0 + 6.0;
+    let ascii_cell = char_width + 3.0;
+    let group_gap = 3.0;
+    let line = 24.0;
+    let header = if options.columns {
+        if unit > 1 && options.sub_columns {
+            42.0
+        } else {
+            23.0
+        }
+    } else {
+        0.0
+    };
+    let available = ui.available_size();
+    let width = (available.x - 34.0).max(100.0);
+    let height = (available.y - 28.0).max(48.0);
+    let below = options.ascii
+        && left + 16.0 * cell + (16 / unit - 1) as f32 * group_gap + 12.0 + 16.0 * ascii_cell
+            > width;
+    let row = line * if below { 2.0 } else { 1.0 };
+    let rows = ((height - header) / row).floor().max(1.0) as u64;
+    // Normal size can be zero rows for empty input; no virtual cell is selectable.
+    let previously_visible = tab.position.selection.is_some_and(|selection| {
+        let row = selection.cursor / 16;
+        row >= tab.position.top && row < tab.position.top.saturating_add(tab.visible_rows)
+    });
+    tab.position.top = tab
+        .position
+        .top
+        .clamp(tab.position.first_row(), tab.position.max_top(rows));
+    if previously_visible
+        && rows != tab.visible_rows
+        && let Some(selection) = tab.position.selection
+    {
+        tab.position.reveal(selection.cursor, rows);
+    }
+    tab.visible_rows = rows;
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(width, header + rows as f32 * row), Sense::hover());
+    let mut layout = Layout {
+        rect,
+        left,
+        cell,
+        ascii_cell,
+        group_gap,
+        unit,
+        header,
+        line,
+        row,
+        ascii: options.ascii,
+        below,
+        offset: tab.position.horizontal,
+    };
+    let max_x = (layout.data_width() - (width - left)).max(0.0);
+    tab.position.horizontal = tab.position.horizontal.clamp(0.0, max_x);
+    layout.offset = tab.position.horizontal;
+    let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
+    if focus {
+        response.request_focus()
+    }
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let focused = ui.input(|i| i.focused);
+    let down = ui.input(|i| i.pointer.primary_down());
+    if !down || !focused || !interactive {
+        state.dragging = false;
+    }
+    if interactive {
+        if response.hovered() && !state.dragging {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.01 {
+                let amount = if scroll.abs() < line {
+                    scroll.signum()
+                } else {
+                    (scroll / line).round()
+                };
+                tab.position.scroll(-amount as i64, rows);
+            }
+        }
+        if response.is_pointer_button_down_on()
+            && ui.input(|i| i.pointer.primary_pressed())
+            && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
+        {
+            tab.position
+                .choose(byte, ui.input(|i| i.modifiers.shift), rows);
+            response.request_focus();
+            state.dragging = true;
+            state.last_scroll = ui.input(|i| i.time);
+        }
+        // A short press and release can be delivered in one frame.
+        if response.clicked()
+            && !response.double_clicked()
+            && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
+        {
+            tab.position
+                .choose(byte, ui.input(|i| i.modifiers.shift), rows);
+            response.request_focus();
+        }
+        if response.double_clicked()
+            && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
+        {
+            tab.position.choose_group(byte, rows);
+        }
+        if state.dragging
+            && down
+            && let Some(p) = pointer
+        {
+            let now = ui.input(|i| i.time);
+            let start = rect.top() + header;
+            let bottom = rect.bottom();
+            if (p.y < start || p.y >= bottom) && now - state.last_scroll >= 0.05 {
+                tab.position.scroll(if p.y < start { -1 } else { 1 }, rows);
+                state.last_scroll = now;
+            }
+            let p = Pos2::new(
+                p.x.clamp(
+                    (rect.left() + left).min(rect.right() - 0.01),
+                    rect.right() - 0.01,
+                ),
+                p.y.clamp(start, bottom - 0.01),
+            );
+            if let Some(b) = layout.hit(p, tab, rows) {
+                tab.position.choose(b, true, rows)
+            }
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if response.secondary_clicked() {
+            let target = pointer.and_then(|p| layout.hit(p, tab, rows));
+            state.context_valid = target.is_some();
+            if let Some(byte) = target {
+                if !tab.position.selection.is_some_and(|s| {
+                    let r = s.range();
+                    byte >= r.start() && byte < r.end()
+                }) {
+                    tab.position.choose(byte, false, rows)
+                }
+                response.request_focus()
+            }
+        }
+    }
+    state.hover = if options.hover && response.hovered() && interactive {
+        pointer.and_then(|p| layout.hit(p, tab, rows))
+    } else {
+        None
+    };
+    if let Some(byte) = state.hover {
+        let d = tab.position.unit.display_address(byte);
+        response
+            .clone()
+            .on_hover_text(format!("0x{:X} +{} / Byte 0x{byte:X}", d.address, d.offset));
+    }
+    let painter = ui.painter_at(rect);
+    let data_painter = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(rect.left() + left, rect.top()),
+        rect.max,
+    ));
+    let visuals = ui.visuals();
+    let text = visuals.text_color();
+    let weak = visuals.weak_text_color();
+    let border = Stroke::new(0.5, visuals.widgets.noninteractive.bg_stroke.color);
+    let selection = if visuals.dark_mode {
+        Color32::from_rgb(24, 105, 105)
+    } else {
+        Color32::from_rgb(140, 225, 217)
+    };
+    let current = if visuals.dark_mode {
+        Color32::from_rgb(45, 52, 60)
+    } else {
+        Color32::from_rgb(224, 233, 242)
+    };
+    painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+    if options.columns {
+        painter.text(
+            Pos2::new(rect.left() + 3.0, rect.top() + 11.0),
+            Align2::LEFT_CENTER,
+            "Address",
+            font.clone(),
+            text,
+        );
+        for col in 0..16 {
+            let x = layout.hex_x(col);
+            if col % unit == 0 {
+                data_painter.text(
+                    Pos2::new(x + cell / 2.0, rect.top() + 11.0),
+                    Align2::CENTER_CENTER,
+                    format!("+{:X}", col / unit),
+                    font.clone(),
+                    text,
+                );
+            }
+            if unit > 1 && options.sub_columns {
+                data_painter.text(
+                    Pos2::new(x + cell / 2.0, rect.top() + 30.0),
+                    Align2::CENTER_CENTER,
+                    format!("{col:X}"),
+                    font.clone(),
+                    weak,
+                );
+            }
+        }
+        if options.ascii && !below {
+            data_painter.text(
+                Pos2::new(layout.ascii_x(0), rect.top() + 11.0),
+                Align2::LEFT_CENTER,
+                "ASCII",
+                font.clone(),
+                text,
+            );
+        }
+    }
+    let selected = tab.position.selection.map(|s| s.range());
+    let cursor = tab.position.selection.map(|s| s.cursor);
+    for r in 0..rows.min(tab.position.row_count()) {
+        let Some(base) = tab
+            .position
+            .top
+            .checked_add(r)
+            .and_then(|v| v.checked_mul(16))
+        else {
+            break;
+        };
+        if base >= tab.position.bounds.end() {
+            break;
+        }
+        let y = layout.row_y(r);
+        if options.current_row && cursor.is_some_and(|b| b / 16 == base / 16) {
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), row)),
+                0.0,
+                current,
+            );
+        }
+        painter.text(
+            Pos2::new(rect.left() + 3.0, y + line / 2.0),
+            Align2::LEFT_CENTER,
+            format!("0x{:0digits$X}", base / unit),
+            font.clone(),
+            text,
+        );
+        for col in 0..16 {
+            let Some(byte) = base.checked_add(col) else {
+                continue;
+            };
+            let value = tab.cell(byte);
+            let selected = selected.is_some_and(|s| byte >= s.start() && byte < s.end());
+            let hex_rect =
+                Rect::from_min_size(Pos2::new(layout.hex_x(col), y), Vec2::new(cell, line));
+            let ascii_rect = Rect::from_min_size(
+                Pos2::new(layout.ascii_x(col), y + if below { line } else { 0.0 }),
+                Vec2::new(ascii_cell, line),
+            );
+            for (area, ascii) in [(hex_rect, false), (ascii_rect, true)] {
+                if ascii && !options.ascii {
+                    continue;
+                }
+                if selected {
+                    data_painter.rect_filled(area, 1.0, selection);
+                }
+                if options.lines {
+                    data_painter.rect_stroke(area, 0.0, border, StrokeKind::Inside);
+                }
+                if value == Cell::Gap {
+                    data_painter.line_segment(
+                        [
+                            area.left_bottom() + Vec2::new(2.0, -3.0),
+                            area.right_bottom() + Vec2::new(-2.0, -3.0),
+                        ],
+                        Stroke::new(1.0, weak),
+                    );
+                }
+                data_painter.text(
+                    area.center(),
+                    Align2::CENTER_CENTER,
+                    glyph(value, ascii),
+                    font.clone(),
+                    if matches!(value, Cell::Data(_)) {
+                        text
+                    } else {
+                        weak
+                    },
+                );
+                if cursor == Some(byte) {
+                    data_painter.rect_stroke(area, 0.0, Stroke::new(1.5, text), StrokeKind::Inside);
+                }
+            }
+        }
+    }
+    painter.line_segment(
+        [
+            Pos2::new(rect.left() + left, rect.top()),
+            Pos2::new(rect.left() + left, rect.bottom()),
+        ],
+        border,
+    );
+    // Approximate drag scrollbar, but all stepping and the position itself are u64 rows.
+    let top_min = tab.position.first_row();
+    let top_max = tab.position.max_top(rows);
+    let bar = Rect::from_min_max(
+        Pos2::new(rect.right() + 4.0, rect.top() + header),
+        Pos2::new(rect.right() + 18.0, rect.bottom()),
+    );
+    let scrub = ui.interact(bar, grid_id().with("scroll"), Sense::click_and_drag());
+    let fraction = if top_min == top_max {
+        0.0
+    } else {
+        (tab.position.top - top_min) as f64 / (top_max - top_min) as f64
+    };
+    let thumb = if top_min == top_max {
+        bar.height()
+    } else {
+        (bar.height() * rows as f32 / tab.position.row_count().max(1) as f32)
+            .max(16.0)
+            .min(bar.height())
+    };
+    let travel = bar.height() - thumb;
+    let thumb_y = bar.top() + travel * fraction as f32;
+    ui.painter().rect_filled(bar, 2.0, visuals.faint_bg_color);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(bar.left(), thumb_y),
+            Vec2::new(bar.width(), thumb),
+        ),
+        2.0,
+        visuals.widgets.inactive.fg_stroke.color,
+    );
+    if interactive
+        && top_min < top_max
+        && (scrub.dragged() || scrub.clicked())
+        && let Some(pos) = scrub.interact_pointer_pos()
+    {
+        let f = ((pos.y - bar.top() - thumb / 2.0) / travel.max(1.0)).clamp(0.0, 1.0);
+        tab.position.top = top_min + ((top_max - top_min) as f64 * f64::from(f)).round() as u64;
+        tab.position.top = tab.position.top.min(top_max);
+    }
+    if max_x > 0.0 {
+        ui.add_enabled(
+            interactive,
+            egui::Slider::new(&mut tab.position.horizontal, 0.0..=max_x)
+                .show_value(false)
+                .text("水平 / Horizontal"),
+        );
+    }
+    if previous != (tab.position.selection, tab.position.top, state.hover) {
+        ui.ctx().request_repaint();
+    }
+    (response, rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ascii_values_and_gap_not_zero() {
+        for (byte, expected) in [
+            (0, "·"),
+            (31, "·"),
+            (32, " "),
+            (65, "A"),
+            (126, "~"),
+            (127, "·"),
+            (255, "·"),
+        ] {
+            assert_eq!(glyph(Cell::Data(byte), true), expected)
+        }
+        assert_eq!(glyph(Cell::Gap, false), "—");
+        assert_eq!(glyph(Cell::Data(255), false), "FF");
+        assert_ne!(glyph(Cell::Pending, false), "00");
+        assert_eq!(glyph(Cell::Outside, false), "");
+    }
+    #[test]
+    fn same_frame_click_and_reverse_drag_use_real_egui_pointer_events() {
+        use crate::{
+            app::configure_fonts,
+            workspace::{Close, OpenRequest, Workspace},
+        };
+        use bineditor_tool_core::OpenOptions;
+        use eframe::egui::{Event, Modifiers, PointerButton, RawInput};
+        let temp = crate::workspace::tests::Temp::new();
+        let dir = &temp.0;
+        let path = dir.join("fixture.bin");
+        std::fs::write(&path, (0..18u8).collect::<Vec<_>>()).unwrap();
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut ws = Workspace::default();
+        ws.launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+        let max = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.opening() {
+            ws.poll(&ctx);
+            assert!(std::time::Instant::now() < max);
+            std::thread::yield_now()
+        }
+        let tab = ws.active_tab_mut().unwrap();
+        let mut state = GridState::default();
+        let opts = GridOptions::default();
+        let mut grid_rect = Rect::NOTHING;
+        let mut width = 0.0;
+        let mut tick = 0.0;
+        let mut frame = |events: Vec<Event>, tab: &mut Tab, state: &mut GridState| {
+            tick += 0.2;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                time: Some(tick),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let (r, _) = draw(ui, tab, state, &opts, true, false);
+                grid_rect = r.rect;
+                width = ui
+                    .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), '0'))
+                    .max(7.0);
+            });
+            output.textures_delta.clear();
+            (grid_rect, width)
+        };
+        let (rect, w) = frame(vec![], tab, &mut state);
+        let left = 10.0 * w + 12.0;
+        let cell = 2.0 * w + 6.0;
+        let at = |col: u32, row: u32| {
+            Pos2::new(
+                rect.left() + left + col as f32 * (cell + 3.0) + cell / 2.0,
+                rect.top() + 23.0 + row as f32 * 24.0 + 12.0,
+            )
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let p = at(3, 0);
+        frame(
+            vec![Event::PointerMoved(p), button(p, true), button(p, false)],
+            tab,
+            &mut state,
+        );
+        assert_eq!(tab.position.selection.unwrap().cursor, 3);
+        let from = at(1, 1);
+        let to = at(15, 0);
+        frame(
+            vec![Event::PointerMoved(from), button(from, true)],
+            tab,
+            &mut state,
+        );
+        frame(vec![Event::PointerMoved(to)], tab, &mut state);
+        frame(vec![button(to, false)], tab, &mut state);
+        let s = tab.position.selection.unwrap();
+        assert_eq!((s.anchor, s.cursor), (17, 15));
+        assert!(!state.dragging);
+        ws.request_close(Close::All);
+    }
+}
