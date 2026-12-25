@@ -100,8 +100,10 @@ pub fn rss() -> String {
             ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
             Threading::GetCurrentProcess,
         };
-        let mut counters = PROCESS_MEMORY_COUNTERS::default();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
         // SAFETY: the current-process pseudo-handle and the writable buffer are valid.
         if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) } == 0
         {
@@ -267,8 +269,10 @@ pub fn preflight(path: &Path, disk: u64, memory: u64) {
         };
         let path = wide_path(path);
         let mut disk = 0;
-        let mut memory = MEMORYSTATUSEX::default();
-        memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let mut memory = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
         // SAFETY: valid nul-terminated path and initialized writable outputs.
         if unsafe {
             GetDiskFreeSpaceExW(
