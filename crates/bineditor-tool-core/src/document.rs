@@ -411,8 +411,9 @@ impl Document {
                 progress(control, Stage::VerifySource, 0, Some(1));
                 source.verify(&file)?;
                 progress(control, Stage::VerifySource, 1, Some(1));
+                let cancellation = check_cancel(control);
                 source.verify(&file)?;
-                check_cancel(control)?;
+                cancellation?;
                 return Ok(Self {
                     format,
                     source,
@@ -441,8 +442,11 @@ impl Document {
         progress(control, Stage::VerifySource, 0, Some(1));
         source.verify(&file)?;
         progress(control, Stage::VerifySource, 1, Some(1));
+        // All caller callbacks must finish before the last source check: a
+        // callback can change the source, even when it does not cancel.
+        let cancellation = check_cancel(control);
         source.verify(&file)?;
-        check_cancel(control)?;
+        cancellation?;
         source.set_fingerprint(digest);
         let permission = if defined > limits.edit {
             Permission::CapacityReadOnly
@@ -522,11 +526,16 @@ impl Document {
         control: &mut dyn Control,
     ) -> Result<Vec<Fragment>, Error> {
         range.within(self.bounds)?;
+        // Paged documents own the source checks around every callback, even
+        // when cancellation occurs at the very start of a request.
+        if let Storage::Paged(p) = &mut self.storage {
+            return p.read(&self.source, range, mode, control);
+        }
         check_cancel(control)?;
         progress(control, Stage::ReadRange, 0, Some(range.len()));
         check_cancel(control)?;
         match &mut self.storage {
-            Storage::Paged(p) => p.read(&self.source, range, mode, control),
+            Storage::Paged(_) => unreachable!("paged request handled above"),
             Storage::Contiguous(data) => {
                 enforce_read_limit(range.len())?;
                 let mut bytes = Vec::new();

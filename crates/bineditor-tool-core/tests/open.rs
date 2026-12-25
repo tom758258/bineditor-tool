@@ -776,3 +776,268 @@ fn paged_source_changes_never_return_cached_old_data() {
         }
     }
 }
+
+// 22/23 follow-up: the last cancellation callback itself is external code;
+// returning false does not establish that the source is still unchanged.
+struct CallbackMutation<'a> {
+    path: &'a Path,
+    stage: Stage,
+    at: u64,
+    arm_initially: bool,
+    armed: bool,
+    fired: usize,
+    mutate: bool,
+    cancel: bool,
+    remove_access: bool,
+}
+impl Control for CallbackMutation<'_> {
+    fn progress(&mut self, p: Progress) {
+        if p.stage == self.stage && p.processed == self.at {
+            self.armed = true;
+        }
+    }
+    fn cancelled(&mut self) -> bool {
+        if (self.armed || self.arm_initially) && self.fired == 0 {
+            self.fired += 1;
+            if self.mutate {
+                if self.remove_access {
+                    // The handle remains readable but the named path cannot be
+                    // verified. Use a disposable directory on Unix.
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(
+                            self.path.parent().unwrap(),
+                            fs::Permissions::from_mode(0o000),
+                        )
+                        .unwrap();
+                    }
+                    #[cfg(not(unix))]
+                    fs::remove_file(self.path).unwrap();
+                } else {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(self.path)
+                        .unwrap()
+                        .set_len(1)
+                        .unwrap();
+                }
+            }
+            self.cancel
+        } else {
+            false
+        }
+    }
+}
+fn mutation<'a>(
+    path: &'a Path,
+    stage: Stage,
+    at: u64,
+    mutate: bool,
+    cancel: bool,
+) -> CallbackMutation<'a> {
+    CallbackMutation {
+        path,
+        stage,
+        at,
+        arm_initially: false,
+        armed: false,
+        fired: 0,
+        mutate,
+        cancel,
+        remove_access: false,
+    }
+}
+fn callback_source_error<T>(outcome: Result<T, Error>) {
+    assert!(matches!(
+        outcome,
+        Err(Error::SourceChanged | Error::SourceCheck(_))
+    ));
+}
+#[test]
+fn final_open_callback_cannot_publish_stale_source() {
+    let t = Temp::new();
+    for name in ["small.bin", "sample.hex", "large.bin"] {
+        for (mutate, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = t.path(name);
+            match name {
+                "small.bin" => fs::write(&p, [0x11, 0x22, 0x33]).unwrap(),
+                "sample.hex" => fs::write(&p, A).unwrap(),
+                _ => fs::File::create(&p)
+                    .unwrap()
+                    .set_len(EDIT_LIMIT + 1)
+                    .unwrap(),
+            }
+            let mut c = mutation(&p, Stage::VerifySource, 1, mutate, cancel);
+            let result = Document::open_with_control(&p, OpenOptions::default(), &mut c);
+            assert_eq!(c.fired, 1);
+            if mutate {
+                callback_source_error(result);
+            } else if cancel {
+                assert!(matches!(result, Err(Error::Cancelled)));
+            } else {
+                drop(result.expect("normal open"));
+            }
+            #[cfg(target_os = "linux")]
+            assert_eq!(fd_count(&p), 0);
+            // Failure never retains a source handle; a clean new attempt works.
+            match name {
+                "small.bin" => fs::write(&p, [0x11, 0x22, 0x33]).unwrap(),
+                "sample.hex" => fs::write(&p, A).unwrap(),
+                _ => fs::File::create(&p)
+                    .unwrap()
+                    .set_len(EDIT_LIMIT + 1)
+                    .unwrap(),
+            }
+            let d = open(&p);
+            assert_eq!(
+                d.defined_bytes(),
+                match name {
+                    "small.bin" => 3,
+                    "sample.hex" => 2,
+                    _ => EDIT_LIMIT + 1,
+                }
+            );
+            drop(d);
+        }
+    }
+}
+#[test]
+fn paged_callbacks_verify_before_delivering_or_cancelling() {
+    let t = Temp::new();
+    for (variant, request, mode, arm_initially, trigger) in [
+        ("cached hit", range(0, 1), ReadMode::Visible, false, 1),
+        (
+            "cold miss",
+            range(PAGE_SIZE, PAGE_SIZE + 1),
+            ReadMode::Visible,
+            false,
+            1,
+        ),
+        (
+            "cross page",
+            range(PAGE_SIZE - 1, PAGE_SIZE + 1),
+            ReadMode::Visible,
+            false,
+            2,
+        ),
+        (
+            "sequential",
+            range(PAGE_SIZE - 1, PAGE_SIZE + 1),
+            ReadMode::Sequential,
+            false,
+            2,
+        ),
+        (
+            "initial cancellation",
+            range(0, 1),
+            ReadMode::Visible,
+            true,
+            0,
+        ),
+        ("progress zero", range(0, 1), ReadMode::Visible, false, 0),
+        (
+            "intermediate page",
+            range(PAGE_SIZE - 1, PAGE_SIZE + 1),
+            ReadMode::Visible,
+            false,
+            1,
+        ),
+        ("empty request", range(0, 0), ReadMode::Visible, false, 0),
+    ] {
+        for (mutate, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let p = t.path("paged.bin");
+            let mut f = fs::File::create(&p).unwrap();
+            f.set_len(EDIT_LIMIT + 1).unwrap();
+            f.write_all(&[0x11]).unwrap();
+            f.seek(SeekFrom::Start(PAGE_SIZE - 1)).unwrap();
+            f.write_all(&[0xaa, 0xbb]).unwrap();
+            drop(f);
+            let mut d = open(&p);
+            assert_eq!(d.read_range(range(0, 1)).unwrap(), vec![data(0, &[0x11])]);
+            let mut c = mutation(&p, Stage::ReadRange, trigger, mutate, cancel);
+            c.arm_initially = arm_initially;
+            let result = d.read_with_control(request, mode, &mut c);
+            assert_eq!(c.fired, 1, "{variant}");
+            if mutate {
+                // A mid-request shortened file can produce a confirmed short
+                // read, which remains the primary failure; no stale result.
+                assert!(
+                    matches!(
+                        result,
+                        Err(Error::SourceChanged
+                            | Error::SourceCheck(_)
+                            | Error::IncompleteRead { .. })
+                    ),
+                    "{variant}"
+                );
+                assert_eq!(d.read_stats().cached_pages, 0, "{variant}");
+                assert!(
+                    matches!(d.read_range(range(0, 1)), Err(Error::SourceChanged)),
+                    "{variant}"
+                );
+                drop(d);
+                let mut d = open(&p);
+                assert_eq!(d.read_range(range(0, 1)).unwrap(), vec![data(0, &[0x11])]);
+            } else {
+                if cancel {
+                    assert!(matches!(result, Err(Error::Cancelled)), "{variant}");
+                } else {
+                    let expected = if request.is_empty() {
+                        vec![]
+                    } else if request.start() == 0 {
+                        vec![data(0, &[0x11])]
+                    } else if request.start() == PAGE_SIZE {
+                        vec![data(PAGE_SIZE, &[0xbb])]
+                    } else {
+                        vec![data(PAGE_SIZE - 1, &[0xaa, 0xbb])]
+                    };
+                    assert_eq!(result.unwrap(), expected, "{variant}");
+                }
+                assert_eq!(d.read_range(range(0, 1)).unwrap(), vec![data(0, &[0x11])]);
+                drop(d);
+            }
+            #[cfg(target_os = "linux")]
+            assert_eq!(fd_count(&p), 0, "{variant}");
+        }
+    }
+}
+#[cfg(unix)]
+#[test]
+fn final_named_source_check_failure_wins_over_cancellation() {
+    use std::os::unix::fs::PermissionsExt;
+    // Permission denial must be genuine; a root process cannot demonstrate it.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let t = Temp::new();
+    let dir = t.path("source");
+    fs::create_dir(&dir).unwrap();
+    let p = dir.join("source.bin");
+    for paged in [false, true] {
+        fs::File::create(&p)
+            .unwrap()
+            .set_len(if paged { EDIT_LIMIT + 1 } else { 10 })
+            .unwrap();
+        if paged {
+            let mut d = open(&p);
+            d.read_range(range(0, 1)).unwrap();
+            let mut c = mutation(&p, Stage::ReadRange, 1, true, true);
+            c.remove_access = true;
+            let result = d.read_with_control(range(0, 1), ReadMode::Visible, &mut c);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(result, Err(Error::SourceCheck(_))));
+            assert_eq!(d.read_stats().cached_pages, 0);
+            assert!(matches!(
+                d.read_range(range(0, 1)),
+                Err(Error::SourceChanged)
+            ));
+        } else {
+            let mut c = mutation(&p, Stage::VerifySource, 1, true, true);
+            c.remove_access = true;
+            let result = Document::open_with_control(&p, OpenOptions::default(), &mut c);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(matches!(result, Err(Error::SourceCheck(_))));
+        }
+    }
+}

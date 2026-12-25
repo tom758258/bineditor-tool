@@ -161,14 +161,34 @@ impl Paged {
         control: &mut dyn Control,
         read: &mut impl FnMut(&mut File, &mut [u8], &mut dyn Control) -> Result<(), Error>,
     ) -> Result<Vec<Fragment>, Error> {
+        let initial = check_cancel(control).and_then(|()| {
+            progress(control, Stage::ReadRange, 0, Some(range.len()));
+            check_cancel(control)
+        });
         self.verify(source)?;
+        initial?;
         enforce_read_limit(range.len())?;
         let result = self.read_checked(source, range, mode, control, read);
-        // Confirm even on error, but never mask the primary read error.
-        let verify = self.verify(source);
-        let bytes = result?;
-        verify?;
-        check_cancel(control)?;
+        // The last callback must precede final verification. Confirm even on
+        // cancellation or read failure so a changed source clears cached pages.
+        // Preserve a confirmed primary read error, but never let cancellation
+        // hide a failed source check or leave a stale cache valid.
+        let cancellation = if result.is_ok() {
+            check_cancel(control)
+        } else {
+            Ok(())
+        };
+        let verification = self.verify(source);
+        let bytes = match result {
+            Err(Error::Cancelled) => {
+                verification?;
+                return Err(Error::Cancelled);
+            }
+            Err(error) => return Err(error),
+            Ok(bytes) => bytes,
+        };
+        verification?;
+        cancellation?;
         single_fragment(range.start(), bytes)
     }
 
