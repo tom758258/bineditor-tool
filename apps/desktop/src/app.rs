@@ -367,6 +367,13 @@ impl App {
                 let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let shift = modifiers.shift;
+                // egui also releases focus for repeated plain Escape. Ignore
+                // the repeated action, but restore the owning grid's focus.
+                if repeat && plain && !shift && key == Key::Escape && grid_escape {
+                    self.focus_grid = true;
+                    consumed.push((key, modifiers));
+                    continue;
+                }
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
@@ -1523,5 +1530,166 @@ mod tests {
         }
         assert_eq!(app.ws.active_tab().unwrap().path, a);
         assert_eq!(app.ws.format_prompt.as_ref().unwrap().path, b);
+    }
+
+    #[test]
+    fn held_escape_keeps_grid_focus_without_replaying_selection_action() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let d = crate::workspace::tests::Temp::new();
+        let p = d.0.join("data.bin");
+        std::fs::write(&p, b"abcdefgh").unwrap();
+        app.ws
+            .launch_open(OpenRequest::new(p, OpenOptions::default()), &ctx);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end)
+        }
+        let event = |key, pressed, repeat, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let frame = |app: &mut App, events, focus_text: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.keys(ui.ctx());
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(600., 350.), egui::Sense::hover());
+                    let response = ui.interact(r, grid::grid_id(), egui::Sense::click_and_drag());
+                    if std::mem::take(&mut app.focus_grid) {
+                        response.request_focus();
+                    }
+                    App::show_context_menu(
+                        &response,
+                        &mut app.keyboard_menu,
+                        &mut app.keyboard_anchor,
+                        true,
+                    );
+                    if focus_text {
+                        ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let plain = Modifiers::NONE;
+        let press = |k, mods| vec![event(k, true, false, mods), event(k, false, false, mods)];
+        let hold = |app: &mut App| {
+            frame(app, vec![event(Key::Escape, true, false, plain)], false);
+            for _ in 0..5 {
+                frame(app, vec![event(Key::Escape, true, true, plain)], false);
+            }
+            frame(app, vec![event(Key::Escape, false, false, plain)], false);
+        };
+        app.focus_grid = true;
+        frame(&mut app, vec![], false);
+        frame(&mut app, vec![], false);
+        for (k, mods) in [
+            (Key::Menu, plain),
+            (
+                Key::F10,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            app.ws.active_tab_mut().unwrap().position.all(1);
+            let original = app.ws.active_tab().unwrap().position.selection;
+            frame(&mut app, press(k, mods), false);
+            frame(&mut app, vec![], false);
+            assert!(egui::Popup::is_any_open(&ctx));
+            hold(&mut app);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+            assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+            frame(&mut app, press(Key::Escape, plain), false);
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range()
+                    .len(),
+                1
+            );
+            frame(&mut app, press(Key::ArrowLeft, plain), false);
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .cursor,
+                6
+            );
+        }
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        hold(&mut app);
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        frame(&mut app, press(Key::ArrowLeft, plain), false);
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .cursor,
+            6
+        );
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        let original = app.ws.active_tab().unwrap().position.selection;
+        // Repeated Escape during an IME composition or a modal remains local.
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "編".into(),
+                active_range_chars: None,
+            })],
+            false,
+        );
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            })],
+            false,
+        );
+        app.open_options = Some(OpenOptions::default());
+        app.focus_grid = false;
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        assert!(!app.focus_grid);
+        app.open_options = None;
+        frame(&mut app, vec![], true);
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        assert!(!ctx.memory(|m| m.has_focus(grid::grid_id())));
     }
 }
