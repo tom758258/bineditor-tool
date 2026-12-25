@@ -181,6 +181,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_ui_font_supports_demo_text_and_punctuation() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let font = FontId::proportional(14.0);
+        ctx.fonts_mut(|fonts| {
+            assert!(fonts.has_glyphs(
+                &font,
+                "唯讀示範，未開啟檔案 / Read-only demo, no file opened"
+            ));
+            assert!(fonts.has_glyphs(&font, "位址 / 組內偏移 / 繁體中文"));
+        });
+    }
+
+    #[test]
     fn demo_format_preserves_every_byte_and_partial_last_group() {
         for (unit, expected) in [
             (AddressUnit::Byte, "00  01  02  03  04  05  06  07  08  09"),
