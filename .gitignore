@@ -1,0 +1,66 @@
+# Rust / Cargo
+# Track the workspace Cargo.lock.
+target/
+*.rs.bk
+
+# Environment / local configuration
+.env
+.env.local
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# IDE / editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Logs and generated runtime artifacts
+*.log
+/logs/
+/artifacts/
+/reports/
+/.tmp_tests/
+
+# Build / distribution directories
+/dist/
+/build/
+/release/
+
+# Notebook / local workspace files
+.obsidian/
+Local/
+/data/
+
+# Developer runs in portable mode at the repository root
+/portable.flag
+/config/settings.json*
+/config/state.json*
+/config/bookmarks.json*
+
+# Keep private firmware and exports out of normal staging.
+# Keep other local inputs and exports under /data/ or /Local/.
+*.[bB][iI][nN]
+*.[hH][eE][xX]
+*.[oO][tT][pP]
+*.[fF][pP][gG][aA]
+*.[rR][oO][mM]
+*.[iI][hH][eE][xX]
+*.[iI][hH][xX]
+
+# Only small, synthetic samples belong here. Review them before staging.
+!/tests/fixtures/**/*.[bB][iI][nN]
+!/tests/fixtures/**/*.[hH][eE][xX]
+!/tests/fixtures/**/*.[oO][tT][pP]
+!/tests/fixtures/**/*.[fF][pP][gG][aA]
+!/tests/fixtures/**/*.[rR][oO][mM]
+!/tests/fixtures/**/*.[iI][hH][eE][xX]
+!/tests/fixtures/**/*.[iI][hH][xX]

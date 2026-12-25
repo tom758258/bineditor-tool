@@ -1,0 +1,20 @@
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Firmware can contain printable bytes, CRLF, NULs or no final newline.
+# Preserve bytes even if Git would classify a file as text.
+*.[bB][iI][nN] binary !eol
+*.[oO][tT][pP] binary !eol
+*.[fF][pP][gG][aA] binary !eol
+*.[rR][oO][mM] binary !eol
+
+# Keep Intel HEX records byte-exact. Allow normal text diffs for ASCII.
+# Resolve content conflicts explicitly to protect record boundaries.
+*.[hH][eE][xX] -text !eol -merge
+*.[iI][hH][eE][xX] -text !eol -merge
+*.[iI][hH][xX] -text !eol -merge
+
+# Extensionless and custom-format byte fixtures also need exact round trips.
+/tests/fixtures/raw/** binary !eol
