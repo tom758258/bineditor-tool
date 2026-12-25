@@ -1,0 +1,149 @@
+//! Byte-address conversion, independent of the desktop or a loaded document.
+
+/// Number of bytes represented by a displayed address (not a sequence length).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AddressUnit {
+    #[default]
+    Byte,
+    TwoBytes,
+    FourBytes,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressError {
+    InvalidUnit(u64),
+    Overflow,
+}
+
+impl std::fmt::Display for AddressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUnit(n) => write!(f, "unsupported address unit: {n} (expected 1, 2 or 4)"),
+            Self::Overflow => write!(f, "byte address is outside the u64 range"),
+        }
+    }
+}
+
+impl std::error::Error for AddressError {}
+
+impl TryFrom<u64> for AddressUnit {
+    type Error = AddressError;
+
+    fn try_from(value: u64) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Byte),
+            2 => Ok(Self::TwoBytes),
+            4 => Ok(Self::FourBytes),
+            n => Err(AddressError::InvalidUnit(n)),
+        }
+    }
+}
+
+/// A displayed address and its byte offset within the group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayAddress {
+    pub address: u64,
+    pub offset: u64,
+}
+
+impl AddressUnit {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::Byte => 1,
+            Self::TwoBytes => 2,
+            Self::FourBytes => 4,
+        }
+    }
+
+    pub const fn display_address(self, byte_address: u64) -> DisplayAddress {
+        DisplayAddress {
+            address: byte_address / self.bytes(),
+            offset: byte_address % self.bytes(),
+        }
+    }
+
+    /// Byte address of the first byte in a displayed group.
+    ///
+    /// Does not imply that the byte is defined or within a document.
+    pub fn group_start(self, address: u64) -> Result<u64, AddressError> {
+        address
+            .checked_mul(self.bytes())
+            .ok_or(AddressError::Overflow)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_units_have_exact_quotients_and_remainders() {
+        for (byte, expected) in [
+            (0, [(0, 0), (0, 0), (0, 0)]),
+            (1, [(1, 0), (0, 1), (0, 1)]),
+            (5, [(5, 0), (2, 1), (1, 1)]),
+            (9, [(9, 0), (4, 1), (2, 1)]),
+            (15, [(15, 0), (7, 1), (3, 3)]),
+            (16, [(16, 0), (8, 0), (4, 0)]),
+            (
+                0xffff_ffff,
+                [(0xffff_ffff, 0), (0x7fff_ffff, 1), (0x3fff_ffff, 3)],
+            ),
+            (
+                0x1_0000_0000,
+                [(0x1_0000_0000, 0), (0x8000_0000, 0), (0x4000_0000, 0)],
+            ),
+            (
+                u64::MAX,
+                [
+                    (u64::MAX, 0),
+                    (0x7fff_ffff_ffff_ffff, 1),
+                    (0x3fff_ffff_ffff_ffff, 3),
+                ],
+            ),
+        ] {
+            for (unit, (address, offset)) in [
+                AddressUnit::Byte,
+                AddressUnit::TwoBytes,
+                AddressUnit::FourBytes,
+            ]
+            .into_iter()
+            .zip(expected)
+            {
+                let display = unit.display_address(byte);
+                assert_eq!(display, DisplayAddress { address, offset });
+                assert_eq!(
+                    unit.group_start(display.address).unwrap() + display.offset,
+                    byte
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_units_and_reverse_overflow() {
+        for n in [0, 3, 5, u64::MAX] {
+            assert_eq!(AddressUnit::try_from(n), Err(AddressError::InvalidUnit(n)));
+        }
+        for n in [1, 2, 4] {
+            assert_eq!(AddressUnit::try_from(n).unwrap().bytes(), n);
+        }
+        assert_eq!(AddressUnit::Byte.group_start(u64::MAX), Ok(u64::MAX));
+        assert_eq!(
+            AddressUnit::TwoBytes.group_start(u64::MAX / 2),
+            Ok(u64::MAX - 1)
+        );
+        assert_eq!(
+            AddressUnit::TwoBytes.group_start(u64::MAX / 2 + 1),
+            Err(AddressError::Overflow)
+        );
+        assert_eq!(
+            AddressUnit::FourBytes.group_start(u64::MAX / 4),
+            Ok(u64::MAX - 3)
+        );
+        assert_eq!(
+            AddressUnit::FourBytes.group_start(u64::MAX / 4 + 1),
+            Err(AddressError::Overflow)
+        );
+    }
+}

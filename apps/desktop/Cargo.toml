@@ -1,0 +1,15 @@
+[package]
+name = "bineditor-tool-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bineditor-tool-core = { path = "../../crates/bineditor-tool-core" }
+eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "x11", "wayland"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = "2.6"
+futures-lite = "2.6"
+zbus = { version = "5.12", default-features = false, features = ["async-io"] }

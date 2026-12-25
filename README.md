@@ -1,0 +1,82 @@
+# BinEditor Tool
+
+[繁體中文](README.zh-TW.md)
+
+A native Windows and Linux binary/Intel HEX editor under development. The
+current version (0.1.0) only provides the phase-0 address-conversion demonstration,
+not file editing. The 10 synthetic bytes are held in memory; switching the
+display unit (1, 2, or 4 bytes/address) changes only grouping and address display.
+The window also demonstrates Traditional Chinese, fixed-width hexadecimal data,
+and system/light/dark themes. Nothing is saved on exit.
+
+## Development
+
+| Component | Responsibility |
+| --- | --- |
+| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic; no GUI dependencies. |
+| [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
+
+Both packages use one Cargo workspace, version and root lockfile.
+
+### Requirements
+
+- Rust stable with Cargo, rustfmt and Clippy (Edition 2024). eframe 0.38.1
+  requires Rust 1.95 or newer; use the current stable toolchain.
+- Build on Windows x64: MSVC C++ build tools and Windows SDK. Build on Linux
+  x86_64 (Ubuntu 24.04): `build-essential` and `pkg-config`.
+- Native execution requires an available Windows desktop or Linux X11/Wayland
+  session and a compatible WGPU graphics driver. A headless build does not
+  verify the GUI. On Ubuntu 24.04, ensure the runtime libraries for the active
+  display backend are installed (distinct from the build tools):
+  - X11: `libx11-6`, `libx11-xcb1`, `libxcb1`, `libxcursor1`, `libxi6`,
+    `libxkbcommon0`, `libxkbcommon-x11-0` (the last is required even if the
+    application has already built successfully).
+  - Wayland: `libwayland-client0`, `libwayland-cursor0`, `libxkbcommon0`.
+  - Vulkan: `libvulkan1` plus a compatible driver, for example
+    `mesa-vulkan-drivers` for Mesa/software Vulkan. For an EGL/OpenGL driver
+    use the corresponding `libegl1` and `libgl1` runtime libraries; for
+    Wayland with EGL also install `libwayland-egl1`.
+- Linux System theme reads the desktop's XDG Settings portal over the session
+  D-Bus (`xdg-desktop-portal` with the desktop's appropriate backend). It
+  refreshes while System is selected; absent/no preference, unsupported
+  values or a failed/slow query fall back to dark. Manual Light/Dark do not
+  depend on the portal. No Node.js, Python runtime, browser, WebView, or
+  application-specific background service is needed.
+
+From the root:
+
+```sh
+cargo build --workspace --locked
+cargo run --locked -p bineditor-tool-desktop
+```
+
+The binary is `target/debug/bineditor-tool-desktop` (with `.exe` on Windows).
+It can also be started from an unrelated working directory. Launch from a
+terminal to see display/WGPU initialization errors and the selected GPU backend.
+The bundled fonts need no runtime file installation.
+
+### Validation
+
+```sh
+cargo test --locked -p bineditor-tool-core
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --locked
+```
+
+The two daily CI jobs run on Ubuntu 24.04 and Windows 2025; formatting is checked
+on Linux only. Native desktop, font legibility, graphics backend, DPI, and
+normal closure require separate real platform checks. CI alone does not
+prove them.
+
+## Limitations
+
+BIN/Intel HEX loading, editing, undo/redo, comparisons, settings, Help, packaging
+and release acceptance are later phases. No real files are read or written here.
+The embedded Traditional Chinese font is a limited demonstration subset; full
+future UI and arbitrary filename coverage is not yet implemented.
+
+## License
+
+[MIT](LICENSE). Embedded fonts have separate [licenses and source details](licenses/README.md).
