@@ -3,9 +3,52 @@ use std::process::ExitCode;
 use bineditor_tool_core::AddressUnit;
 use eframe::egui::{self, FontData, FontDefinitions, FontFamily, FontId, ThemePreference};
 
+#[cfg(target_os = "linux")]
+mod linux_theme;
+
 const TITLE: &str = "BinEditor Tool";
 const APP_ID: &str = "io.github.tom758258.bineditor-tool";
 const DEMO_BYTES: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+#[repr(usize)]
+enum Label {
+    Phase,
+    ReadOnly,
+    DisplayUnit,
+    Theme,
+    Data,
+    AddressColumns,
+    TraditionalChinese,
+    Count,
+}
+
+const LABELS: [&str; Label::Count as usize] = [
+    "階段 0 示範資料 / Phase 0 demo data",
+    "唯讀示範，未開啟檔案 / Read-only demo, no file opened",
+    "顯示單位 / Bytes per address",
+    "主題 / Theme",
+    "資料 / Data (10 Bytes)",
+    "Byte / 位址 / 組內偏移 / First Byte / Value",
+    "繁體中文 / Traditional Chinese",
+];
+
+impl Label {
+    fn text(self) -> &'static str {
+        LABELS[self as usize]
+    }
+}
+
+const UNIT_OPTIONS: [(AddressUnit, &str); 3] = [
+    (AddressUnit::Byte, "1 Byte"),
+    (AddressUnit::TwoBytes, "2 Bytes"),
+    (AddressUnit::FourBytes, "4 Bytes"),
+];
+const THEME_OPTIONS: [(ThemePreference, &str); 3] = [
+    (ThemePreference::System, "系統 / System"),
+    (ThemePreference::Light, "淺色 / Light"),
+    (ThemePreference::Dark, "深色 / Dark"),
+];
+const HEX_SAMPLE: &str = "00 11 88 AA FF";
 
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
@@ -46,10 +89,11 @@ fn format_bytes(bytes: &[u8], unit: AddressUnit) -> String {
         .join("  ")
 }
 
-#[derive(Default)]
 struct DemoApp {
     unit: AddressUnit,
     theme: ThemePreference,
+    #[cfg(target_os = "linux")]
+    system_theme: linux_theme::SystemTheme,
 }
 
 impl DemoApp {
@@ -79,6 +123,7 @@ impl DemoApp {
                 style.visuals.selection.stroke.color = selected_text;
             });
         }
+        #[cfg(not(target_os = "linux"))]
         cc.egui_ctx.set_theme(ThemePreference::System);
         if let Some(render_state) = &cc.wgpu_render_state {
             let info = render_state.adapter.get_info();
@@ -87,7 +132,12 @@ impl DemoApp {
                 info.name, info.backend, info.device_type
             );
         }
-        Self::default()
+        Self {
+            unit: AddressUnit::default(),
+            theme: ThemePreference::System,
+            #[cfg(target_os = "linux")]
+            system_theme: linux_theme::SystemTheme::new(&cc.egui_ctx),
+        }
     }
 }
 
@@ -96,33 +146,38 @@ impl eframe::App for DemoApp {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             egui::ScrollArea::both().show(ui, |ui| {
                 ui.heading(TITLE);
-                ui.label("階段 0 示範資料 / Phase 0 demo data");
-                ui.label("唯讀示範，未開啟檔案 / Read-only demo, no file opened");
+                ui.label(Label::Phase.text());
+                ui.label(Label::ReadOnly.text());
                 ui.separator();
-                ui.label("顯示單位 / Bytes per address");
+                ui.label(Label::DisplayUnit.text());
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.unit, AddressUnit::Byte, "1 Byte");
-                    ui.selectable_value(&mut self.unit, AddressUnit::TwoBytes, "2 Bytes");
-                    ui.selectable_value(&mut self.unit, AddressUnit::FourBytes, "4 Bytes");
+                    for (unit, label) in UNIT_OPTIONS {
+                        ui.selectable_value(&mut self.unit, unit, label);
+                    }
                 });
-                ui.label("主題 / Theme");
+                ui.label(Label::Theme.text());
                 let old_theme = self.theme;
                 ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.theme, ThemePreference::System, "系統 / System");
-                    ui.selectable_value(&mut self.theme, ThemePreference::Light, "淺色 / Light");
-                    ui.selectable_value(&mut self.theme, ThemePreference::Dark, "深色 / Dark");
+                    for (theme, label) in THEME_OPTIONS {
+                        ui.selectable_value(&mut self.theme, theme, label);
+                    }
                 });
-                if self.theme != old_theme {
+                let theme_changed = self.theme != old_theme;
+                #[cfg(target_os = "linux")]
+                self.system_theme
+                    .update(ui.ctx(), self.theme, theme_changed);
+                #[cfg(not(target_os = "linux"))]
+                if theme_changed {
                     ui.ctx().set_theme(self.theme);
                 }
                 ui.separator();
-                ui.label("資料 / Data (10 Bytes)");
+                ui.label(Label::Data.text());
                 ui.label(
                     egui::RichText::new(format_bytes(&DEMO_BYTES, self.unit))
                         .font(FontId::monospace(14.0)),
                 );
                 ui.add_space(8.0);
-                ui.label("Byte / 位址 / 組內偏移 / First Byte / Value");
+                ui.label(Label::AddressColumns.text());
                 for byte in [9_u64, 5] {
                     let display = self.unit.display_address(byte);
                     let first = self
@@ -138,8 +193,8 @@ impl eframe::App for DemoApp {
                     );
                 }
                 ui.separator();
-                ui.label("繁體中文 / Traditional Chinese");
-                ui.label(egui::RichText::new("00 11 88 AA FF").font(FontId::monospace(14.0)));
+                ui.label(Label::TraditionalChinese.text());
+                ui.label(egui::RichText::new(HEX_SAMPLE).font(FontId::monospace(14.0)));
             });
         });
     }
@@ -181,16 +236,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_ui_font_supports_demo_text_and_punctuation() {
+    fn embedded_fonts_support_actual_demo_labels_and_fixed_width_data() {
         let ctx = egui::Context::default();
         configure_fonts(&ctx);
-        let font = FontId::proportional(14.0);
+        let proportional = FontId::proportional(14.0);
+        let mono = FontId::monospace(14.0);
         ctx.fonts_mut(|fonts| {
-            assert!(fonts.has_glyphs(
-                &font,
-                "唯讀示範，未開啟檔案 / Read-only demo, no file opened"
-            ));
-            assert!(fonts.has_glyphs(&font, "位址 / 組內偏移 / 繁體中文"));
+            for label in LABELS
+                .into_iter()
+                .chain([TITLE])
+                .chain(UNIT_OPTIONS.map(|(_, label)| label))
+                .chain(THEME_OPTIONS.map(|(_, label)| label))
+            {
+                assert!(
+                    fonts.has_glyphs(&proportional, label),
+                    "missing UI glyph: {label}"
+                );
+            }
+            let width = fonts.glyph_width(&mono, '0');
+            assert!(width > 0.0);
+            for byte in b' '..=b'~' {
+                let character = char::from(byte);
+                assert!(
+                    fonts.has_glyph(&mono, character),
+                    "missing data glyph: {character:?}"
+                );
+                assert!(
+                    (fonts.glyph_width(&mono, character) - width).abs() < 0.001,
+                    "non-monospace data glyph: {character:?}"
+                );
+            }
         });
     }
 

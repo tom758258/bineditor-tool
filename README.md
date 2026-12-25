@@ -22,15 +22,25 @@ Both packages use one Cargo workspace, version and root lockfile.
 
 - Rust stable with Cargo, rustfmt and Clippy (Edition 2024). eframe 0.38.1
   requires Rust 1.95 or newer; use the current stable toolchain.
-- Windows x64: MSVC C++ build tools and Windows SDK; Linux x86_64: a C
-  compiler/linker and standard development environment (e.g. Ubuntu 24.04
-  `build-essential` and `pkg-config`).
-- For native execution: an available Windows desktop or Linux X11/Wayland
-  session and a compatible WGPU graphics driver (including suitable software
-  Vulkan implementations). On Linux ensure X11/Wayland client and composition
-  libraries and XKB runtime are installed; a headless build does not verify a GUI.
-- No Node.js, Python runtime, browser, WebView, or background service is
-  needed to run the built application.
+- Build on Windows x64: MSVC C++ build tools and Windows SDK. Build on Linux
+  x86_64 (Ubuntu 24.04): `build-essential` and `pkg-config`.
+- Native execution requires an available Windows desktop or Linux X11/Wayland
+  session and a compatible WGPU graphics driver. A headless build does not
+  verify the GUI. On Ubuntu 24.04, ensure the runtime libraries for the active
+  display backend are installed (distinct from the build tools):
+  - X11: `libx11-6`, `libx11-xcb1`, `libxcb1`, `libxcursor1`, `libxi6`,
+    `libxkbcommon0`, `libxkbcommon-x11-0` (the last is required even if the
+    application has already built successfully).
+  - Wayland: `libwayland-client0`, `libwayland-cursor0`, `libxkbcommon0`.
+  - Vulkan: `libvulkan1` plus a compatible driver, for example
+    `mesa-vulkan-drivers` for Mesa/software Vulkan. For an EGL/OpenGL driver
+    use the corresponding `libegl1` and `libgl1` runtime libraries.
+- Linux System theme reads the desktop's XDG Settings portal over the session
+  D-Bus (`xdg-desktop-portal` with the desktop's appropriate backend). It
+  refreshes while System is selected; absent/no preference, unsupported
+  values or a failed/slow query fall back to dark. Manual Light/Dark do not
+  depend on the portal. No Node.js, Python runtime, browser, WebView, or
+  application-specific background service is needed.
 
 From the root:
 

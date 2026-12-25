@@ -20,13 +20,21 @@
 
 - Rust stable、Cargo、rustfmt、Clippy（Edition 2024）。eframe 0.38.1
   要求 Rust 1.95 以上，請使用當前 stable 工具鏈。
-- Windows x64：MSVC C++ 建置工具及 Windows SDK；Linux x86_64：
-  C 編譯器／連結器與基本開發環境（如 Ubuntu 24.04 的
-  `build-essential` 及 `pkg-config`）。
+- Windows x64 建置：MSVC C++ 建置工具及 Windows SDK。Linux x86_64
+  建置（Ubuntu 24.04）：`build-essential` 及 `pkg-config`。
 - 原生執行需要可用的 Windows 桌面或 Linux X11／Wayland 工作階段及相容
-  WGPU 圖形驅動（包含適用的軟體 Vulkan 實作）。Linux 需具備 X11／Wayland
-  用戶端與合成函式庫、XKB 執行環境；無頭建置不能證明 GUI 可用。
-- 執行已建置程式不需要 Node.js、Python 執行環境、瀏覽器、WebView 或背景服務。
+  WGPU 圖形驅動，無頭建置不能證明 GUI 可用。Ubuntu 24.04 須安裝所用顯示
+  後端的執行函式庫（與建置工具不同）：
+  - X11：`libx11-6`、`libx11-xcb1`、`libxcb1`、`libxcursor1`、`libxi6`、
+    `libxkbcommon0`、`libxkbcommon-x11-0`（最後一項即使已成功建置仍是必要依賴）。
+  - Wayland：`libwayland-client0`、`libwayland-cursor0`、`libxkbcommon0`。
+  - Vulkan：`libvulkan1` 與相容驅動，例如 Mesa／軟體 Vulkan 的
+    `mesa-vulkan-drivers`；使用 EGL／OpenGL 驅動則需對應的 `libegl1`、
+    `libgl1` 執行函式庫。
+- Linux 的跟隨系統主題透過工作階段 D-Bus 讀取桌面的 XDG Settings portal
+  （`xdg-desktop-portal` 搭配桌面適用的後端），選擇跟隨系統時會更新；無偏好、
+  不支援值或查詢失敗／逾時則回退深色，手動淺色／深色不依賴 portal。執行時
+  不需要 Node.js、Python 執行環境、瀏覽器、WebView 或本程式專用背景服務。
 
 由專案根目錄執行：
 
