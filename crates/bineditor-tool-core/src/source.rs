@@ -103,7 +103,7 @@ fn open_regular(path: &Path) -> std::io::Result<File> {
 }
 
 /// The original opening baseline. Does not retain an OS file handle.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceInfo {
     path: PathBuf,
     canonical_path: PathBuf,

@@ -2,8 +2,8 @@
 //! Results are adopted only for their exact tab and current request. No source writes.
 use crate::model::Position;
 use bineditor_tool_core::{
-    ByteRange, Control, Document, Error, FileIdentity, Format, FormatChoice, Fragment, OpenOptions,
-    Permission, Progress, ReadMode, SourceInfo, StorageKind,
+    ByteRange, Control, Document, Error, Format, FormatChoice, Fragment, OpenOptions, Permission,
+    Progress, ReadMode, SourceInfo, StorageKind,
 };
 use eframe::egui;
 use std::{
@@ -25,6 +25,17 @@ pub(crate) enum Cell {
     Unavailable,
     Gap,
     Data(u8),
+}
+impl Cell {
+    pub fn label(self) -> String {
+        match self {
+            Self::Data(v) => format!("{v:02X}"),
+            Self::Gap => "未定義 / Undefined".into(),
+            Self::Outside => "範圍外 / Outside".into(),
+            Self::Unavailable => "錯誤 / Error".into(),
+            Self::Pending => "讀取中 / Pending".into(),
+        }
+    }
 }
 #[derive(Debug)]
 pub(crate) struct View {
@@ -66,13 +77,13 @@ struct Demand {
     version: u64,
     range: ByteRange,
     count: Option<ByteRange>,
+    cursor: Option<u64>,
 }
 
 pub(crate) struct Tab {
     pub id: DocumentId,
     pub path: PathBuf,
-    canonical: PathBuf,
-    identity: FileIdentity,
+    source: SourceInfo,
     pub format: Format,
     pub permission: Permission,
     pub storage: StorageKind,
@@ -84,6 +95,7 @@ pub(crate) struct Tab {
     pub error: Option<String>,
     pub invalid: bool,
     count: Option<(ByteRange, u64)>,
+    cursor_value: Option<(u64, Cell)>,
     demand: Option<Demand>,
     pub visible_rows: u64,
 }
@@ -92,8 +104,7 @@ impl Tab {
         Self {
             id,
             path: doc.source().path().to_owned(),
-            canonical: doc.source().canonical_path().to_owned(),
-            identity: doc.source().identity(),
+            source: doc.source().clone(),
             format: doc.format(),
             permission: doc.permission(),
             storage: doc.storage_kind(),
@@ -105,6 +116,7 @@ impl Tab {
             error: None,
             invalid: false,
             count: None,
+            cursor_value: None,
             demand: None,
             visible_rows: 1,
         }
@@ -124,6 +136,15 @@ impl Tab {
             return Cell::Unavailable;
         }
         self.view.as_ref().map_or(Cell::Pending, |v| v.cell(byte))
+    }
+    pub fn status_cell(&self, byte: u64) -> Cell {
+        match self.cell(byte) {
+            Cell::Pending => self
+                .cursor_value
+                .filter(|(b, _)| *b == byte)
+                .map_or(Cell::Pending, |(_, value)| value),
+            cell => cell,
+        }
     }
     pub fn selection_defined(&self) -> Option<u64> {
         let r = self.position.selection?.range();
@@ -154,6 +175,7 @@ impl Tab {
         self.demand = None;
         self.view = None;
         self.error = None;
+        self.cursor_value = None;
     }
 }
 
@@ -253,34 +275,54 @@ pub(crate) struct OpenRequest {
     epoch: Option<u64>,
 }
 impl OpenRequest {
+    #[cfg(test)]
     pub fn new(path: PathBuf, options: OpenOptions) -> Self {
+        let expected = SourceInfo::probe(&path).ok();
         Self {
             path,
             options,
-            expected: None,
+            expected,
             epoch: None,
         }
+    }
+    /// Called on the native picker worker before publishing its selection.
+    pub fn selected(path: PathBuf, options: OpenOptions) -> Result<Self, Error> {
+        let expected = SourceInfo::probe(&path)?;
+        Ok(Self {
+            path,
+            options,
+            expected: Some(expected),
+            epoch: None,
+        })
     }
 }
 struct Existing {
     id: DocumentId,
     path: PathBuf,
-    canonical: PathBuf,
-    identity: FileIdentity,
+    source: SourceInfo,
 }
 fn matching(probe: &SourceInfo, existing: &[Existing]) -> Result<Option<DocumentId>, Error> {
     // An existing named path replaced by a new identity must not silently open
     // as another version of the same tab, even if another alias also exists.
     if existing.iter().any(|e| {
-        (e.path == probe.path() || e.canonical == probe.canonical_path())
-            && e.identity != probe.identity()
+        (e.path == probe.path() || e.source.canonical_path() == probe.canonical_path())
+            && !e.source.same_snapshot(probe)
     }) {
         return Err(Error::SourceChanged);
     }
-    Ok(existing
+    // File identities can be recycled once the last handle is released.
+    // A metadata change (including new hard-link creation) may be ambiguous;
+    // reject reuse rather than silently select a potentially unrelated snapshot.
+    if let Some(e) = existing
         .iter()
-        .find(|e| e.identity == probe.identity())
-        .map(|e| e.id))
+        .find(|e| e.source.identity() == probe.identity())
+    {
+        if !e.source.same_snapshot(probe) {
+            return Err(Error::SourceChanged);
+        }
+        return Ok(Some(e.id));
+    }
+    Ok(None)
 }
 enum OpenOutcome {
     Loaded(Box<Document>),
@@ -299,11 +341,9 @@ fn open_request(
             return Err(Error::Cancelled);
         }
         let probe = SourceInfo::probe(&request.path)?;
-        if request
-            .expected
-            .as_ref()
-            .is_some_and(|previous| !previous.same_snapshot(&probe))
-        {
+        if request.expected.as_ref().is_some_and(|previous| {
+            !previous.same_snapshot(&probe) || previous.canonical_path() != probe.canonical_path()
+        }) {
             return Err(Error::SourceChanged);
         }
         if control.cancelled() {
@@ -319,7 +359,9 @@ fn open_request(
             return Ok(OpenOutcome::Format(probe));
         }
         let doc = Document::open_with_control(&request.path, request.options, control)?;
-        if !probe.same_snapshot(doc.source()) {
+        if !probe.same_snapshot(doc.source())
+            || probe.canonical_path() != doc.source().canonical_path()
+        {
             return Err(Error::SourceChanged);
         }
         Ok(OpenOutcome::Loaded(Box::new(doc)))
@@ -333,7 +375,7 @@ struct Opening {
 }
 struct ReadResult {
     doc: Document,
-    result: Result<(View, Option<u64>), Error>,
+    result: Result<(View, Option<u64>, Option<Cell>), Error>,
 }
 struct Reading {
     job: Task<ReadResult>,
@@ -362,6 +404,7 @@ pub(crate) struct Workspace {
     pub close_prompt: Option<Close>,
     closing: Option<Close>,
     pub exit_ready: bool,
+    pub exit_failure: bool,
     success_at: Option<Instant>,
 }
 impl Workspace {
@@ -384,8 +427,7 @@ impl Workspace {
             .map(|t| Existing {
                 id: t.id,
                 path: t.path.clone(),
-                canonical: t.canonical.clone(),
-                identity: t.identity,
+                source: t.source.clone(),
             })
             .collect()
     }
@@ -440,13 +482,12 @@ impl Workspace {
         request.epoch.get_or_insert(self.epoch);
         if self.open_incumbent() {
             if self.queued.is_some() {
-                self.failure = Some("已有一件等候開啟 / An open request is already waiting".into())
+                self.record_failure("已有一件等候開啟 / An open request is already waiting".into())
             } else {
                 self.queued = Some(request)
             }
             return;
         }
-        self.failure = None;
         self.start_open(request, self.epoch, ctx);
     }
     fn start_open(&mut self, mut request: OpenRequest, epoch: u64, ctx: &egui::Context) {
@@ -458,7 +499,7 @@ impl Workspace {
             (request, outcome)
         }) {
             Ok(job) => self.opening = Some(Opening { job, epoch, path }),
-            Err(e) => self.failure = Some(format!("無法開始開啟 / Cannot start open: {e}")),
+            Err(e) => self.record_failure(format!("無法開始開啟 / Cannot start open: {e}")),
         }
     }
     pub fn answer_format(&mut self, format: Option<Format>, ctx: &egui::Context) {
@@ -497,6 +538,10 @@ impl Workspace {
                 self.accept_open(request_id_epoch, request, *outcome, ctx)
             }
             OpenOutcome::Failed(Error::Cancelled) => {}
+            OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(format!(
+                "{} · 開啟失敗，來源變更，請再次選檔；已開啟請先關閉舊頁 / Open failed: source changed; select again, close existing tab first",
+                request.path.file_name().unwrap_or_default().to_string_lossy()
+            )),
             OpenOutcome::Failed(e) => self.record_failure(format!(
                 "{} · 開啟失敗 / Open failed: {e}",
                 request
@@ -522,11 +567,9 @@ impl Workspace {
                     request.expected = Some(probe);
                     self.start_open(request, request_id_epoch, ctx)
                 }
-                Err(e) => {
-                    self.failure = Some(format!(
-                        "來源已換，請關閉舊頁再開 / Source replaced; close old tab and reopen: {e}"
-                    ))
-                }
+                Err(e) => self.record_failure(format!(
+                    "來源變更，請關閉舊頁再開 / Source changed; close old tab and reopen: {e}"
+                )),
             },
             OpenOutcome::Loaded(doc) => match matching(doc.source(), &self.existing()) {
                 Ok(Some(id)) => {
@@ -546,15 +589,16 @@ impl Workspace {
                     }
                     self.success("開啟成功 / Opened");
                 }
-                Err(e) => {
-                    self.failure = Some(format!(
-                        "來源已換，請關閉舊頁再開 / Source replaced; close old tab and reopen: {e}"
-                    ))
-                }
+                Err(e) => self.record_failure(format!(
+                    "來源變更，請關閉舊頁再開 / Source changed; close old tab and reopen: {e}"
+                )),
             },
         }
     }
-    fn record_failure(&mut self, error: String) {
+    pub(crate) fn record_failure(&mut self, error: String) {
+        if self.close_prompt == Some(Close::Exit) || self.closing == Some(Close::Exit) {
+            self.exit_failure = true;
+        }
         match &mut self.failure {
             Some(primary) => {
                 primary.push('\n');
@@ -629,7 +673,13 @@ impl Workspace {
         let Some(which) = self.close_prompt.take() else {
             return;
         };
-        let Some(cancel) = wait else { return };
+        let Some(cancel) = wait else {
+            if which == Close::Exit {
+                self.exit_failure = false;
+            }
+            return;
+        };
+        self.closing = Some(which);
         let completed_errors: Vec<_> = self.tabs.iter().filter(|t|
             match which { Close::Page(id) => id == t.id, _ => true }
             && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
@@ -639,7 +689,6 @@ impl Workspace {
         for error in completed_errors {
             self.record_failure(error);
         }
-        self.closing = Some(which);
         if matches!(which, Close::All | Close::Exit) {
             self.queued = None;
             self.format_prompt = None;
@@ -743,11 +792,20 @@ impl Workspace {
                                 t.invalid = true;
                                 t.view = None;
                                 t.count = None;
+                                t.cursor_value = None;
                                 t.error = Some(format!(
                                     "來源失效，請關閉再開 / Source invalid; close and reopen: {e}"
                                 ));
                             }
-                            Ok((view, count)) if current && !cancelled && !t.invalid => {
+                            Ok((view, count, cursor)) if current && !cancelled && !t.invalid => {
+                                if let (Some(byte), Some(cell)) = (reading.key.cursor, cursor) {
+                                    t.cursor_value = Some((byte, cell));
+                                } else if let Some(byte) = t.position.selection.map(|s| s.cursor) {
+                                    let value = view.cell(byte);
+                                    if value != Cell::Pending {
+                                        t.cursor_value = Some((byte, value));
+                                    }
+                                }
                                 t.view = Some(view);
                                 if let (Some(range), Some(n)) = (reading.key.count, count) {
                                     t.count = Some((range, n))
@@ -835,14 +893,35 @@ impl Workspace {
         }
         let range = t.position.visible_range(rows);
         let count = t.count_request();
+        let cursor = t.position.selection.map(|s| s.cursor);
+        // Preserve the actual cursor cell before discarding a scrolled-away view.
+        if let Some(byte) = cursor {
+            let value = t.cell(byte);
+            if matches!(value, Cell::Gap | Cell::Data(_)) {
+                t.cursor_value = Some((byte, value));
+            } else if t.cursor_value.is_some_and(|(b, _)| b != byte) {
+                t.cursor_value = None;
+            }
+        }
+        let cursor = cursor.filter(|b| {
+            (*b < range.start() || *b >= range.end()) && t.status_cell(*b) == Cell::Pending
+        });
         let id = t.id;
         let version = t.version;
         // The existing result suffices if it covers exact current demand and count.
-        if t.view.as_ref().is_some_and(|v| v.range == range) && count.is_none() {
+        if t.view.as_ref().is_some_and(|v| v.range == range) && count.is_none() && cursor.is_none()
+        {
+            // Even when no new worker is needed, retire stale count demands.
+            t.demand = None;
+            if let Some(r) = &self.reading {
+                r.job.cancel();
+            }
             return;
         }
         let previous = t.demand;
-        let key = if let Some(k) = previous.filter(|k| k.range == range && k.count == count) {
+        let key = if let Some(k) =
+            previous.filter(|k| k.range == range && k.count == count && k.cursor == cursor)
+        {
             k
         } else {
             let serial = self.next_id();
@@ -852,12 +931,10 @@ impl Workspace {
                 version,
                 range,
                 count,
+                cursor,
             };
             let t = self.active_tab_mut().unwrap();
             t.demand = Some(k);
-            if t.view.as_ref().is_some_and(|v| v.range != range) {
-                t.view = None
-            }
             k
         };
         if let Some(r) = &self.reading {
@@ -880,7 +957,15 @@ impl Workspace {
                         .count
                         .map(|range| doc.defined_in(range, c))
                         .transpose()?;
-                    Ok((view, count))
+                    let cursor = key
+                        .cursor
+                        .map(|byte| {
+                            let range = ByteRange::from_len(byte, 1)?;
+                            let fragments = doc.read_with_control(range, ReadMode::Visible, c)?;
+                            Ok(View::from_fragments(range, fragments).cell(byte))
+                        })
+                        .transpose()?;
+                    Ok((view, count, cursor))
                 });
             ReadResult { doc, result }
         }) {
@@ -890,6 +975,48 @@ impl Workspace {
                 t.error = Some(format!("無法開始讀取 / Cannot start read: {e}"));
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn opening_finished_for_test(&self) -> bool {
+        self.opening
+            .as_ref()
+            .is_some_and(|opening| opening.job.finished())
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_visible_read_for_test(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (std::sync::mpsc::Sender<()>, impl Fn() -> bool + use<>) {
+        let serial = self.next_id();
+        let t = self.active_tab_mut().unwrap();
+        let key = Demand {
+            serial,
+            id: t.id,
+            version: t.version,
+            range: t.position.visible_range(t.visible_rows),
+            count: None,
+            cursor: None,
+        };
+        t.view = None;
+        t.demand = Some(key);
+        let mut doc = t.doc.take().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let signal = Arc::new(Signal {
+            since: Instant::now() - Duration::from_millis(500),
+            progress: Mutex::new(None),
+            cancel: AtomicBool::new(false),
+        });
+        let job = task_with_signal(ctx, "held-visible-read", signal.clone(), move |control| {
+            wait.recv().unwrap();
+            let result = doc
+                .read_with_control(key.range, ReadMode::Visible, control)
+                .map(|f| (View::from_fragments(key.range, f), None, None));
+            ReadResult { doc, result }
+        })
+        .unwrap();
+        self.reading = Some(Reading { job, key });
+        (release, move || signal.cancelled())
     }
     pub fn progress(&self) -> Option<ProgressReport> {
         self.progress_at(Instant::now())
@@ -1145,6 +1272,7 @@ pub(crate) mod tests {
             version: 0,
             range: ByteRange::new(0, 16).unwrap(),
             count: None,
+            cursor: None,
         };
         let tab = w.active_tab_mut().unwrap();
         let doc = tab.doc.take().unwrap();
@@ -1164,6 +1292,7 @@ pub(crate) mod tests {
                                 bytes: vec![0xfe; 16],
                             }],
                         ),
+                        None,
                         None,
                     )),
                 }
@@ -1222,6 +1351,7 @@ pub(crate) mod tests {
             version: 0,
             range: ByteRange::new(0, 3).unwrap(),
             count: None,
+            cursor: None,
         };
         let doc = w.active_tab_mut().unwrap().doc.take().unwrap();
         let (release, wait) = mpsc::channel();
@@ -1275,6 +1405,7 @@ pub(crate) mod tests {
             version: 0,
             range: ByteRange::new(0, 4).unwrap(),
             count: None,
+            cursor: None,
         };
         let t = w.active_tab_mut().unwrap();
         let doc = t.doc.take().unwrap();
@@ -1402,6 +1533,7 @@ pub(crate) mod tests {
         assert!(w.failure.is_some());
         assert_eq!(w.tabs.len(), 3);
 
+        w.failure = None; // user dismisses the preceding source replacement warning
         let d = temp.file("d.bin", b"D");
         w.launch_open(OpenRequest::new(d, OpenOptions::default()), &ctx);
         wait_open_worker(&w);
@@ -1457,6 +1589,7 @@ pub(crate) mod tests {
                 version: 0,
                 range: ByteRange::new(0, 3).unwrap(),
                 count: None,
+                cursor: None,
             };
             let t = w.active_tab_mut().unwrap();
             t.demand = Some(key);
@@ -1527,5 +1660,182 @@ pub(crate) mod tests {
         out.textures_delta.clear();
         assert!(w.notice.is_none());
         assert_eq!(w.failure.as_deref(), Some("keep error"));
+    }
+    #[test]
+    fn same_identity_changed_snapshot_and_waiting_replacement_are_rejected() {
+        let temp = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let a = temp.file("a.bin", b"AA");
+        let alias = temp.0.join("old.otp");
+        fs::hard_link(&a, &alias).unwrap();
+        open(&mut w, a.clone(), OpenOptions::default(), &ctx);
+        let first = w.active;
+        let prior = SourceInfo::probe(&a).unwrap();
+        open(&mut w, alias.clone(), OpenOptions::default(), &ctx);
+        assert_eq!(w.active, first);
+        assert!(w.failure.is_none());
+        // Deterministic same identity but a different snapshot, without relying
+        // on filesystem inode allocation or timestamp granularity.
+        fs::write(&a, b"BBB").unwrap();
+        let now = SourceInfo::probe(&a).unwrap();
+        assert_eq!(prior.identity(), now.identity());
+        assert!(!prior.same_snapshot(&now));
+        open(&mut w, a.clone(), OpenOptions::default(), &ctx);
+        assert_eq!(w.active, first);
+        assert_eq!(w.tabs.len(), 1);
+        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        // A separately named alias with the same recycled/changed metadata
+        // also cannot skip format resolution and reuse the old tab.
+        w.failure = None;
+        open(&mut w, alias, OpenOptions::default(), &ctx);
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(w.active, first);
+        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        view(&mut w, &ctx, 1);
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(b'A'));
+
+        let hold = temp.file("hold.otp", b"hold");
+        open(&mut w, hold, OpenOptions::default(), &ctx);
+        assert!(w.format_prompt.is_some());
+        let b = temp.file("waiting.bin", b"chosen");
+        let request = OpenRequest::selected(b.clone(), OpenOptions::default()).unwrap();
+        w.launch_open(request, &ctx);
+        fs::rename(&b, temp.0.join("old-waiting.bin")).unwrap();
+        fs::write(&b, b"replacement").unwrap();
+        w.answer_format(None, &ctx);
+        w.poll(&ctx);
+        pump(&mut w, &ctx, |w| !w.opening() && w.queued.is_none());
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(w.active, first);
+        let failure = w.failure.as_ref().unwrap();
+        assert!(failure.contains("waiting.bin"));
+        assert!(failure.contains("source changed"));
+        // Old errors remain until the operator dismisses them; a valid retry
+        // still opens the selected new file without altering the old tab.
+        open(&mut w, b, OpenOptions::default(), &ctx);
+        assert_eq!(w.tabs.len(), 2);
+        assert!(w.failure.as_ref().unwrap().contains("waiting.bin"));
+        view(&mut w, &ctx, 1);
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(b'r'));
+    }
+
+    #[test]
+    fn cached_visible_range_retires_stale_count_and_status_cursor_is_bounded() {
+        let temp = Temp::new();
+        let ctx = egui::Context::default();
+        let hex = temp.file("sparse.hex", b":01100000AA45\n:01100300BB31\n:00000001FF\n");
+        for error in [
+            Error::Cancelled,
+            Error::Allocation { requested: 32 },
+            Error::SourceChanged,
+        ] {
+            let source_error = matches!(error, Error::SourceChanged);
+            let mut w = Workspace::default();
+            open(&mut w, hex.clone(), OpenOptions::default(), &ctx);
+            view(&mut w, &ctx, 1);
+            let serial = w.next_id();
+            let t = w.active_tab_mut().unwrap();
+            t.position
+                .choose_range(ByteRange::inclusive(0x1001, 0x1002).unwrap(), 1);
+            let key = Demand {
+                serial,
+                id: t.id,
+                version: t.version,
+                range: t.view.as_ref().unwrap().range,
+                count: Some(t.position.selection.unwrap().range()),
+                cursor: None,
+            };
+            t.demand = Some(key);
+            let doc = t.doc.take().unwrap();
+            let (release, wait) = mpsc::channel();
+            let job = task(&ctx, "controlled-old-count", move |_| {
+                wait.recv().unwrap();
+                ReadResult {
+                    doc,
+                    result: Err(error),
+                }
+            })
+            .unwrap();
+            let signal = job.signal.clone();
+            w.reading = Some(Reading { key, job });
+            w.active_tab_mut().unwrap().position.all(1);
+            w.demand_view(1, &ctx);
+            assert!(signal.cancelled());
+            assert!(w.active_tab().unwrap().demand.is_none());
+            assert!(
+                w.progress_at(Instant::now() + Duration::from_secs(1))
+                    .is_none()
+            );
+            release.send(()).unwrap();
+            pump(&mut w, &ctx, |w| w.reading.is_none());
+            let t = w.active_tab().unwrap();
+            assert!(t.doc.is_some());
+            assert_eq!(t.invalid, source_error);
+            if !source_error {
+                assert!(t.error.is_none());
+                assert_eq!(t.selection_defined(), Some(2));
+                assert_eq!(t.cell(0x1000), Cell::Data(0xaa));
+            }
+        }
+        let bin = temp.file("status.bin", &(0..96u8).collect::<Vec<_>>());
+        let mut w = Workspace::default();
+        open(&mut w, bin, OpenOptions::default(), &ctx);
+        // First request starts with the cursor already offscreen.
+        w.active_tab_mut().unwrap().position.scroll(3, 1);
+        view(&mut w, &ctx, 1);
+        assert_eq!(w.active_tab().unwrap().cell(48), Cell::Data(48));
+        assert_eq!(w.active_tab().unwrap().status_cell(0), Cell::Data(0));
+        let serial = w.next;
+        for _ in 0..3 {
+            w.demand_view(1, &ctx);
+            assert!(w.reading.is_none());
+        }
+        assert_eq!(w.next, serial);
+        // Switch the cursor to another actual value and scroll it offscreen.
+        let t = w.active_tab_mut().unwrap();
+        t.position.choose(53, false, 1);
+        t.position.scroll(2, 1);
+        view(&mut w, &ctx, 1);
+        assert_eq!(w.active_tab().unwrap().status_cell(53), Cell::Data(53));
+        w.refresh_active();
+        assert_eq!(w.active_tab().unwrap().status_cell(53), Cell::Pending);
+    }
+
+    #[test]
+    fn exit_wait_or_cancel_retains_real_failure_for_acknowledgement() {
+        let ctx = egui::Context::default();
+        let temp = Temp::new();
+        for cancel in [false, true] {
+            for real_failure in [false, true] {
+                let mut w = Workspace::default();
+                let path = temp.0.join("closing.bin");
+                let request = OpenRequest::new(path.clone(), OpenOptions::default());
+                let (release, wait) = mpsc::channel();
+                w.opening = Some(Opening {
+                    epoch: w.epoch,
+                    path,
+                    job: task(&ctx, "controlled-exit", move |_| {
+                        wait.recv().unwrap();
+                        (
+                            request,
+                            OpenOutcome::Failed(if real_failure {
+                                Error::SourceChanged
+                            } else {
+                                Error::Cancelled
+                            }),
+                        )
+                    })
+                    .unwrap(),
+                });
+                w.request_close(Close::Exit);
+                w.answer_close(Some(cancel));
+                release.send(()).unwrap();
+                pump(&mut w, &ctx, |w| w.exit_ready);
+                assert!(!w.busy());
+                assert_eq!(w.exit_failure, real_failure);
+                assert_eq!(w.failure.is_some(), real_failure);
+            }
+        }
     }
 }

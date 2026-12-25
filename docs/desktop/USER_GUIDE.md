@@ -12,9 +12,10 @@ precedence; invalid Intel HEX is rejected rather than opened as BIN. If no
 file is returned by the native picker, retry; service failure may be
 indistinguishable from cancellation on some backends.
 
-Every successful open creates a tab, except that the same physical file
-(including aliases) returns to the existing tab with its original format,
-permission and selection. Hover on a tab for its path, format and access.
+Every successful open creates a tab, except when the original source snapshot
+can be confirmed (including aliases), which returns to the existing tab with
+its original format, permission and selection. If source metadata changes or
+identity cannot be confirmed, close the old tab and open again. Hover on a tab for its path, format and access.
 Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. No files or preferences are saved.
@@ -64,14 +65,16 @@ and value in the second line, returning to the cursor when the pointer leaves.
 
 Large opens and visible reads use background jobs. A second open can wait
 or cancel the current open then wait; only one waiting request is retained.
+The selected source is checked before waiting and at handoff; a changed or
+missing source is rejected and must be selected again.
 The progress area appears after a short delay and offers cancellation, which
 cannot interrupt pending OS I/O. To close a busy tab or window choose Return,
-Wait then close, or Cancel work then close. If a paged source is changed or
+Wait then close, or Cancel work then close. A genuine error during shutdown
+is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows
-retry. Previous tabs are retained after a failed or cancelled open. Source identity is
-checked again before accepting a new opening snapshot. Memory-loaded files
-show that snapshot; reopening the same physical file
-retains its tab. Close and reopen for a new snapshot. No source is written.
+retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
+checked again before accepting an open. Memory-loaded files
+show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
 The window starts empty. Editing, copying bytes from the grid, saving,
 comparison and persistent settings are not provided yet.

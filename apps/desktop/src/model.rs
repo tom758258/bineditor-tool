@@ -40,6 +40,7 @@ pub(crate) struct Position {
     pub selection: Option<Selection>,
     pub top: u64,
     pub horizontal: f32,
+    pub reveal_column: bool,
 }
 impl Position {
     pub fn new(bounds: ByteRange) -> Self {
@@ -49,6 +50,7 @@ impl Position {
             selection: (!bounds.is_empty()).then(|| Selection::single(bounds.start())),
             top: bounds.start() / 16,
             horizontal: 0.0,
+            reveal_column: false,
         }
     }
     pub fn contains(&self, byte: u64) -> bool {
@@ -135,7 +137,8 @@ impl Position {
     pub fn key(&mut self, m: Move, extend: bool, visible: u64) {
         let Some(s) = self.selection else { return };
         let p = s.cursor;
-        let d = visible.saturating_mul(16);
+        let col = p % 16;
+        let row = p / 16;
         let next = match m {
             Move::Left => p.saturating_sub(1),
             Move::Right => p.saturating_add(1),
@@ -145,11 +148,20 @@ impl Position {
             Move::End => p / 16 * 16 + 15,
             Move::First => self.bounds.start(),
             Move::Last => self.bounds.end() - 1,
-            Move::PageUp => p.saturating_sub(d),
-            Move::PageDown => p.saturating_add(d),
+            Move::PageUp => row
+                .saturating_sub(visible)
+                .max(self.first_row())
+                .saturating_mul(16)
+                .saturating_add(col),
+            Move::PageDown => row
+                .saturating_add(visible)
+                .min(self.last_row())
+                .saturating_mul(16)
+                .saturating_add(col),
         }
         .clamp(self.bounds.start(), self.bounds.end() - 1);
         self.choose(next, extend, visible);
+        self.reveal_column = true;
     }
     pub fn visible_range(&self, rows: u64) -> ByteRange {
         if self.bounds.is_empty() {
