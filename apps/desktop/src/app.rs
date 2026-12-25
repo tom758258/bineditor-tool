@@ -2124,4 +2124,151 @@ mod tests {
         assert!(out.shapes.iter().any(|s| contains_error(&s.shape)));
         assert!(app.ws.exit_failure);
     }
+    #[test]
+    fn numeric_dialog_same_frame_collects_only_current_read_results() {
+        use bineditor_tool_core::Error;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+        fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+            fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.rect.center().to_vec2())
+                    }
+                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                    _ => None,
+                }
+            }
+            out.shapes.iter().find_map(|s| find(&s.shape, label))
+        }
+        // (range mode, Apply vs Cancel, changed selection, response)
+        let cases = [
+            (true, true, true, Err(Error::Allocation { requested: 32 })),
+            (true, true, true, Ok(Some(0xee))),
+            (false, true, true, Err(Error::Allocation { requested: 32 })),
+            (false, true, true, Ok(Some(0xee))),
+            (true, true, true, Err(Error::Cancelled)),
+            (true, true, true, Err(Error::SourceChanged)),
+            (
+                false,
+                true,
+                true,
+                Err(Error::SourceCheck(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+            ),
+            (true, true, false, Err(Error::Allocation { requested: 32 })),
+            (true, false, true, Err(Error::Allocation { requested: 32 })),
+            (true, true, false, Ok(None)),
+            (true, false, true, Ok(None)),
+        ];
+        for (range, apply, changed, result) in cases {
+            let invalid = matches!(result, Err(Error::SourceChanged | Error::SourceCheck(_)));
+            let current_error = (!apply || !changed) && result.is_err();
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut a = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let path = temp.0.join("sparse.hex");
+            std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
+            a.ws.launch_open(
+                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                &ctx,
+            );
+            let mut time = 0.;
+            let mut frame = |a: &mut App, events: Vec<Event>| {
+                time += 0.1;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                        time: Some(time),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| a.frame(ui),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            frame(&mut a, vec![]);
+            while a.ws.busy()
+                || a.ws
+                    .active_tab()
+                    .is_none_or(|t| t.cell(1) != Cell::Data(0xab))
+            {
+                frame(&mut a, vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let old = ByteRange::inclusive(2, 3).unwrap();
+            let rows = a.ws.active_tab().unwrap().visible_rows;
+            a.ws.active_tab_mut()
+                .unwrap()
+                .position
+                .choose_range(old, rows);
+            let release = a.ws.hold_count_result_for_test(&ctx, result);
+            a.number = NumberDialog::new(a.ws.active_tab().unwrap(), range);
+            let dialog = a.number.as_mut().unwrap();
+            if changed {
+                dialog.start = "1".into();
+                if range {
+                    dialog.end = "4".into();
+                }
+            }
+            let mut out = frame(&mut a, vec![]);
+            for _ in 0..3 {
+                out = frame(&mut a, vec![]);
+            }
+            let label = if apply {
+                "確定 / Apply"
+            } else {
+                "取消 / Cancel"
+            };
+            let pos = find_text(&out, label).expect("numeric dialog action");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut a, vec![Event::PointerMoved(pos), button(true)]);
+            release.send(()).unwrap();
+            while !a.ws.reading_finished_for_test() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            frame(&mut a, vec![button(false)]);
+            assert!(a.number.is_none());
+            let expected = if apply && changed {
+                ByteRange::inclusive(1, if range { 4 } else { 1 }).unwrap()
+            } else {
+                old
+            };
+            let t = a.ws.active_tab().unwrap();
+            assert_eq!(t.position.selection.unwrap().range(), expected);
+            assert_eq!(t.invalid, invalid);
+            assert_eq!(t.error.is_some(), current_error || invalid);
+            if invalid || current_error {
+                assert_eq!(t.cell(1), Cell::Unavailable);
+            } else {
+                assert_eq!(t.cell(1), Cell::Data(0xab));
+                assert_eq!(t.cell(4), Cell::Data(0xcd));
+                let expected_count = if apply && changed {
+                    if range { 2 } else { 1 }
+                } else {
+                    0
+                };
+                while a.ws.busy() || a.ws.active_tab().unwrap().selection_defined().is_none() {
+                    frame(&mut a, vec![]);
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                assert_eq!(
+                    a.ws.active_tab().unwrap().selection_defined(),
+                    Some(expected_count)
+                );
+            }
+        }
+    }
 }

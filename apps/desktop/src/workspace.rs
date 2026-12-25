@@ -164,6 +164,19 @@ impl Tab {
             .then(|| self.position.selection.map(|s| s.range()))
             .flatten()
     }
+    fn cursor_request(&self, range: ByteRange) -> Option<u64> {
+        self.position.selection.map(|s| s.cursor).filter(|b| {
+            (*b < range.start() || *b >= range.end()) && self.status_cell(*b) == Cell::Pending
+        })
+    }
+    fn matches_demand(&self, key: Demand) -> bool {
+        // A modal Apply can change the selection/viewport after demand_view
+        // ran but before the worker is collected in this very frame.
+        self.demand == Some(key)
+            && self.position.visible_range(self.visible_rows) == key.range
+            && self.count_request() == key.count
+            && self.cursor_request(key.range) == key.cursor
+    }
     pub fn state_label(&self) -> &'static str {
         match self.permission {
             Permission::Editable => "僅瀏覽 / Browse only",
@@ -776,7 +789,10 @@ impl Workspace {
             });
             let mut closing_error = None;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == reading.key.id) {
-                let current = t.demand == Some(reading.key);
+                let current = t.matches_demand(reading.key);
+                if !current && t.demand == Some(reading.key) {
+                    t.demand = None;
+                }
                 match reading.job.join.join() {
                     Ok(ReadResult { doc, result }) => {
                         t.doc = Some(doc);
@@ -903,9 +919,7 @@ impl Workspace {
                 t.cursor_value = None;
             }
         }
-        let cursor = cursor.filter(|b| {
-            (*b < range.start() || *b >= range.end()) && t.status_cell(*b) == Cell::Pending
-        });
+        let cursor = t.cursor_request(range);
         let id = t.id;
         let version = t.version;
         // The existing result suffices if it covers exact current demand and count.
@@ -982,6 +996,60 @@ impl Workspace {
         self.opening
             .as_ref()
             .is_some_and(|opening| opening.job.finished())
+    }
+    #[cfg(test)]
+    pub(crate) fn reading_finished_for_test(&self) -> bool {
+        self.reading
+            .as_ref()
+            .is_some_and(|reading| reading.job.finished())
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_count_result_for_test(
+        &mut self,
+        ctx: &egui::Context,
+        result: Result<Option<u8>, Error>,
+    ) -> std::sync::mpsc::Sender<()> {
+        let serial = self.next_id();
+        let t = self.active_tab_mut().unwrap();
+        t.count = None;
+        let key = Demand {
+            serial,
+            id: t.id,
+            version: t.version,
+            range: t.view.as_ref().unwrap().range,
+            count: t.count_request(),
+            cursor: None,
+        };
+        assert!(key.count.is_some());
+        t.demand = Some(key);
+        let mut doc = t.doc.take().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = task(ctx, "held-count-result", move |control| {
+            wait.recv().unwrap();
+            let result = result.and_then(|marker| {
+                let view = if let Some(marker) = marker {
+                    // Distinguish an incorrectly adopted obsolete response.
+                    View::from_fragments(
+                        key.range,
+                        vec![Fragment::Data {
+                            start: key.range.start(),
+                            bytes: vec![marker; key.range.len() as usize],
+                        }],
+                    )
+                } else {
+                    View::from_fragments(
+                        key.range,
+                        doc.read_with_control(key.range, ReadMode::Visible, control)?,
+                    )
+                };
+                let count = doc.defined_in(key.count.unwrap(), control)?;
+                Ok((view, Some(count), None))
+            });
+            ReadResult { doc, result }
+        })
+        .unwrap();
+        self.reading = Some(Reading { job, key });
+        release
     }
     #[cfg(test)]
     pub(crate) fn hold_visible_read_for_test(
