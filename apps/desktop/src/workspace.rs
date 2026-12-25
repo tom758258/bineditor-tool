@@ -417,7 +417,8 @@ pub(crate) struct Workspace {
     pub close_prompt: Option<Close>,
     closing: Option<Close>,
     pub exit_ready: bool,
-    pub exit_failure: bool,
+    pub exit_failure: Option<String>,
+    picker_exit_pending: bool,
     success_at: Option<Instant>,
 }
 impl Workspace {
@@ -608,17 +609,35 @@ impl Workspace {
             },
         }
     }
+    pub fn picker_exit_pending(&self) -> bool {
+        self.picker_exit_pending
+    }
+    pub fn begin_picker_exit(&mut self) {
+        self.picker_exit_pending = true;
+    }
+    pub fn finish_picker_exit(&mut self) {
+        self.picker_exit_pending = false;
+        self.request_close(Close::Exit);
+    }
+    fn exit_pending(&self) -> bool {
+        self.picker_exit_pending
+            || self.close_prompt == Some(Close::Exit)
+            || self.closing == Some(Close::Exit)
+    }
     pub(crate) fn record_failure(&mut self, error: String) {
-        if self.close_prompt == Some(Close::Exit) || self.closing == Some(Close::Exit) {
-            self.exit_failure = true;
-        }
-        match &mut self.failure {
-            Some(primary) => {
-                primary.push('\n');
-                primary.push_str(&error);
+        fn append(slot: &mut Option<String>, error: &str) {
+            match slot {
+                Some(primary) => {
+                    primary.push('\n');
+                    primary.push_str(error);
+                }
+                None => *slot = Some(error.into()),
             }
-            None => self.failure = Some(error),
         }
+        if self.exit_pending() {
+            append(&mut self.exit_failure, &error);
+        }
+        append(&mut self.failure, &error);
     }
     // The UI observes a completed parse/probe and authorizes a fresh lightweight
     // path identity check. No content read or filesystem wait on the UI thread.
@@ -688,17 +707,29 @@ impl Workspace {
         };
         let Some(cancel) = wait else {
             if which == Close::Exit {
-                self.exit_failure = false;
+                self.exit_failure = None;
             }
             return;
         };
         self.closing = Some(which);
-        let completed_errors: Vec<_> = self.tabs.iter().filter(|t|
-            match which { Close::Page(id) => id == t.id, _ => true }
-            && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
-        ).filter_map(|t| {
-            t.error.as_ref().filter(|e| e.as_str() != READ_CANCELLED).map(|e| format!("{} · {e}", t.name()))
-        }).collect();
+        let completed_errors: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| {
+                which != Close::Exit
+                    && match which {
+                        Close::Page(id) => id == t.id,
+                        _ => true,
+                    }
+                    && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
+            })
+            .filter_map(|t| {
+                t.error
+                    .as_ref()
+                    .filter(|e| e.as_str() != READ_CANCELLED)
+                    .map(|e| format!("{} · {e}", t.name()))
+            })
+            .collect();
         for error in completed_errors {
             self.record_failure(error);
         }
@@ -783,10 +814,11 @@ impl Workspace {
         if self.reading.as_ref().is_some_and(|r| r.job.finished()) {
             let reading = self.reading.take().unwrap();
             let cancelled = reading.job.signal.cancelled();
-            let closing_tab = self.closing.is_some_and(|which| match which {
-                Close::Page(id) => id == reading.key.id,
-                _ => true,
-            });
+            let closing_tab = self.exit_pending()
+                || self.closing.is_some_and(|which| match which {
+                    Close::Page(id) => id == reading.key.id,
+                    _ => true,
+                });
             let mut closing_error = None;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == reading.key.id) {
                 let current = t.matches_demand(reading.key);
@@ -874,6 +906,7 @@ impl Workspace {
         if self.opening.is_none()
             && self.format_prompt.is_none()
             && !self.closing()
+            && !self.picker_exit_pending
             && self.close_prompt.is_none()
             && let Some(r) = self.queued.take()
         {
@@ -883,7 +916,9 @@ impl Workspace {
             let remaining = Duration::from_secs(3).saturating_sub(at.elapsed());
             if remaining.is_zero() {
                 self.notice = None;
-                self.success_at = None
+                self.success_at = None;
+                // The status panel was already painted in this frame.
+                ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(remaining);
             }
@@ -893,7 +928,7 @@ impl Workspace {
         }
     }
     pub fn demand_view(&mut self, rows: u64, ctx: &egui::Context) {
-        if self.closing() || self.close_prompt.is_some() {
+        if self.closing() || self.picker_exit_pending || self.close_prompt.is_some() {
             return;
         }
         let Some(t) = self.active_tab_mut() else {
@@ -1728,6 +1763,10 @@ pub(crate) mod tests {
         out.textures_delta.clear();
         assert!(w.notice.is_none());
         assert_eq!(w.failure.as_deref(), Some("keep error"));
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
     }
     #[test]
     fn same_identity_changed_snapshot_and_waiting_replacement_are_rejected() {
@@ -1901,7 +1940,7 @@ pub(crate) mod tests {
                 release.send(()).unwrap();
                 pump(&mut w, &ctx, |w| w.exit_ready);
                 assert!(!w.busy());
-                assert_eq!(w.exit_failure, real_failure);
+                assert_eq!(w.exit_failure.is_some(), real_failure);
                 assert_eq!(w.failure.is_some(), real_failure);
             }
         }

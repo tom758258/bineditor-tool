@@ -96,7 +96,7 @@ struct NumberDialog {
     start: String,
     end: String,
     confirm: Option<ByteRange>,
-    expanded: bool,
+    expansion: Option<(ByteRange, ByteRange)>,
 }
 impl NumberDialog {
     fn new(tab: &crate::workspace::Tab, range: bool) -> Option<Self> {
@@ -125,7 +125,7 @@ impl NumberDialog {
             start: format!("{start:X}"),
             end: format!("{:X}", original.end() - 1),
             confirm: None,
-            expanded: false,
+            expansion: None,
         })
     }
     fn calculate(&self) -> Result<ByteRange, String> {
@@ -141,6 +141,36 @@ impl NumberDialog {
                 .map_err(|e| format!("位址無效 / Invalid address: {e}"))?;
             ByteRange::from_len(b, 1).map_err(|e| e.to_string())
         }
+    }
+    // Presentation changes preserve a valid Byte range. Only the implicit
+    // conversion to whole groups can enlarge it and require consent.
+    fn convert_fields(&mut self, old: Option<ByteRange>, previous_mode: AddressMode) {
+        if let Some(r) = old {
+            self.set_fields(r);
+            if self.range
+                && previous_mode == AddressMode::Byte
+                && self.mode == AddressMode::Display
+                && let Ok(converted) = self.calculate()
+                && (converted.start() < r.start() || converted.end() > r.end())
+            {
+                self.expansion = Some((r, converted));
+            }
+        }
+        self.reset_confirmation();
+    }
+    fn reset_confirmation(&mut self) {
+        self.confirm = None;
+        if self
+            .expansion
+            .is_some_and(|(_, after)| self.calculate() != Ok(after))
+        {
+            self.expansion = None;
+        }
+    }
+    fn expansion_before(&self, result: ByteRange) -> Option<ByteRange> {
+        self.expansion
+            .filter(|(_, after)| *after == result)
+            .map(|(before, _)| before)
     }
     fn set_fields(&mut self, r: ByteRange) {
         let a = if self.mode == AddressMode::Display {
@@ -186,7 +216,7 @@ pub(crate) struct App {
     ime: bool,
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
-    picker_exit: bool,
+    context_select_all: bool,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -244,7 +274,7 @@ impl App {
             ime: false,
             keyboard_menu: false,
             keyboard_anchor: None,
-            picker_exit: false,
+            context_select_all: false,
         }
     }
     fn modal(&self) -> bool {
@@ -255,7 +285,7 @@ impl App {
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
             || self.ws.closing()
-            || self.picker_exit
+            || self.ws.picker_exit_pending()
     }
     fn execute(&mut self, command: Command, ctx: &egui::Context) {
         if self.modal() {
@@ -545,7 +575,7 @@ impl App {
             let picker = self.picker.take().unwrap();
             let result = picker.join.join();
             self.focus_grid = true;
-            if self.picker_exit {
+            if self.ws.picker_exit_pending() {
                 let failure = match result {
                     Ok(Some(Err(e))) => Some(e),
                     Err(_) => Some("選檔工作異常結束 / File picker failed".into()),
@@ -553,7 +583,6 @@ impl App {
                 };
                 if let Some(error) = failure {
                     self.ws.record_failure(error);
-                    self.ws.exit_failure = true;
                 }
             } else if !picker.ignored {
                 match result {
@@ -580,11 +609,10 @@ impl App {
                         .record_failure("選檔工作異常結束 / File picker failed".into()),
                 }
             }
-            if self.picker_exit {
-                self.picker_exit = false;
+            if self.ws.picker_exit_pending() {
                 // Picker source verification or worker failure is still a
                 // genuine error during shutdown; ordinary cancel is silent.
-                self.ws.request_close(Close::Exit)
+                self.ws.finish_picker_exit();
             }
         }
         if self.picker.is_some() {
@@ -771,61 +799,6 @@ impl App {
                 }
             });
         }
-        if let Some(report) = self.ws.progress() {
-            let opening = report.opening;
-            let p = report.value;
-            let elapsed = report.elapsed;
-            let cancelled = report.cancelling;
-            let title = if opening {
-                "開啟中 / Opening"
-            } else {
-                "讀取中 / Reading"
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{title} · {} · {:.1}s",
-                    report.source,
-                    elapsed.as_secs_f64()
-                ));
-                if let Some(p) = p {
-                    let stage = match p.stage {
-                        Stage::Open => "開啟 / Open",
-                        Stage::ReadSource => "讀取來源 / Read source",
-                        Stage::OrganizeHex => "整理 HEX / Organize HEX",
-                        Stage::VerifySource => "查驗來源 / Verify source",
-                        Stage::ReadRange => "讀取範圍 / Read range",
-                    };
-                    ui.label(stage);
-                    if let Some(total) = p.total.filter(|v| *v > 0) {
-                        ui.add(
-                            egui::ProgressBar::new(
-                                (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
-                            )
-                            .text(format!("{} / {}", p.processed, total)),
-                        );
-                    } else {
-                        ui.label(format!("{}", p.processed));
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        !cancelled,
-                        egui::Button::new(if cancelled {
-                            "正在取消 / Cancelling"
-                        } else {
-                            "取消 / Cancel"
-                        }),
-                    )
-                    .clicked()
-                {
-                    if opening {
-                        self.ws.cancel_open()
-                    } else {
-                        self.ws.cancel_read()
-                    }
-                }
-            });
-        }
         if let Some(queued) = &self.ws.queued {
             let name = queued
                 .path
@@ -840,6 +813,70 @@ impl App {
                 }
             });
         }
+    }
+    fn progress_status(&mut self, ui: &mut egui::Ui) {
+        // Stable, non-scrolling row: long filenames and accumulated errors
+        // cannot push the cancel control out of the visible status area.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(24.0);
+                if let Some(report) = self.ws.progress() {
+                    let opening = report.opening;
+                    let cancelled = report.cancelling;
+                    if ui
+                        .add_enabled(
+                            !cancelled,
+                            egui::Button::new(if cancelled {
+                                "正在取消 / Cancelling"
+                            } else {
+                                "取消 / Cancel"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        if opening {
+                            self.ws.cancel_open()
+                        } else {
+                            self.ws.cancel_read()
+                        }
+                    }
+                    let mut text = format!(
+                        "{} · {:.1}s",
+                        if opening {
+                            "開啟中 / Opening"
+                        } else {
+                            "讀取中 / Reading"
+                        },
+                        report.elapsed.as_secs_f64()
+                    );
+                    if let Some(p) = report.value {
+                        let stage = match p.stage {
+                            Stage::Open => "開啟 / Open",
+                            Stage::ReadSource => "讀取來源 / Read source",
+                            Stage::OrganizeHex => "整理 HEX / Organize HEX",
+                            Stage::VerifySource => "查驗來源 / Verify source",
+                            Stage::ReadRange => "讀取範圍 / Read range",
+                        };
+                        if let Some(total) = p.total.filter(|v| *v > 0) {
+                            ui.add(
+                                egui::ProgressBar::new(
+                                    (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                                )
+                                .desired_width(80.0),
+                            );
+                            text.push_str(&format!(" · {stage} · {} / {total}", p.processed));
+                        } else {
+                            text.push_str(&format!(" · {stage} · {}", p.processed));
+                        }
+                    }
+                    text.push_str(&format!(" · {}", report.source));
+                    ui.add(egui::Label::new(&text).truncate())
+                        .on_hover_text(text);
+                }
+            },
+        );
     }
     fn status(&mut self, ui: &mut egui::Ui) {
         if let Some(t) = self.ws.active_tab() {
@@ -1081,15 +1118,7 @@ impl App {
                     });
                 }
                 if before != (d.radix, d.mode, d.span) {
-                    if let Some(r) = original {
-                        d.set_fields(r);
-                        if d.range
-                            && before.1 == AddressMode::Byte
-                            && d.mode == AddressMode::Display
-                        {
-                            d.expanded = true;
-                        }
-                    }
+                    d.convert_fields(original, before.1);
                     changed = true;
                 }
                 ui.label("起點 / Start");
@@ -1109,7 +1138,7 @@ impl App {
                     changed |= ui.text_edit_singleline(&mut d.end).changed();
                 }
                 if changed {
-                    d.confirm = None
+                    d.reset_confirmation();
                 }
                 let calculated = d.calculate();
                 if let Ok(r) = calculated {
@@ -1119,13 +1148,12 @@ impl App {
                         r.end() - 1,
                         r.len()
                     ));
-                    if d.expanded && (r.start() < d.original.start() || r.end() > d.original.end())
-                    {
+                    if let Some(before) = d.expansion_before(r) {
                         ui.label(format!(
-                            "原選取 / Original: 0x{:X}～0x{:X}, {} Bytes",
-                            d.original.start(),
-                            d.original.end() - 1,
-                            d.original.len()
+                            "原範圍 / Before conversion: 0x{:X}～0x{:X}, {} Bytes",
+                            before.start(),
+                            before.end() - 1,
+                            before.len()
                         ));
                     }
                 } else if let Err(e) = &calculated {
@@ -1144,10 +1172,7 @@ impl App {
                         .clicked()
                         && let Ok(r) = calculated
                     {
-                        if d.expanded
-                            && (r.start() < d.original.start() || r.end() > d.original.end())
-                            && d.confirm != Some(r)
-                        {
+                        if d.expansion_before(r).is_some() && d.confirm != Some(r) {
                             d.confirm = Some(r)
                         } else {
                             action = Some(Some(r))
@@ -1181,12 +1206,12 @@ impl App {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested())
-            && (!self.ws.exit_ready || self.ws.exit_failure)
+            && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if let Some(picker) = &mut self.picker {
-                self.picker_exit = true;
                 picker.ignored = true;
+                self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
                 self.open_options = None;
                 self.number = None;
@@ -1195,7 +1220,7 @@ impl App {
             }
         }
         if self.ws.exit_ready {
-            if self.ws.exit_failure {
+            if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
                     ui.heading("工作錯誤 / Work error");
                     egui::ScrollArea::vertical()
@@ -1204,13 +1229,13 @@ impl App {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
                                 self.ws
-                                    .failure
+                                    .exit_failure
                                     .as_deref()
                                     .unwrap_or("工作異常結束 / Work failed"),
                             );
                         });
                     if ui.button("結束 / Exit").clicked() {
-                        self.ws.exit_failure = false;
+                        self.ws.exit_failure = None;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
@@ -1232,6 +1257,12 @@ impl App {
             egui::Popup::close_all(&ctx);
         }
         self.was_focused = focused;
+        // The context popup is rendered beside an already-painted grid.
+        // Commit its selection command before drawing the following frame,
+        // keeping the selection highlights and status on the same snapshot.
+        if std::mem::take(&mut self.context_select_all) {
+            self.execute(Command::All, &ctx);
+        }
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
@@ -1249,7 +1280,7 @@ impl App {
         // Reserve a stable status region before drawing the grid. Render it
         // after input so coordinates and values come from the same frame.
         // Progress visibility cannot alter the range of the read that produced it.
-        let height = if narrow { 144.0 } else { 104.0 };
+        let height = if narrow { 168.0 } else { 128.0 };
         let mut status_ui = egui::Panel::bottom("status")
             .exact_size(height)
             .resizable(false)
@@ -1302,9 +1333,15 @@ impl App {
             }
         });
         if let Some(c) = command {
-            self.execute(c, &ctx)
+            if c == Command::All {
+                self.context_select_all = true;
+                ctx.request_repaint();
+            } else {
+                self.execute(c, &ctx);
+            }
         }
         self.ws.demand_view(rows, &ctx);
+        self.progress_status(&mut status_ui);
         self.status(&mut status_ui);
         status_ui.separator();
         egui::ScrollArea::vertical()
@@ -1342,7 +1379,19 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::FontId;
+    use egui::{FontId, Pos2};
+    fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
+                _ => None,
+            }
+        }
+        out.shapes.iter().find_map(|s| find(&s.shape, label))
+    }
     #[test]
     fn font_coverage_and_equal_data_width() {
         let ctx = egui::Context::default();
@@ -2103,7 +2152,7 @@ mod tests {
         // Genuine error at the end of shutdown cannot be dismissed by a
         // repeated OS close event before the acknowledgement is rendered.
         app.ws.exit_ready = true;
-        app.ws.exit_failure = true;
+        app.ws.exit_failure = app.ws.failure.clone();
         let out = run(&mut app, true);
         let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
         assert!(commands.contains(&egui::ViewportCommand::CancelClose));
@@ -2122,24 +2171,12 @@ mod tests {
             }
         }
         assert!(out.shapes.iter().any(|s| contains_error(&s.shape)));
-        assert!(app.ws.exit_failure);
+        assert!(app.ws.exit_failure.is_some());
     }
     #[test]
     fn numeric_dialog_same_frame_collects_only_current_read_results() {
         use bineditor_tool_core::Error;
         use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
-        fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
-            fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
-                match shape {
-                    egui::Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.pos + t.galley.rect.center().to_vec2())
-                    }
-                    egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
-                    _ => None,
-                }
-            }
-            out.shapes.iter().find_map(|s| find(&s.shape, label))
-        }
         // (range mode, Apply vs Cancel, changed selection, response)
         let cases = [
             (true, true, true, Err(Error::Allocation { requested: 32 })),
@@ -2270,5 +2307,446 @@ mod tests {
                 );
             }
         }
+    }
+    #[test]
+    fn range_widening_uses_dialog_input_and_confirms_only_implicit_expansion() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let cases = [
+            (0, 9, 3, 6, 2, 7, AddressUnit::TwoBytes, true, false),
+            (0, 0, 2, 5, 2, 5, AddressUnit::TwoBytes, false, false),
+            (3, 6, 3, 6, 2, 7, AddressUnit::TwoBytes, true, true),
+            (0, 9, 9, 9, 8, 9, AddressUnit::FourBytes, true, false),
+            (0, 9, 0, 9, 0, 9, AddressUnit::FourBytes, false, false),
+        ];
+        for (a, z, start, end, want_a, want_z, unit, confirm, cancel) in cases {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut app = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let path = temp.0.join("range.bin");
+            std::fs::write(&path, b"0123456789").unwrap();
+            app.ws.launch_open(
+                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                &ctx,
+            );
+            let frame = |app: &mut App, events: Vec<Event>| {
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.frame(ui),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            frame(&mut app, vec![]);
+            while app.ws.busy() || app.ws.active_tab().is_none() {
+                frame(&mut app, vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let original = ByteRange::inclusive(a, z).unwrap();
+            let expected = ByteRange::inclusive(want_a, want_z).unwrap();
+            let t = app.ws.active_tab_mut().unwrap();
+            t.position.unit = unit;
+            t.position.choose_range(original, t.visible_rows);
+            app.number = NumberDialog::new(t, true);
+            let d = app.number.as_mut().unwrap();
+            d.start = format!("{start:X}");
+            d.end = format!("{end:X}");
+            let click = |app: &mut App, label: &str| {
+                let mut out = frame(app, vec![]);
+                for _ in 0..3 {
+                    out = frame(app, vec![]);
+                }
+                let pos = find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"));
+                let event = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(app, vec![Event::PointerMoved(pos), event(true)]);
+                frame(app, vec![event(false)])
+            };
+            click(&mut app, "顯示位址 / Display address");
+            let d = app.number.as_ref().unwrap();
+            assert_eq!(d.calculate().unwrap(), expected);
+            assert_eq!(
+                d.expansion_before(expected),
+                confirm.then(|| ByteRange::inclusive(start, end).unwrap())
+            );
+            click(&mut app, "確定 / Apply");
+            if confirm {
+                assert_eq!(
+                    app.ws
+                        .active_tab()
+                        .unwrap()
+                        .position
+                        .selection
+                        .unwrap()
+                        .range(),
+                    original
+                );
+                assert_eq!(app.number.as_ref().unwrap().confirm, Some(expected));
+                // Changing numeric formatting must not bypass pending consent.
+                click(&mut app, "DEC");
+                assert!(app.number.as_ref().unwrap().confirm.is_none());
+                assert_eq!(app.number.as_ref().unwrap().calculate().unwrap(), expected);
+                click(&mut app, "確定 / Apply");
+                click(
+                    &mut app,
+                    if cancel {
+                        "取消 / Cancel"
+                    } else {
+                        "確認擴大 / Confirm expansion"
+                    },
+                );
+            }
+            assert!(app.number.is_none());
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range(),
+                if cancel { original } else { expected }
+            );
+        }
+
+        // A meaningful edit of display-group input establishes a new explicit
+        // range; a text-only equivalent edit clears consent but not the preview.
+        let mut d = NumberDialog {
+            id: 1,
+            unit: AddressUnit::TwoBytes,
+            bounds: ByteRange::new(0, 10).unwrap(),
+            original: ByteRange::inclusive(0, 9).unwrap(),
+            range: true,
+            radix: Radix::Hex,
+            mode: AddressMode::Display,
+            span: SpanMode::End,
+            start: "1".into(),
+            end: "3".into(),
+            confirm: Some(ByteRange::inclusive(2, 7).unwrap()),
+            expansion: Some((
+                ByteRange::inclusive(3, 6).unwrap(),
+                ByteRange::inclusive(2, 7).unwrap(),
+            )),
+        };
+        d.start = "01".into();
+        d.reset_confirmation();
+        assert!(d.confirm.is_none());
+        assert_eq!(
+            d.expansion_before(d.calculate().unwrap()),
+            Some(ByteRange::inclusive(3, 6).unwrap())
+        );
+        d.start = "2".into();
+        d.reset_confirmation();
+        assert!(d.expansion.is_none());
+        assert_eq!(d.calculate().unwrap(), ByteRange::inclusive(4, 7).unwrap());
+    }
+
+    #[test]
+    fn close_while_picker_pending_presents_only_new_errors_before_exit() {
+        use bineditor_tool_core::Error;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
+        for (read_error, picker_result) in [
+            (None, 0), // bad HEX + picker success
+            (None, 1), // bad HEX + picker cancelled
+            (Some(Error::SourceChanged), 0),
+            (
+                Some(Error::SourceCheck(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+                1,
+            ),
+            (Some(Error::Allocation { requested: 32 }), 2),
+            (Some(Error::Cancelled), 1),
+        ] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut app = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let good = temp.0.join("next.bin");
+            std::fs::write(&good, b"ABC").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let frame = |app: &mut App, close, events: Vec<Event>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                if close {
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .events
+                        .push(egui::ViewportEvent::Close);
+                }
+                let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+                out.textures_delta.clear();
+                out
+            };
+            let read = read_error.is_some();
+            let genuine = !matches!(read_error, Some(Error::Cancelled));
+            if let Some(error) = read_error {
+                let path = temp.0.join("sparse.hex");
+                std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
+                app.ws.launch_open(
+                    OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                    &ctx,
+                );
+                frame(&mut app, false, vec![]);
+                while app.ws.busy()
+                    || app
+                        .ws
+                        .active_tab()
+                        .is_none_or(|t| t.cell(1) != Cell::Data(0xab))
+                {
+                    frame(&mut app, false, vec![]);
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                let t = app.ws.active_tab_mut().unwrap();
+                t.position
+                    .choose_range(ByteRange::inclusive(2, 3).unwrap(), t.visible_rows);
+                let release = app.ws.hold_count_result_for_test(&ctx, Err(error));
+                release.send(()).unwrap();
+                while !app.ws.reading_finished_for_test() {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+            } else {
+                let bad = temp.0.join("bad.hex");
+                std::fs::write(&bad, b":bad\n").unwrap();
+                app.ws.launch_open(
+                    OpenRequest::selected(bad, OpenOptions::default()).unwrap(),
+                    &ctx,
+                );
+                while !app.ws.opening_finished_for_test() {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+            }
+            app.ws.record_failure("historical message".into());
+            app.picker = Some(Picker {
+                join: thread::spawn(move || match picker_result {
+                    0 => Some(
+                        OpenRequest::selected(good, OpenOptions::default())
+                            .map_err(|e| e.to_string()),
+                    ),
+                    1 => None,
+                    _ => Some(Err("picker failure".into())),
+                }),
+                ignored: false,
+            });
+            while !app.picker.as_ref().unwrap().join.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let first = frame(&mut app, true, vec![]);
+            assert!(
+                first.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::CancelClose)
+            );
+            assert!(app.picker.is_none());
+            assert!(app.ws.exit_ready && app.ws.tabs.is_empty());
+            let second = frame(&mut app, true, vec![]);
+            let should_ack = genuine || picker_result == 2;
+            assert_eq!(
+                !second.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::Close),
+                should_ack
+            );
+            if should_ack {
+                let errors = app.ws.exit_failure.as_deref().unwrap();
+                assert!(errors.contains(if read { "Read failed" } else { "bad.hex" }));
+                assert!(!errors.contains("historical message"));
+                assert_eq!(errors.contains("picker failure"), picker_result == 2);
+                let mut out = frame(&mut app, false, vec![]);
+                for _ in 0..3 {
+                    out = frame(&mut app, false, vec![]);
+                }
+                let pos = find_text(&out, "結束 / Exit").unwrap();
+                let event = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&mut app, false, vec![Event::PointerMoved(pos), event(true)]);
+                let last = frame(&mut app, false, vec![event(false)]);
+                assert!(
+                    last.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .contains(&ViewportCommand::Close)
+                );
+                assert!(app.ws.exit_failure.is_none());
+            } else {
+                assert!(app.ws.exit_failure.is_none());
+                assert_eq!(app.ws.failure.as_deref(), Some("historical message"));
+            }
+        }
+    }
+    #[test]
+    fn context_select_all_keeps_grid_and_status_in_the_same_presented_frame() {
+        use egui::{Color32, Event, PointerButton, RawInput, Rect, Vec2};
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("context.bin");
+        std::fs::write(&path, vec![0xAA; 512]).unwrap();
+        app.ws.launch_open(
+            OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        let mut tick = 0.;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            tick += 0.08;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 440.))),
+                    time: Some(tick),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        frame(&mut app, vec![]);
+        while app.ws.busy() || app.ws.active_tab().is_none() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(&mut app, vec![]);
+        let rect = ctx.read_response(grid::grid_id()).unwrap().rect;
+        let width = ctx
+            .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.), '0'))
+            .max(7.);
+        let p = egui::pos2(
+            rect.left() + 10. * width + 12. + (2. * width + 6.) / 2.,
+            rect.top() + 35.,
+        );
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Secondary, true),
+            ],
+        );
+        let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let menu = find_text(&out, COMMAND_LABELS[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+            .unwrap();
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(menu),
+                button(menu, PointerButton::Primary, true),
+            ],
+        );
+        let release = frame(&mut app, vec![button(menu, PointerButton::Primary, false)]);
+        // Count actual painted selection cells and compare the status of every
+        // presented frame, not only the model after clicking.
+        fn highlights(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Rect(r)
+                    if [
+                        Color32::from_rgb(24, 105, 105),
+                        Color32::from_rgb(140, 225, 217),
+                    ]
+                    .contains(&r.fill) =>
+                {
+                    1
+                }
+                egui::Shape::Vec(v) => v.iter().map(highlights).sum(),
+                _ => 0,
+            }
+        }
+        fn check(out: &egui::FullOutput) -> bool {
+            let selected: usize = out.shapes.iter().map(|s| highlights(&s.shape)).sum();
+            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("0x200 (512) Bytes")));
+            assert_eq!(all, selected > 2, "grid/status mismatch: {selected}");
+            all
+        }
+        check(&release);
+        let next = frame(&mut app, vec![]);
+        assert!(check(&next));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            512
+        );
+        assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+
+        // A long failure history must not hide the Cancel button. Its painted
+        // position is above the status row at wide and narrow widths.
+        app.ws.failure = Some("synthetic error history\n".repeat(25));
+        let rows = app.ws.active_tab().unwrap().visible_rows;
+        let (release_read, cancelled) = app.ws.hold_visible_read_for_test(&ctx);
+        // Keep the current layout so no genuine demand change occurs.
+        let mut out = frame(&mut app, vec![]);
+        for _ in 0..3 {
+            out = frame(&mut app, vec![]);
+        }
+        let cancel = find_text(&out, "取消 / Cancel").unwrap();
+        let selection = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Selection") => Some(t.pos),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cancel.y < selection.y);
+        assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
+        assert!(!cancelled());
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(cancel),
+                button(cancel, PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut app,
+            vec![button(cancel, PointerButton::Primary, false)],
+        );
+        assert!(cancelled());
+        release_read.send(()).unwrap();
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
     }
 }

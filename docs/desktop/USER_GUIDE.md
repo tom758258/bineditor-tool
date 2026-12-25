@@ -67,7 +67,7 @@ Large opens and visible reads use background jobs. A second open can wait
 or cancel the current open then wait; only one waiting request is retained.
 The selected source is checked before waiting and at handoff; a changed or
 missing source is rejected and must be selected again.
-The progress area appears after a short delay and offers cancellation, which
+The progress area above the two status rows appears after a short delay and offers cancellation, which
 cannot interrupt pending OS I/O. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
