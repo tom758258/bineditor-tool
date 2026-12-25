@@ -215,10 +215,10 @@ pub(crate) fn draw(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let focused = ui.input(|i| i.focused);
     let down = ui.input(|i| i.pointer.primary_down());
-    if !down || !focused || !interactive {
+    if !focused || !interactive {
         state.dragging = false;
     }
-    if interactive {
+    if interactive && focused {
         if response.hovered() && !state.dragging {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
@@ -253,6 +253,12 @@ pub(crate) fn draw(
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
             tab.position.choose_group(byte, rows);
+        }
+        if state.dragging && !down && ui.input(|i| i.pointer.primary_released()) {
+            if let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows)) {
+                tab.position.choose(byte, true, rows);
+            }
+            state.dragging = false;
         }
         if state.dragging
             && down
@@ -291,6 +297,9 @@ pub(crate) fn draw(
                 response.request_focus()
             }
         }
+    }
+    if !down {
+        state.dragging = false;
     }
     state.hover = if options.hover && response.hovered() && interactive {
         pointer.and_then(|p| layout.hit(p, tab, rows))
@@ -532,7 +541,7 @@ mod tests {
         let temp = crate::workspace::tests::Temp::new();
         let dir = &temp.0;
         let path = dir.join("fixture.bin");
-        std::fs::write(&path, (0..18u8).collect::<Vec<_>>()).unwrap();
+        std::fs::write(&path, (0..40u8).collect::<Vec<_>>()).unwrap();
         let ctx = egui::Context::default();
         configure_fonts(&ctx);
         let mut ws = Workspace::default();
@@ -600,6 +609,37 @@ mod tests {
         frame(vec![button(to, false)], tab, &mut state);
         let s = tab.position.selection.unwrap();
         assert_eq!((s.anchor, s.cursor), (17, 15));
+        assert!(!state.dragging);
+        let from = at(1, 0);
+        let middle = at(3, 1);
+        let last = at(4, 2);
+        frame(
+            vec![Event::PointerMoved(from), button(from, true)],
+            tab,
+            &mut state,
+        );
+        frame(vec![Event::PointerMoved(middle)], tab, &mut state);
+        frame(
+            vec![Event::PointerMoved(last), button(last, false)],
+            tab,
+            &mut state,
+        );
+        let s = tab.position.selection.unwrap();
+        assert_eq!((s.anchor, s.cursor), (1, 36));
+        assert!(!state.dragging);
+        frame(
+            vec![Event::PointerMoved(last), button(last, true)],
+            tab,
+            &mut state,
+        );
+        frame(vec![Event::PointerMoved(middle)], tab, &mut state);
+        frame(
+            vec![Event::PointerMoved(from), button(from, false)],
+            tab,
+            &mut state,
+        );
+        let s = tab.position.selection.unwrap();
+        assert_eq!((s.anchor, s.cursor), (36, 1));
         assert!(!state.dragging);
         ws.request_close(Close::All);
     }

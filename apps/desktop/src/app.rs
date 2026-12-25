@@ -187,6 +187,7 @@ pub(crate) struct App {
     was_focused: bool,
     ime: bool,
     keyboard_menu: bool,
+    keyboard_anchor: Option<egui::Pos2>,
     picker_exit: bool,
 }
 impl App {
@@ -244,6 +245,7 @@ impl App {
             was_focused: true,
             ime: false,
             keyboard_menu: false,
+            keyboard_anchor: None,
             picker_exit: false,
         }
     }
@@ -328,6 +330,14 @@ impl App {
                 }
             }
         }
+        if self.keyboard_anchor.is_some()
+            && (self.modal()
+                || (!self.ime && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
+        {
+            egui::Popup::close_all(ctx);
+            self.keyboard_anchor = None;
+            self.focus_grid = true;
+        }
         if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
             return;
         }
@@ -379,7 +389,7 @@ impl App {
                     if grid && plain && !repeat {
                         match (key, shift) {
                             (Key::Escape, false) => Some(Command::Collapse),
-                            (Key::F10, true) => Some(Command::Context),
+                            (Key::F10, true) | (Key::Menu, false) => Some(Command::Context),
                             _ => None,
                         }
                     } else {
@@ -389,7 +399,7 @@ impl App {
                 if let Some(c) = cmd {
                     consumed.push((key, modifiers));
                     self.execute(c, ctx);
-                    if self.modal() {
+                    if self.modal() || self.keyboard_menu {
                         break;
                     }
                 } else if grid && !matches!(key, Key::Tab) {
@@ -415,6 +425,47 @@ impl App {
                 });
             }
         });
+    }
+    fn show_context_menu(
+        response: &egui::Response,
+        keyboard_menu: &mut bool,
+        keyboard_anchor: &mut Option<egui::Pos2>,
+        enabled: bool,
+    ) -> (Option<Command>, bool) {
+        let popup = egui::Popup::context_menu(response);
+        let popup = if std::mem::take(keyboard_menu) {
+            *keyboard_anchor = Some(response.rect.center());
+            popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
+        } else {
+            if response.secondary_clicked() {
+                *keyboard_anchor = None;
+            }
+            popup
+        };
+        let popup = if let Some(anchor) = *keyboard_anchor {
+            popup.anchor(anchor)
+        } else {
+            popup
+        };
+        let popup_id = popup.get_id();
+        let mut command = None;
+        let shown = popup
+            .show(|ui| {
+                for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(COMMAND_LABELS[i]))
+                        .clicked()
+                    {
+                        command = Some(c);
+                        ui.close()
+                    }
+                }
+            })
+            .is_some();
+        if !egui::Popup::is_id_open(&response.ctx, popup_id) {
+            *keyboard_anchor = None;
+        }
+        (command, shown)
     }
     fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
         let repaint = ctx.clone();
@@ -448,16 +499,22 @@ impl App {
                 match result {
                     Ok(Some(path)) => {
                         let r = OpenRequest::new(path, picker.options);
-                        if self.ws.opening() {
+                        if self.ws.queued.is_some()
+                            || self.pending_open.is_some()
+                            || self.ws.closing()
+                        {
+                            self.ws.failure = Some(
+                                "已有等候開啟或正在關閉 / A request is waiting or closing".into(),
+                            );
+                        } else if self.ws.open_incumbent() {
                             self.pending_open = Some(r)
                         } else {
                             self.ws.launch_open(r, ctx)
                         }
                     }
-                    Ok(None) => {
-                        self.ws.notice =
-                            Some("未選取檔案；可再試 / No file selected; retry available".into())
-                    }
+                    Ok(None) => self
+                        .ws
+                        .success("未選取檔案；可再試 / No file selected; retry available"),
                     Err(_) => {
                         self.ws.failure = Some("選檔工作異常結束 / File picker failed".into())
                     }
@@ -776,6 +833,36 @@ impl App {
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         let escape = !self.ime && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if self.ws.close_prompt.is_some() {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
+                ui.heading("工作進行中 / Work in progress");
+                if ui.button("返回 / Return").clicked() {
+                    answer = Some(None)
+                }
+                if ui.button("等待後關閉 / Wait then close").clicked() {
+                    answer = Some(Some(false))
+                }
+                if ui
+                    .button("取消工作並關閉 / Cancel work then close")
+                    .clicked()
+                {
+                    answer = Some(Some(true))
+                }
+            });
+            if let Some(v) = answer.or(escape.then_some(None)) {
+                self.ws.answer_close(v);
+                self.focus_grid = true
+            }
+            return;
+        }
+        if self.ws.closing() && !self.ws.exit_ready {
+            egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
+                ui.spinner();
+                ui.label("等待工作收尾 / Waiting for work to finish");
+            });
+            return;
+        }
         if let Some(mut opts) = self.open_options.take() {
             let mut action = None;
             egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
@@ -858,36 +945,6 @@ impl App {
                 self.ws.answer_format(f, ctx);
                 self.focus_grid = true
             }
-            return;
-        }
-        if self.ws.close_prompt.is_some() {
-            let mut answer = None;
-            egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
-                ui.heading("工作進行中 / Work in progress");
-                if ui.button("返回 / Return").clicked() {
-                    answer = Some(None)
-                }
-                if ui.button("等待後關閉 / Wait then close").clicked() {
-                    answer = Some(Some(false))
-                }
-                if ui
-                    .button("取消工作並關閉 / Cancel work then close")
-                    .clicked()
-                {
-                    answer = Some(Some(true))
-                }
-            });
-            if let Some(v) = answer.or(escape.then_some(None)) {
-                self.ws.answer_close(v);
-                self.focus_grid = true
-            }
-            return;
-        }
-        if self.ws.closing() && !self.ws.exit_ready {
-            egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
-                ui.spinner();
-                ui.label("等待工作收尾 / Waiting for work to finish");
-            });
             return;
         }
         if let Some(mut d) = self.number.take() {
@@ -1046,6 +1103,9 @@ impl eframe::App for App {
         if !focused {
             self.grid.reset();
             self.ime = false;
+            self.keyboard_menu = false;
+            self.keyboard_anchor = None;
+            egui::Popup::close_all(&ctx);
         }
         self.was_focused = focused;
         self.keys(&ctx);
@@ -1090,28 +1150,13 @@ impl eframe::App for App {
                     interactive && std::mem::take(&mut self.focus_grid),
                 );
                 rows = n;
-                let popup = egui::Popup::context_menu(&response);
-                let popup = if std::mem::take(&mut self.keyboard_menu) {
-                    popup
-                        .open_memory(Some(egui::SetOpenCommand::Bool(true)))
-                        .anchor(response.rect.center())
-                } else {
-                    popup
-                };
-                popup.show(|ui| {
-                    for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
-                        if ui
-                            .add_enabled(
-                                interactive && self.grid.context_valid,
-                                egui::Button::new(COMMAND_LABELS[i]),
-                            )
-                            .clicked()
-                        {
-                            command = Some(c);
-                            ui.close()
-                        }
-                    }
-                });
+                command = Self::show_context_menu(
+                    &response,
+                    &mut self.keyboard_menu,
+                    &mut self.keyboard_anchor,
+                    interactive && self.grid.context_valid,
+                )
+                .0;
             } else {
                 ui.centered_and_justified(|ui| {
                     if ui
@@ -1259,5 +1304,140 @@ mod tests {
         assert_eq!(app.ws.active_tab().unwrap().position.selection, before);
         assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), vec![2; 18]);
         app.ws.request_close(Close::All);
+    }
+
+    #[test]
+    fn keyboard_context_survives_frames_and_escape_releases_shortcuts() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let frame = |app: &mut App, event: Option<egui::Event>| {
+            let mut events = Vec::new();
+            if let Some(egui::Event::Key {
+                key,
+                modifiers,
+                repeat,
+                ..
+            }) = event
+            {
+                events.push(egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    pressed: true,
+                    physical_key: Some(key),
+                });
+                events.push(egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat: false,
+                    pressed: false,
+                    physical_key: Some(key),
+                });
+            }
+            let mut shown = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    app.keys(ui.ctx());
+                    let (_, response) = ui
+                        .allocate_exact_size(egui::vec2(600., 350.), egui::Sense::click_and_drag());
+                    shown = App::show_context_menu(
+                        &response,
+                        &mut app.keyboard_menu,
+                        &mut app.keyboard_anchor,
+                        true,
+                    )
+                    .1;
+                },
+            );
+            output.textures_delta.clear();
+            shown
+        };
+        for (k, mods) in [
+            (
+                Key::F10,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            (Key::Menu, Modifiers::NONE),
+        ] {
+            assert!(frame(&mut app, Some(key(k, mods, false))));
+            assert!(frame(&mut app, None));
+            assert!(frame(&mut app, None));
+            assert!(!frame(
+                &mut app,
+                Some(key(Key::Escape, Modifiers::NONE, false))
+            ));
+            assert!(!egui::Popup::is_any_open(&ctx));
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        frame(&mut app, Some(key(Key::O, ctrl, false)));
+        assert!(app.open_options.is_some());
+    }
+
+    #[test]
+    fn picker_return_preserves_unanswered_format_and_waiting_request() {
+        let dir = crate::workspace::tests::Temp::new();
+        let a = dir.0.join("A.otp");
+        let b = dir.0.join("B.fpga");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::empty(&ctx);
+        let (send, recv) = std::sync::mpsc::channel();
+        app.ws
+            .launch_open(OpenRequest::new(a.clone(), OpenOptions::default()), &ctx);
+        let chosen = b.clone();
+        app.picker = Some(Picker {
+            join: thread::spawn(move || {
+                recv.recv().unwrap();
+                Some(chosen)
+            }),
+            options: OpenOptions::default(),
+            ignored: false,
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        send.send(()).unwrap();
+        while app.picker.is_some() {
+            app.poll_picker(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(app.ws.format_prompt.as_ref().unwrap().path, a);
+        assert_eq!(app.pending_open.as_ref().unwrap().path, b);
+        app.ws.launch_open(app.pending_open.take().unwrap(), &ctx);
+        assert_eq!(app.ws.queued.as_ref().unwrap().path, b);
+        app.ws.answer_format(Some(Format::Binary), &ctx);
+        while app.ws.opening() || app.ws.queued.is_some() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(app.ws.active_tab().unwrap().path, a);
+        assert_eq!(app.ws.format_prompt.as_ref().unwrap().path, b);
     }
 }

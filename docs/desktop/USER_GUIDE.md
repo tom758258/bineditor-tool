@@ -52,7 +52,8 @@ below each HEX row; horizontal scrolling keeps the left address visible.
   to select the existing bytes of one display group. Drag extends in either
   direction and scrolls near an edge. Wheel scrolling moves the view only.
   Right-click inside a selection preserves it; outside, a valid byte is
-  located first. Shift+F10 opens the grid context menu. Tab/Shift+Tab moves
+  located first. Shift+F10 or the Menu key opens the grid context menu. Esc
+  dismisses it. Tab/Shift+Tab moves
   focus between controls.
 
 The first status line reports inclusive displayed-address endpoints, number
@@ -67,8 +68,9 @@ The progress area appears after a short delay and offers cancellation, which
 cannot interrupt pending OS I/O. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows
-retry. Previous tabs are retained after a failed or cancelled open. Memory
-loaded files show their opening snapshot; reopening the same physical file
+retry. Previous tabs are retained after a failed or cancelled open. Source identity is
+checked again before accepting a new opening snapshot. Memory-loaded files
+show that snapshot; reopening the same physical file
 retains its tab. Close and reopen for a new snapshot. No source is written.
 
 The window starts empty. Editing, copying bytes from the grid, saving,
