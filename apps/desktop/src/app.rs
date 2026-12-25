@@ -303,6 +303,7 @@ impl App {
                 if let Some(t) = self.ws.active_tab_mut() {
                     t.position.collapse()
                 }
+                self.focus_grid = true;
             }
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
@@ -337,11 +338,22 @@ impl App {
             egui::Popup::close_all(ctx);
             self.keyboard_anchor = None;
             self.focus_grid = true;
+            // This frame belonged to the open menu. Do not replay the
+            // consumed Escape (or other captured menu keys) against the grid.
+            return;
         }
         if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
             return;
         }
-        let grid = ctx.memory(|m| m.has_focus(grid::grid_id()));
+        let (grid, grid_escape) = ctx.memory(|m| {
+            let grid = m.has_focus(grid::grid_id());
+            // egui clears focus for plain Escape before this function runs.
+            // Only recover Escape when the grid owned focus at frame start.
+            (
+                grid,
+                grid || (m.focused().is_none() && m.had_focus_last_frame(grid::grid_id())),
+            )
+        });
         let mut consumed = Vec::new();
         for event in events {
             if let egui::Event::Key {
@@ -386,10 +398,10 @@ impl App {
                     None
                 };
                 let cmd = cmd.or(movement.map(|m| Command::Move(m, shift))).or({
-                    if grid && plain && !repeat {
+                    if plain && !repeat {
                         match (key, shift) {
-                            (Key::Escape, false) => Some(Command::Collapse),
-                            (Key::F10, true) | (Key::Menu, false) => Some(Command::Context),
+                            (Key::Escape, false) if grid_escape => Some(Command::Collapse),
+                            (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
                             _ => None,
                         }
                     } else {
@@ -1311,6 +1323,16 @@ mod tests {
         let ctx = egui::Context::default();
         configure_fonts(&ctx);
         let mut app = App::empty(&ctx);
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("data.bin");
+        std::fs::write(&path, b"abcd").unwrap();
+        app.ws
+            .launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
         let key = |key, modifiers, repeat| egui::Event::Key {
             key,
             physical_key: Some(key),
@@ -1318,15 +1340,28 @@ mod tests {
             repeat,
             modifiers,
         };
-        let frame = |app: &mut App, event: Option<egui::Event>| {
+        let frame = |app: &mut App, input: Vec<egui::Event>| {
+            let force_grid_focus = input.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::ArrowLeft,
+                        ..
+                    }
+                )
+            });
             let mut events = Vec::new();
-            if let Some(egui::Event::Key {
-                key,
-                modifiers,
-                repeat,
-                ..
-            }) = event
-            {
+            for event in input {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    events.push(event);
+                    continue;
+                };
                 events.push(egui::Event::Key {
                     key,
                     modifiers,
@@ -1353,10 +1388,20 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    // Independent focus re-acquisition reproduces the exact
+                    // captured-Escape regression. The ordinary path below
+                    // instead lets egui manage focus naturally.
+                    if force_grid_focus {
+                        ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    }
                     app.keys(ui.ctx());
-                    let (_, response) = ui
-                        .allocate_exact_size(egui::vec2(600., 350.), egui::Sense::click_and_drag());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(600., 350.), egui::Sense::hover());
+                    let response =
+                        ui.interact(rect, grid::grid_id(), egui::Sense::click_and_drag());
+                    if std::mem::take(&mut app.focus_grid) {
+                        response.request_focus();
+                    }
                     shown = App::show_context_menu(
                         &response,
                         &mut app.keyboard_menu,
@@ -1369,6 +1414,9 @@ mod tests {
             output.textures_delta.clear();
             shown
         };
+        app.focus_grid = true;
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
         for (k, mods) in [
             (
                 Key::F10,
@@ -1379,21 +1427,57 @@ mod tests {
             ),
             (Key::Menu, Modifiers::NONE),
         ] {
-            assert!(frame(&mut app, Some(key(k, mods, false))));
-            assert!(frame(&mut app, None));
-            assert!(frame(&mut app, None));
+            app.ws.active_tab_mut().unwrap().position.all(1);
+            let original = app.ws.active_tab().unwrap().position.selection;
+            assert!(frame(&mut app, vec![key(k, mods, false)]));
+            assert!(frame(&mut app, vec![]));
+            assert!(frame(&mut app, vec![]));
+            let mut dismiss = vec![key(Key::Escape, Modifiers::NONE, false)];
+            if k == Key::F10 {
+                dismiss.push(key(Key::ArrowLeft, Modifiers::NONE, false));
+            }
+            assert!(!frame(&mut app, dismiss));
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
             assert!(!frame(
                 &mut app,
-                Some(key(Key::Escape, Modifiers::NONE, false))
+                vec![key(Key::Escape, Modifiers::NONE, false)]
             ));
-            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range()
+                    .len(),
+                1
+            );
         }
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        let before = app.ws.active_tab().unwrap().position.selection;
+        let pos = egui::pos2(30.0, 30.0);
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos), secondary(true)],
+        );
+        assert!(frame(&mut app, vec![secondary(false)]));
+        frame(&mut app, vec![key(Key::Escape, Modifiers::NONE, false)]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, before);
         let ctrl = Modifiers {
             ctrl: true,
             command: true,
             ..Default::default()
         };
-        frame(&mut app, Some(key(Key::O, ctrl, false)));
+        frame(&mut app, vec![key(Key::O, ctrl, false)]);
         assert!(app.open_options.is_some());
     }
 

@@ -255,7 +255,10 @@ pub(crate) fn draw(
             tab.position.choose_group(byte, rows);
         }
         if state.dragging && !down && ui.input(|i| i.pointer.primary_released()) {
-            if let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows)) {
+            // A genuine double-click already selected the complete display group.
+            if !response.double_clicked()
+                && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
+            {
                 tab.position.choose(byte, true, rows);
             }
             state.dragging = false;
@@ -541,7 +544,7 @@ mod tests {
         let temp = crate::workspace::tests::Temp::new();
         let dir = &temp.0;
         let path = dir.join("fixture.bin");
-        std::fs::write(&path, (0..40u8).collect::<Vec<_>>()).unwrap();
+        std::fs::write(&path, (0..42u8).collect::<Vec<_>>()).unwrap();
         let ctx = egui::Context::default();
         configure_fonts(&ctx);
         let mut ws = Workspace::default();
@@ -559,10 +562,13 @@ mod tests {
         let mut width = 0.0;
         let mut tick = 0.0;
         let mut frame = |events: Vec<Event>, tab: &mut Tab, state: &mut GridState| {
-            tick += 0.2;
+            tick += 0.06;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
                 time: Some(tick),
+                focused: !events
+                    .iter()
+                    .any(|event| matches!(event, Event::WindowFocused(false))),
                 events,
                 ..Default::default()
             };
@@ -641,6 +647,72 @@ mod tests {
         let s = tab.position.selection.unwrap();
         assert_eq!((s.anchor, s.cursor), (36, 1));
         assert!(!state.dragging);
+        // Real press/release events, two clicks in separate frames.
+        tab.position.unit = bineditor_tool_core::AddressUnit::FourBytes;
+        for _ in 0..5 {
+            frame(vec![], tab, &mut state);
+        }
+        let (rect, w) = frame(vec![], tab, &mut state);
+        let cell = 2.0 * w + 6.0;
+        let left = 10.0 * w + 12.0;
+        let hex = |c: u32, r: u32| {
+            Pos2::new(
+                rect.left() + left + c as f32 * cell + (c / 4) as f32 * 3.0 + cell / 2.0,
+                rect.top() + 42.0 + r as f32 * 24.0 + 12.0,
+            )
+        };
+        let ascii = |c: u32, r: u32| {
+            Pos2::new(
+                rect.left() + left + 16.0 * cell + 9.0 + 12.0 + (c as f32 + 0.5) * (w + 3.0),
+                rect.top() + 42.0 + r as f32 * 24.0 + 12.0,
+            )
+        };
+        for (p, start, end) in [
+            (hex(0, 0), 0, 4),
+            (hex(2, 0), 0, 4),
+            (hex(3, 0), 0, 4),
+            (ascii(5, 0), 4, 8),
+            (hex(8, 2), 40, 42),
+            (ascii(9, 2), 40, 42),
+        ] {
+            for _ in 0..10 {
+                frame(vec![], tab, &mut state);
+            }
+            // Both presses and releases are distinct frames within detection time.
+            frame(
+                vec![Event::PointerMoved(p), button(p, true)],
+                tab,
+                &mut state,
+            );
+            frame(vec![button(p, false)], tab, &mut state);
+            frame(vec![button(p, true)], tab, &mut state);
+            frame(vec![button(p, false)], tab, &mut state);
+            let r = tab.position.selection.unwrap().range();
+            assert_eq!((r.start(), r.end()), (start, end), "group at {p:?}");
+            assert!(!state.dragging);
+        }
+        // Release outside the data grid and focus loss must not extend
+        // a selection from the invalid release position or retain dragging.
+        for lost_focus in [false, true] {
+            let start = hex(0, 0);
+            let middle = hex(5, 1);
+            frame(
+                vec![Event::PointerMoved(start), button(start, true)],
+                tab,
+                &mut state,
+            );
+            frame(vec![Event::PointerMoved(middle)], tab, &mut state);
+            let before = tab.position.selection;
+            let outside = Pos2::new(rect.right() + 5.0, rect.bottom() + 5.0);
+            let mut events = vec![Event::PointerMoved(outside), button(outside, false)];
+            if lost_focus {
+                events.push(Event::WindowFocused(false));
+            }
+            frame(events, tab, &mut state);
+            assert_eq!(tab.position.selection, before);
+            assert!(!state.dragging);
+            frame(vec![Event::WindowFocused(true)], tab, &mut state);
+        }
         ws.request_close(Close::All);
     }
 }
