@@ -30,7 +30,7 @@
   - Wayland：`libwayland-client0`、`libwayland-cursor0`、`libxkbcommon0`。
   - Vulkan：`libvulkan1` 與相容驅動，例如 Mesa／軟體 Vulkan 的
     `mesa-vulkan-drivers`；使用 EGL／OpenGL 驅動則需對應的 `libegl1`、
-    `libgl1` 執行函式庫。
+    `libgl1` 執行函式庫；Wayland 搭配 EGL 時另需安裝 `libwayland-egl1`。
 - Linux 的跟隨系統主題透過工作階段 D-Bus 讀取桌面的 XDG Settings portal
   （`xdg-desktop-portal` 搭配桌面適用的後端），選擇跟隨系統時會更新；無偏好、
   不支援值或查詢失敗／逾時則回退深色，手動淺色／深色不依賴 portal。執行時

@@ -34,7 +34,8 @@ Both packages use one Cargo workspace, version and root lockfile.
   - Wayland: `libwayland-client0`, `libwayland-cursor0`, `libxkbcommon0`.
   - Vulkan: `libvulkan1` plus a compatible driver, for example
     `mesa-vulkan-drivers` for Mesa/software Vulkan. For an EGL/OpenGL driver
-    use the corresponding `libegl1` and `libgl1` runtime libraries.
+    use the corresponding `libegl1` and `libgl1` runtime libraries; for
+    Wayland with EGL also install `libwayland-egl1`.
 - Linux System theme reads the desktop's XDG Settings portal over the session
   D-Bus (`xdg-desktop-portal` with the desktop's appropriate backend). It
   refreshes while System is selected; absent/no preference, unsupported
