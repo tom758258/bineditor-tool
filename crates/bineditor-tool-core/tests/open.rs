@@ -325,7 +325,7 @@ fn sparse_layout_and_provenance() {
         )),
         Error::Hex {
             line: 3,
-            reason: "data address exceeds 32-bit range"
+            reason: HexErrorKind::AddressOutOfRange
         }
     ));
     for variant in [
@@ -393,14 +393,20 @@ fn sparse_layout_and_provenance() {
     );
     let prefix = ":01100000AA45\n";
     for (tail, reason) in [
-        ("01100300BB31\n:00000001FF", "missing colon"),
-        (":01100300BB3\n:00000001FF", "invalid record length"),
-        (":01100300ZZ31\n:00000001FF", "non-hexadecimal character"),
-        (":02100300BB31\n:00000001FF", "declared length mismatch"),
-        (":01100300BB30\n:00000001FF", "checksum mismatch"),
-        (":00000006FA\n:00000001FF", "unknown record type"),
-        (":00000101FE", "invalid record fields"),
-        (":0100000401FA\n:00000001FF", "invalid record fields"),
+        ("01100300BB31\n:00000001FF", HexErrorKind::MissingColon),
+        (
+            ":01100300BB3\n:00000001FF",
+            HexErrorKind::InvalidRecordLength,
+        ),
+        (":01100300ZZ31\n:00000001FF", HexErrorKind::NonHexDigit),
+        (":02100300BB31\n:00000001FF", HexErrorKind::LengthMismatch),
+        (":01100300BB30\n:00000001FF", HexErrorKind::ChecksumMismatch),
+        (":00000006FA\n:00000001FF", HexErrorKind::UnknownRecordType),
+        (":00000101FE", HexErrorKind::InvalidRecordFields),
+        (
+            ":0100000401FA\n:00000001FF",
+            HexErrorKind::InvalidRecordFields,
+        ),
     ] {
         assert!(
             matches!(error(&t.write("bad.hex",format!("{prefix}{tail}"))),Error::Hex{line:2,reason:r} if r==reason)
@@ -410,7 +416,7 @@ fn sparse_layout_and_provenance() {
         error(&t.write("bad.hex", format!("{prefix}{}", "X".repeat(10000)))),
         Error::Hex {
             line: 2,
-            reason: "record too long"
+            reason: HexErrorKind::RecordTooLong
         }
     ));
     for tail in ["", ":00000001FF\n:00000001FF", ":00000001FF\n:01100000AA45"] {
@@ -423,7 +429,7 @@ fn sparse_layout_and_provenance() {
         error(&t.write("bad.hex", "\n\n")),
         Error::Hex {
             line: 3,
-            reason: "missing EOF at end of input"
+            reason: HexErrorKind::MissingEof
         }
     ));
 }
@@ -1040,4 +1046,331 @@ fn final_named_source_check_failure_wins_over_cancellation() {
             assert!(matches!(result, Err(Error::SourceCheck(_))));
         }
     }
+}
+
+#[test]
+fn segment_wrap_and_linear_addresses_match_independent_byte_oracle() {
+    use std::collections::BTreeMap;
+    let t = Temp::new();
+    let compare = |text: String, expected: BTreeMap<u64, u8>| {
+        let path = t.write("oracle.hex", &text);
+        let mut d = open(&path);
+        assert_eq!(d.defined_bytes(), expected.len() as u64);
+        assert_eq!(
+            d.source().fingerprint(),
+            Some(Sha256::digest(text.as_bytes()).into())
+        );
+        let bounds = range(
+            expected.first_key_value().map_or(0, |(a, _)| *a),
+            expected.last_key_value().map_or(0, |(a, _)| a + 1),
+        );
+        assert_eq!(d.bounds(), bounds);
+        let fragments = d.read_range(bounds).unwrap();
+        let mut observed = BTreeMap::new();
+        let mut cursor = bounds.start();
+        for f in fragments {
+            match f {
+                Fragment::Data { start, bytes } => {
+                    assert_eq!(start, cursor);
+                    for (i, b) in bytes.iter().enumerate() {
+                        observed.insert(start + i as u64, *b);
+                    }
+                    cursor += bytes.len() as u64;
+                }
+                Fragment::Gap { start, len } => {
+                    assert_eq!(start, cursor);
+                    assert!(len > 0);
+                    cursor += len;
+                }
+            }
+        }
+        assert_eq!(cursor, bounds.end());
+        assert_eq!(observed, expected);
+    };
+    for kind in [2, 4] {
+        for extra in [None, Some(0x22), Some(0xaa)] {
+            let base = if kind == 2 { 0x1000u16 } else { 1u16 };
+            let mut text = hex_record(0, kind, &base.to_be_bytes());
+            text.push_str(&hex_record(0xffff, 0, &[0x11, 0x22]));
+            if let Some(b) = extra {
+                text.push_str(&hex_record(0, 0, &[b]));
+            }
+            text.push_str(&hex_record(0, 1, &[]));
+            if kind == 2 && extra == Some(0xaa) {
+                assert!(matches!(
+                    error(&t.write("conflict.hex", text)),
+                    Error::Conflict {
+                        address: 0x10000,
+                        first_line: 2,
+                        second_line: 3
+                    }
+                ));
+            } else {
+                let mut expected = BTreeMap::from([
+                    (0x1ffff, 0x11),
+                    (if kind == 2 { 0x10000 } else { 0x20000 }, 0x22),
+                ]);
+                if let Some(b) = extra {
+                    expected.insert(0x10000, b);
+                }
+                compare(text, expected);
+            }
+        }
+    }
+    for base in [0u16, 0x1234, 0xffff] {
+        for (offset, n) in [
+            (0xfffeu16, 2),
+            (0xfffe, 3),
+            (0xfffe, 4),
+            (0xffff, 1),
+            (0xffff, 255),
+        ] {
+            let bytes: Vec<_> = (0..n).map(|i| (i * 29 + 17) as u8).collect();
+            let text = format!(
+                "{}{}{}",
+                hex_record(0, 2, &base.to_be_bytes()),
+                hex_record(offset, 0, &bytes),
+                hex_record(0, 1, &[])
+            );
+            let expected = bytes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        (u64::from(base) << 4) + u64::from(offset.wrapping_add(i as u16)),
+                        *b,
+                    )
+                })
+                .collect();
+            compare(text, expected);
+        }
+    }
+    let text = format!(
+        "{}{}{}\n{}{}{}{}{}{}",
+        hex_record(0, 2, &[0x10, 0]),
+        hex_record(0xffff, 0, &[1, 2]),
+        hex_record(0, 3, &[0x12, 0x34, 0x56, 0x78]),
+        hex_record(0, 4, &[0, 2]),
+        hex_record(0xffff, 0, &[3, 4]),
+        hex_record(0, 5, &[1, 2, 3, 4]),
+        hex_record(0, 2, &[0x30, 0]),
+        hex_record(0xffff, 0, &[4, 4]),
+        hex_record(0, 1, &[])
+    );
+    compare(
+        text.clone(),
+        BTreeMap::from([
+            (0x1ffff, 1),
+            (0x10000, 2),
+            (0x2ffff, 3),
+            (0x30000, 4),
+            (0x3ffff, 4),
+        ]),
+    );
+    let doc = open(&t.write("mode.hex", text));
+    assert_eq!(
+        doc.start_addresses().unwrap().records(),
+        &[
+            StartRecord {
+                line: 3,
+                address: StartAddress::Segment {
+                    cs: 0x1234,
+                    ip: 0x5678
+                }
+            },
+            StartRecord {
+                line: 7,
+                address: StartAddress::Linear(0x01020304)
+            },
+        ]
+    );
+}
+
+#[test]
+fn sparse_fast_and_overlap_paths_agree_with_byte_oracle() {
+    use std::collections::BTreeMap;
+    let temp = Temp::new();
+    for seed in 0..200u16 {
+        let mut text = String::new();
+        let mut expected = BTreeMap::<u64, (u8, u64)>::new();
+        let mut conflict = None;
+        let count = usize::from(seed % 15);
+        let mut records: Vec<_> = (0..count)
+            .map(|i| {
+                let a = if seed % 2 == 0 { i * 4 } else { i * 2 };
+                let b = if seed % 2 == 0 {
+                    if i % 3 == 0 { 3 } else { 4 }
+                } else {
+                    3
+                };
+                (a, b)
+            })
+            .collect();
+        if seed % 3 == 0 {
+            records.reverse();
+        }
+        if seed % 5 == 0 && count > 0 {
+            records.push(records[0]);
+        }
+        for (i, (a, n)) in records.iter().enumerate() {
+            let bytes: Vec<_> = (0..*n)
+                .map(|j| {
+                    let addr = a + j;
+                    let b = if addr % 7 == 0 {
+                        255
+                    } else {
+                        (addr * 17 + seed as usize) as u8
+                    };
+                    if seed % 11 == 0 && i + 1 == records.len() {
+                        b ^ 1
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            text.push_str(&hex_record(*a as u16, 0, &bytes));
+            for (j, b) in bytes.iter().enumerate() {
+                let addr = (*a + j) as u64;
+                let line = i as u64 + 1;
+                if let Some(&(old, first)) = expected.get(&addr) {
+                    if old != *b {
+                        let c = (addr, first, line);
+                        if conflict.is_none_or(|old| c < old) {
+                            conflict = Some(c);
+                        }
+                    }
+                } else {
+                    expected.insert(addr, (*b, line));
+                }
+            }
+        }
+        text.push_str(&hex_record(0, 1, &[]));
+        let path = temp.write("random.hex", text);
+        match conflict {
+            Some(c) => assert!(
+                matches!(error(&path), Error::Conflict{address,first_line,second_line} if (address,first_line,second_line)==c)
+            ),
+            None => {
+                let mut d = open(&path);
+                assert_eq!(d.defined_bytes(), expected.len() as u64);
+                let bounds = range(
+                    expected.first_key_value().map_or(0, |(a, _)| *a),
+                    expected.last_key_value().map_or(0, |(a, _)| a + 1),
+                );
+                assert_eq!(d.bounds(), bounds);
+                let mut actual = BTreeMap::new();
+                let mut cursor = bounds.start();
+                for f in d.read_range(bounds).unwrap() {
+                    match f {
+                        Fragment::Data { start, bytes } => {
+                            assert_eq!(cursor, start);
+                            cursor += bytes.len() as u64;
+                            for (i, b) in bytes.into_iter().enumerate() {
+                                actual.insert(start + i as u64, b);
+                            }
+                        }
+                        Fragment::Gap { start, len } => {
+                            assert_eq!(cursor, start);
+                            cursor += len;
+                        }
+                    }
+                }
+                assert_eq!(cursor, bounds.end());
+                assert_eq!(
+                    actual,
+                    expected.into_iter().map(|(a, (b, _))| (a, b)).collect()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn structured_hex_errors_include_physical_line_and_format_choice() {
+    let t = Temp::new();
+    // Empty data is checksum-valid, and EOF errors occur at exact physical lines.
+    for (suffix, kind, line) in [
+        (":0000000000", HexErrorKind::EmptyDataRecord, 3),
+        (
+            ":00000001FF\r\n:00000001FF",
+            HexErrorKind::RecordAfterEof,
+            4,
+        ),
+        (
+            ":00000001FF\n:01001000AA45",
+            HexErrorKind::RecordAfterEof,
+            4,
+        ),
+    ] {
+        // Use a validated first record, then mixed line endings and blank line.
+        let text = format!(
+            "{}{}",
+            hex_record(0x10, 0, &[0xaa]).replace('\n', "\r\n") + "\n",
+            suffix
+        );
+        let file = t.write("error.hex", &text);
+        for op in [OpenOptions::default(), explicit(Format::IntelHex)] {
+            assert!(
+                matches!(Document::open(&file,op),Err(Error::Hex{line:l,reason:r}) if (l,r)==(line,kind))
+            );
+        }
+        let mut raw = Document::open(&file, explicit(Format::Binary)).unwrap();
+        assert_eq!(
+            raw.read_range(raw.bounds()).unwrap(),
+            vec![data(0, text.as_bytes())]
+        );
+    }
+    let record = hex_record(0, 0, &[0xff; 255]).replace('\n', "\r\n");
+    let mut d = open(&t.write("max.hex", record + &hex_record(0, 1, &[])));
+    assert_eq!(
+        d.read_range(d.bounds()).unwrap(),
+        vec![data(0, &[0xff; 255])]
+    );
+    let duplicate = format!(
+        "{}{}{}{}{}",
+        hex_record(0, 2, &[0x10, 0]),
+        hex_record(0xffff, 0, &[0x11, 0x22]),
+        hex_record(0, 0, &[0x22]),
+        hex_record(0, 0, &[0xaa]),
+        hex_record(0, 1, &[])
+    );
+    assert!(matches!(
+        error(&t.write("duplicate.hex", duplicate)),
+        Error::Conflict {
+            address: 0x10000,
+            first_line: 2,
+            second_line: 4
+        }
+    ));
+}
+
+#[test]
+fn appended_bytes_at_final_read_are_rejected_and_reopen_is_clean() {
+    struct Append<'a>(&'a Path, bool);
+    impl Control for Append<'_> {
+        fn progress(&mut self, p: Progress) {
+            if !self.1 && p.stage == Stage::ReadSource && p.total == Some(p.processed) {
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(self.0)
+                    .unwrap()
+                    .write_all(&[0x99])
+                    .unwrap();
+                self.1 = true;
+            }
+        }
+    }
+    let temp = Temp::new();
+    let path = temp.write("bin.bin", [0, 0xff]);
+    let mut hook = Append(&path, false);
+    assert!(matches!(
+        Document::open_with_control(&path, OpenOptions::default(), &mut hook),
+        Err(Error::SourceChanged)
+    ));
+    assert!(hook.1);
+    let mut doc = open(&path);
+    assert_eq!(
+        doc.read_range(doc.bounds()).unwrap(),
+        vec![data(0, &[0, 0xff, 0x99])]
+    );
 }

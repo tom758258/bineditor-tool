@@ -57,6 +57,17 @@ pub(crate) fn load(
         progress(control, Stage::ReadSource, done, Some(length));
     }
     check_cancel(control)?;
+    // Metadata length is a baseline, not proof of EOF (including zero).
+    // Extra bytes must never become data, progress, or part of the hash.
+    loop {
+        match reader.read(&mut [0; 1]) {
+            Ok(0) => break,
+            Ok(_) => return Err(Error::SourceChanged),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => check_cancel(control)?,
+            Err(e) => return Err(Error::io("read bytes", e)),
+        }
+    }
+    check_cancel(control)?;
     Ok((data, hasher.finalize().into()))
 }
 
@@ -261,25 +272,10 @@ mod tests {
     }
     #[test] // 21: failure in a real two-page request, then retry; 29 primary error precedence
     fn second_page_failure_never_commits_partial_result_or_page() {
-        use std::{
-            fs,
-            io::Write,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        struct Temp(std::path::PathBuf);
-        impl Drop for Temp {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let t = Temp(std::env::temp_dir().join(format!(
-            "bineditor-page-fault-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        fs::create_dir(&t.0).unwrap();
-        let path = t.0.join("source.bin");
+        use crate::test_support::Temp;
+        use std::{fs, io::Write};
+        let t = Temp::new();
+        let path = t.path("source.bin");
         let mut f = File::create(&path).unwrap();
         f.set_len(2 * PAGE_SIZE).unwrap();
         f.seek(SeekFrom::Start(PAGE_SIZE - 1)).unwrap();
@@ -390,5 +386,159 @@ mod tests {
         ));
         fill(&mut new(), &mut page, &mut NoControl).unwrap();
         assert_eq!(page, bytes.as_slice());
+    }
+    #[test]
+    fn disposable_folders_never_take_over_existing_paths() {
+        use crate::test_support::Temp;
+        use std::{fs, panic::catch_unwind};
+        let root = Temp::new();
+        let dir = root.path("collision-dir");
+        let file = root.path("collision-file");
+        let owned = root.path("owned");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("sentinel"), b"directory marker").unwrap();
+        fs::write(&file, b"file marker").unwrap();
+        let next = Temp::create_from([dir.clone(), file.clone(), owned.clone()]).unwrap();
+        assert!(owned.is_dir());
+        drop(next);
+        assert!(!owned.exists());
+        assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"directory marker");
+        assert_eq!(fs::read(&file).unwrap(), b"file marker");
+        let invalid = file.join("cannot-create");
+        assert!(Temp::create_from([invalid]).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"file marker");
+        let first = Temp::create_from([owned.clone()]).unwrap();
+        assert!(Temp::create_from([owned.clone()]).is_err());
+        drop(first);
+        assert!(!owned.exists());
+        let clean_failure = catch_unwind(|| {
+            let child = Temp::create_from([owned.clone()]).unwrap();
+            fs::remove_dir(&owned).unwrap();
+            drop(child);
+        });
+        assert!(clean_failure.is_err());
+        let both = catch_unwind(|| {
+            let _child = Temp::create_from([owned.clone()]).unwrap();
+            fs::remove_dir(&owned).unwrap();
+            panic!("primary test failure");
+        });
+        assert_eq!(
+            both.unwrap_err().downcast_ref::<&str>(),
+            Some(&"primary test failure")
+        );
+        drop(Temp::create_from([owned.clone()]).unwrap());
+        assert!(!owned.exists());
+    }
+
+    #[test]
+    fn full_binary_load_checks_exact_eof_and_preserves_errors() {
+        use crate::Progress;
+        use std::cell::Cell;
+        for n in [
+            0,
+            1,
+            PAGE_SIZE as usize - 1,
+            PAGE_SIZE as usize,
+            PAGE_SIZE as usize + 1,
+        ] {
+            let bytes: Vec<_> = (0..n).map(|i| i as u8).collect();
+            for extra in [false, true] {
+                let mut input = bytes.clone();
+                if extra {
+                    input.extend([0xff, 0xa1]);
+                }
+                let mut reader = ShortRead {
+                    data: input,
+                    pos: 0,
+                    calls: 0,
+                    fail: false,
+                };
+                let result = load(
+                    &mut reader,
+                    n as u64,
+                    2 * PAGE_SIZE as usize,
+                    &mut NoControl,
+                );
+                assert_eq!(reader.pos, n + usize::from(extra));
+                if extra {
+                    assert!(matches!(result, Err(Error::SourceChanged)));
+                } else {
+                    let (actual, hash) = result.unwrap();
+                    assert_eq!(actual, bytes);
+                    assert_eq!(hash, <[u8; 32]>::from(Sha256::digest(&bytes)));
+                }
+            }
+            if n > 0 {
+                let mut input = &bytes[..n - 1];
+                assert!(matches!(
+                    load(&mut input, n as u64, 2 * PAGE_SIZE as usize, &mut NoControl),
+                    Err(Error::IncompleteRead { .. })
+                ));
+            }
+        }
+        struct Probe<'a> {
+            event: &'a Cell<usize>,
+            outcome: u8,
+        }
+        impl Read for Probe<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(out.len(), 1);
+                let i = self.event.get();
+                self.event.set(i + 1);
+                match (i, self.outcome) {
+                    (0, 3) => Err(io::Error::other("permanent EOF probe error")),
+                    (0, _) | (_, 2) => Err(io::ErrorKind::Interrupted.into()),
+                    (_, 0) => Ok(0),
+                    (_, 1) => {
+                        out[0] = 7;
+                        Ok(1)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        struct Cancel<'a> {
+            event: &'a Cell<usize>,
+            threshold: usize,
+        }
+        impl Control for Cancel<'_> {
+            fn cancelled(&mut self) -> bool {
+                self.event.get() >= self.threshold
+            }
+            fn progress(&mut self, p: Progress) {
+                assert_eq!(p.processed, 0);
+            }
+        }
+        for outcome in 0..=3 {
+            let event = Cell::new(0);
+            let mut reader = Probe {
+                event: &event,
+                outcome,
+            };
+            let mut cancel = Cancel {
+                event: &event,
+                threshold: match outcome {
+                    2 => 3,
+                    3 => 1,
+                    _ => usize::MAX,
+                },
+            };
+            let result = load(&mut reader, 0, 1, &mut cancel);
+            match outcome {
+                0 => assert!(result.is_ok()),
+                1 => assert!(matches!(result, Err(Error::SourceChanged))),
+                2 => assert!(matches!(result, Err(Error::Cancelled))),
+                3 => assert!(matches!(result, Err(Error::Io { .. }))),
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                event.get(),
+                match outcome {
+                    0 | 1 => 2,
+                    2 => 3,
+                    _ => 1,
+                }
+            );
+        }
     }
 }

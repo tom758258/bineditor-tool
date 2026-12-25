@@ -137,6 +137,42 @@ impl ByteRange {
     }
 }
 
+/// A structured Intel HEX format error, independent of display wording.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HexErrorKind {
+    MissingColon,
+    InvalidRecordLength,
+    NonHexDigit,
+    LengthMismatch,
+    ChecksumMismatch,
+    RecordTooLong,
+    EmptyDataRecord,
+    AddressOutOfRange,
+    InvalidRecordFields,
+    UnknownRecordType,
+    RecordAfterEof,
+    MissingEof,
+}
+
+impl fmt::Display for HexErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingColon => "missing colon",
+            Self::InvalidRecordLength => "invalid record length",
+            Self::NonHexDigit => "non-hexadecimal character",
+            Self::LengthMismatch => "declared length mismatch",
+            Self::ChecksumMismatch => "checksum mismatch",
+            Self::RecordTooLong => "record too long",
+            Self::EmptyDataRecord => "empty data record",
+            Self::AddressOutOfRange => "data address exceeds 32-bit range",
+            Self::InvalidRecordFields => "invalid record fields",
+            Self::UnknownRecordType => "unknown record type",
+            Self::RecordAfterEof => "record after EOF",
+            Self::MissingEof => "missing EOF at end of input",
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     FormatRequired,
@@ -156,7 +192,7 @@ pub enum Error {
     },
     Hex {
         line: u64,
-        reason: &'static str,
+        reason: HexErrorKind,
     },
     Conflict {
         address: u64,
@@ -584,29 +620,11 @@ pub(crate) fn single_fragment(start: u64, bytes: Vec<u8>) -> Result<Vec<Fragment
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Temp;
     use std::{
         fs,
         io::{Seek, SeekFrom, Write},
-        sync::atomic::{AtomicU64, Ordering},
     };
-    struct Temp(std::path::PathBuf);
-    impl Temp {
-        fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "bineditor-unit-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
     fn range(a: u64, b: u64) -> ByteRange {
         ByteRange::new(a, b).unwrap()
     }
@@ -638,7 +656,7 @@ mod tests {
     #[test] // 07,08,21,28
     fn paged_limits_lru_sequential_and_cancelled_second_page() {
         let t = Temp::new();
-        let p = t.0.join("tiny.bin");
+        let p = t.path("tiny.bin");
         for n in [7, 8, 9] {
             fs::write(&p, vec![7; n]).unwrap();
             let d = Document::open_limited(
@@ -661,7 +679,7 @@ mod tests {
             );
         }
         // Eight whole pages and a 17-byte tail.
-        let p = t.0.join("paged.bin");
+        let p = t.path("paged.bin");
         let mut f = fs::File::create(&p).unwrap();
         f.set_len(8 * PAGE_SIZE + 17).unwrap();
         for i in 0..=8 {
@@ -704,7 +722,7 @@ mod tests {
         assert_eq!(d.read_stats().page_reads, prior.page_reads);
         assert_eq!(d.read_stats().cached_pages, prior.cached_pages);
         assert_eq!(d.read_stats().sequential_bytes, 4 * PAGE_SIZE);
-        let other_path = t.0.join("other.bin");
+        let other_path = t.path("other.bin");
         let mut f = fs::File::create(&other_path).unwrap();
         f.set_len(8 * PAGE_SIZE + 17).unwrap();
         f.seek(SeekFrom::Start(PAGE_SIZE - 1)).unwrap();
@@ -759,7 +777,7 @@ mod tests {
         assert_eq!(limited.read_stats().cached_pages, 0);
         // Verify both exact-page and one-byte tail cases.
         for size in [PAGE_SIZE, PAGE_SIZE + 1] {
-            let p = t.0.join(format!("{size}.bin"));
+            let p = t.path(&format!("{size}.bin"));
             fs::File::create(&p).unwrap().set_len(size).unwrap();
             let mut d =
                 Document::open_limited(&p, OpenOptions::default(), &mut NoControl, limits).unwrap();
@@ -774,7 +792,7 @@ mod tests {
     #[test] // 14,28
     fn hex_effective_bytes_and_resource_budget() {
         let t = Temp::new();
-        let p = t.0.join("sample.hex");
+        let p = t.path("sample.hex");
         fs::write(&p, ":02100000AA1133\n:0210010011FFDD\n:00000001FF\n").unwrap();
         for edit in [2, 3, 4] {
             let doc = Document::open_limited(

@@ -81,14 +81,18 @@ also record the SHA-256 of the raw source bytes (including HEX text/line endings
 `Permission` describes future editing eligibility, not a write operation.
 
 - BIN at or below 256 MiB uses contiguous memory; larger BIN stays read-only with
-  1 MiB pages and a true eight-page LRU cache. Sequential reads bypass that cache.
-  Each paged read verifies the opened handle and named source before and after;
+  1 MiB pages and a true eight-page LRU cache. Contiguous loads confirm EOF
+  even for a declared zero-byte source. Sequential reads bypass the page cache.
+  Each paged read verifies the opened handle and both named source paths before
+  and after (identical native path strings need only one named check);
   detected modification or failed verification invalidates the document.
 - Intel HEX preserves sparse byte addresses, merges adjacent defined data and
   represents gaps by length, not synthesized data. Record types 00–05 are
-  supported; start-address records are separate metadata. Identical overlaps
-  count once, conflicting bytes are rejected. More than 256 MiB of unique data
-  is read-only if successfully loaded; a 1 GiB internal working-allocation
+  supported; type 02 wraps the 16-bit offset within its segment, whereas type
+  04 extends linearly within the 32-bit address range. Start-address records
+  are separate metadata. Format errors return a physical line and
+  `HexErrorKind`. Identical overlaps count once, conflicting bytes are rejected.
+  More than 256 MiB of unique data is read-only if successfully loaded; a 1 GiB internal working-allocation
   ceiling (including provenance/index/temporary allocations) rejects input
   that cannot be safely organized within it.
 - `ByteRange` is checked, half-open and byte-based. Display grouping remains
@@ -100,12 +104,27 @@ also record the SHA-256 of the raw source bytes (including HEX text/line endings
 
 Routine tests cover small files and injected resource limits. Explicit large-file
 acceptance creates disposable synthetic files (including sparse files above
-4 GiB and roughly 562 MB of HEX text per threshold case); run separately with
-sufficient disk/memory, not as daily CI:
+4 GiB and up to roughly 738 MB of HEX text per short-record threshold case).
+Run on 64-bit Linux or Windows, not as daily CI. Confirm the actual temporary
+volume, available disk space and RAM, including build and system headroom.
+On Windows the 4 GiB case must confirm the sparse-file attribute before
+extending; on Linux it first tests hole allocation. The test stops if sparse
+setup or capacity checks fail; it never falls back to a dense 4 GiB file.
+Run one case at a time for process peak measurements (Linux VmRSS/VmHWM in
+KiB, Windows working-set/peak working-set in bytes, logical and allocated file
+sizes in bytes). A failed measurement fails the test; missing platform evidence
+is not a pass. The full ignored group runs serially in one process, so peaks
+may include earlier cases and subcases:
 
 ```sh
 cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --test-threads=1 --nocapture
+# Or run an individual case, e.g. the sparse BIN above 4 GiB:
+cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --exact actual_sparse_bin_32 --test-threads=1 --nocapture
 ```
+
+The ignored `actual_short_record_capacity_34` additionally verifies 16-byte
+records at 128/192/256 MiB and 128-byte records at 192/256 MiB without raising
+the working-allocation ceiling.
 
 ## Limitations
 

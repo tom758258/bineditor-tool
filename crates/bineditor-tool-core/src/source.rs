@@ -132,7 +132,10 @@ impl SourceInfo {
         if query(file)? != self.baseline {
             return Err(Error::SourceChanged);
         }
-        for path in [&self.path, &self.canonical_path] {
+        for path in std::iter::once(&self.path).chain(
+            (self.path.as_os_str() != self.canonical_path.as_os_str())
+                .then_some(&self.canonical_path),
+        ) {
             let named = open_regular(path).map_err(Error::SourceCheck)?;
             if query(&named)? != self.baseline {
                 return Err(Error::SourceChanged);

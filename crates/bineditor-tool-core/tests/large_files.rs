@@ -1,7 +1,7 @@
 //! Actual capacity cases are deliberately excluded from daily CI.
 mod common;
 use bineditor_tool_core::*;
-use common::{Temp, metadata_size, rss, write_record};
+use common::{Temp, allocated_size, extend_sparse, metadata_size, preflight, rss, write_record};
 use std::{
     fs::File,
     io::{BufWriter, Seek, SeekFrom, Write},
@@ -39,6 +39,7 @@ fn actual_bin_threshold_31() {
     for n in [EDIT_LIMIT - 1, EDIT_LIMIT, EDIT_LIMIT + 1] {
         let temp = Temp::new();
         let path = temp.path("boundary.bin");
+        preflight(&temp.path(""), n + 128 * 1024 * 1024, n + 256 * 1024 * 1024);
         let mut file = File::create(&path).unwrap();
         file.set_len(n).unwrap();
         file.write_all(&[0x92]).unwrap();
@@ -74,18 +75,23 @@ fn actual_bin_threshold_31() {
 #[ignore = "actual sparse file >4 GiB; execute explicitly, serially"]
 fn actual_sparse_bin_32() {
     let temp = Temp::new();
-    let path = temp.path("four.bin");
+    let path = temp.path("four 測試.bin");
     let g = 1u64 << 32;
     let n = g + 17;
+    preflight(&temp.path(""), 64 * 1024 * 1024, 64 * 1024 * 1024);
     let mut file = File::create(&path).unwrap();
-    file.set_len(n).unwrap();
+    extend_sparse(&file, &path, n).expect("cannot create confirmed sparse file");
+    println!("32 sparse confirmed before writing markers");
     file.seek(SeekFrom::Start(g - 1)).unwrap();
     file.write_all(&[0xaa, 0x55]).unwrap();
     drop(file);
+    assert!(allocated_size(&path).unwrap() < n / 100);
     println!("32 initial {}", rss());
     let started = Instant::now();
     let mut doc = Document::open(&path, OpenOptions::default()).unwrap();
     assert_eq!(doc.storage_kind(), StorageKind::Paged);
+    assert_eq!(doc.permission(), Permission::CapacityReadOnly);
+    assert!(doc.source().fingerprint().is_none());
     check_data(&mut doc, g - 2, &[0, 0xaa, 0x55, 0]);
     for _ in 0..3 {
         check_data(&mut doc, g - 2, &[0, 0xaa, 0x55, 0]);
@@ -97,24 +103,31 @@ fn actual_sparse_bin_32() {
         Err(Error::OutOfBounds { .. })
     ));
     assert_eq!(doc.read_stats().page_reads, 2);
+    assert_eq!(doc.read_stats().cached_pages, 2);
     assert_eq!(doc.read_stats().cached_bytes, PAGE_SIZE + 17);
     report("32", started, &path, &doc);
 }
-fn generate(path: &std::path::Path, ranges: &[(u64, u64)], reverse: bool, duplicate: bool) {
+fn generate(
+    path: &std::path::Path,
+    ranges: &[(u64, u64)],
+    reverse: bool,
+    duplicate: bool,
+    width: usize,
+) {
     let mut out = BufWriter::with_capacity(128 * 1024, File::create(path).unwrap());
     let mut upper = None;
-    let block = [0xa5; 128];
+    let block = vec![0xa5; width];
     for &(start, n) in ranges {
-        let count = n.div_ceil(128);
+        let count = n.div_ceil(width as u64);
         for idx in 0..count {
-            let offset = if reverse { count - 1 - idx } else { idx } * 128;
+            let offset = if reverse { count - 1 - idx } else { idx } * width as u64;
             let address = start + offset;
             let page = (address >> 16) as u16;
             if upper != Some(page) {
                 write_record(&mut out, 0, 4, &page.to_be_bytes());
                 upper = Some(page);
             }
-            let take = (n - offset).min(128) as usize;
+            let take = (n - offset).min(width as u64) as usize;
             write_record(&mut out, address as u16, 0, &block[..take]);
         }
     }
@@ -130,8 +143,9 @@ fn generate(path: &std::path::Path, ranges: &[(u64, u64)], reverse: bool, duplic
 fn actual_sparse_hex_33() {
     let temp = Temp::new();
     let path = temp.path("span.hex");
+    preflight(&temp.path(""), 64 * 1024 * 1024, 128 * 1024 * 1024);
     let hi = 0xffff0000;
-    generate(&path, &[(0, 65536), (hi, 65536)], false, false);
+    generate(&path, &[(0, 65536), (hi, 65536)], false, false, 128);
     println!("33 initial {}", rss());
     let started = Instant::now();
     let mut doc = Document::open(&path, OpenOptions::default()).unwrap();
@@ -168,9 +182,10 @@ fn actual_hex_threshold_34() {
     ] {
         let temp = Temp::new();
         let path = temp.path("boundary.hex");
+        preflight(&temp.path(""), 850 * 1024 * 1024, 1536 * 1024 * 1024);
         println!("34 generating {n} duplicate={dup} initial {}", rss());
         let created = Instant::now();
-        generate(&path, &[(0, n)], false, dup);
+        generate(&path, &[(0, n)], false, dup, 128);
         println!(
             "34 generated {} elapsed={:?}",
             metadata_size(&path),
@@ -210,6 +225,7 @@ fn actual_layout_35() {
     for variant in 0..3 {
         let temp = Temp::new();
         let path = temp.path("layout.hex");
+        preflight(&temp.path(""), 128 * 1024 * 1024, 256 * 1024 * 1024);
         let n = 1024 * 1024;
         if variant == 2 {
             let mut out = BufWriter::new(File::create(&path).unwrap());
@@ -226,7 +242,7 @@ fn actual_layout_35() {
             write_record(&mut out, 0, 1, &[]);
             out.flush().unwrap();
         } else {
-            generate(&path, &[(0, n)], variant == 1, false);
+            generate(&path, &[(0, n)], variant == 1, false, 128);
         }
         println!("35 variant={variant} initial {}", rss());
         let started = Instant::now();
@@ -270,4 +286,105 @@ fn actual_layout_35() {
             assert!(Document::open(&path, OpenOptions::default()).is_ok());
         }
     }
+}
+
+#[test]
+#[ignore = "real HEX short-record capacities; execute explicitly, serially"]
+fn actual_short_record_capacity_34() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    for (width, mib, expected_text) in [
+        (16, 128, 369131532),
+        (16, 192, 553697292),
+        (128, 192, 421576716),
+        (16, 256, 738263052),
+        (128, 256, 562102284),
+    ] {
+        let temp = Temp::new();
+        let path = temp.path("short.hex");
+        let n = mib * 1024 * 1024;
+        preflight(
+            &temp.path(""),
+            expected_text + 128 * 1024 * 1024,
+            1536 * 1024 * 1024,
+        );
+        let created = Instant::now();
+        generate(&path, &[(0, n)], false, false, width);
+        println!(
+            "34 width={width} mib={mib} generated {} elapsed={:?}",
+            metadata_size(&path),
+            created.elapsed()
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), expected_text);
+        let mut hash = Sha256::new();
+        let mut f = File::open(&path).unwrap();
+        let mut buf = vec![0; 65536];
+        loop {
+            let got = f.read(&mut buf).unwrap();
+            if got == 0 {
+                break;
+            }
+            hash.update(&buf[..got]);
+        }
+        drop(f);
+        println!("34 initial {}", rss());
+        let started = Instant::now();
+        let mut doc = Document::open(&path, OpenOptions::default()).unwrap();
+        assert_eq!(doc.source().fingerprint(), Some(hash.finalize().into()));
+        assert_eq!(doc.storage_kind(), StorageKind::Sparse);
+        assert_eq!(doc.permission(), Permission::Editable);
+        assert_eq!(doc.defined_bytes(), n);
+        assert_eq!(doc.bounds(), ByteRange::new(0, n).unwrap());
+        for start in [0, 65535, 65536, n / 2, n - width as u64, n - 1] {
+            check_data(&mut doc, start, &vec![0xa5; ((n - start).min(2)) as usize]);
+        }
+        report("34 short records", started, &path, &doc);
+    }
+}
+
+#[test]
+fn sparse_test_guard_refuses_unconfirmed_extension_and_measures_errors() {
+    use common::{prepare_sparse, require_capacity};
+    let temp = Temp::new();
+    let path = temp.path("guard 測試.bin");
+    let file = File::create(&path).unwrap();
+    for problem in 0..3 {
+        let result = prepare_sparse(
+            &file,
+            1u64 << 32,
+            |_| {
+                if problem == 0 {
+                    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+                } else {
+                    Ok(())
+                }
+            },
+            |_| match problem {
+                1 => Err(std::io::Error::other("attribute query failed")),
+                2 => Ok(false),
+                _ => panic!("must not query after failed marking"),
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(file.metadata().unwrap().len(), 0);
+    }
+    assert!(require_capacity(99, 100, 100, 100).is_err());
+    assert!(require_capacity(100, 99, 100, 100).is_err());
+    assert!(require_capacity(100, 100, 100, 100).is_ok());
+    prepare_sparse(&file, 17, |_| Ok(()), |_| Ok(true)).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 17);
+    drop(file);
+    assert!(allocated_size(&path).is_ok());
+    std::fs::remove_file(&path).unwrap();
+    assert!(allocated_size(&path).is_err());
+    assert_eq!(common::join_size(u32::MAX, 1, None).unwrap(), 0x1_ffff_ffff);
+    assert!(
+        common::join_size(
+            u32::MAX,
+            0,
+            Some(std::io::Error::other("measurement failed"))
+        )
+        .is_err()
+    );
+    assert_eq!(common::join_size(3, 4, None).unwrap(), 0x4_0000_0003);
 }

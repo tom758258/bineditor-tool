@@ -71,10 +71,13 @@ Bytes 的 SHA-256（包含 HEX 文字及換行）。`Permission` 只代表未來
 不代表已有寫入功能。
 
 - 不超過 256 MiB 的 BIN 採連續記憶體；更大的 BIN 保持唯讀，以 1 MiB 分頁及
-  真正的八頁 LRU 快取讀取，循序讀取不經此快取。每次分頁讀取前後驗證
-  開啟的 Handle 及來源路徑，發現變動或無法驗證會使文件失效。
+  真正的八頁 LRU 快取讀取。連續載入會確認 EOF，包含宣告長度為零的來源。
+  循序讀取不經分頁快取；每次分頁讀取前後驗證開啟的 Handle 及兩個來源路徑
+  （原生路徑字串完全相同時只需核對一次），發現變動或無法驗證會使文件失效。
 - Intel HEX 保留稀疏 Byte 位址，合併相鄰已定義資料，空洞只記錄長度而不補值。
-  支援 00–05 Record，起始執行位址為獨立中繼資料；相同重疊資料只計一次，
+  支援 00–05 Record；02 記錄在段內回繞 16 位元偏移，04 記錄維持 32 位元
+  位址範圍內的線性延伸。起始執行位址為獨立中繼資料；格式錯誤回傳實體
+  行號及 `HexErrorKind`。相同重疊資料只計一次，
   不同重疊資料拒絕載入。超過 256 MiB 的唯一資料量若能成功載入則為唯讀；
   若超出 1 GiB 內部工作配置上限（含來源追蹤、索引及暫存配置），則明確拒絕。
 - `ByteRange` 為經檢查的半開 Byte 範圍。顯示仍採每位址 1／2／4 Bytes，
@@ -83,12 +86,23 @@ Bytes 的 SHA-256（包含 HEX 文字及換行）。`Permission` 只代表未來
   整理批次之間支援取消，無法中斷正在等待的作業系統讀取。
 
 日常測試包含小檔案及資源上限故障注入。實際大型檔案驗收會建立可清除的
-合成檔案（包含超過 4 GiB 的稀疏檔，以及每個門檻案例約 562 MB 的 HEX 文字）；
-確認磁碟及記憶體足夠後單獨執行，不納入日常 CI：
+合成檔案（包含超過 4 GiB 的稀疏檔，以及短記錄門檻案例最多約 738 MB 的 HEX
+文字）。在 64 位元 Linux 或 Windows 執行，不納入日常 CI。先確認測試實際使用的
+暫存磁碟區、可用磁碟空間及 RAM，並保留建置及系統運作餘裕。Windows 的
+4 GiB 案例須先確認稀疏檔屬性才擴檔；Linux 先檢查空洞配置。稀疏設定或資源
+檢查失敗時停止該案，絕不改用一般 4 GiB 檔案。單案分程序量測較適合比較
+程序峰值（Linux VmRSS/VmHWM 為 KiB，Windows 工作集及峰值為 Bytes，
+檔案邏輯／實占大小為 Bytes）。量測失敗則測試失敗；缺少平台證據不得當成
+通過。整組 ignored 測試於同一程序串行執行，峰值可能含先前案例及子案例：
 
 ```sh
 cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --test-threads=1 --nocapture
+# 或逐一執行，例如超過 4 GiB 的稀疏 BIN：
+cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --exact actual_sparse_bin_32 --test-threads=1 --nocapture
 ```
+
+另外的 ignored 案例 `actual_short_record_capacity_34` 驗證 16 Bytes 記錄的
+128／192／256 MiB 與 128 Bytes 記錄的 192／256 MiB，維持原工作配置上限。
 
 ## 目前限制
 

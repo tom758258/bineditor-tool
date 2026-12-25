@@ -1,7 +1,7 @@
 //! Strict, bounded line parser and sparse byte/provenance index. The raw
 //! decoded byte arena is not duplicated to sort records or merge spans.
 use crate::{
-    ByteRange, Control, Error, Fragment, Stage,
+    ByteRange, Control, Error, Fragment, HexErrorKind, Stage,
     document::{Budget, check_cancel, enforce_read_limit, progress},
 };
 use sha2::{Digest, Sha256};
@@ -173,6 +173,7 @@ struct Parser {
     records: Vec<Piece>,
     starts: StartAddresses,
     base: u64,
+    segment_mode: bool,
     eof: bool,
     budget: Budget,
 }
@@ -186,7 +187,7 @@ fn digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn malformed(line: u64, reason: &'static str) -> Error {
+fn malformed(line: u64, reason: HexErrorKind) -> Error {
     Error::Hex { line, reason }
 }
 
@@ -196,57 +197,77 @@ impl Parser {
             return Ok(());
         }
         if self.eof {
-            return Err(malformed(line, "record after EOF"));
+            return Err(malformed(line, HexErrorKind::RecordAfterEof));
         }
         if raw.len() > MAX_RECORD {
-            return Err(malformed(line, "record too long"));
+            return Err(malformed(line, HexErrorKind::RecordTooLong));
         }
         if raw.first() != Some(&b':') {
-            return Err(malformed(line, "missing colon"));
+            return Err(malformed(line, HexErrorKind::MissingColon));
         }
         let hex = &raw[1..];
         if hex.len() < 10 || hex.len() % 2 != 0 {
-            return Err(malformed(line, "invalid record length"));
+            return Err(malformed(line, HexErrorKind::InvalidRecordLength));
         }
         let mut bytes = [0; 260];
         for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
             *out = digit(pair[0])
                 .zip(digit(pair[1]))
                 .map(|(hi, lo)| hi * 16 + lo)
-                .ok_or_else(|| malformed(line, "non-hexadecimal character"))?;
+                .ok_or_else(|| malformed(line, HexErrorKind::NonHexDigit))?;
         }
         let len = usize::from(bytes[0]);
         if hex.len() != 2 * (len + 5) {
-            return Err(malformed(line, "declared length mismatch"));
+            return Err(malformed(line, HexErrorKind::LengthMismatch));
         }
         if bytes[..len + 5].iter().copied().fold(0u8, u8::wrapping_add) != 0 {
-            return Err(malformed(line, "checksum mismatch"));
+            return Err(malformed(line, HexErrorKind::ChecksumMismatch));
         }
         let offset = u16::from_be_bytes([bytes[1], bytes[2]]);
         let data = &bytes[4..4 + len];
         match bytes[3] {
             0 => {
                 if len == 0 {
-                    return Err(malformed(line, "empty data record"));
+                    return Err(malformed(line, HexErrorKind::EmptyDataRecord));
                 }
                 let start = self.base + u64::from(offset);
-                if start + len as u64 > END_ADDRESS {
-                    return Err(malformed(line, "data address exceeds 32-bit range"));
-                }
-                let record = Piece {
-                    start: start as u32,
-                    len: len as u16,
-                    offset: self.arena.len(),
-                    line,
+                let first_len = if self.segment_mode {
+                    len.min(65536 - usize::from(offset))
+                } else {
+                    if start + len as u64 > END_ADDRESS {
+                        return Err(malformed(line, HexErrorKind::AddressOutOfRange));
+                    }
+                    len
                 };
+                let arena_offset = self.arena.len();
                 self.budget.reserve(&mut self.arena, len)?;
-                self.budget.push(&mut self.records, record)?;
+                self.budget.push(
+                    &mut self.records,
+                    Piece {
+                        start: start as u32,
+                        len: first_len as u16,
+                        offset: arena_offset,
+                        line,
+                    },
+                )?;
+                if first_len < len {
+                    self.budget.push(
+                        &mut self.records,
+                        Piece {
+                            start: self.base as u32,
+                            len: (len - first_len) as u16,
+                            offset: arena_offset + first_len,
+                            line,
+                        },
+                    )?;
+                }
                 self.arena.extend_from_slice(data);
             }
             1 if len == 0 && offset == 0 => self.eof = true,
             2 | 4 if len == 2 && offset == 0 => {
                 let value = u64::from(u16::from_be_bytes([data[0], data[1]]));
-                self.base = value << if bytes[3] == 2 { 4 } else { 16 };
+                self.segment_mode = bytes[3] == 2;
+                self.base = value << if self.segment_mode { 4 } else { 16 };
             }
             3 | 5 if len == 4 && offset == 0 => {
                 let address = if bytes[3] == 3 {
@@ -260,8 +281,8 @@ impl Parser {
                 self.budget
                     .push(&mut self.starts.0, StartRecord { line, address })?;
             }
-            1..=5 => return Err(malformed(line, "invalid record fields")),
-            _ => return Err(malformed(line, "unknown record type")),
+            1..=5 => return Err(malformed(line, HexErrorKind::InvalidRecordFields)),
+            _ => return Err(malformed(line, HexErrorKind::UnknownRecordType)),
         }
         Ok(())
     }
@@ -273,14 +294,59 @@ impl Parser {
         progress(control, Stage::OrganizeHex, 0, Some(records_total));
         check_cancel(control)?;
         let mut ordered = true;
+        let mut disjoint = true;
         for chunk in self.records.windows(2).enumerate() {
             if chunk.0 % SORT_BATCH == 0 {
                 check_cancel(control)?;
             }
+            disjoint &= chunk.1[0].end() <= chunk.1[1].start();
             if chunk.1[0].start > chunk.1[1].start {
                 ordered = false;
                 break;
             }
+        }
+        // Ascending, non-overlapping pieces already are the final index.
+        // Transfer ownership rather than charging a second full-sized index.
+        if ordered && disjoint {
+            let pieces = std::mem::take(&mut self.records);
+            let mut segments: Vec<Segment> = Vec::new();
+            let mut defined = 0;
+            for (i, piece) in pieces.iter().enumerate() {
+                if i % SORT_BATCH == 0 {
+                    check_cancel(control)?;
+                    progress(control, Stage::OrganizeHex, i as u64, Some(records_total));
+                    check_cancel(control)?;
+                }
+                if let Some(last) = segments.last_mut().filter(|s| s.end == piece.start()) {
+                    last.end = piece.end();
+                    last.piece_end = i + 1;
+                } else {
+                    self.budget.push(
+                        &mut segments,
+                        Segment {
+                            start: piece.start(),
+                            end: piece.end(),
+                            piece_start: i,
+                            piece_end: i + 1,
+                        },
+                    )?;
+                }
+                defined += u64::from(piece.len);
+            }
+            progress(
+                control,
+                Stage::OrganizeHex,
+                records_total,
+                Some(records_total),
+            );
+            check_cancel(control)?;
+            return Ok(Sparse {
+                arena: self.arena,
+                pieces,
+                segments,
+                defined,
+                starts: self.starts,
+            });
         }
         let mut heap = BinaryHeap::new();
         if !ordered {
@@ -431,6 +497,7 @@ pub(crate) fn parse(
         records: Vec::new(),
         starts: StartAddresses::default(),
         base: 0,
+        segment_mode: false,
         eof: false,
         budget: Budget::new(limit),
     };
@@ -465,7 +532,7 @@ pub(crate) fn parse(
                 }
             } else {
                 if used == record.len() {
-                    return Err(malformed(line, "record too long"));
+                    return Err(malformed(line, HexErrorKind::RecordTooLong));
                 }
                 record[used] = b;
                 used += 1;
@@ -483,7 +550,7 @@ pub(crate) fn parse(
         parser.line(line, &record[..used])?;
     }
     if !parser.eof {
-        return Err(malformed(line, "missing EOF at end of input"));
+        return Err(malformed(line, HexErrorKind::MissingEof));
     }
     let sparse = parser.organize(control)?;
     Ok((sparse, hash.finalize().into()))
@@ -571,5 +638,101 @@ mod tests {
             .defined(),
             64
         );
+    }
+    #[test]
+    fn split_records_preserve_errors_and_cancel_both_organize_paths() {
+        use crate::Progress;
+        use crate::test_support::hex_record;
+        let text = ":020000021000EC\n:02FFFF001122CD\n:00000001FF\n";
+        let limit = 2 + std::mem::size_of::<Piece>();
+        assert!(matches!(
+            parse(
+                &mut text.as_bytes(),
+                text.len() as u64,
+                limit,
+                &mut NoControl
+            ),
+            Err(Error::ResourceLimit { .. })
+        ));
+        let wrong = text.replace("1122CD", "1122CE");
+        assert!(matches!(
+            parse(&mut wrong.as_bytes(), wrong.len() as u64, 1, &mut NoControl),
+            Err(Error::Hex {
+                line: 2,
+                reason: HexErrorKind::ChecksumMismatch
+            })
+        ));
+        assert_eq!(
+            parse(
+                &mut text.as_bytes(),
+                text.len() as u64,
+                4096,
+                &mut NoControl
+            )
+            .unwrap()
+            .0
+            .defined(),
+            2
+        );
+        struct CancelAt {
+            stage: Stage,
+            threshold: u64,
+            seen: u64,
+            cancelled: bool,
+        }
+        impl Control for CancelAt {
+            fn progress(&mut self, p: Progress) {
+                if p.stage == self.stage {
+                    assert!(self.seen <= p.processed);
+                    if let Some(total) = p.total {
+                        assert!(p.processed <= total);
+                    }
+                    self.seen = p.processed;
+                    self.cancelled = p.processed >= self.threshold;
+                }
+            }
+            fn cancelled(&mut self) -> bool {
+                self.cancelled
+            }
+        }
+        for reverse in [false, true] {
+            let mut text = String::new();
+            for i in 0..(SORT_BATCH * 2 + 1) {
+                let offset = if reverse { SORT_BATCH * 2 - i } else { i };
+                text.push_str(&hex_record(offset as u16, 0, &[offset as u8]));
+            }
+            text.push_str(&hex_record(0, 1, &[]));
+            for (stage, threshold) in [
+                (Stage::ReadSource, 1),
+                (Stage::OrganizeHex, SORT_BATCH as u64),
+                (Stage::OrganizeHex, (SORT_BATCH * 2 + 1) as u64),
+            ] {
+                let mut ctl = CancelAt {
+                    stage,
+                    threshold,
+                    seen: 0,
+                    cancelled: false,
+                };
+                assert!(matches!(
+                    parse(
+                        &mut text.as_bytes(),
+                        text.len() as u64,
+                        4 * 1024 * 1024,
+                        &mut ctl
+                    ),
+                    Err(Error::Cancelled)
+                ));
+                assert!(ctl.seen >= threshold);
+            }
+            let sparse = parse(
+                &mut text.as_bytes(),
+                text.len() as u64,
+                4 * 1024 * 1024,
+                &mut NoControl,
+            )
+            .unwrap()
+            .0;
+            assert_eq!(sparse.defined(), (SORT_BATCH * 2 + 1) as u64);
+        }
     }
 }
