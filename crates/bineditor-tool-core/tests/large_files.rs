@@ -351,7 +351,7 @@ fn sparse_test_guard_refuses_unconfirmed_extension_and_measures_errors() {
     for problem in 0..3 {
         let result = prepare_sparse(
             &file,
-            1u64 << 32,
+            17,
             |_| {
                 if problem == 0 {
                     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
