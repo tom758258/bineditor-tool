@@ -1043,6 +1043,7 @@ impl Workspace {
         &mut self,
         ctx: &egui::Context,
         result: Result<Option<u8>, Error>,
+        show_progress: bool,
     ) -> std::sync::mpsc::Sender<()> {
         let serial = self.next_id();
         let t = self.active_tab_mut().unwrap();
@@ -1059,7 +1060,16 @@ impl Workspace {
         t.demand = Some(key);
         let mut doc = t.doc.take().unwrap();
         let (release, wait) = std::sync::mpsc::channel();
-        let job = task(ctx, "held-count-result", move |control| {
+        let signal = if show_progress {
+            Arc::new(Signal {
+                since: Instant::now() - Duration::from_millis(500),
+                progress: Mutex::new(None),
+                cancel: AtomicBool::new(false),
+            })
+        } else {
+            Signal::new()
+        };
+        let job = task_with_signal(ctx, "held-count-result", signal, move |control| {
             wait.recv().unwrap();
             let result = result.and_then(|marker| {
                 let view = if let Some(marker) = marker {

@@ -1382,17 +1382,28 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use egui::{FontId, Pos2};
-    fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
-        fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {
+    fn find_texts(out: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+        fn collect(shape: &egui::Shape, label: &str, matches: &mut Vec<Pos2>) {
             match shape {
                 egui::Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.pos + t.galley.rect.center().to_vec2())
+                    matches.push(t.pos + t.galley.rect.center().to_vec2());
                 }
-                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| find(s, label)),
-                _ => None,
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, label, matches);
+                    }
+                }
+                _ => {}
             }
         }
-        out.shapes.iter().find_map(|s| find(&s.shape, label))
+        let mut matches = Vec::new();
+        for shape in &out.shapes {
+            collect(&shape.shape, label, &mut matches);
+        }
+        matches
+    }
+    fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        find_texts(out, label).first().copied()
     }
     #[test]
     fn font_coverage_and_equal_data_width() {
@@ -2246,7 +2257,7 @@ mod tests {
                 .unwrap()
                 .position
                 .choose_range(old, rows);
-            let release = a.ws.hold_count_result_for_test(&ctx, result);
+            let release = a.ws.hold_count_result_for_test(&ctx, result, !apply);
             a.number = NumberDialog::new(a.ws.active_tab().unwrap(), range);
             let dialog = a.number.as_mut().unwrap();
             if changed {
@@ -2264,7 +2275,14 @@ mod tests {
             } else {
                 "取消 / Cancel"
             };
-            let pos = find_text(&out, label).expect("numeric dialog action");
+            let matches = find_texts(&out, label);
+            if !apply {
+                // Force the progress Cancel and modal Cancel to coexist,
+                // independent of scheduler speed. Last-painted is the modal
+                // foreground action, not the blocked progress control.
+                assert_eq!(matches.len(), 2);
+            }
+            let pos = matches.last().copied().expect("numeric dialog action");
             let button = |pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -2519,7 +2537,7 @@ mod tests {
                 let t = app.ws.active_tab_mut().unwrap();
                 t.position
                     .choose_range(ByteRange::inclusive(2, 3).unwrap(), t.visible_rows);
-                let release = app.ws.hold_count_result_for_test(&ctx, Err(error));
+                let release = app.ws.hold_count_result_for_test(&ctx, Err(error), false);
                 release.send(()).unwrap();
                 while !app.ws.reading_finished_for_test() {
                     assert!(std::time::Instant::now() < deadline);
