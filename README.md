@@ -3,8 +3,8 @@
 [繁體中文](README.zh-TW.md)
 
 A native Windows and Linux binary/Intel HEX editor under development. The
-current version (0.1.0) only provides the phase-0 address-conversion demonstration,
-not file editing. The 10 synthetic bytes are held in memory; switching the
+current version (0.1.0) provides the phase-0 desktop address-conversion demonstration
+and phase-1 Core document opening, not file editing. The 10 synthetic bytes are held in memory; switching the
 display unit (1, 2, or 4 bytes/address) changes only grouping and address display.
 The window also demonstrates Traditional Chinese, fixed-width hexadecimal data,
 and system/light/dark themes. Nothing is saved on exit.
@@ -13,7 +13,7 @@ and system/light/dark themes. Nothing is saved on exit.
 
 | Component | Responsibility |
 | --- | --- |
-| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic; no GUI dependencies. |
+| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic and BIN/Intel HEX loading; no GUI dependencies. |
 | [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
 
 Both packages use one Cargo workspace, version and root lockfile.
@@ -70,10 +70,68 @@ on Linux only. Native desktop, font legibility, graphics backend, DPI, and
 normal closure require separate real platform checks. CI alone does not
 prove them.
 
+### Core document opening
+
+`Document::open` and `open_with_control` open regular files read-only at the OS
+level. Automatic format detection recognizes `.bin` and `.hex` case-insensitively;
+an explicit format overrides the suffix. An unknown suffix requires an explicit
+selection. Core never alters the source. It records the original path, canonical
+path, OS file identity, length and modification time; memory-loaded documents
+also record the SHA-256 of the raw source bytes (including HEX text/line endings).
+`Permission` describes future editing eligibility, not a write operation.
+
+- BIN at or below 256 MiB uses contiguous memory; larger BIN stays read-only with
+  1 MiB pages and a true eight-page LRU cache. Contiguous loads confirm EOF
+  even for a declared zero-byte source. Sequential reads bypass the page cache.
+  Each paged read verifies the opened handle and both named source paths before
+  and after (identical native path strings need only one named check);
+  detected modification or failed verification invalidates the document.
+- Intel HEX preserves sparse byte addresses, merges adjacent defined data and
+  represents gaps by length, not synthesized data. Record types 00–05 are
+  supported; type 02 wraps the 16-bit offset within its segment, whereas type
+  04 extends linearly within the 32-bit address range. Start-address records
+  are separate metadata. Format errors return a physical line and
+  `HexErrorKind`. Identical overlaps count once, conflicting bytes are rejected.
+  More than 256 MiB of unique data is read-only if successfully loaded; a 1 GiB internal working-allocation
+  ceiling (including provenance/index/temporary allocations) rejects input
+  that cannot be safely organized within it.
+- `ByteRange` is checked, half-open and byte-based. Display grouping remains
+  1/2/4 bytes per address, with no padding at the final partial group. A request
+  can return at most 8 MiB of defined bytes and has a separate 32 MiB result
+  allocation ceiling. Large scans use bounded requests. The synchronous control
+  callback reports progress and supports cancellation between reads and
+  organizing batches; it cannot interrupt a pending OS read.
+
+Routine tests cover small files and injected resource limits. Explicit large-file
+acceptance creates disposable synthetic files (including sparse files above
+4 GiB and up to roughly 738 MB of HEX text per short-record threshold case).
+Run on 64-bit Linux or Windows, not as daily CI. Confirm the actual temporary
+volume, available disk space and RAM, including build and system headroom.
+On Windows the 4 GiB case must confirm the sparse-file attribute before
+extending; on Linux it first tests hole allocation. The test stops if sparse
+setup or capacity checks fail; it never falls back to a dense 4 GiB file.
+Run one case at a time for process peak measurements (Linux VmRSS/VmHWM in
+KiB, Windows working-set/peak working-set in bytes, logical and allocated file
+sizes in bytes). A failed measurement fails the test; missing platform evidence
+is not a pass. The full ignored group runs serially in one process, so peaks
+may include earlier cases and subcases:
+
+```sh
+cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --test-threads=1 --nocapture
+# Or run an individual case, e.g. the sparse BIN above 4 GiB:
+cargo test --release --locked -p bineditor-tool-core --test large_files -- --ignored --exact actual_sparse_bin_32 --test-threads=1 --nocapture
+```
+
+The ignored `actual_short_record_capacity_34` additionally verifies 16-byte
+records at 128/192/256 MiB and 128-byte records at 192/256 MiB without raising
+the working-allocation ceiling.
+
 ## Limitations
 
-BIN/Intel HEX loading, editing, undo/redo, comparisons, settings, Help, packaging
-and release acceptance are later phases. No real files are read or written here.
+Desktop file opening, editing, saving, undo/redo, comparisons, settings, Help,
+packaging and release acceptance are later phases. Only Core tests open files;
+the Desktop demonstration continues to use synthetic bytes. No source-writing
+operation exists.
 The embedded Traditional Chinese font is a limited demonstration subset; full
 future UI and arbitrary filename coverage is not yet implemented.
 
