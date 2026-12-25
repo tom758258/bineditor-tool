@@ -16,7 +16,7 @@ Keep changes small, preserve clear component ownership, and do not build future 
 - Core owns byte and address calculations, storage, parsing, conversion, editing, undo/redo, validation, search, comparison, checksums and safe file operations. Return structured results and errors that Desktop can localize.
 - Desktop owns windows, tabs, focus, selections, rendering, action routing, task coordination, confirmations, preferences, bookmarks, recent paths and offline Help. Keep UI commands thin. Reuse Core decisions for previews and execution.
 - Keep project maintenance programs in root `scripts/`. Build, verification, packaging and documentation tools may run during development. The distributed editor must run without the source tree, scripts or a Python installation.
-- Keep the initial product to Core and Desktop. Do not add another crate, CLI, Worker, IPC service, web frontend or plug-in system without a concrete requirement.
+- Keep the initial product to Core and Desktop. Desktop may manage background threads within its own process. Do not add another crate, CLI, separate worker process, IPC service, web frontend or plug-in system without a concrete requirement.
 
 ## 3. Binary Data And File Safety
 
@@ -25,14 +25,14 @@ Keep changes small, preserve clear component ownership, and do not build future 
 - Apply the 256 MiB editing limit to BIN length or defined Intel HEX data. Use bounded reads for larger read-only inputs. Do not allocate a dense buffer for the entire sparse address span.
 - Apply the same permission, bounds, capacity and destination checks to every entry point. Protect read-only and comparison sources, including against export to a source through a path alias. Comparison has no merge or edit path.
 - Validate a complete operation before applying it. Overwrite must never silently extend the file. Reject invalid or unrepresentable edits as a whole. Preserve the difference between overwrite, insertion, range deletion and filling.
-- Keep each committed bulk edit as one undoable operation. Bound combined undo/redo history to 512 MiB and 200 operations. Use in-memory changes only. Never spill history to disk.
-- Protect the original file and unsaved edits on save failure. Check external changes and overwrites. Use a safe replacement strategy for saves. Temporary files for safe output are separate from undo storage. Update the path and saved state only after success. Selection export leaves the source unchanged.
+- Keep independent undo and redo stacks for each editable document. Undo and redo act on the active document. Across all documents and both stacks combined, limit history to 512 MiB and 200 operations. Count each committed bulk edit as one operation. If a single edit cannot fit, reject it before changing data or evicting history. Keep history in memory only. Never spill it to disk.
+- Check for external changes and enforce overwrite confirmations. Stage output in the destination directory and use safe replacement. Never fall back to truncating the original. Failures and cancellations before replacement must leave the original intact. Preserve unsaved edits on failure or cancellation. Temporary files for safe output are separate from undo storage. Update the path and saved state only after confirmed success. Selection export leaves the source unchanged.
 
 ## 4. Desktop And Background Work
 
 - Follow existing Desktop conventions for equivalent operations. Keep commands, menus, toolbar, shortcuts, context menus and Help aligned. Respect focused text input, IME composition, modal dialogs and the active comparison side.
 - Render visible data and request bounded ranges. Keep long work off the UI thread. Associate results with their document, revision and operation. Reject stale results after edits, cancellation, tab changes or closure as applicable.
-- Protect conflicting changes during a job. Handle errors, cancellation, cleanup and shutdown explicitly. Do not present a failed or partial operation as successful or silently discard the primary error during cleanup.
+- Protect conflicting changes during a job. Handle errors, cancellation, cleanup and shutdown explicitly. For file output, allow cancellation only before final replacement begins. Once replacement starts, wait for completion, verify the actual state on disk and report the outcome, including any uncertainty. Never report a committed replacement as cancelled or a failed or partial operation as successful. Report cleanup errors alongside the primary error.
 - Keep user preferences and session state separate from firmware. Avoid logging file contents, clipboard data, sensitive paths or other private information.
 
 ## 5. Repository Hygiene And Dependencies

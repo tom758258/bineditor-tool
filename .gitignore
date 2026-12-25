@@ -3,11 +3,7 @@
 target/
 *.rs.bk
 
-# Environment / local configuration
-.env
-.env.local
-.env.*
-!.env.example
+# Python environment and caches
 .venv/
 __pycache__/
 *.py[cod]
@@ -64,3 +60,12 @@ Local/
 !/tests/fixtures/**/*.[rR][oO][mM]
 !/tests/fixtures/**/*.[iI][hH][eE][xX]
 !/tests/fixtures/**/*.[iI][hH][xX]
+
+# Backups may contain the original firmware, even with a custom extension.
+*.[bB][aA][kK]
+
+# Keep environment files private even when a fixture extension matches.
+.env
+.env.local
+.env.*
+!.env.example
