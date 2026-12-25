@@ -1759,14 +1759,25 @@ pub(crate) mod tests {
         out.textures_delta.clear();
         assert_eq!(w.notice.as_deref(), Some("Opened"));
         w.success_at = Some(Instant::now() - Duration::from_secs(3));
-        let mut out = ctx.run_ui(egui::RawInput::default(), |_| w.poll(&ctx));
+        // Observe explicit requests (rather than egui's own initial repaint)
+        // even when the previous frame already requested an immediate paint.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = calls.clone();
+        ctx.set_repaint_observer(move |info| {
+            if info.delay == Duration::ZERO {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            let before = calls.load(Ordering::SeqCst);
+            w.poll(&ctx);
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+            w.poll(&ctx);
+            assert_eq!(calls.load(Ordering::SeqCst), before + 1);
+        });
         out.textures_delta.clear();
         assert!(w.notice.is_none());
         assert_eq!(w.failure.as_deref(), Some("keep error"));
-        assert_eq!(
-            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
-            Duration::ZERO
-        );
     }
     #[test]
     fn same_identity_changed_snapshot_and_waiting_replacement_are_rejected() {

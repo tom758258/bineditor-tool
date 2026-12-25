@@ -216,7 +216,7 @@ pub(crate) struct App {
     ime: bool,
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
-    context_select_all: bool,
+    context_select_all: Option<DocumentId>,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -274,7 +274,7 @@ impl App {
             ime: false,
             keyboard_menu: false,
             keyboard_anchor: None,
-            context_select_all: false,
+            context_select_all: None,
         }
     }
     fn modal(&self) -> bool {
@@ -1260,7 +1260,9 @@ impl App {
         // The context popup is rendered beside an already-painted grid.
         // Commit its selection command before drawing the following frame,
         // keeping the selection highlights and status on the same snapshot.
-        if std::mem::take(&mut self.context_select_all) {
+        if let Some(id) = self.context_select_all.take()
+            && self.ws.active == Some(id)
+        {
             self.execute(Command::All, &ctx);
         }
         self.keys(&ctx);
@@ -1334,7 +1336,7 @@ impl App {
         });
         if let Some(c) = command {
             if c == Command::All {
-                self.context_select_all = true;
+                self.context_select_all = self.ws.active;
                 ctx.request_repaint();
             } else {
                 self.execute(c, &ctx);
@@ -2706,6 +2708,86 @@ mod tests {
             512
         );
         assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+
+        // An already parsed second file can be adopted at the end of the
+        // click-release frame. The delayed context command belongs to the
+        // old active document, and must never select the newly opened tab.
+        let old_id = app.ws.active.unwrap();
+        let t = app.ws.active_tab_mut().unwrap();
+        t.position.choose(0, false, t.visible_rows);
+        frame(&mut app, vec![]);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Secondary, true),
+            ],
+        );
+        let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
+        let menu = find_text(&out, COMMAND_LABELS[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+            .unwrap();
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(menu),
+                button(menu, PointerButton::Primary, true),
+            ],
+        );
+        let second = temp.0.join("second.bin");
+        std::fs::write(&second, b"new document").unwrap();
+        app.ws.launch_open(
+            OpenRequest::selected(second, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        while !app.ws.opening_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        app.ws.poll(&ctx); // authorize actual source acceptance worker
+        while !app.ws.opening_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(&mut app, vec![button(menu, PointerButton::Primary, false)]);
+        frame(&mut app, vec![]);
+        assert_ne!(app.ws.active, Some(old_id));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.ws
+                .tabs
+                .iter()
+                .find(|t| t.id == old_id)
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        app.ws.switch(old_id);
+        frame(&mut app, vec![]);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
 
         // A long failure history must not hide the Cancel button. Its painted
         // position is above the status row at wide and narrow widths.
