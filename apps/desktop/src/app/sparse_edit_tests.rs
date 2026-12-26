@@ -388,39 +388,67 @@ fn sparse_outside_click_does_not_type_old_gap() {
     assert_eq!(h.tab().content_version(), 0);
 }
 
-#[test]
-fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
-    let mut h = EditUi::new();
-    h.screen = egui::vec2(1440., 1000.);
-    h.open("review.hex", HEX_A, false);
-    hex_select(&mut h, 0x1000, 0x1000);
-    c_delete(&mut h);
-    let labels = c_texts(&h.frame(vec![]));
-    assert!(
-        labels
-            .iter()
-            .any(|s| s.contains("Shift does not update pointers"))
-    );
-    assert!(labels.iter().any(|s| s.contains("After: 0x1002–0x1002")));
-    assert!(!labels.iter().any(|s| s == "— — BB"));
-    h.click("取消 / Cancel");
-    hex_select(&mut h, 0x1003, 0x1003);
-    c_delete(&mut h);
-    let labels = c_texts(&h.frame(vec![]));
-    assert!(labels.iter().any(|s| s.contains("No movement")));
-    let prefix = "保留前段 / Retained prefix: 0x1000～0x1000";
-    // The bounded preview is scrollable; the lower label is not required
-    // to be painted in the initial frame at every platform/path length.
+// Both preview dialogs intentionally bound their scroll area. Collect
+// actually painted text from real wheel input across the scrollable body,
+// independent of path length, platform font metrics and cached scroll offset.
+fn review_visible_dialog_labels(h: &mut EditUi, required: &[&str]) -> Vec<String> {
+    fn visible_texts(out: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        fn collect(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<(String, Pos2)>) {
+            match s {
+                egui::Shape::Text(t) => {
+                    let center = t.pos + t.galley.rect.center().to_vec2();
+                    if clip.contains(center) {
+                        out.push((t.galley.text().to_owned(), center));
+                    }
+                }
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        collect(s, clip, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for s in &out.shapes {
+            collect(&s.shape, s.clip_rect, &mut v);
+        }
+        v
+    }
     let out = h.frame(vec![]);
-    if find_text(&out, prefix).is_none() {
-        let anchor = find_text(&out, "Before: 0x1000–0x1003").expect("preview scroll anchor");
-        let mut found = false;
+    let texts = visible_texts(&out);
+    let mut seen: std::collections::BTreeSet<_> = texts.iter().map(|(s, _)| s.clone()).collect();
+    let complete =
+        |seen: &std::collections::BTreeSet<String>| required.iter().all(|s| seen.contains(*s));
+    if complete(&seen) {
+        return seen.into_iter().collect();
+    }
+    // These uniquely identify content INSIDE the scroll area. Their
+    // current clip-checked center is a fixed wheel position in the viewport.
+    let anchor = texts
+        .iter()
+        .find(|(s, _)| {
+            s == "起點 (Byte) / Start"
+                || s == "HEX 序列 / HEX pattern"
+                || s == "HEX"
+                || s == "DEC"
+                || s.starts_with("Before: ")
+                || s.starts_with("After: ")
+                || s == "修改前 / Before"
+                || s == "修改後 / After"
+                || s.starts_with("保留前段 / Retained prefix:")
+        })
+        .map(|(_, p)| *p)
+        .expect("visible scroll area anchor");
+    // A new dialog may inherit a stale scroll position. Search both
+    // directions, rather than assuming its first rendered frame is at the top.
+    for delta in [72., -72.] {
         for _ in 0..24 {
             h.frame(vec![
                 egui::Event::PointerMoved(anchor),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., -48.),
+                    delta: egui::vec2(0., delta),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Unknown,
                     modifiers: Modifiers::NONE,
@@ -428,26 +456,58 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
             ]);
             for _ in 0..4 {
                 let out = h.frame(vec![]);
-                if find_text(&out, prefix).is_some() {
-                    found = true;
-                    break;
+                seen.extend(visible_texts(&out).into_iter().map(|(s, _)| s));
+                if complete(&seen) {
+                    return seen.into_iter().collect();
                 }
             }
-            if found {
-                break;
-            }
         }
-        assert!(
-            found,
-            "retained prefix must be reachable: {:?}",
-            c_texts(&h.frame(vec![]))
-        );
     }
-    assert!(
-        !labels
-            .iter()
-            .any(|s| s.contains("Shift does not update pointers"))
+    panic!("preview labels not reachable: required={required:?}, seen={seen:?}");
+}
+
+#[test]
+fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1000., 700.);
+    h.open("review.hex", HEX_A, false);
+    hex_select(&mut h, 0x1000, 0x1000);
+    c_delete(&mut h);
+    // Force wrapping/clipping in Linux too, without changing actual target.
+    h.app.size_dialog.as_mut().unwrap().name =
+        format!("C:/{}review.hex", "long fixture folder/".repeat(18));
+    h.frame(vec![]);
+    let preview = h.app.size_dialog.as_ref().unwrap().ready_preview().unwrap();
+    let sparse = preview.sparse.as_ref().unwrap();
+    assert_eq!(sparse.new_bounds, ByteRange::new(0x1002, 0x1003).unwrap());
+    assert_eq!(sparse.after_cells, [Some(0xbb)]);
+    assert!(sparse.after_tail.is_empty());
+    assert_eq!(sparse.after_omitted, 0);
+    assert_eq!(sparse.moved_segments, 1);
+    let labels = review_visible_dialog_labels(
+        &mut h,
+        &[edit_dialog::HEX_SHIFT_WARNING, "After: 0x1002–0x1002"],
     );
+    assert!(!labels.iter().any(|s| s == "— — BB"));
+    h.click("取消 / Cancel");
+    hex_select(&mut h, 0x1003, 0x1003);
+    c_delete(&mut h);
+    h.app.size_dialog.as_mut().unwrap().name =
+        format!("C:/{}review.hex", "long fixture folder/".repeat(18));
+    h.frame(vec![]);
+    let preview = h.app.size_dialog.as_ref().unwrap().ready_preview().unwrap();
+    let sparse = preview.sparse.as_ref().unwrap();
+    assert_eq!(sparse.new_bounds, ByteRange::new(0x1000, 0x1001).unwrap());
+    assert!(sparse.after_cells.is_empty());
+    assert_eq!(sparse.moved_segments, 0);
+    let labels = review_visible_dialog_labels(
+        &mut h,
+        &[
+            "處理長度 / Operation length: 0x1 (1) Bytes · 無搬移 / No movement",
+            "保留前段 / Retained prefix: 0x1000～0x1000",
+        ],
+    );
+    assert!(!labels.iter().any(|s| s == edit_dialog::HEX_SHIFT_WARNING));
     h.click("取消 / Cancel");
     h.open(
         "review-high.hex",
@@ -460,13 +520,9 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
     h.frame(vec![egui::Event::Text("AA".into())]);
     h.frame(vec![]);
     assert!(h.app.pattern_dialog.is_some());
-    let labels = c_texts(&h.frame(vec![]));
-    assert!(
-        labels
-            .iter()
-            .any(|s| s.contains("Shifted last address 0x100000000 exceeds 0xFFFFFFFF")),
-        "actual frame labels: {labels:?}"
-    );
+    let expected =
+        "位移後檔尾超界 / Shifted last address 0x100000000 exceeds 0xFFFFFFFF (shift 1 Bytes)";
+    review_visible_dialog_labels(&mut h, &[expected]);
     h.click("取消 / Cancel");
     assert_eq!(h.tab().content_version(), 0);
 }

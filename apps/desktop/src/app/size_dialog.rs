@@ -438,6 +438,13 @@ impl SizeDialog {
         };
         (outside, p.old_len > 0 && p.new_len == 0)
     }
+    #[cfg(test)]
+    pub(super) fn ready_preview(&self) -> Option<&EditPreview> {
+        match &self.state {
+            Preview::Ready(preview, _) => Some(preview),
+            _ => None,
+        }
+    }
     fn preview_ui(&self, ui: &mut egui::Ui) {
         ui.label(format!("目標 / Target: {}", self.name));
         ui.label(format!(
