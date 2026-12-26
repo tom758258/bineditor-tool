@@ -62,6 +62,14 @@ impl AddressUnit {
         }
     }
 
+    /// Length of a new document ending at the inclusive displayed address.
+    pub fn inclusive_end_length(self, address: u64) -> Result<u64, AddressError> {
+        address
+            .checked_add(1)
+            .ok_or(AddressError::Overflow)
+            .and_then(|groups| self.group_start(groups))
+    }
+
     /// Byte address of the first byte in a displayed group.
     ///
     /// Does not imply that the byte is defined or within a document.
@@ -72,9 +80,40 @@ impl AddressUnit {
     }
 }
 
+/// Checked byte length of repeated groups; the operation validates its own
+/// zero-length and document-size limits.
+pub fn checked_group_length(groups: u64, bytes_per_group: u64) -> Result<u64, Error> {
+    groups.checked_mul(bytes_per_group).ok_or(Error::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_length_helpers_hold_inclusive_and_overflow_contracts() {
+        for unit in [
+            AddressUnit::Byte,
+            AddressUnit::TwoBytes,
+            AddressUnit::FourBytes,
+        ] {
+            assert_eq!(unit.inclusive_end_length(0), Ok(unit.bytes()));
+            assert_eq!(unit.inclusive_end_length(2), Ok(3 * unit.bytes()));
+            assert_eq!(
+                unit.inclusive_end_length(u64::MAX),
+                Err(AddressError::Overflow)
+            );
+            assert_eq!(
+                unit.inclusive_end_length(u64::MAX / unit.bytes()),
+                Err(AddressError::Overflow)
+            );
+        }
+        assert_eq!(checked_group_length(100, 3).unwrap(), 300);
+        assert!(matches!(
+            checked_group_length(u64::MAX, 3),
+            Err(Error::Overflow)
+        ));
+    }
 
     #[test]
     fn display_units_have_exact_quotients_and_remainders() {
@@ -158,10 +197,11 @@ mod source;
 mod test_support;
 
 pub use document::{
-    ByteRange, Control, Document, EDIT_LIMIT, EditResult, Error, Format, FormatChoice, Fragment,
-    HEX_WORK_BUDGET, HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistorySummary,
-    MAX_CACHED_PAGES, MAX_READ_BYTES, NoControl, OpenOptions, PAGE_SIZE, Permission, Progress,
-    ReadMode, ReadStats, Stage, StorageKind,
+    ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditPreview, EditResult, EditSnapshot,
+    Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET, HISTORY_BYTES, HISTORY_STEPS,
+    HexErrorKind, History, HistoryMove, HistorySummary, MAX_CACHED_PAGES, MAX_READ_BYTES,
+    MemoryUsage, NoControl, OpenOptions, PAGE_SIZE, Permission, PreparedEdit, Progress, ReadMode,
+    ReadStats, Stage, StorageKind, parse_hex_pattern,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};

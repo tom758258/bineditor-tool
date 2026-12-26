@@ -5,13 +5,17 @@
 A native Windows and Linux binary/Intel HEX editor under development. The
 current version (0.1.0) opens real BIN and Intel HEX files into a
 workspace with independent tabs, sparse data display, exact byte navigation,
-and selection. Display grouping is 1, 2, or 4 bytes/address. Editable memory BIN supports single-Byte HEX overwrite and per-document Undo/Redo with global limits. No source file can be saved or written in this phase. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
+and selection. Display grouping is 1, 2, or 4 bytes/address. Editable contiguous
+BIN supports new unnamed documents, single-Byte HEX overwrite/insertion,
+pattern writes, repetition and filling a selection. Undo/Redo is per document
+with global limits. All changes are in memory: saving and writing sources
+remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
 ## Development
 
 | Component | Responsibility |
 | --- | --- |
-| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic and BIN/Intel HEX loading; no GUI dependencies. |
+| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits and history; no GUI dependencies. |
 | [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
 
 Both packages use one Cargo workspace, version and root lockfile.
@@ -84,7 +88,7 @@ an explicit format overrides the suffix. An unknown suffix requires an explicit
 selection. Core never alters the source. It records the original path, canonical
 path, OS file identity, length and modification time; memory-loaded documents
 also record the SHA-256 of the raw source bytes (including HEX text/line endings).
-`Permission` describes future editing eligibility, not a disk write operation.
+`Permission` describes editing eligibility, not a disk write operation.
 
 - BIN at or below 256 MiB uses contiguous memory; larger BIN stays read-only with
   1 MiB pages and a true eight-page LRU cache. Contiguous loads confirm EOF
@@ -132,10 +136,28 @@ The ignored `actual_short_record_capacity_34` additionally verifies 16-byte
 records at 128/192/256 MiB and 128-byte records at 192/256 MiB without raising
 the working-allocation ceiling.
 
+### Memory BIN editing
+
+- Editable contiguous BIN documents and new unnamed BIN documents are limited
+  to 256 MiB. Requested read-only files, capacity-read-only files and Intel HEX
+  are not editable in this phase.
+- Core validates whole operations before committing them. Overwrite cannot
+  extend a document; insertion can grow it up to the limit. A new document's
+  initial fill is its comparison baseline. Opened BIN documents use their
+  opened snapshot. Original values are retained lazily in 4 KiB blocks for
+  differences at the **same Byte address**, not the identity of shifted data.
+- Undo and Redo jointly retain at most 200 entries and 512 MiB of history
+  across all documents. A single entry that exceeds the limit is rejected;
+  older reachable entries can be evicted only after preparation succeeds.
+  Document data and original-value blocks have their own memory costs.
+  Large edits can temporarily require substantial memory; history is never
+  spilled to disk.
+
 ## Limitations
 
-File editing, saving, undo/redo, comparisons, persistent settings, Help,
-packaging and release acceptance remain later phases. The workspace does not
+Range deletion, resizing, Intel HEX editing, import, grid clipboard operations,
+search/replacement, comparison, saving and exporting, persistent settings,
+Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the
 platform; the embedded UI font covers shipped labels, while arbitrary path
 characters require matching system fonts. Background cancellation cannot

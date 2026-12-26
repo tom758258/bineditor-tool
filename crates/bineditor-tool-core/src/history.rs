@@ -1,19 +1,163 @@
-//! Core history for equal-length memory BIN changes. No source I/O.
+//! Transactional memory BIN editing. Originals compare fixed Byte addresses;
+//! history retains one exchange payload, independent of baseline data.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::mem::size_of;
 
 pub const HISTORY_STEPS: usize = 200;
 pub const HISTORY_BYTES: u64 = 512 * 1024 * 1024;
+const BLOCK: usize = 4096;
+const CHUNK: usize = 65536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
+thread_local! {
+    // Inject allocation failure at an exact local preparation step, without
+    // stressing the host allocator or affecting parallel tests.
+    static FAIL_ALLOC: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+fn allocation(requested: u64) -> Result<(), Error> {
+    #[cfg(test)]
+    {
+        if FAIL_ALLOC.with(|f| {
+            if let Some(n) = f.get() {
+                if n == 0 {
+                    return true;
+                }
+                f.set(Some(n - 1));
+            }
+            false
+        }) {
+            return Err(Error::Allocation { requested });
+        }
+    }
+    let _ = requested;
+    Ok(())
+}
+fn allocate<T>(count: usize) -> Result<Vec<T>, Error> {
+    let requested = (count as u64)
+        .checked_mul(size_of::<T>() as u64)
+        .ok_or(Error::Overflow)?;
+    allocation(requested)?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(count)
+        .map_err(|_| Error::Allocation { requested })?;
+    Ok(v)
+}
+pub(super) fn allocate_bytes(count: usize) -> Result<Vec<u8>, Error> {
+    allocate(count)
+}
+
+struct OriginalBlock {
+    bytes: Vec<u8>,
+    different: usize,
+}
+pub(super) struct Originals {
+    base: u64,
+    slots: Vec<Option<OriginalBlock>>,
+    count: usize,
+}
+impl Originals {
+    pub(super) fn new(base: u64) -> Result<Self, Error> {
+        let n = usize::try_from(base.div_ceil(BLOCK as u64)).map_err(|_| Error::Overflow)?;
+        let mut slots = allocate(n)?;
+        slots.resize_with(n, || None);
+        Ok(Self {
+            base,
+            slots,
+            count: 0,
+        })
+    }
+    pub(super) fn base_len(&self) -> u64 {
+        self.base
+    }
+    pub(super) fn has_diffs(&self) -> bool {
+        self.count != 0
+    }
+    pub(super) fn baseline(&self, address: u64) -> Option<u8> {
+        if address >= self.base {
+            return None;
+        }
+        let a = address as usize;
+        self.slots
+            .get(a / BLOCK)?
+            .as_ref()?
+            .bytes
+            .get(a % BLOCK)
+            .copied()
+    }
+    fn apply(&mut self, changes: Vec<BlockChange>) {
+        for c in changes {
+            match c {
+                BlockChange::Add(i, block) => {
+                    debug_assert!(self.slots[i].is_none());
+                    self.slots[i] = Some(block);
+                    self.count += 1;
+                }
+                BlockChange::Count(i, different) => {
+                    self.slots[i].as_mut().expect("existing block").different = different
+                }
+                BlockChange::Remove(i) => {
+                    self.slots[i] = None;
+                    self.count -= 1;
+                }
+            }
+        }
+    }
+}
+enum BlockChange {
+    Add(usize, OriginalBlock),
+    Count(usize, usize),
+    Remove(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditMode {
+    Overwrite,
+    Insert,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditPreview {
+    pub id: u64,
+    pub version: u64,
+    pub range: ByteRange,
+    pub mode: EditMode,
+    pub old_len: u64,
+    pub new_len: u64,
+    pub changed_bytes: u64,
+    pub moved_bytes: u64,
+    pub moved_range: Option<ByteRange>,
+    /// Current values in the overwritten range; insertion replaces no bytes.
+    pub before_first: Vec<u8>,
+    pub before_last: Vec<u8>,
+    pub before_omitted: u64,
+    /// Payload bytes of the prospective history entry, excluding metadata.
+    pub history_payload_bytes: u64,
+    pub first: Vec<u8>,
+    pub last: Vec<u8>,
+    pub omitted: u64,
+    pub pattern_sha256: [u8; 32],
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryUsage {
+    pub data_len: u64,
+    pub data_capacity: u64,
+    pub baseline_len: u64,
+    pub original_blocks: usize,
+    pub original_bytes: u64,
+    pub original_capacity: u64,
+    pub original_index_bytes: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditResult {
     pub range: ByteRange,
     pub version: u64,
     pub changed: bool,
     pub evicted: usize,
+    pub mode: EditMode,
+    pub old_len: u64,
+    pub new_len: u64,
 }
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HistorySummary {
     pub undo: usize,
     pub redo: usize,
@@ -21,17 +165,739 @@ pub struct HistorySummary {
     pub bytes: u64,
     pub next_undo: Option<ByteRange>,
     pub next_redo: Option<ByteRange>,
+    pub next_undo_mode: Option<EditMode>,
+    pub next_redo_mode: Option<EditMode>,
+}
+pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
+    fn digit(b: u8) -> Result<u8, Error> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(Error::InvalidPattern),
+        }
+    }
+    let mut count = 0usize;
+    for word in text.split_ascii_whitespace() {
+        if !word.len().is_multiple_of(2) {
+            return Err(Error::InvalidPattern);
+        }
+        for b in word.bytes() {
+            digit(b)?;
+        }
+        count = count.checked_add(word.len() / 2).ok_or(Error::Overflow)?;
+    }
+    if count == 0 {
+        return Err(Error::InvalidPattern);
+    }
+    if count as u64 > EDIT_LIMIT {
+        return Err(Error::ResourceLimit {
+            requested: count as u64,
+            limit: EDIT_LIMIT,
+        });
+    }
+    let mut bytes = allocate_bytes(count)?;
+    for word in text.split_ascii_whitespace() {
+        for pair in word.as_bytes().as_chunks::<2>().0 {
+            bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+        }
+    }
+    Ok(bytes)
+}
+fn bounds_for(
+    old_len: u64,
+    start: u64,
+    len: u64,
+    mode: EditMode,
+) -> Result<(ByteRange, u64), Error> {
+    if len == 0 {
+        return Err(Error::InvalidRange);
+    }
+    let range = ByteRange::from_len(start, len)?;
+    let bounds = ByteRange::from_len(0, old_len)?;
+    let new_len = match mode {
+        EditMode::Overwrite => {
+            range.within(bounds)?;
+            old_len
+        }
+        EditMode::Insert => {
+            if start > old_len {
+                return Err(Error::OutOfBounds {
+                    requested: range,
+                    bounds,
+                });
+            }
+            old_len.checked_add(len).ok_or(Error::Overflow)?
+        }
+    };
+    if new_len > EDIT_LIMIT {
+        return Err(Error::ResourceLimit {
+            requested: new_len,
+            limit: EDIT_LIMIT,
+        });
+    }
+    Ok((range, new_len))
+}
+#[derive(Clone)]
+pub struct EditSnapshot {
+    id: u64,
+    version: u64,
+    data: Arc<Vec<u8>>,
+    original: Arc<Originals>,
+}
+impl Document {
+    pub fn edit_snapshot(&self) -> Result<EditSnapshot, Error> {
+        if !self.can_edit() {
+            return Err(Error::EditUnavailable);
+        }
+        let Storage::Contiguous(data) = &self.storage else {
+            return Err(Error::EditUnavailable);
+        };
+        Ok(EditSnapshot {
+            id: self.id,
+            version: self.version,
+            data: data.clone(),
+            original: self.original.clone(),
+        })
+    }
+    /// Cheap capacity query for UI scheduling; unlike memory_usage this
+    /// does not scan baseline slots.
+    pub fn data_capacity(&self) -> u64 {
+        match &self.storage {
+            Storage::Contiguous(data) => data.capacity() as u64,
+            _ => 0,
+        }
+    }
+    pub fn memory_usage(&self) -> MemoryUsage {
+        let (len, cap) = match &self.storage {
+            Storage::Contiguous(data) => (data.len() as u64, data.capacity() as u64),
+            _ => (0, 0),
+        };
+        MemoryUsage {
+            data_len: len,
+            data_capacity: cap,
+            baseline_len: self.original.base,
+            original_blocks: self.original.count,
+            original_bytes: self
+                .original
+                .slots
+                .iter()
+                .flatten()
+                .map(|b| b.bytes.len() as u64)
+                .sum(),
+            original_capacity: self
+                .original
+                .slots
+                .iter()
+                .flatten()
+                .map(|b| b.bytes.capacity() as u64)
+                .sum(),
+            original_index_bytes: (self.original.slots.capacity()
+                * size_of::<Option<OriginalBlock>>()) as u64,
+        }
+    }
+    pub fn validate_pattern(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern_len: usize,
+        len: u64,
+        mode: EditMode,
+    ) -> Result<(ByteRange, u64), Error> {
+        self.edit_snapshot()?
+            .validate_pattern(id, version, start, pattern_len, len, mode)
+    }
+    pub fn preview_pattern(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+    ) -> Result<EditPreview, Error> {
+        self.edit_snapshot()?.preview_pattern(
+            id,
+            version,
+            start,
+            pattern,
+            len,
+            mode,
+            &mut NoControl,
+        )
+    }
+}
+fn append_pattern(
+    dst: &mut Vec<u8>,
+    pattern: &[u8],
+    len: usize,
+    control: &mut dyn Control,
+) -> Result<(), Error> {
+    for base in (0..len).step_by(CHUNK) {
+        check_cancel(control)?;
+        let end = (base + CHUNK).min(len);
+        if pattern.len() == 1 {
+            dst.resize(dst.len() + end - base, pattern[0]);
+        } else {
+            dst.extend((base..end).map(|i| pattern[i % pattern.len()]));
+        }
+    }
+    Ok(())
+}
+fn copy_bytes(source: &[u8], capacity: usize, control: &mut dyn Control) -> Result<Vec<u8>, Error> {
+    let mut v = allocate_bytes(capacity)?;
+    for chunk in source.chunks(CHUNK) {
+        check_cancel(control)?;
+        v.extend_from_slice(chunk);
+    }
+    Ok(v)
+}
+impl EditSnapshot {
+    fn validate(&self, id: u64, version: u64) -> Result<(), Error> {
+        if self.id != id || self.version != version {
+            return Err(Error::StaleEdit);
+        }
+        Ok(())
+    }
+    pub fn validate_pattern(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern_len: usize,
+        len: u64,
+        mode: EditMode,
+    ) -> Result<(ByteRange, u64), Error> {
+        self.validate(id, version)?;
+        if pattern_len == 0 {
+            return Err(Error::InvalidPattern);
+        }
+        bounds_for(self.data.len() as u64, start, len, mode)
+    }
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_pattern(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+        control: &mut dyn Control,
+    ) -> Result<EditPreview, Error> {
+        self.validate(id, version)?;
+        if pattern.is_empty() {
+            return Err(Error::InvalidPattern);
+        }
+        check_cancel(control)?;
+        let old_len = self.data.len() as u64;
+        let (range, new_len) = bounds_for(old_len, start, len, mode)?;
+        let changed_bytes = if mode == EditMode::Insert {
+            len
+        } else {
+            let mut changed = 0u64;
+            progress(control, Stage::PreviewEdit, 0, Some(len));
+            for base in (0..len as usize).step_by(CHUNK) {
+                check_cancel(control)?;
+                let end = (base + CHUNK).min(len as usize);
+                changed += (base..end)
+                    .filter(|&i| self.data[start as usize + i] != pattern[i % pattern.len()])
+                    .count() as u64;
+                progress(control, Stage::PreviewEdit, end as u64, Some(len));
+            }
+            changed
+        };
+        let head = len.min(16) as usize;
+        let tail = (len - head as u64).min(16) as usize;
+        let mut first = allocate_bytes(head)?;
+        first.extend((0..head).map(|i| pattern[i % pattern.len()]));
+        let mut last = allocate_bytes(tail)?;
+        last.extend((len as usize - tail..len as usize).map(|i| pattern[i % pattern.len()]));
+        let (before_first, before_last, before_omitted) = if mode == EditMode::Overwrite {
+            let start = start as usize;
+            let end = start + len as usize;
+            let mut before_first = allocate_bytes(head)?;
+            before_first.extend_from_slice(&self.data[start..start + head]);
+            let mut before_last = allocate_bytes(tail)?;
+            before_last.extend_from_slice(&self.data[end - tail..end]);
+            (before_first, before_last, len - head as u64 - tail as u64)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+        let moved_bytes = if mode == EditMode::Insert {
+            old_len - start
+        } else {
+            0
+        };
+        let moved_range = if moved_bytes > 0 {
+            Some(ByteRange::from_len(start, moved_bytes)?)
+        } else {
+            None
+        };
+        let mut hasher = Sha256::new();
+        for chunk in pattern.chunks(CHUNK) {
+            check_cancel(control)?;
+            hasher.update(chunk);
+        }
+        let pattern_sha256 = hasher.finalize().into();
+        check_cancel(control)?;
+        Ok(EditPreview {
+            id,
+            version,
+            range,
+            mode,
+            old_len,
+            new_len,
+            changed_bytes,
+            moved_bytes,
+            moved_range,
+            before_first,
+            before_last,
+            before_omitted,
+            history_payload_bytes: if changed_bytes == 0 { 0 } else { len },
+            first,
+            last,
+            omitted: len - head as u64 - tail as u64,
+            pattern_sha256,
+        })
+    }
+    /// Long work prepares an independent data buffer and only necessary
+    /// baseline updates. No live history or document state is touched.
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_pattern(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.prepare_pattern_internal(id, version, start, pattern, len, mode, true, control)
+    }
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_pattern_internal(
+        &self,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+        replacement: bool,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.validate(id, version)?;
+        if pattern.is_empty() {
+            return Err(Error::InvalidPattern);
+        }
+        let old_len = self.data.len() as u64;
+        let (range, new_len) = bounds_for(old_len, start, len, mode)?;
+        check_cancel(control)?;
+        let n = len as usize;
+        let start = start as usize;
+        if mode == EditMode::Overwrite {
+            let mut changed = false;
+            for base in (0..n).step_by(CHUNK) {
+                check_cancel(control)?;
+                if (base..(base + CHUNK).min(n))
+                    .any(|i| self.data[start + i] != pattern[i % pattern.len()])
+                {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                return Ok(PreparedEdit {
+                    id,
+                    version,
+                    mode,
+                    range,
+                    old_len,
+                    new_len,
+                    changed: false,
+                    splice: None,
+                    replacement: None,
+                    blocks: Vec::new(),
+                    entry: None,
+                    move_token: None,
+                    typing: None,
+                });
+            }
+        }
+        self.version.checked_add(1).ok_or(Error::Overflow)?;
+        // An insert retains precisely inserted bytes, not the moved tail.
+        // Overwrite retains one old exchange payload. Large pattern fills
+        // do not allocate a second expanded pattern.
+        let (removed, write, entry) = match mode {
+            EditMode::Overwrite => {
+                let old = copy_bytes(&self.data[start..start + n], n, control)?;
+                let p = copy_bytes(
+                    &pattern[..pattern.len().min(n)],
+                    pattern.len().min(n),
+                    control,
+                )?;
+                (n, Arc::new(p), Arc::new(old))
+            }
+            EditMode::Insert => {
+                let mut inserted = allocate_bytes(n)?;
+                append_pattern(&mut inserted, pattern, n, control)?;
+                let inserted = Arc::new(inserted);
+                (0, inserted.clone(), inserted)
+            }
+        };
+        let splice = Splice {
+            start,
+            removed,
+            write,
+            write_len: n,
+        };
+        self.prepare_splice(mode, range, splice, entry, replacement, None, control)
+    }
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_splice(
+        &self,
+        mode: EditMode,
+        range: ByteRange,
+        splice: Splice,
+        entry: Arc<Vec<u8>>,
+        replacement: bool,
+        move_token: Option<(u64, bool)>,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        let old_len = self.data.len() as u64;
+        let new_len = old_len
+            .checked_sub(splice.removed as u64)
+            .and_then(|n| n.checked_add(splice.write_len as u64))
+            .ok_or(Error::Overflow)?;
+        if new_len > EDIT_LIMIT {
+            return Err(Error::ResourceLimit {
+                requested: new_len,
+                limit: EDIT_LIMIT,
+            });
+        }
+        self.version.checked_add(1).ok_or(Error::Overflow)?;
+        let affected_end = if splice.removed == splice.write_len {
+            splice.start + splice.write_len
+        } else {
+            self.original.base as usize
+        };
+        let affected_end = affected_end.min(self.original.base as usize);
+        let affected_start = splice.start.min(affected_end);
+        let first = affected_start / BLOCK;
+        let end = affected_end.div_ceil(BLOCK);
+        let mut blocks = allocate(end - first)?;
+        let baseline_work = (affected_end - affected_start) as u64;
+        let total = baseline_work + if replacement { new_len } else { 0 };
+        progress(control, Stage::PrepareEdit, 0, Some(total));
+        for index in first..end {
+            check_cancel(control)?;
+            let base = index * BLOCK;
+            let lo = base.max(affected_start);
+            let hi = (base + BLOCK).min(affected_end);
+            if hi <= lo {
+                continue;
+            }
+            let existing = self.original.slots[index].as_ref();
+            let mut different = existing.map_or(0, |b| b.different);
+            for a in lo..hi {
+                let old = self.data[a];
+                let baseline = existing.map_or(old, |b| b.bytes[a - base]);
+                let after = splice.byte_after(&self.data, a);
+                match (old != baseline, after != baseline) {
+                    (true, false) => different -= 1,
+                    (false, true) => different += 1,
+                    _ => {}
+                }
+            }
+            match (existing, different) {
+                (Some(_), 0) => blocks.push(BlockChange::Remove(index)),
+                (Some(b), n) if b.different != n => blocks.push(BlockChange::Count(index, n)),
+                (None, n) if n > 0 => {
+                    let end = (base + BLOCK).min(self.original.base as usize);
+                    let bytes = copy_bytes(&self.data[base..end], end - base, control)?;
+                    blocks.push(BlockChange::Add(
+                        index,
+                        OriginalBlock {
+                            bytes,
+                            different: n,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+            progress(
+                control,
+                Stage::PrepareEdit,
+                (hi - affected_start) as u64,
+                Some(total),
+            );
+        }
+        let replacement = if replacement {
+            // Small future appends should not require another full-length
+            // background replacement. Retain at most 1 MiB of spare space,
+            // including across long replay/overwrite, never beyond EDIT_LIMIT.
+            let len = new_len as usize;
+            let ceiling = len.saturating_add(1024 * 1024).min(EDIT_LIMIT as usize);
+            let capacity = if len > self.data.capacity() {
+                ceiling
+            } else {
+                self.data.capacity().min(ceiling)
+            };
+            let mut data = allocate_bytes(capacity)?;
+            for chunk in self.data[..splice.start].chunks(CHUNK) {
+                check_cancel(control)?;
+                data.extend_from_slice(chunk);
+                progress(
+                    control,
+                    Stage::PrepareEdit,
+                    baseline_work + data.len() as u64,
+                    Some(total),
+                );
+            }
+            for base in (0..splice.write_len).step_by(CHUNK) {
+                check_cancel(control)?;
+                let end = (base + CHUNK).min(splice.write_len);
+                if splice.write.len() == 1 {
+                    data.resize(data.len() + end - base, splice.write[0]);
+                } else {
+                    data.extend((base..end).map(|i| splice.write[i % splice.write.len()]));
+                }
+                progress(
+                    control,
+                    Stage::PrepareEdit,
+                    baseline_work + data.len() as u64,
+                    Some(total),
+                );
+            }
+            for chunk in self.data[splice.start + splice.removed..].chunks(CHUNK) {
+                check_cancel(control)?;
+                data.extend_from_slice(chunk);
+                progress(
+                    control,
+                    Stage::PrepareEdit,
+                    baseline_work + data.len() as u64,
+                    Some(total),
+                );
+            }
+            Some(Arc::new(data))
+        } else {
+            None
+        };
+        check_cancel(control)?;
+        Ok(PreparedEdit {
+            id: self.id,
+            version: self.version,
+            mode,
+            range,
+            old_len,
+            new_len,
+            changed: true,
+            splice: Some(splice),
+            replacement,
+            blocks,
+            entry: Some(entry),
+            move_token,
+            typing: None,
+        })
+    }
+}
+struct Splice {
+    start: usize,
+    removed: usize,
+    write: Arc<Vec<u8>>,
+    write_len: usize,
+}
+impl Splice {
+    fn byte_after(&self, old: &[u8], address: usize) -> u8 {
+        if address < self.start {
+            old[address]
+        } else if address < self.start + self.write_len {
+            self.write[(address - self.start) % self.write.len()]
+        } else {
+            old[address - self.write_len + self.removed]
+        }
+    }
+    fn apply(self, data: &mut Vec<u8>, new_len: usize) {
+        let old_len = data.len();
+        if new_len > old_len {
+            data.resize(new_len, 0);
+        }
+        if self.removed != self.write_len {
+            data.copy_within(
+                self.start + self.removed..old_len,
+                self.start + self.write_len,
+            );
+        }
+        if self.write_len > 0 {
+            if self.write.len() == 1 {
+                data[self.start..self.start + self.write_len].fill(self.write[0]);
+            } else {
+                for (i, b) in data[self.start..self.start + self.write_len]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    *b = self.write[i % self.write.len()];
+                }
+            }
+        }
+        data.truncate(new_len);
+    }
+}
+pub struct PreparedEdit {
+    id: u64,
+    version: u64,
+    mode: EditMode,
+    range: ByteRange,
+    old_len: u64,
+    new_len: u64,
+    changed: bool,
+    splice: Option<Splice>,
+    replacement: Option<Arc<Vec<u8>>>,
+    blocks: Vec<BlockChange>,
+    entry: Option<Arc<Vec<u8>>>,
+    move_token: Option<(u64, bool)>,
+    typing: Option<u64>,
+}
+impl PreparedEdit {
+    pub fn with_typing_time(mut self, ms: u64) -> Self {
+        if self.range.len() == 1 && self.move_token.is_none() {
+            self.typing = Some(ms);
+        }
+        self
+    }
+}
+pub struct HistoryMove {
+    id: u64,
+    sequence: u64,
+    redo: bool,
+    mode: EditMode,
+    range: ByteRange,
+    payload: Arc<Vec<u8>>,
+}
+impl HistoryMove {
+    pub fn redo(&self) -> bool {
+        self.redo
+    }
+    pub fn mode(&self) -> EditMode {
+        self.mode
+    }
+    pub fn range(&self) -> ByteRange {
+        self.range
+    }
+    pub fn prepare(
+        &self,
+        snapshot: &EditSnapshot,
+        version: u64,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.prepare_internal(snapshot, version, true, control)
+    }
+    fn prepare_internal(
+        &self,
+        snapshot: &EditSnapshot,
+        version: u64,
+        replacement: bool,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        snapshot.validate(self.id, version)?;
+        check_cancel(control)?;
+        let n = self.payload.len();
+        let start = self.range.start as usize;
+        let old_len = snapshot.data.len() as u64;
+        let (splice, entry) = match (self.mode, self.redo) {
+            (EditMode::Overwrite, _) => {
+                bounds_for(
+                    old_len,
+                    self.range.start,
+                    self.range.len(),
+                    EditMode::Overwrite,
+                )?;
+                let before = copy_bytes(
+                    &snapshot.data[start..start + n],
+                    self.payload.capacity(),
+                    control,
+                )?;
+                (
+                    Splice {
+                        start,
+                        removed: n,
+                        write: self.payload.clone(),
+                        write_len: n,
+                    },
+                    Arc::new(before),
+                )
+            }
+            (EditMode::Insert, true) => {
+                bounds_for(
+                    old_len,
+                    self.range.start,
+                    self.range.len(),
+                    EditMode::Insert,
+                )?;
+                (
+                    Splice {
+                        start,
+                        removed: 0,
+                        write: self.payload.clone(),
+                        write_len: n,
+                    },
+                    self.payload.clone(),
+                )
+            }
+            (EditMode::Insert, false) => {
+                self.range.within(ByteRange::from_len(0, old_len)?)?;
+                let new_len = old_len
+                    .checked_sub(self.range.len())
+                    .ok_or(Error::Overflow)?;
+                if new_len < snapshot.original.base {
+                    return Err(Error::InvalidRange);
+                }
+                // Check actual bytes before deleting, not a mutable slot index.
+                if snapshot.data[start..start + n] != self.payload[..] {
+                    return Err(Error::StaleEdit);
+                }
+                (
+                    Splice {
+                        start,
+                        removed: n,
+                        write: Arc::new(Vec::new()),
+                        write_len: 0,
+                    },
+                    self.payload.clone(),
+                )
+            }
+        };
+        snapshot.prepare_splice(
+            self.mode,
+            self.range,
+            splice,
+            entry,
+            replacement,
+            Some((self.sequence, self.redo)),
+            control,
+        )
+    }
 }
 
 struct Entry {
     id: u64,
     start: u64,
-    exchange: Vec<u8>,
+    mode: EditMode,
+    exchange: Arc<Vec<u8>>,
     redo: bool,
     sequence: u64,
     #[cfg(test)]
     cost_override: Option<u64>,
 }
+const ENTRY_OVERHEAD: u64 =
+    (size_of::<Option<Entry>>() + size_of::<Vec<u8>>() + 2 * size_of::<usize>()) as u64;
 impl Entry {
     fn range(&self) -> ByteRange {
         ByteRange::from_len(self.start, self.exchange.len() as u64).expect("validated history")
@@ -41,16 +907,13 @@ impl Entry {
         if let Some(cost) = self.cost_override {
             return cost;
         }
-        // Each occupied fixed slot owns one record, including range, index
-        // and stack order, plus the actual capacity of its exchange buffer.
-        size_of::<Option<Entry>>() as u64 + self.exchange.capacity() as u64
+        ENTRY_OVERHEAD + self.exchange.capacity() as u64
     }
 }
-
 pub struct History {
     slots: [Option<Entry>; HISTORY_STEPS],
     sequence: u64,
-    group: Option<(u64, u64, u64)>, // document, sequence, last completion ms
+    group: Option<(u64, u64, u64)>,
     #[cfg(test)]
     next_cost: Option<u64>,
     #[cfg(test)]
@@ -73,7 +936,6 @@ impl History {
     pub fn break_group(&mut self) {
         self.group = None;
     }
-
     fn latest(&self, id: u64, redo: bool) -> Option<usize> {
         self.slots
             .iter()
@@ -85,7 +947,6 @@ impl History {
             .max_by_key(|(_, seq)| *seq)
             .map(|(i, _)| i)
     }
-
     pub fn summary(&self, id: u64) -> HistorySummary {
         let mut s = HistorySummary::default();
         for e in self.slots.iter().flatten() {
@@ -95,15 +956,16 @@ impl History {
                 if e.redo { s.redo += 1 } else { s.undo += 1 }
             }
         }
-        s.next_undo = self
-            .latest(id, false)
-            .and_then(|i| self.slots[i].as_ref().map(Entry::range));
-        s.next_redo = self
-            .latest(id, true)
-            .and_then(|i| self.slots[i].as_ref().map(Entry::range));
+        if let Some(e) = self.latest(id, false).and_then(|i| self.slots[i].as_ref()) {
+            s.next_undo = Some(e.range());
+            s.next_undo_mode = Some(e.mode);
+        }
+        if let Some(e) = self.latest(id, true).and_then(|i| self.slots[i].as_ref()) {
+            s.next_redo = Some(e.range());
+            s.next_redo_mode = Some(e.mode);
+        }
         s
     }
-
     pub fn forget(&mut self, id: u64) {
         for slot in &mut self.slots {
             if slot.as_ref().is_some_and(|e| e.id == id) {
@@ -114,7 +976,6 @@ impl History {
             self.break_group();
         }
     }
-
     fn validate(doc: &Document, id: u64, version: u64) -> Result<(), Error> {
         if doc.id != id || doc.version != version {
             return Err(Error::StaleEdit);
@@ -124,41 +985,6 @@ impl History {
         }
         Ok(())
     }
-
-    // Allocate all potentially new dirty entries before manipulating document
-    // data. The retained value is the open-time byte, not an undo snapshot.
-    fn reserve_dirty(doc: &mut Document, range: ByteRange) -> Result<(), Error> {
-        let additional = (range.start()..range.end())
-            .filter(|address| !doc.original.contains_key(address))
-            .count();
-        if additional > 0 {
-            doc.original
-                .try_reserve(additional)
-                .map_err(|_| Error::Allocation {
-                    requested: range.len(),
-                })?;
-        }
-        Ok(())
-    }
-
-    fn update_dirty(original: &mut HashMap<u64, u8>, address: u64, before: u8, after: u8) {
-        if before == after {
-            return;
-        }
-        if let Some(&baseline) = original.get(&address) {
-            // A retained baseline never changes. Even inserting an existing
-            // HashMap key may grow a full table, so do not insert it again.
-            if after == baseline {
-                original.remove(&address);
-            }
-        } else {
-            // reserve_dirty has already prepared this genuinely new key.
-            original.insert(address, before);
-        }
-    }
-
-    /// Single-byte overwrite. The only caller-supplied time is an increasing
-    /// completion clock in milliseconds; commands must break the typing group.
     pub fn overwrite(
         &mut self,
         doc: &mut Document,
@@ -168,65 +994,110 @@ impl History {
         byte: u8,
         completed_ms: u64,
     ) -> Result<EditResult, Error> {
-        Self::validate(doc, id, version)?;
-        let range = ByteRange::from_len(address, 1)?;
-        range.within(doc.bounds)?;
-        let before = doc.editable_byte(address).ok_or(Error::EditUnavailable)?;
-        if before == byte {
-            self.break_group();
-            return Ok(EditResult {
-                range,
+        self.type_byte(
+            doc,
+            id,
+            version,
+            address,
+            byte,
+            EditMode::Overwrite,
+            completed_ms,
+        )
+    }
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn type_byte(
+        &mut self,
+        doc: &mut Document,
+        id: u64,
+        version: u64,
+        address: u64,
+        byte: u8,
+        mode: EditMode,
+        completed_ms: u64,
+    ) -> Result<EditResult, Error> {
+        let prepared = doc
+            .edit_snapshot()?
+            .prepare_pattern_internal(
+                id,
                 version,
-                changed: false,
-                evicted: 0,
-            });
-        }
-        let version = version.checked_add(1).ok_or(Error::Overflow)?;
-        let sequence = self.sequence.checked_add(1).ok_or(Error::Overflow)?;
-        let merge = self.latest(id, false).filter(|&i| {
-            let e = self.slots[i].as_ref().unwrap();
-            self.group.is_some_and(|(d, s, t)| {
-                d == id
-                    && s == e.sequence
-                    && completed_ms.checked_sub(t).is_some_and(|dt| dt <= 1000)
-            }) && e.range().end() == address
-        });
-        let old = merge.and_then(|i| self.slots[i].as_ref());
-        let len = old.map_or(1, |e| e.exchange.len() + 1);
-        let overhead = size_of::<Option<Entry>>() as u64;
-        if len as u64 > HISTORY_BYTES - overhead {
-            return Err(Error::ResourceLimit {
-                requested: len as u64 + overhead,
-                limit: HISTORY_BYTES,
-            });
-        }
-        // Preserve any reusable allocation unchanged on failure. Growth is
-        // prepared separately and amortized, never copying the whole file.
-        let mut prepared = None;
-        let capacity = if let Some(e) = old.filter(|e| e.exchange.capacity() >= len) {
-            e.exchange.capacity()
-        } else {
-            let desired = len
-                .next_power_of_two()
-                .min((HISTORY_BYTES - overhead) as usize);
-            let mut exchange = Vec::new();
-            exchange
-                .try_reserve_exact(desired)
-                .map_err(|_| Error::Allocation {
-                    requested: desired as u64,
-                })?;
-            if let Some(e) = old {
-                exchange.extend_from_slice(&e.exchange);
-            }
-            let capacity = exchange.capacity();
-            prepared = Some(exchange);
-            capacity
-        };
-        let cost = overhead + capacity as u64;
-        #[cfg(test)]
-        let cost = self.next_cost.unwrap_or(cost);
-        let start = old.map_or(address, |e| e.start);
-        let entry_sequence = old.map_or(sequence, |e| e.sequence);
+                address,
+                &[byte],
+                1,
+                mode,
+                false,
+                &mut NoControl,
+            )?
+            .with_typing_time(completed_ms);
+        self.commit_prepared(doc, prepared)
+    }
+    // Explicit identity, version, span and mode are part of the checked edit contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_pattern(
+        &mut self,
+        doc: &mut Document,
+        id: u64,
+        version: u64,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+    ) -> Result<EditResult, Error> {
+        let prepared = doc.edit_snapshot()?.prepare_pattern_internal(
+            id,
+            version,
+            start,
+            pattern,
+            len,
+            mode,
+            false,
+            &mut NoControl,
+        )?;
+        self.commit_prepared(doc, prepared)
+    }
+    pub fn prepare_move(&self, id: u64, redo: bool) -> Result<HistoryMove, Error> {
+        let item = self
+            .latest(id, redo)
+            .and_then(|i| self.slots[i].as_ref())
+            .ok_or(Error::NoHistory)?;
+        Ok(HistoryMove {
+            id,
+            sequence: item.sequence,
+            redo,
+            mode: item.mode,
+            range: item.range(),
+            payload: item.exchange.clone(),
+        })
+    }
+    pub fn undo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
+        self.move_sync(doc, id, version, false)
+    }
+    pub fn redo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
+        self.move_sync(doc, id, version, true)
+    }
+    fn move_sync(
+        &mut self,
+        doc: &mut Document,
+        id: u64,
+        version: u64,
+        redo: bool,
+    ) -> Result<EditResult, Error> {
+        Self::validate(doc, id, version)?;
+        let prepared = self.prepare_move(id, redo)?.prepare_internal(
+            &doc.edit_snapshot()?,
+            version,
+            false,
+            &mut NoControl,
+        )?;
+        self.commit_prepared(doc, prepared)
+    }
+    fn plan_budget(
+        &self,
+        id: u64,
+        replace: Option<usize>,
+        moving: bool,
+        cost: u64,
+    ) -> Result<([bool; HISTORY_STEPS], usize), Error> {
         if cost > HISTORY_BYTES {
             return Err(Error::ResourceLimit {
                 requested: cost,
@@ -235,24 +1106,23 @@ impl History {
         }
         let mut remove = [false; HISTORY_STEPS];
         let mut steps = 1;
-        let mut total = cost;
+        let mut bytes = cost;
         for (i, e) in self
             .slots
             .iter()
             .enumerate()
             .filter_map(|(i, e)| e.as_ref().map(|e| (i, e)))
         {
-            if merge == Some(i) || (e.id == id && e.redo) {
+            if replace == Some(i) || (!moving && e.id == id && e.redo) {
                 remove[i] = true;
             } else {
                 steps += 1;
-                total = total.checked_add(e.cost()).ok_or(Error::Overflow)?;
+                bytes = bytes.checked_add(e.cost()).ok_or(Error::Overflow)?;
             }
         }
         let mut evicted = 0;
-        while steps > HISTORY_STEPS || total > HISTORY_BYTES {
-            // The oldest currently stacked entry globally is necessarily the
-            // farthest in its own stack. Recompute after each planned removal.
+        while steps > HISTORY_STEPS || bytes > HISTORY_BYTES {
+            // Oldest current-stack sequence is necessarily a legal far end.
             let (i, e) = self
                 .slots
                 .iter()
@@ -262,37 +1132,177 @@ impl History {
                 .ok_or(Error::Overflow)?;
             remove[i] = true;
             steps -= 1;
-            total -= e.cost();
+            bytes -= e.cost();
             evicted += 1;
         }
-        Self::reserve_dirty(doc, range)?;
+        Ok((remove, evicted))
+    }
+    /// Revalidate the document and current history at the commit boundary.
+    /// The worker's departed snapshot must not retain mutable live storage.
+    pub fn commit_prepared(
+        &mut self,
+        doc: &mut Document,
+        mut p: PreparedEdit,
+    ) -> Result<EditResult, Error> {
+        Self::validate(doc, p.id, p.version)?;
+        if doc.bounds.len() != p.old_len {
+            return Err(Error::StaleEdit);
+        }
+        if !p.changed {
+            self.break_group();
+            return Ok(EditResult {
+                range: p.range,
+                version: p.version,
+                changed: false,
+                evicted: 0,
+                mode: p.mode,
+                old_len: p.old_len,
+                new_len: p.new_len,
+            });
+        }
+        let version = p.version.checked_add(1).ok_or(Error::Overflow)?;
+        let sequence = self.sequence.checked_add(1).ok_or(Error::Overflow)?;
+        let moving = p.move_token.is_some();
+        let mut replace = None;
+        if let Some((token, redo)) = p.move_token {
+            let i = self.latest(p.id, redo).ok_or(Error::StaleEdit)?;
+            if self.slots[i]
+                .as_ref()
+                .is_none_or(|e| e.sequence != token || e.mode != p.mode || e.range() != p.range)
+            {
+                return Err(Error::StaleEdit);
+            }
+            replace = Some(i);
+        } else if let Some(time) = p.typing {
+            replace = self.latest(p.id, false).filter(|&i| {
+                let e = self.slots[i].as_ref().unwrap();
+                e.mode == p.mode
+                    && e.range().end() == p.range.start
+                    && self.group.is_some_and(|(id, seq, t)| {
+                        id == p.id
+                            && seq == e.sequence
+                            && time.checked_sub(t).is_some_and(|dt| dt <= 1000)
+                    })
+            });
+        }
+        let old = replace.and_then(|i| self.slots[i].as_ref());
+        let mut payload = p.entry.take().expect("prepared payload");
+        let mut reused = false;
+        let start = if moving {
+            p.range.start
+        } else {
+            old.map_or(p.range.start, |e| e.start)
+        };
+        let entry_sequence = if moving {
+            sequence
+        } else {
+            old.map_or(sequence, |e| e.sequence)
+        };
+        // Reserve merge growth before discarding the original entry. For
+        // small typing batches with reusable unique capacity, extend only
+        // during the infallible final publication.
+        let capacity = if !moving && let Some(e) = old {
+            let needed = e
+                .exchange
+                .len()
+                .checked_add(payload.len())
+                .ok_or(Error::Overflow)?;
+            if needed as u64 > HISTORY_BYTES - ENTRY_OVERHEAD {
+                return Err(Error::ResourceLimit {
+                    requested: needed as u64 + ENTRY_OVERHEAD,
+                    limit: HISTORY_BYTES,
+                });
+            }
+            if e.exchange.capacity() >= needed && Arc::strong_count(&e.exchange) == 1 {
+                reused = true;
+                e.exchange.capacity()
+            } else {
+                let target = needed
+                    .next_power_of_two()
+                    .min((HISTORY_BYTES - ENTRY_OVERHEAD) as usize);
+                let mut data = allocate_bytes(target)?;
+                data.extend_from_slice(&e.exchange);
+                data.extend_from_slice(&payload);
+                payload = Arc::new(data);
+                payload.capacity()
+            }
+        } else {
+            payload.capacity()
+        };
+        let cost = ENTRY_OVERHEAD + capacity as u64;
+        #[cfg(test)]
+        let cost = if moving {
+            old.unwrap().cost()
+        } else {
+            self.next_cost.unwrap_or(cost)
+        };
+        // A replay never needs to evict more history merely because it moves
+        // direction. The exchange is prepared with the same capacity.
+        if moving && cost != old.unwrap().cost() {
+            return Err(Error::Allocation { requested: cost });
+        }
+        let (remove, evicted) = self.plan_budget(p.id, replace, moving, cost)?;
+        #[cfg(test)]
+        let cost_override = if moving {
+            old.and_then(|e| e.cost_override)
+        } else {
+            self.next_cost
+        };
         #[cfg(test)]
         if self.fail_prepare {
             return Err(Error::Allocation { requested: cost });
         }
-        // All fallible preparation finished. Fixed slots need no allocation.
         let Storage::Contiguous(data) = &mut doc.storage else {
-            unreachable!()
+            return Err(Error::EditUnavailable);
         };
-        Self::update_dirty(&mut doc.original, address, before, byte);
-        data[address as usize] = byte;
-        let mut exchange = if let Some(data) = prepared {
-            data
+        let original = Arc::get_mut(&mut doc.original).ok_or(Error::StaleEdit)?;
+        // All remaining fallible allocations occur before publishing data.
+        // Synchronous small growth reserves only the document's actual Vec.
+        if p.replacement.is_none() {
+            let bytes = Arc::get_mut(data).ok_or(Error::StaleEdit)?;
+            let new_len = p.new_len as usize;
+            if new_len > bytes.capacity() {
+                let target = new_len
+                    .max(bytes.capacity().saturating_mul(2))
+                    .min(EDIT_LIMIT as usize);
+                allocation(target as u64)?;
+                bytes
+                    .try_reserve_exact(target - bytes.len())
+                    .map_err(|_| Error::Allocation {
+                        requested: target as u64,
+                    })?;
+            }
+        }
+        // Final commit: no new allocations, no I/O and no callbacks.
+        if let Some(replacement) = p.replacement.take() {
+            *data = replacement;
         } else {
-            self.slots[merge.expect("existing exchange")]
+            p.splice.take().expect("prepared splice").apply(
+                Arc::get_mut(data).expect("checked exclusive data"),
+                p.new_len as usize,
+            );
+        }
+        original.apply(p.blocks);
+        if reused {
+            let mut exchange = self.slots[replace.expect("merged index")]
                 .take()
                 .unwrap()
-                .exchange
-        };
-        exchange.push(before);
+                .exchange;
+            Arc::get_mut(&mut exchange)
+                .expect("unique reusable history")
+                .extend_from_slice(&payload);
+            payload = exchange;
+        }
+        let redo = p.move_token.is_some_and(|(_, redo)| !redo);
         let entry = Entry {
-            id,
+            id: p.id,
             start,
-            exchange,
-            redo: false,
+            mode: p.mode,
+            exchange: payload,
+            redo,
             sequence: entry_sequence,
             #[cfg(test)]
-            cost_override: self.next_cost,
+            cost_override,
         };
         for (i, r) in remove.into_iter().enumerate() {
             if r {
@@ -303,68 +1313,29 @@ impl History {
             .slots
             .iter_mut()
             .find(|e| e.is_none())
-            .expect("planned capacity") = Some(entry);
+            .expect("prepared history capacity") = Some(entry);
         self.sequence = sequence;
-        self.group = Some((id, entry_sequence, completed_ms));
+        self.group = p
+            .typing
+            .filter(|_| !moving)
+            .map(|ms| (p.id, entry_sequence, ms));
         doc.version = version;
+        doc.defined = p.new_len;
+        doc.bounds = ByteRange {
+            start: 0,
+            end: p.new_len,
+        };
         Ok(EditResult {
-            range,
+            range: p.range,
             version,
             changed: true,
             evicted,
-        })
-    }
-
-    pub fn undo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
-        self.exchange(doc, id, version, false)
-    }
-    pub fn redo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
-        self.exchange(doc, id, version, true)
-    }
-    fn exchange(
-        &mut self,
-        doc: &mut Document,
-        id: u64,
-        version: u64,
-        redo: bool,
-    ) -> Result<EditResult, Error> {
-        Self::validate(doc, id, version)?;
-        let i = self.latest(id, redo).ok_or(Error::NoHistory)?;
-        let range = self.slots[i].as_ref().unwrap().range();
-        range.within(doc.bounds)?;
-        let version = version.checked_add(1).ok_or(Error::Overflow)?;
-        let sequence = self.sequence.checked_add(1).ok_or(Error::Overflow)?;
-        Self::reserve_dirty(doc, range)?;
-        #[cfg(test)]
-        if self.fail_prepare {
-            return Err(Error::Allocation {
-                requested: range.len(),
-            });
-        }
-        let e = self.slots[i].as_mut().unwrap();
-        let Storage::Contiguous(bytes) = &mut doc.storage else {
-            unreachable!()
-        };
-        for (offset, value) in e.exchange.iter_mut().enumerate() {
-            let address = range.start() + offset as u64;
-            let cell = &mut bytes[address as usize];
-            Self::update_dirty(&mut doc.original, address, *cell, *value);
-            std::mem::swap(cell, value);
-        }
-        e.redo = !redo;
-        e.sequence = sequence;
-        doc.version = version;
-        self.sequence = sequence;
-        self.break_group();
-        Ok(EditResult {
-            range,
-            version,
-            changed: true,
-            evicted: 0,
+            mode: p.mode,
+            old_len: p.old_len,
+            new_len: p.new_len,
         })
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,31 +1374,31 @@ mod tests {
         put(h, d, a, v, 0).unwrap();
     }
     #[test]
-    fn dirty_map_full_existing_byte_never_grows_on_edit_or_history() {
+    fn original_block_reuses_storage_and_prepare_failures_are_atomic() {
         let temp = Temp::new();
         let mut d = open(&temp, "full-map.bin", &[0; 32]);
         let mut h = History::default();
         put(&mut h, &mut d, 0, 1, 0).unwrap();
-        let capacity = d.original.capacity();
-        assert!(capacity > 0 && capacity < 32);
-        for byte in 1..capacity as u64 {
+        for byte in 1..32 {
             h.break_group();
             put(&mut h, &mut d, byte, 1, byte).unwrap();
         }
-        assert_eq!(d.original.len(), capacity);
+        let capacity = d.memory_usage().original_capacity;
+        assert_eq!(capacity, 32);
+        assert_eq!(d.memory_usage().original_blocks, 1);
         h.break_group();
         let before = h.summary(d.id());
         let version = d.version();
         h.fail_prepare = true;
         assert!(put(&mut h, &mut d, 0, 2, 100).is_err());
         h.fail_prepare = false;
-        assert_eq!(d.original.capacity(), capacity);
+        assert_eq!(d.memory_usage().original_capacity, capacity);
         assert_eq!(h.summary(d.id()), before);
         assert_eq!(d.version(), version);
         assert_eq!(byte(&d, 0), 1);
         put(&mut h, &mut d, 0, 2, 100).unwrap();
-        assert_eq!(d.original.capacity(), capacity);
-        assert_eq!(d.original.get(&0), Some(&0));
+        assert_eq!(d.memory_usage().original_capacity, capacity);
+        assert_eq!(d.original.baseline(0), Some(0));
         for redoing in [false, true] {
             let state = h.summary(d.id());
             let version = d.version();
@@ -446,8 +1417,8 @@ mod tests {
             assert_eq!(h.summary(d.id()), state);
             assert_eq!(d.version(), version);
             assert_eq!(byte(&d, 0), value);
-            assert_eq!(d.original.capacity(), capacity);
-            assert_eq!(d.original.get(&0), Some(&0));
+            assert_eq!(d.memory_usage().original_capacity, capacity);
+            assert_eq!(d.original.baseline(0), Some(0));
             if !redoing {
                 undo(&mut h, &mut d);
                 assert_eq!(byte(&d, 0), 1);
@@ -455,18 +1426,19 @@ mod tests {
         }
         redo(&mut h, &mut d);
         assert_eq!(byte(&d, 0), 2);
-        assert_eq!(d.original.capacity(), capacity);
-        h.break_group();
+        assert_eq!(d.memory_usage().original_capacity, capacity);
         put(&mut h, &mut d, 0, 0, 101).unwrap();
         assert!(!d.modified_at(0));
-        assert_eq!(d.original.len(), capacity - 1);
+        assert_eq!(d.memory_usage().original_blocks, 1);
         undo(&mut h, &mut d);
-        assert_eq!(d.original.get(&0), Some(&0));
+        assert_eq!(d.original.baseline(0), Some(0));
         assert_eq!(byte(&d, 0), 2);
         redo(&mut h, &mut d);
-        assert_eq!(byte(&d, 0), 0);
         assert!(!d.modified_at(0));
-        assert_eq!(std::fs::read(d.source().path()).unwrap(), [0; 32]);
+        assert_eq!(
+            std::fs::read(d.source_opt().unwrap().path()).unwrap(),
+            [0; 32]
+        );
     }
 
     #[test]
@@ -474,7 +1446,7 @@ mod tests {
         let temp = Temp::new();
         let path = temp.write("ten.bin", (0..10u8).collect::<Vec<_>>());
         let mut d = Document::open(&path, OpenOptions::default()).unwrap();
-        let source = d.source().clone();
+        let source = d.source_opt().unwrap().clone();
         let mut h = History::default();
         for a in [10, u64::MAX] {
             assert!(put(&mut h, &mut d, a, 0xaa, 0).is_err());
@@ -525,7 +1497,7 @@ mod tests {
             (0..10).map(|a| byte(&d, a)).collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa]
         );
-        assert!(d.source().same_snapshot(&source));
+        assert!(d.source_opt().unwrap().same_snapshot(&source));
         assert_eq!(std::fs::read(path).unwrap(), (0..10u8).collect::<Vec<_>>());
         for (name, content, format, read_only) in [
             ("a.otp", vec![0; 4], Format::Binary, false),
@@ -755,7 +1727,7 @@ mod tests {
             .slots
             .iter()
             .flatten()
-            .map(|e| size_of::<Option<Entry>>() as u64 + e.exchange.capacity() as u64)
+            .map(|e| ENTRY_OVERHEAD + e.exchange.capacity() as u64)
             .sum::<u64>();
         assert_eq!(h.summary(d.id()).bytes, actual);
         undo(&mut h, &mut d);
@@ -777,5 +1749,1307 @@ mod tests {
         assert!(!d.modified());
         h.forget(d.id());
         assert_eq!(h.summary(d.id()).bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod stage3b_tests {
+    use super::*;
+    use crate::test_support::{Temp, rss};
+    fn file(temp: &Temp, name: &str, bytes: &[u8]) -> Document {
+        Document::open(temp.write(name, bytes), OpenOptions::default()).unwrap()
+    }
+    fn bytes(doc: &Document) -> Vec<u8> {
+        (0..doc.bounds.len())
+            .map(|a| doc.editable_byte(a).unwrap())
+            .collect()
+    }
+    fn batch(
+        h: &mut History,
+        d: &mut Document,
+        start: u64,
+        p: &[u8],
+        len: u64,
+        mode: EditMode,
+    ) -> Result<EditResult, Error> {
+        h.apply_pattern(d, d.id(), d.version(), start, p, len, mode)
+    }
+    fn undo(h: &mut History, d: &mut Document) -> Result<EditResult, Error> {
+        h.undo(d, d.id(), d.version())
+    }
+    fn redo(h: &mut History, d: &mut Document) -> Result<EditResult, Error> {
+        h.redo(d, d.id(), d.version())
+    }
+    fn verify(doc: &Document, expected: &[u8], base: &[u8]) {
+        assert_eq!(bytes(doc), expected);
+        let marks = (0..expected.len())
+            .map(|i| base.get(i) != Some(&expected[i]))
+            .collect::<Vec<_>>();
+        for (a, &mark) in marks.iter().enumerate() {
+            assert_eq!(doc.modified_at(a as u64), mark, "byte {a:#x}");
+        }
+        assert!(!doc.modified_at(expected.len() as u64));
+        assert_eq!(
+            doc.modified(),
+            doc.source_opt().is_none() || expected != base
+        );
+        assert_eq!(doc.memory_usage().baseline_len, base.len() as u64);
+        let expected_blocks = marks[..marks.len().min(base.len())]
+            .chunks(BLOCK)
+            .filter(|c| c.iter().any(|&m| m))
+            .count();
+        assert_eq!(doc.memory_usage().original_blocks, expected_blocks);
+    }
+    #[test]
+    fn prepared_growth_retains_bounded_spare_without_charging_history() {
+        let mut d = Document::new_bin(8, &[0x11]).unwrap();
+        let mut h = History::default();
+        let prepare = |d: &Document, start, byte, mode| {
+            d.edit_snapshot()
+                .unwrap()
+                .prepare_pattern(d.id(), d.version(), start, &[byte], 1, mode, &mut NoControl)
+                .unwrap()
+        };
+        let p = prepare(&d, 8, 0xaa, EditMode::Insert);
+        assert_eq!(p.replacement.as_ref().unwrap().capacity(), 9 + 1024 * 1024);
+        h.commit_prepared(&mut d, p).unwrap();
+        let capacity = d.data_capacity();
+        assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        // Replay must not remove the spare capacity required for future
+        // small appends; all allocations stay outside the commit boundary.
+        for redo in [false, true] {
+            let replay = h.prepare_move(d.id(), redo).unwrap();
+            let p = replay
+                .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+                .unwrap();
+            drop(replay);
+            h.commit_prepared(&mut d, p).unwrap();
+            assert_eq!(d.bounds().len(), if redo { 9 } else { 8 });
+            assert!(d.data_capacity() >= d.bounds().len());
+            assert!(d.data_capacity() <= d.bounds().len() + 1024 * 1024);
+            assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        }
+        assert_eq!(d.data_capacity(), capacity - 1);
+        assert_eq!(d.editable_byte(8), Some(0xaa));
+        let version = d.version();
+        let history = h.summary(d.id());
+        let p = prepare(&d, 8, 0xbb, EditMode::Overwrite);
+        assert_eq!(
+            p.replacement.as_ref().unwrap().capacity() as u64,
+            d.data_capacity()
+        );
+        drop(p); // Cancel after preparation, before commit.
+        assert_eq!(d.version(), version);
+        assert_eq!(h.summary(d.id()), history);
+        assert_eq!(d.editable_byte(8), Some(0xaa));
+        // Small subsequent inserts keep the same data capacity.
+        for _ in 0..4 {
+            let start = d.bounds().len();
+            batch(&mut h, &mut d, start, &[0xcc], 1, EditMode::Insert).unwrap();
+            assert_eq!(d.data_capacity(), capacity - 1);
+        }
+    }
+    #[test]
+    fn preview_before_after_and_history_cost_are_exact_and_read_only() {
+        let temp = Temp::new();
+        let mut d = file(&temp, "preview.bin", &[0, 0x11, 0x22, 0x33]);
+        let mut h = History::default();
+        let preview = |d: &Document, start, pattern: &[u8], len, mode| {
+            d.preview_pattern(d.id(), d.version(), start, pattern, len, mode)
+                .unwrap()
+        };
+        let p = preview(&d, 1, &[0x11, 0xff], 2, EditMode::Overwrite);
+        assert_eq!(p.before_first, [0x11, 0x22]);
+        assert_eq!(p.first, [0x11, 0xff]);
+        assert_eq!(
+            (
+                p.before_omitted,
+                p.omitted,
+                p.changed_bytes,
+                p.history_payload_bytes
+            ),
+            (0, 0, 1, 2)
+        );
+        assert!(p.before_last.is_empty() && p.last.is_empty());
+        batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite).unwrap();
+        batch(&mut h, &mut d, 0, &[0xee], 1, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        let version = d.version();
+        let history = h.summary(d.id());
+        let p = preview(&d, 1, &[0x11, 0xff], 2, EditMode::Overwrite);
+        assert_eq!(p.before_first, [0x11, 0xff]); // Current, not opening baseline.
+        assert_eq!(p.first, p.before_first);
+        assert_eq!((p.changed_bytes, p.history_payload_bytes), (0, 0));
+        assert!(
+            !batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(d.version(), version);
+        assert_eq!(h.summary(d.id()), history);
+        assert_eq!(h.summary(d.id()).redo, 1);
+
+        let base: Vec<u8> = (0..100).collect();
+        let d = file(&temp, "long-preview.bin", &base);
+        let p = preview(&d, 2, &[0xaa, 0xbb, 0xcc], 80, EditMode::Overwrite);
+        assert_eq!(p.before_first, base[2..18]);
+        assert_eq!(p.before_last, base[66..82]);
+        assert_eq!(
+            (p.before_omitted, p.omitted, p.history_payload_bytes),
+            (48, 48, 80)
+        );
+        let after: Vec<u8> = [0xaa, 0xbb, 0xcc].into_iter().cycle().take(80).collect();
+        assert_eq!(p.first, after[..16]);
+        assert_eq!(p.last, after[64..]);
+        for (d, start) in [
+            (&d, 100),
+            (&d, 8),
+            (&file(&temp, "empty-preview.bin", &[]), 0),
+        ] {
+            let p = preview(d, start, &[0xaa], 80, EditMode::Insert);
+            assert!(p.before_first.is_empty() && p.before_last.is_empty());
+            assert_eq!(
+                (p.before_omitted, p.omitted, p.history_payload_bytes),
+                (0, 48, 80)
+            );
+            assert_eq!(p.moved_bytes, d.bounds().len() - start);
+        }
+        let p = preview(&d, 0, &[0x11], 17, EditMode::Overwrite);
+        assert_eq!(
+            (p.before_first.len(), p.before_last.len(), p.before_omitted),
+            (16, 1, 0)
+        );
+        FAIL_ALLOC.with(|f| f.set(Some(2))); // after excerpts succeed, before allocation fails
+        let r = d.preview_pattern(d.id(), d.version(), 0, &[0x11], 80, EditMode::Overwrite);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        assert_eq!(bytes(&d), base);
+        assert_eq!(d.version(), 0);
+        assert!(!d.modified());
+    }
+
+    #[test]
+    fn creation_parse_and_checked_preview_vectors() {
+        let mut a = Document::new_bin(5, &[0x20]).unwrap();
+        let b = Document::new_bin(5, &[0xff, 3]).unwrap();
+        assert_ne!(a.id(), b.id());
+        assert!(a.source_opt().is_none());
+        verify(&a, &[0x20; 5], &[0x20; 5]);
+        verify(&b, &[0xff, 3, 0xff, 3, 0xff], &[0xff, 3, 0xff, 3, 0xff]);
+        assert!(Document::new_bin(0, &[0]).is_err());
+        assert!(Document::new_bin(EDIT_LIMIT + 1, &[0]).is_err());
+        for text in ["3546f7", "35 46 F7", "35\n46 F7"] {
+            assert_eq!(parse_hex_pattern(text).unwrap(), [0x35, 0x46, 0xf7]);
+        }
+        for text in ["", "  ", "A", "A B", "AA G0", "-1", "0x12"] {
+            assert!(parse_hex_pattern(text).is_err(), "{text}");
+        }
+        let p = a
+            .preview_pattern(
+                a.id(),
+                a.version(),
+                1,
+                &[0xaa, 0xbb, 0xcc],
+                3,
+                EditMode::Insert,
+            )
+            .unwrap();
+        assert_eq!(p.range, ByteRange::inclusive(1, 3).unwrap());
+        assert_eq!(
+            (p.old_len, p.new_len, p.moved_bytes, p.changed_bytes),
+            (5, 8, 4, 3)
+        );
+        assert_eq!(p.first, [0xaa, 0xbb, 0xcc]);
+        assert!(p.last.is_empty());
+        let mut h = History::default();
+        batch(&mut h, &mut a, 1, &[0xaa, 0xbb, 0xcc], 3, EditMode::Insert).unwrap();
+        verify(
+            &a,
+            &[0x20, 0xaa, 0xbb, 0xcc, 0x20, 0x20, 0x20, 0x20],
+            &[0x20; 5],
+        );
+        undo(&mut h, &mut a).unwrap();
+        verify(&a, &[0x20; 5], &[0x20; 5]);
+        redo(&mut h, &mut a).unwrap();
+        verify(
+            &a,
+            &[0x20, 0xaa, 0xbb, 0xcc, 0x20, 0x20, 0x20, 0x20],
+            &[0x20; 5],
+        );
+        assert!(matches!(
+            batch(&mut h, &mut a, 7, &[0xaa], 2, EditMode::Overwrite),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert!(
+            batch(
+                &mut h,
+                &mut a,
+                0,
+                &[0x35, 0x46, 0xf7],
+                300_000_000,
+                EditMode::Insert
+            )
+            .is_err()
+        );
+        assert!(batch(&mut h, &mut a, u64::MAX, &[1], 2, EditMode::Insert).is_err());
+    }
+    #[test]
+    fn exact_patterns_cross_blocks_and_equal_overwrite() {
+        let temp = Temp::new();
+        let base = vec![0; 8193];
+        let mut d = file(&temp, "pattern.bin", &base);
+        let mut h = History::default();
+        let pattern = [0x35, 0x46, 0xf7];
+        let mut expected = base.clone();
+        for i in 0..4098 {
+            expected[4095 + i] = pattern[i % 3];
+        }
+        let p = d
+            .preview_pattern(
+                d.id(),
+                d.version(),
+                4095,
+                &pattern,
+                4098,
+                EditMode::Overwrite,
+            )
+            .unwrap();
+        assert_eq!(p.first.len() + p.last.len() + p.omitted as usize, 4098);
+        assert_eq!(p.changed_bytes, 4098);
+        batch(&mut h, &mut d, 4095, &pattern, 4098, EditMode::Overwrite).unwrap();
+        verify(&d, &expected, &base);
+        assert_eq!(d.memory_usage().original_bytes, 8193);
+        assert_eq!(d.memory_usage().original_blocks, 3);
+        let version = d.version();
+        let before = h.summary(d.id());
+        let r = batch(&mut h, &mut d, 4095, &pattern, 4098, EditMode::Overwrite).unwrap();
+        assert!(!r.changed);
+        assert_eq!(d.version(), version);
+        assert_eq!(h.summary(d.id()), before);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &base, &base);
+        assert_eq!(d.memory_usage().original_capacity, 0);
+        redo(&mut h, &mut d).unwrap();
+        verify(&d, &expected, &base);
+        // 302 Bytes fill uses exactly one or two terminal pattern bytes.
+        let mut d = file(&temp, "302.bin", &[0; 302]);
+        let mut h = History::default();
+        batch(&mut h, &mut d, 0, &pattern, 302, EditMode::Overwrite).unwrap();
+        let expect = (0..302).map(|i| pattern[i % 3]).collect::<Vec<_>>();
+        assert_eq!(&expect[299..], &[0xf7, 0x35, 0x46]);
+        verify(&d, &expect, &[0; 302]);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &[0; 302], &[0; 302]);
+        redo(&mut h, &mut d).unwrap();
+        verify(&d, &expect, &[0; 302]);
+    }
+    #[test]
+    fn exact_3b_batch_acceptance_vectors() {
+        let temp = Temp::new();
+        let sequence = [0x35, 0x46, 0xf7];
+        let mut tail = vec![0; 302];
+        tail.push(0xf7);
+        let cases = [
+            (vec![0, 1, 2, 3, 4], 1, vec![0xaa, 0xbb, 0xcc], 3),
+            (vec![0; 1024], 0, sequence.to_vec(), 600),
+            (vec![0; 8192], 0x1000, sequence.to_vec(), 600),
+            (tail, 0, sequence.to_vec(), 302),
+        ];
+        for (base, start, pattern, count) in cases {
+            for mode in [EditMode::Overwrite, EditMode::Insert] {
+                let mut d = file(&temp, "vectors.bin", &base);
+                let mut h = History::default();
+                let insert: Vec<_> = (0..count).map(|i| pattern[i % pattern.len()]).collect();
+                let mut expected = base.clone();
+                let end = if mode == EditMode::Overwrite {
+                    start + count
+                } else {
+                    start
+                };
+                expected.splice(start..end, insert.iter().copied());
+                let preview = d
+                    .preview_pattern(
+                        d.id(),
+                        d.version(),
+                        start as u64,
+                        &pattern,
+                        count as u64,
+                        mode,
+                    )
+                    .unwrap();
+                assert_eq!(preview.range.end(), (start + count) as u64);
+                assert_eq!(preview.new_len, expected.len() as u64);
+                assert_eq!(
+                    preview.moved_bytes,
+                    if mode == EditMode::Insert {
+                        (base.len() - start) as u64
+                    } else {
+                        0
+                    }
+                );
+                batch(&mut h, &mut d, start as u64, &pattern, count as u64, mode).unwrap();
+                verify(&d, &expected, &base);
+                undo(&mut h, &mut d).unwrap();
+                verify(&d, &base, &base);
+                redo(&mut h, &mut d).unwrap();
+                verify(&d, &expected, &base);
+                assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
+            }
+        }
+        for length in [4, 5] {
+            let base = vec![0; length];
+            let mut d = file(&temp, "prefix.bin", &base);
+            let mut h = History::default();
+            let result = batch(&mut h, &mut d, 3, &[0xaa, 0xbb], 2, EditMode::Overwrite);
+            if length == 4 {
+                assert!(result.is_err());
+                verify(&d, &base, &base);
+                assert_eq!(d.version(), 0);
+                assert_eq!(h.summary(d.id()).bytes, 0);
+            } else {
+                result.unwrap();
+                verify(&d, &[0, 0, 0, 0xaa, 0xbb], &base);
+            }
+            assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
+        }
+        let base = [0, 0x11, 0x22, 0x33];
+        let mut d = file(&temp, "same.bin", &base);
+        let mut h = History::default();
+        let p = d
+            .preview_pattern(
+                d.id(),
+                d.version(),
+                1,
+                &[0x11, 0xff],
+                2,
+                EditMode::Overwrite,
+            )
+            .unwrap();
+        assert_eq!(p.changed_bytes, 1);
+        batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite).unwrap();
+        let version = d.version();
+        let summary = h.summary(d.id());
+        assert!(
+            !batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(h.summary(d.id()), summary);
+        assert_eq!(d.version(), version);
+        verify(&d, &[0, 0x11, 0xff, 0x33], &base);
+        assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
+    }
+    #[test]
+    fn fixed_address_insert_marking_and_empty_source_replay() {
+        let temp = Temp::new();
+        for (base, start, p, expected, marks) in [
+            (
+                vec![0xaa, 0xaa],
+                0,
+                vec![0xaa],
+                vec![0xaa, 0xaa, 0xaa],
+                vec![2],
+            ),
+            (
+                vec![0, 0x11, 0x22],
+                1,
+                vec![0x11],
+                vec![0, 0x11, 0x11, 0x22],
+                vec![2, 3],
+            ),
+            (
+                vec![1, 2],
+                2,
+                vec![0, 0xff],
+                vec![1, 2, 0, 0xff],
+                vec![2, 3],
+            ),
+            (vec![], 0, vec![0xff], vec![0xff], vec![0]),
+        ] {
+            let mut d = file(&temp, "insert.bin", &base);
+            let mut h = History::default();
+            batch(&mut h, &mut d, start, &p, p.len() as u64, EditMode::Insert).unwrap();
+            verify(&d, &expected, &base);
+            assert_eq!(
+                (0..d.bounds.len())
+                    .filter(|&a| d.modified_at(a))
+                    .collect::<Vec<_>>(),
+                marks
+            );
+            let cost = h.summary(d.id()).bytes;
+            undo(&mut h, &mut d).unwrap();
+            verify(&d, &base, &base);
+            assert_eq!(h.summary(d.id()).bytes, cost);
+            redo(&mut h, &mut d).unwrap();
+            verify(&d, &expected, &base);
+            assert_eq!(h.summary(d.id()).bytes, cost);
+            assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
+        }
+        let mut base = vec![0; 4095];
+        base.extend_from_slice(&[0x10, 0x20, 0x30]);
+        let mut d = file(&temp, "cross.bin", &base);
+        let mut h = History::default();
+        batch(&mut h, &mut d, 4095, &[0xaa, 0xbb], 2, EditMode::Overwrite).unwrap();
+        let mut overwritten = base.clone();
+        overwritten[4095..4097].copy_from_slice(&[0xaa, 0xbb]);
+        verify(&d, &overwritten, &base);
+        assert_eq!(d.memory_usage().original_blocks, 2);
+        batch(&mut h, &mut d, 4095, &[0x10], 1, EditMode::Insert).unwrap();
+        let mut inserted = overwritten.clone();
+        inserted.insert(4095, 0x10);
+        verify(&d, &inserted, &base);
+        assert_eq!(d.memory_usage().original_blocks, 1);
+        let before = h.summary(d.id());
+        let version = d.version();
+        let pending = h.prepare_move(d.id(), false).unwrap();
+        FAIL_ALLOC.with(|f| f.set(Some(1))); // plan index allocated, first rebuilt block fails
+        let r = pending.prepare(&d.edit_snapshot().unwrap(), version, &mut NoControl);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        drop(pending);
+        verify(&d, &inserted, &base);
+        assert_eq!(h.summary(d.id()), before);
+        assert_eq!(d.version(), version);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &overwritten, &base);
+        assert_eq!(d.memory_usage().original_blocks, 2);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &base, &base);
+        redo(&mut h, &mut d).unwrap();
+        verify(&d, &overwritten, &base);
+        redo(&mut h, &mut d).unwrap();
+        verify(&d, &inserted, &base);
+    }
+    #[test]
+    fn fixed_original_blocks_release_each_last_difference_and_insert_typing() {
+        let temp = Temp::new();
+        let base = vec![0; 8193];
+        let mut d = file(&temp, "blocks.bin", &base);
+        let mut h = History::default();
+        for (a, count) in [(0, 1), (1, 1), (4095, 1), (4096, 2), (8192, 3)] {
+            batch(&mut h, &mut d, a, &[1], 1, EditMode::Overwrite).unwrap();
+            assert_eq!(d.memory_usage().original_blocks, count);
+        }
+        for (a, count) in [(8192, 2), (4096, 1), (4095, 1), (1, 1), (0, 0)] {
+            batch(&mut h, &mut d, a, &[0], 1, EditMode::Overwrite).unwrap();
+            assert_eq!(d.memory_usage().original_blocks, count);
+        }
+        verify(&d, &base, &base);
+        for (ms, steps) in [(999, 1), (1000, 1), (1001, 2)] {
+            let mut d = file(&temp, "typing.bin", &[0, 1, 2, 3]);
+            let mut h = History::default();
+            let id = d.id();
+            h.type_byte(&mut d, id, 0, 1, 0xaa, EditMode::Insert, 0)
+                .unwrap();
+            h.type_byte(&mut d, id, 1, 2, 0xbb, EditMode::Insert, ms)
+                .unwrap();
+            assert_eq!(bytes(&d), [0, 0xaa, 0xbb, 1, 2, 3]);
+            assert_eq!(h.summary(id).undo, steps);
+            undo(&mut h, &mut d).unwrap();
+            if steps == 2 {
+                undo(&mut h, &mut d).unwrap();
+            }
+            verify(&d, &[0, 1, 2, 3], &[0, 1, 2, 3]);
+        }
+    }
+    #[test]
+    fn preview_digest_stale_versions_and_mixed_typing_use_exact_contract() {
+        let temp = Temp::new();
+        let mut d = file(&temp, "version.bin", &[0; 64]);
+        let mut h = History::default();
+        let pattern = [1; 64];
+        let mut changed_pattern = pattern;
+        changed_pattern[30] = 2;
+        let a = d
+            .preview_pattern(d.id(), d.version(), 0, &pattern, 64, EditMode::Overwrite)
+            .unwrap();
+        let b = d
+            .preview_pattern(
+                d.id(),
+                d.version(),
+                0,
+                &changed_pattern,
+                64,
+                EditMode::Overwrite,
+            )
+            .unwrap();
+        assert_eq!(
+            (a.first, a.last, a.changed_bytes),
+            (b.first, b.last, b.changed_bytes)
+        );
+        assert_ne!(a.pattern_sha256, b.pattern_sha256);
+        let old = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_pattern(
+                d.id(),
+                d.version(),
+                0,
+                &[1],
+                2,
+                EditMode::Insert,
+                &mut NoControl,
+            )
+            .unwrap();
+        batch(&mut h, &mut d, 0, &[1], 1, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        assert_eq!(bytes(&d), [0; 64]);
+        assert!(matches!(
+            h.commit_prepared(&mut d, old),
+            Err(Error::StaleEdit)
+        ));
+        h.forget(d.id());
+        // Even adjacent addresses within one second cannot merge across
+        // write modes or a separately submitted one-Byte batch.
+        let id = d.id();
+        let v = d.version();
+        h.type_byte(&mut d, id, v, 0, 1, EditMode::Overwrite, 0)
+            .unwrap();
+        let v = d.version();
+        h.type_byte(&mut d, id, v, 1, 2, EditMode::Insert, 100)
+            .unwrap();
+        assert_eq!(h.summary(id).undo, 2);
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_pattern(
+                id,
+                d.version(),
+                2,
+                &[3],
+                1,
+                EditMode::Insert,
+                &mut NoControl,
+            )
+            .unwrap()
+            .with_typing_time(200);
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(h.summary(id).undo, 2);
+        batch(&mut h, &mut d, 3, &[4], 1, EditMode::Insert).unwrap();
+        assert_eq!(h.summary(id).undo, 3);
+        assert_eq!(&bytes(&d)[..4], &[1, 2, 3, 4]);
+        undo(&mut h, &mut d).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &[0; 64], &[0; 64]);
+    }
+
+    #[test]
+    fn history_cost_eviction_with_insert_dependencies_and_stale_moves() {
+        const M: u64 = 1024 * 1024;
+        let temp = Temp::new();
+        for reversed in [false, true] {
+            let mut a = file(&temp, "A.bin", &[0]);
+            let mut b = file(&temp, "B.bin", &[0]);
+            let mut h = History {
+                next_cost: Some(100 * M),
+                ..Default::default()
+            };
+            batch(&mut h, &mut a, 0, &[0x11], 1, EditMode::Insert).unwrap();
+            h.next_cost = Some(180 * M);
+            batch(&mut h, &mut a, 0, &[0x22], 1, EditMode::Overwrite).unwrap();
+            let preview = b
+                .preview_pattern(b.id(), b.version(), 0, &[0x33], 1, EditMode::Overwrite)
+                .unwrap();
+            let pending = b
+                .edit_snapshot()
+                .unwrap()
+                .prepare_pattern(
+                    b.id(),
+                    b.version(),
+                    0,
+                    &[0x33],
+                    1,
+                    EditMode::Overwrite,
+                    &mut NoControl,
+                )
+                .unwrap();
+            if reversed {
+                undo(&mut h, &mut a).unwrap();
+                undo(&mut h, &mut a).unwrap();
+            }
+            h.next_cost = Some(240 * M);
+            h.commit_prepared(&mut b, pending).unwrap();
+            assert_eq!(bytes(&b), [0x33]);
+            assert_eq!(preview.changed_bytes, 1);
+            assert_eq!(
+                h.summary(a.id()).bytes,
+                if reversed { 340 * M } else { 420 * M }
+            );
+            if reversed {
+                redo(&mut h, &mut a).unwrap();
+                assert_eq!(bytes(&a), [0x11, 0]);
+                assert!(redo(&mut h, &mut a).is_err());
+            } else {
+                undo(&mut h, &mut a).unwrap();
+                assert_eq!(bytes(&a), [0x11, 0]);
+                redo(&mut h, &mut a).unwrap();
+                assert_eq!(bytes(&a), [0x22, 0]);
+            }
+        }
+        let mut a = file(&temp, "A1.bin", &[0]);
+        let mut b = file(&temp, "B1.bin", &[0]);
+        let mut h = History {
+            next_cost: Some(HISTORY_BYTES),
+            ..Default::default()
+        };
+        batch(&mut h, &mut a, 0, &[1], 1, EditMode::Insert).unwrap();
+        let pending = h
+            .prepare_move(a.id(), false)
+            .unwrap()
+            .prepare(&a.edit_snapshot().unwrap(), a.version(), &mut NoControl)
+            .unwrap();
+        h.next_cost = Some(HISTORY_BYTES);
+        batch(&mut h, &mut b, 0, &[2], 1, EditMode::Overwrite).unwrap();
+        assert!(matches!(
+            h.commit_prepared(&mut a, pending),
+            Err(Error::StaleEdit)
+        ));
+        assert_eq!(bytes(&a), [1, 0]);
+
+        // One incoming edit can require several legal far-end evictions.
+        let mut a = file(&temp, "multiple-a.bin", &[0, 0]);
+        let mut b = file(&temp, "multiple-b.bin", &[0]);
+        let mut h = History {
+            next_cost: Some(100 * M),
+            ..Default::default()
+        };
+        batch(&mut h, &mut a, 0, &[1], 1, EditMode::Overwrite).unwrap();
+        h.next_cost = Some(180 * M);
+        batch(&mut h, &mut a, 1, &[2], 1, EditMode::Insert).unwrap();
+        h.next_cost = Some(120 * M);
+        batch(&mut h, &mut a, 2, &[3], 1, EditMode::Overwrite).unwrap();
+        h.next_cost = Some(240 * M);
+        let r = batch(&mut h, &mut b, 0, &[4], 1, EditMode::Overwrite).unwrap();
+        assert_eq!(r.evicted, 2);
+        assert_eq!(h.summary(a.id()).bytes, 360 * M);
+        undo(&mut h, &mut a).unwrap();
+        verify(&a, &[1, 2, 0], &[0, 0]);
+        assert!(undo(&mut h, &mut a).is_err());
+        redo(&mut h, &mut a).unwrap();
+        verify(&a, &[1, 2, 3], &[0, 0]);
+    }
+    #[test]
+    fn preparation_allocation_cancellation_and_replay_failures_keep_state() {
+        let temp = Temp::new();
+        let base = vec![0; 8193];
+        let mut d = file(&temp, "fail.bin", &base);
+        let mut other = file(&temp, "other.bin", &[0]);
+        let mut h = History::default();
+        batch(&mut h, &mut d, 4095, &[1], 2, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        batch(&mut h, &mut other, 0, &[2], 1, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut other).unwrap();
+        let d_hist = h.summary(d.id());
+        let other_hist = h.summary(other.id());
+        let version = d.version();
+        for n in [0, 1] {
+            FAIL_ALLOC.with(|f| f.set(Some(n)));
+            let r = Document::new_bin(8, &[0x20]);
+            FAIL_ALLOC.with(|f| f.set(None));
+            assert!(matches!(r, Err(Error::Allocation { .. })));
+        }
+        // Prepare a growth operation without a replacement buffer; force the
+        // last fallible reservation immediately before commit. Existing
+        // histories remain intact even though the edit would clear A's redo.
+        let prepared = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_pattern_internal(
+                d.id(),
+                d.version(),
+                8193,
+                &[0xff],
+                1,
+                EditMode::Insert,
+                false,
+                &mut NoControl,
+            )
+            .unwrap();
+        assert_eq!(d.memory_usage().data_capacity, d.bounds.len());
+        FAIL_ALLOC.with(|f| f.set(Some(0)));
+        let r = h.commit_prepared(&mut d, prepared);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        verify(&d, &base, &base);
+        assert_eq!(h.summary(d.id()), d_hist);
+        assert_eq!(h.summary(other.id()), other_hist);
+        assert_eq!(d.version(), version);
+        let mut failures = 0;
+        for n in 0..30 {
+            FAIL_ALLOC.with(|f| f.set(Some(n)));
+            let r = d.edit_snapshot().unwrap().prepare_pattern(
+                d.id(),
+                d.version(),
+                4095,
+                &[0x35, 0x46, 0xf7],
+                4098,
+                EditMode::Insert,
+                &mut NoControl,
+            );
+            FAIL_ALLOC.with(|f| f.set(None));
+            if r.is_ok() {
+                break;
+            }
+            assert!(matches!(r, Err(Error::Allocation { .. })));
+            failures += 1;
+            verify(&d, &base, &base);
+            assert_eq!(d.version(), version);
+            assert_eq!(h.summary(d.id()), d_hist);
+            assert_eq!(h.summary(other.id()), other_hist);
+        }
+        assert!(failures >= 5, "failures={failures}");
+        struct CancelAt {
+            threshold: u64,
+            stop: bool,
+        }
+        impl Control for CancelAt {
+            fn cancelled(&mut self) -> bool {
+                self.stop
+            }
+            fn progress(&mut self, p: Progress) {
+                if p.processed >= self.threshold {
+                    self.stop = true
+                }
+            }
+        }
+        for threshold in [0, 1, 4098, 8193] {
+            let r = d.edit_snapshot().unwrap().prepare_pattern(
+                d.id(),
+                d.version(),
+                4095,
+                &[1],
+                4098,
+                EditMode::Insert,
+                &mut CancelAt {
+                    threshold,
+                    stop: false,
+                },
+            );
+            assert!(matches!(r, Err(Error::Cancelled)));
+            verify(&d, &base, &base);
+            assert_eq!(h.summary(d.id()), d_hist);
+            assert_eq!(h.summary(other.id()), other_hist);
+        }
+        let r = Document::new_bin_with_control(
+            10000,
+            &[1],
+            &mut CancelAt {
+                threshold: 0,
+                stop: false,
+            },
+        );
+        assert!(matches!(r, Err(Error::Cancelled)));
+        // Replaying a restored original block requires a fresh fallible allocation.
+        let before = h.summary(d.id());
+        let pending = h.prepare_move(d.id(), true).unwrap();
+        let result = pending.prepare(
+            &d.edit_snapshot().unwrap(),
+            d.version(),
+            &mut CancelAt {
+                threshold: 0,
+                stop: false,
+            },
+        );
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(h.summary(d.id()), before);
+        verify(&d, &base, &base);
+        drop(pending);
+        FAIL_ALLOC.with(|f| f.set(Some(0)));
+        let r = redo(&mut h, &mut d);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        assert_eq!(h.summary(d.id()), before);
+        verify(&d, &base, &base);
+        let pending = h.prepare_move(d.id(), true).unwrap();
+        FAIL_ALLOC.with(|f| f.set(Some(3))); // exchange, plan, first block, then second fails
+        let r = pending.prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        drop(pending);
+        assert_eq!(h.summary(d.id()), before);
+        verify(&d, &base, &base);
+        redo(&mut h, &mut d).unwrap();
+        assert_eq!(d.memory_usage().original_blocks, 2);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &base, &base);
+
+        let mut d = file(&temp, "merge-grow.bin", &[0, 0]);
+        let mut h = History::default();
+        let id = d.id();
+        h.type_byte(&mut d, id, 0, 0, 1, EditMode::Overwrite, 0)
+            .unwrap();
+        let state = h.summary(id);
+        let current_usage = d.memory_usage();
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_pattern(id, 1, 1, &[2], 1, EditMode::Overwrite, &mut NoControl)
+            .unwrap()
+            .with_typing_time(100);
+        FAIL_ALLOC.with(|f| f.set(Some(0))); // merge payload must grow before old entry is removed
+        let r = h.commit_prepared(&mut d, p);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        verify(&d, &[1, 0], &[0, 0]);
+        assert_eq!(d.version(), 1);
+        assert_eq!(h.summary(id), state);
+        assert_eq!(d.memory_usage(), current_usage);
+        h.type_byte(&mut d, id, 1, 1, 2, EditMode::Overwrite, 100)
+            .unwrap();
+        assert_eq!(h.summary(id).undo, 1);
+        undo(&mut h, &mut d).unwrap();
+        verify(&d, &[0, 0], &[0, 0]);
+    }
+
+    // Independent small complete-array reference. Across two documents,
+    // update history as separate stacks with current entry sequence.
+    #[test]
+    fn independent_array_model_across_4095_4096_4097_and_eviction() {
+        struct RefEntry {
+            before: Vec<u8>,
+            after: Vec<u8>,
+            seq: u64,
+            redo: bool,
+            doc: usize,
+        }
+        let temp = Temp::new();
+        let bases = [
+            (0..8193).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+            vec![0; 4100],
+        ];
+        let mut current = bases.clone();
+        let mut docs = [
+            file(&temp, "model-a.bin", &bases[0]),
+            file(&temp, "model-b.bin", &bases[1]),
+        ];
+        let mut entries: Vec<RefEntry> = Vec::new();
+        let mut sequence = 0u64;
+        let mut h = History::default();
+        let mut seed = 0x67a3_4c39_819f_2241u64;
+        let mut versions = [0u64; 2];
+        for step in 0..650 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let i = (seed >> 32) as usize % 2;
+            let kind = (seed >> 39) % 10;
+            let doc = &mut docs[i];
+            if kind < 7 {
+                let mode = if kind == 0 || kind == 1 {
+                    EditMode::Insert
+                } else {
+                    EditMode::Overwrite
+                };
+                let limit = current[i].len();
+                let start = if step % 4 == 0 {
+                    [4095, 4096, 4097, limit - 1][(step / 4) % 4].min(limit - 1)
+                } else {
+                    (seed as usize) % limit
+                };
+                let n = ((seed >> 43) % 10 + 1) as usize;
+                let n = if mode == EditMode::Overwrite {
+                    n.min(limit - start)
+                } else {
+                    n
+                };
+                let pat = if kind == 6 {
+                    vec![current[i][start]]
+                } else {
+                    vec![(seed >> 18) as u8, 0x35, 0x46]
+                };
+                let before = current[i].clone();
+                let newbytes = (0..n).map(|a| pat[a % pat.len()]).collect::<Vec<_>>();
+                if mode == EditMode::Insert {
+                    current[i].splice(start..start, newbytes);
+                } else {
+                    current[i][start..start + n].copy_from_slice(&newbytes);
+                }
+                let r = batch(&mut h, doc, start as u64, &pat, n as u64, mode).unwrap();
+                assert_eq!(r.changed, before != current[i], "step {step}");
+                if before != current[i] {
+                    versions[i] += 1;
+                    sequence += 1;
+                    entries.retain(|e| e.doc != i || !e.redo);
+                    entries.push(RefEntry {
+                        before,
+                        after: current[i].clone(),
+                        seq: sequence,
+                        redo: false,
+                        doc: i,
+                    });
+                    if entries.len() > HISTORY_STEPS {
+                        let idx = entries
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, e)| e.seq)
+                            .unwrap()
+                            .0;
+                        entries.remove(idx);
+                    }
+                }
+            } else {
+                let redoing = kind == 9;
+                let idx = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.doc == i && e.redo == redoing)
+                    .max_by_key(|(_, e)| e.seq)
+                    .map(|(j, _)| j);
+                let r = if redoing {
+                    redo(&mut h, doc)
+                } else {
+                    undo(&mut h, doc)
+                };
+                if let Some(j) = idx {
+                    r.unwrap();
+                    versions[i] += 1;
+                    sequence += 1;
+                    let e = &mut entries[j];
+                    current[i] = if redoing {
+                        e.after.clone()
+                    } else {
+                        e.before.clone()
+                    };
+                    e.redo = !redoing;
+                    e.seq = sequence;
+                } else {
+                    assert!(matches!(r, Err(Error::NoHistory)));
+                }
+            }
+            for j in 0..2 {
+                verify(&docs[j], &current[j], &bases[j]);
+                assert_eq!(docs[j].version(), versions[j]);
+                let s = h.summary(docs[j].id());
+                assert_eq!(s.steps, entries.len());
+                assert_eq!(
+                    s.undo,
+                    entries.iter().filter(|e| e.doc == j && !e.redo).count()
+                );
+                assert_eq!(
+                    s.redo,
+                    entries.iter().filter(|e| e.doc == j && e.redo).count()
+                );
+                assert!(s.bytes <= HISTORY_BYTES);
+            }
+        }
+        assert_eq!(
+            std::fs::read(docs[0].source_opt().unwrap().path()).unwrap(),
+            bases[0]
+        );
+        assert_eq!(
+            std::fs::read(docs[1].source_opt().unwrap().path()).unwrap(),
+            bases[1]
+        );
+    }
+    fn report_large(label: &str, d: &Document, h: &History, elapsed: std::time::Duration) {
+        println!(
+            "{label} data={:?} history={:?} entry_overhead={ENTRY_OVERHEAD} {} duration_ms={}",
+            d.memory_usage(),
+            h.summary(d.id()),
+            rss(),
+            elapsed.as_millis()
+        );
+    }
+    fn report_prepared(label: &str, p: &PreparedEdit, elapsed: std::time::Duration) {
+        let replacement = p.replacement.as_ref().map_or(0, |v| v.capacity());
+        let history = p.entry.as_ref().map_or(0, |v| v.capacity());
+        let blocks = p
+            .blocks
+            .iter()
+            .filter_map(|c| match c {
+                BlockChange::Add(_, b) => Some(b.bytes.capacity()),
+                _ => None,
+            })
+            .sum::<usize>();
+        let entries = p.blocks.capacity() * size_of::<BlockChange>();
+        let write = p.splice.as_ref().map_or(0, |s| s.write.capacity());
+        // Insert history and write may share the same allocation.
+        let shared_write = p
+            .splice
+            .as_ref()
+            .zip(p.entry.as_ref())
+            .is_some_and(|(s, e)| Arc::ptr_eq(&s.write, e));
+        println!(
+            "{label} replacement={replacement} history_payload={history} original_blocks={blocks} plan_index={entries} write_payload={write} shared_write={shared_write} {} duration_ms={}",
+            rss(),
+            elapsed.as_millis()
+        );
+    }
+    fn large_batch(
+        h: &mut History,
+        d: &mut Document,
+        start: u64,
+        pattern: &[u8],
+        len: u64,
+        mode: EditMode,
+    ) {
+        let before = std::time::Instant::now();
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_pattern(
+                d.id(),
+                d.version(),
+                start,
+                pattern,
+                len,
+                mode,
+                &mut NoControl,
+            )
+            .unwrap();
+        report_prepared("prepare batch", &p, before.elapsed());
+        let at = std::time::Instant::now();
+        let r = h.commit_prepared(d, p).unwrap();
+        assert!(r.changed);
+        report_large("commit batch", d, h, at.elapsed());
+        println!("batch total_ms={}", before.elapsed().as_millis());
+    }
+    fn large_move(h: &mut History, d: &mut Document, redo: bool) {
+        let before = std::time::Instant::now();
+        let p = h
+            .prepare_move(d.id(), redo)
+            .unwrap()
+            .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+            .unwrap();
+        report_prepared(
+            if redo { "prepare redo" } else { "prepare undo" },
+            &p,
+            before.elapsed(),
+        );
+        let at = std::time::Instant::now();
+        h.commit_prepared(d, p).unwrap();
+        report_large(
+            if redo { "commit redo" } else { "commit undo" },
+            d,
+            h,
+            at.elapsed(),
+        );
+        println!("move total_ms={}", before.elapsed().as_millis());
+    }
+    fn current(d: &Document) -> &[u8] {
+        match &d.storage {
+            Storage::Contiguous(v) => v,
+            _ => panic!("not contiguous"),
+        }
+    }
+    fn source_sha(path: &std::path::Path) -> [u8; 32] {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).unwrap();
+        let mut buffer = vec![0; 1024 * 1024];
+        let mut hash = Sha256::new();
+        loop {
+            let n = f.read(&mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        hash.finalize().into()
+    }
+    #[test]
+    #[ignore = "manual real 256 MiB, run alone after memory preflight"]
+    fn actual_3b_256m_full_overwrite_and_capacity() {
+        use crate::test_support::{extend_sparse, preflight};
+        let t = Temp::new();
+        let path = t.path("256m.bin");
+        preflight(path.parent().unwrap(), 2 * EDIT_LIMIT, 8 * EDIT_LIMIT);
+        let f = std::fs::File::create(&path).unwrap();
+        extend_sparse(&f, &path, EDIT_LIMIT).unwrap();
+        drop(f);
+        let sha = source_sha(&path);
+        let start = std::time::Instant::now();
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        report_large("opened", &d, &h, start.elapsed());
+        assert!(d.can_edit());
+        assert!(batch(&mut h, &mut d, EDIT_LIMIT, &[1], 1, EditMode::Insert).is_err());
+        batch(&mut h, &mut d, EDIT_LIMIT - 1, &[1], 1, EditMode::Overwrite).unwrap();
+        assert_eq!(d.memory_usage().original_blocks, 1);
+        report_large("one byte", &d, &h, start.elapsed());
+        batch(&mut h, &mut d, EDIT_LIMIT - 2, &[2], 1, EditMode::Overwrite).unwrap();
+        assert_eq!(d.memory_usage().original_blocks, 1);
+        report_large("same block", &d, &h, start.elapsed());
+        undo(&mut h, &mut d).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        h.forget(d.id());
+        large_batch(&mut h, &mut d, 0, &[0xaa], 1024 * 1024, EditMode::Overwrite);
+        assert_eq!(d.memory_usage().original_blocks, 256);
+        large_move(&mut h, &mut d, false);
+        h.forget(d.id());
+        large_batch(&mut h, &mut d, 1, &[0xbb], 1024 * 1024, EditMode::Overwrite);
+        assert_eq!(d.memory_usage().original_blocks, 257);
+        large_move(&mut h, &mut d, false);
+        h.forget(d.id());
+        large_batch(&mut h, &mut d, 0, &[0xaa], EDIT_LIMIT, EditMode::Overwrite);
+        assert_eq!(d.memory_usage().original_blocks, 65536);
+        assert_eq!(d.memory_usage().original_bytes, EDIT_LIMIT);
+        assert_eq!(h.summary(d.id()).undo, 1);
+        assert_eq!(h.summary(d.id()).bytes, EDIT_LIMIT + ENTRY_OVERHEAD);
+        assert!(current(&d).iter().all(|&b| b == 0xaa));
+        assert!(d.modified_at(0) && d.modified_at(EDIT_LIMIT - 1));
+        large_move(&mut h, &mut d, false);
+        assert_eq!(d.memory_usage().original_blocks, 0);
+        assert!(!d.modified());
+        assert!(current(&d).iter().all(|&b| b == 0));
+        large_move(&mut h, &mut d, true);
+        assert_eq!(d.memory_usage().original_blocks, 65536);
+        assert!(d.modified());
+        assert!(current(&d).iter().all(|&b| b == 0xaa));
+        h.forget(d.id());
+        drop(d);
+        println!("closed {}", rss());
+        assert_eq!(source_sha(&path), sha);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), EDIT_LIMIT);
+        let bigger = t.path("bigger.bin");
+        let f = std::fs::File::create(&bigger).unwrap();
+        extend_sparse(&f, &bigger, EDIT_LIMIT + 1).unwrap();
+        drop(f);
+        let mut read = Document::open(&bigger, OpenOptions::default()).unwrap();
+        assert_eq!(read.permission(), Permission::CapacityReadOnly);
+        assert_eq!(read.memory_usage().original_index_bytes, 0);
+        assert!(batch(&mut h, &mut read, 0, &[1], 1, EditMode::Overwrite).is_err());
+        drop(read);
+        let mut near = Document::new_bin(EDIT_LIMIT - 1, &[0]).unwrap();
+        let n = near.bounds.len();
+        large_batch(&mut h, &mut near, n, &[1], 1, EditMode::Insert);
+        assert_eq!(near.bounds.len(), EDIT_LIMIT);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        assert_eq!(h.summary(near.id()).bytes, ENTRY_OVERHEAD + 1);
+        assert!(batch(&mut h, &mut near, EDIT_LIMIT, &[1], 1, EditMode::Insert).is_err());
+        large_move(&mut h, &mut near, false);
+        assert_eq!(near.bounds.len(), n);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        large_move(&mut h, &mut near, true);
+        assert_eq!(near.bounds.len(), EDIT_LIMIT);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        assert_eq!(near.editable_byte(n), Some(1));
+        h.forget(near.id());
+        drop(near);
+        assert!(Document::new_bin(EDIT_LIMIT + 1, &[0]).is_err());
+    }
+    #[test]
+    #[ignore = "manual 240 MiB shifted baseline, run alone"]
+    fn actual_3b_240m_front_insert_and_append() {
+        use crate::test_support::preflight;
+        use std::io::Write;
+        const SIZE: u64 = 240 * 1024 * 1024;
+        let t = Temp::new();
+        let path = t.path("alternating.bin");
+        preflight(path.parent().unwrap(), 2 * SIZE, 8 * EDIT_LIMIT);
+        let mut f = std::fs::File::create(&path).unwrap();
+        let chunk = (0..1024 * 1024)
+            .map(|i| if i % 2 == 0 { 0 } else { 0xff })
+            .collect::<Vec<_>>();
+        for _ in 0..240 {
+            f.write_all(&chunk).unwrap();
+        }
+        drop(f);
+        let sha = source_sha(&path);
+        let at = std::time::Instant::now();
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        report_large("opened", &d, &h, at.elapsed());
+        large_batch(&mut h, &mut d, 0, &[0xaa], 1, EditMode::Insert);
+        assert_eq!(d.bounds.len(), SIZE + 1);
+        assert_eq!(d.memory_usage().original_blocks, 61440);
+        assert_eq!(d.memory_usage().original_bytes, SIZE);
+        assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        assert_eq!(current(&d)[0], 0xaa);
+        assert!(
+            current(&d)[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 0xff })
+        );
+        assert!(d.modified_at(0) && d.modified_at(SIZE - 1) && d.modified_at(SIZE));
+        let cost = h.summary(d.id()).bytes;
+        large_move(&mut h, &mut d, false);
+        assert!(!d.modified());
+        assert_eq!(d.memory_usage().original_blocks, 0);
+        assert!(
+            current(&d)
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 0xff })
+        );
+        large_move(&mut h, &mut d, true);
+        assert_eq!(d.memory_usage().original_blocks, 61440);
+        assert_eq!(h.summary(d.id()).bytes, cost);
+        assert!(
+            current(&d)[1..]
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 0xff })
+        );
+        large_move(&mut h, &mut d, false);
+        h.forget(d.id());
+        let at = std::time::Instant::now();
+        batch(&mut h, &mut d, SIZE, &[0xaa], 1, EditMode::Insert).unwrap();
+        report_large("append", &d, &h, at.elapsed());
+        assert_eq!(d.bounds.len(), SIZE + 1);
+        assert_eq!(d.memory_usage().original_blocks, 0);
+        assert_eq!(h.summary(d.id()).bytes, cost);
+        assert_eq!(current(&d)[SIZE as usize], 0xaa);
+        assert!(
+            current(&d)[..SIZE as usize]
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 0xff })
+        );
+        undo(&mut h, &mut d).unwrap();
+        assert_eq!(d.bounds.len(), SIZE);
+        assert!(!d.modified());
+        redo(&mut h, &mut d).unwrap();
+        assert_eq!(current(&d)[SIZE as usize], 0xaa);
+        h.forget(d.id());
+        drop(d);
+        println!("closed {}", rss());
+        assert_eq!(source_sha(&path), sha);
+    }
+    #[test]
+    #[ignore = "manual real history capacity near 512 MiB, run alone"]
+    fn actual_3b_history_byte_ceiling() {
+        use crate::test_support::{extend_sparse, preflight};
+        const M: u64 = 1024 * 1024;
+        let t = Temp::new();
+        let path = t.path("history.bin");
+        preflight(path.parent().unwrap(), 2 * EDIT_LIMIT, 8 * EDIT_LIMIT);
+        let f = std::fs::File::create(&path).unwrap();
+        extend_sparse(&f, &path, EDIT_LIMIT).unwrap();
+        drop(f);
+        let sha = source_sha(&path);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        report_large("opened", &d, &h, std::time::Duration::ZERO);
+        large_batch(&mut h, &mut d, 0, &[0xaa], EDIT_LIMIT, EditMode::Overwrite);
+        large_batch(&mut h, &mut d, 0, &[0xbb], 255 * M, EditMode::Overwrite);
+        assert_eq!(h.summary(d.id()).steps, 2);
+        assert_eq!(h.summary(d.id()).bytes, 511 * M + 2 * ENTRY_OVERHEAD);
+        large_batch(&mut h, &mut d, 0, &[0xcc], 2 * M, EditMode::Overwrite);
+        assert_eq!(h.summary(d.id()).steps, 2);
+        assert_eq!(h.summary(d.id()).bytes, 257 * M + 2 * ENTRY_OVERHEAD);
+        assert!(current(&d)[..2 * M as usize].iter().all(|&b| b == 0xcc));
+        large_move(&mut h, &mut d, false);
+        assert!(current(&d)[..255 * M as usize].iter().all(|&b| b == 0xbb));
+        assert!(current(&d)[255 * M as usize..].iter().all(|&b| b == 0xaa));
+        large_move(&mut h, &mut d, false);
+        assert!(current(&d).iter().all(|&b| b == 0xaa));
+        assert!(undo(&mut h, &mut d).is_err());
+        large_move(&mut h, &mut d, true);
+        assert!(current(&d)[..255 * M as usize].iter().all(|&b| b == 0xbb));
+        large_move(&mut h, &mut d, true);
+        let data = current(&d);
+        assert!(data[..2 * M as usize].iter().all(|&b| b == 0xcc));
+        assert!(
+            data[2 * M as usize..255 * M as usize]
+                .iter()
+                .all(|&b| b == 0xbb)
+        );
+        assert!(data[255 * M as usize..].iter().all(|&b| b == 0xaa));
+        h.forget(d.id());
+        drop(d);
+        println!("closed {}", rss());
+        assert_eq!(source_sha(&path), sha);
     }
 }

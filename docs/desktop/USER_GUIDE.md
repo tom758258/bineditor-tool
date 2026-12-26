@@ -20,33 +20,94 @@ Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. No files or preferences are saved.
 
-## Edit in memory
+## Create and edit BIN in memory
 
 Only contiguous BIN with editable eligibility (at most 256 MiB) supports
-single-byte overwrite. Explicit Binary .otp/.fpga work the same way.
-Requested read-only, capacity read-only and Intel HEX stay browse-only.
-Click one HEX cell, then type two 0–9/A–F digits: the first is a draft,
-the second commits one Byte and advances one Byte, independent of display unit.
-At the last Byte input stops until you reposition. Esc, Backspace, Ctrl+Z,
-movement, selection, tab change and focus loss cancel a half-byte draft.
-ASCII and multiple selections are not editing targets. Paste, Cut, Delete,
-Insert, saving and batch operations are not available in the grid.
-Numeric text fields retain normal text editing.
+memory edits. Explicit Binary .otp/.fpga work the same way. Requested
+read-only, capacity read-only and Intel HEX stay browse-only.
 
-Undo (Ctrl+Z; first cancels any draft) and Redo (Ctrl+Y or Ctrl+Shift+Z)
-are available from the Edit menu or toolbar. Adjacent automatic typing
-within 1,000 ms between complete changed bytes groups into one undo entry;
-other commands break the group. Undo/Redo are per tab. All tabs and both
-stacks together retain at most 200 entries and 512 MiB of history, evicting
-whole oldest reachable entries as necessary. A too-large single entry is
-rejected without modifying content. Underlines mark changed bytes and the
-tab dot indicates unsaved differences even if old history was evicted.
-Undo or manual overwrite back to the opened value removes its marker.
+Use File → New, the toolbar, the empty workspace or Ctrl+N to create a BIN.
+Choose an exact size (1 Byte through 256 MiB) or an inclusive final
+display address and 1, 2 or 4 Bytes per address. For a final address of `0xFF` with 2 Bytes per
+address, the new size is 512 Bytes; a size of 5 Bytes remains 5 Bytes even
+when displayed in groups of four. The initial value is `20` by default.
+A pattern such as `FF 03` repeats to fill the requested length, including a
+partial last repetition. Review the preview and confirm creation. Each
+successful creation opens a separate unnamed tab with an unsaved indicator;
+no path or disk file is created, and initial content has no modified-byte
+underlines or Undo entry.
 
-Memory changes cannot be saved yet. Closing any modified tab, closing all,
-or exiting shows Discard / Cancel after any background cleanup; only explicit
-Discard loses changes and the tab's history. Cancel is safe. Reopening an
-unchanged source already open preserves its edits and history.
+Each editable tab has its own Overwrite / Insert typing mode. Toggle it with
+Insert or the mode control. Click one HEX cell, then type two 0–9/A–F digits:
+the first is a draft and the second commits one actual Byte. Overwrite
+advances one Byte and stops after the last Byte until you reposition.
+Insertion places the new Byte before the cursor, shifts the original
+tail, and advances to the first shifted original Byte. Use Edit → Append at EOF to insert at the end, including into an empty
+opened BIN.
+Mode, display unit, and actual Byte addresses are independent. ASCII is
+for viewing and selection, not direct character editing.
+
+With multiple Bytes selected, typing an initial HEX digit opens the sequence
+entry without changing the data or selection. Enter in the data grid opens
+the sequence entry. Enter complete HEX Bytes (for example `3546f7` or
+`35 46 F7`, with whitespace/newlines between complete Bytes). A blank,
+half-Byte, invalid character or invalid length is not writable.
+Use the sequence controls, Edit menu, toolbar repeat entry, Ctrl+R or the
+editable grid context menu to prepare a confirmed operation:
+
+- **Overwrite** writes the pattern's requested length, starting at the
+  lower selection endpoint or cursor. A write extending beyond EOF is
+  rejected as a whole; overwrite does not grow the file.
+- **Insert** places the sequence before the lower selection endpoint or
+  cursor, retaining the shifted original data and its selection. Explicit
+  append instead targets the position after the last Byte. Growth beyond
+  256 MiB is rejected.
+- **Repeat** uses either an exact positive count of complete pattern
+  repetitions or an exact positive total Byte count. For example, 200 groups
+  of `35 46 F7` write 600 Bytes; 302 Bytes write 100 groups then `35 46`.
+  If changing the count mode would alter a length, choose the new length
+  explicitly rather than silently rounding it.
+- **Fill selection** uses overwrite only and repeats/truncates the pattern
+  to exactly cover the existing selection, not the rest of the document.
+
+Review the preview (mode, inclusive Byte range, written length, differences,
+shifted bytes, old/new size, bounded before/after excerpts and any bytes outside a multiselection). Inserted bytes have no previous values; a no-change overwrite adds no history. Confirm any
+additional write beyond a multiselection explicitly; it never authorizes
+overwrite beyond EOF. Changing the input or target invalidates the old
+confirmation. Cancel does not change data, selection or history.
+
+Esc, Backspace, Ctrl+Z, movement, selection, mode or tab changes and focus
+loss cancel a half-Byte draft. Text controls retain local text editing:
+Ctrl+A/Z/Y, copy, cut, paste and deletion apply to text, not the file.
+Clipboard operations on the data grid, range deletion, resize, and saving
+are not available in this phase.
+
+## Undo, Redo and closing
+
+Undo (Ctrl+Z; first cancels a draft, also from the toolbar) and Redo (Ctrl+Y
+or Ctrl+Shift+Z) are available from the Edit menu or toolbar. Consecutive
+complete Bytes typed in the same mode, with at most 1,000 ms between adjacent
+automatic advances and no intervening command, share a history entry.
+Each confirmed batch has its own entry. Undo/Redo are per tab, and insertion
+can be undone back to the original length, including an empty opened BIN.
+All tabs and both stacks together retain at most 200 entries and 512 MiB
+of history, evicting whole oldest reachable entries as necessary after
+a successful preparation. A too-large single entry is rejected without
+modifying content. History is not saved to disk.
+
+Orange underlines mark actual differences at the **same Byte address**
+compared to the opened snapshot or the initial fill of an unnamed document.
+New tail Bytes always receive a marker. Insertion does not automatically mark
+every shifted Byte if its value at that address is unchanged. Returning to the
+baseline removes the marker; evicting history does not. Opened source tabs
+are unsaved when their length or contents differ from their baseline. Unnamed
+tabs remain unsaved even at their original contents.
+
+Memory changes cannot be saved yet. Closing any modified or unnamed tab,
+closing all, or exiting shows Discard / Cancel after any background cleanup;
+only explicit Discard loses changes and the tab's history. Cancel preserves
+the data. Reopening an unchanged source already open preserves its edits and
+history.
 
 ## Navigate and select
 
@@ -79,18 +140,22 @@ below each HEX row; horizontal scrolling keeps the left address visible.
   dismisses it. Tab/Shift+Tab moves
   focus between controls.
 
-The first status line reports inclusive displayed-address endpoints, number
-of groups, byte span and (for HEX) defined bytes. Hover shows address, offset
-and value in the second line, returning to the cursor when the pointer leaves.
+The two status lines identify the length, inclusive displayed-address
+endpoints, selected groups and Bytes (and for HEX, defined Bytes), writing
+mode and unsaved status. Hover shows address, offset and value, returning to
+the cursor when the pointer leaves.
 
 ## Busy, cancellation and errors
 
-Opens and read-only/sparse visible reads use background jobs. Editable BIN stays in memory. A second open can wait
-or cancel the current open then wait; only one waiting request is retained.
+Opens, read-only/sparse visible reads, and sufficiently large editing work use
+background jobs. Editable BIN stays in memory. A second open can wait or cancel
+the current blocking open or editing work then wait; only one waiting request is retained. Conflicting
+edits cannot be queued to run automatically. Retain/review the input and
+submit again when available.
 The selected source is checked before waiting and at handoff; a changed or
 missing source is rejected and must be selected again.
 The progress area above the two status rows appears after a short delay and offers cancellation, which
-cannot interrupt pending OS I/O. To close a busy tab or window choose Return,
+cannot interrupt pending OS I/O or undo an already committed edit. After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows
@@ -98,5 +163,6 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. Batch editing, copying bytes from the grid, saving,
-comparison and persistent settings are not provided yet.
+The window starts empty. Range deletion, resize, Intel HEX destination editing,
+external import, copying/cutting/pasting Bytes in the grid, search/replacement,
+comparison, saving, exporting and persistent settings are not provided yet.

@@ -1,14 +1,20 @@
 use crate::{AddressUnit, SourceInfo, StartAddresses, binary, intel_hex};
 use std::{
-    collections::HashMap,
     fmt, io,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[path = "history.rs"]
 mod history;
-pub use history::{EditResult, HISTORY_BYTES, HISTORY_STEPS, History, HistorySummary};
+pub use history::{
+    EditMode, EditPreview, EditResult, EditSnapshot, HISTORY_BYTES, HISTORY_STEPS, History,
+    HistoryMove, HistorySummary, MemoryUsage, PreparedEdit, parse_hex_pattern,
+};
+use history::{Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
 fn document_id() -> Result<u64, Error> {
     NEXT_DOCUMENT_ID
@@ -228,6 +234,7 @@ pub enum Error {
     EditUnavailable,
     StaleEdit,
     NoHistory,
+    InvalidPattern,
 }
 
 impl Error {
@@ -271,6 +278,7 @@ impl fmt::Display for Error {
             Self::EditUnavailable => f.write_str("editing unavailable for this document"),
             Self::StaleEdit => f.write_str("document identity or version changed"),
             Self::NoHistory => f.write_str("no matching history operation"),
+            Self::InvalidPattern => f.write_str("pattern must contain complete hexadecimal bytes"),
         }
     }
 }
@@ -291,6 +299,9 @@ pub enum Stage {
     OrganizeHex,
     VerifySource,
     ReadRange,
+    PrepareEdit,
+    CreateDocument,
+    PreviewEdit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,7 +436,7 @@ impl Budget {
 }
 
 enum Storage {
-    Contiguous(Vec<u8>),
+    Contiguous(Arc<Vec<u8>>),
     Paged(binary::Paged),
     Sparse(intel_hex::Sparse),
 }
@@ -433,9 +444,9 @@ enum Storage {
 pub struct Document {
     id: u64,
     version: u64,
-    original: HashMap<u64, u8>,
+    original: Arc<Originals>,
     format: Format,
-    source: SourceInfo,
+    source: Option<SourceInfo>,
     permission: Permission,
     bounds: ByteRange,
     defined: u64,
@@ -478,9 +489,9 @@ impl Document {
                 return Ok(Self {
                     id: document_id()?,
                     version: 0,
-                    original: HashMap::new(),
+                    original: Arc::new(Originals::new(0)?),
                     format,
-                    source,
+                    source: Some(source),
                     permission: Permission::CapacityReadOnly,
                     bounds: ByteRange::from_len(0, length)?,
                     defined: length,
@@ -490,7 +501,7 @@ impl Document {
             Format::Binary => {
                 let (data, digest) = binary::load(&mut file, length, limits.work, control)?;
                 (
-                    Storage::Contiguous(data),
+                    Storage::Contiguous(Arc::new(data)),
                     ByteRange::from_len(0, length)?,
                     length,
                     digest,
@@ -522,9 +533,15 @@ impl Document {
         Ok(Self {
             id: document_id()?,
             version: 0,
-            original: HashMap::new(),
+            original: Arc::new(Originals::new(
+                if format == Format::Binary && permission == Permission::Editable {
+                    defined
+                } else {
+                    0
+                },
+            )?),
             format,
-            source,
+            source: Some(source),
             permission,
             bounds,
             defined,
@@ -535,8 +552,55 @@ impl Document {
     pub fn format(&self) -> Format {
         self.format
     }
-    pub fn source(&self) -> &SourceInfo {
-        &self.source
+    /// Source metadata for file-backed documents; unnamed documents have none.
+    pub fn source_opt(&self) -> Option<&SourceInfo> {
+        self.source.as_ref()
+    }
+    pub fn new_bin(len: u64, pattern: &[u8]) -> Result<Self, Error> {
+        Self::new_bin_with_control(len, pattern, &mut NoControl)
+    }
+    pub fn new_bin_with_control(
+        len: u64,
+        pattern: &[u8],
+        control: &mut dyn Control,
+    ) -> Result<Self, Error> {
+        if pattern.is_empty() {
+            return Err(Error::InvalidPattern);
+        }
+        if len == 0 {
+            return Err(Error::InvalidRange);
+        }
+        if len > EDIT_LIMIT {
+            return Err(Error::ResourceLimit {
+                requested: len,
+                limit: EDIT_LIMIT,
+            });
+        }
+        check_cancel(control)?;
+        let size = usize::try_from(len).map_err(|_| Error::Overflow)?;
+        let mut data = allocate_bytes(size)?;
+        let original = Originals::new(len)?;
+        let mut i = 0usize;
+        progress(control, Stage::CreateDocument, 0, Some(len));
+        while i < size {
+            check_cancel(control)?;
+            let end = (i + 65536).min(size);
+            data.extend((i..end).map(|offset| pattern[offset % pattern.len()]));
+            i = end;
+            progress(control, Stage::CreateDocument, i as u64, Some(len));
+        }
+        check_cancel(control)?;
+        Ok(Self {
+            id: document_id()?,
+            version: 0,
+            original: Arc::new(original),
+            format: Format::Binary,
+            source: None,
+            permission: Permission::Editable,
+            bounds: ByteRange::from_len(0, len)?,
+            defined: len,
+            storage: Storage::Contiguous(Arc::new(data)),
+        })
     }
     pub fn permission(&self) -> Permission {
         self.permission
@@ -580,10 +644,20 @@ impl Document {
             && matches!(self.storage, Storage::Contiguous(_))
     }
     pub fn modified(&self) -> bool {
-        !self.original.is_empty()
+        self.can_edit()
+            && (self.source.is_none()
+                || self.bounds.len() != self.original.base_len()
+                || self.original.has_diffs())
     }
     pub fn modified_at(&self, address: u64) -> bool {
-        self.original.contains_key(&address)
+        let Some(value) = self.editable_byte(address) else {
+            return false;
+        };
+        address >= self.original.base_len()
+            || self
+                .original
+                .baseline(address)
+                .is_some_and(|original| original != value)
     }
     /// A lightweight memory-only query; never accesses a paged or sparse source.
     pub fn editable_byte(&self, address: u64) -> Option<u8> {
@@ -632,7 +706,12 @@ impl Document {
         // Paged documents own the source checks around every callback, even
         // when cancellation occurs at the very start of a request.
         if let Storage::Paged(p) = &mut self.storage {
-            return p.read(&self.source, range, mode, control);
+            return p.read(
+                self.source.as_ref().expect("paged source"),
+                range,
+                mode,
+                control,
+            );
         }
         check_cancel(control)?;
         progress(control, Stage::ReadRange, 0, Some(range.len()));
