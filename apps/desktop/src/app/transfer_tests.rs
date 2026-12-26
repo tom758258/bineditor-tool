@@ -305,11 +305,15 @@ fn focus_go_to(h: &mut EditUi) {
 }
 
 fn transfer_field_frame(h: &mut EditUi, key: Key, presses: &[bool]) {
+    transfer_field_keys(h, presses.iter().map(|&down| (key, down)));
+}
+
+fn transfer_field_keys(h: &mut EditUi, keys: impl IntoIterator<Item = (Key, bool)>) {
     let mut out = h.ctx.run_ui(
         egui::RawInput {
-            events: presses
-                .iter()
-                .map(|&pressed| egui::Event::Key {
+            events: keys
+                .into_iter()
+                .map(|(key, pressed)| egui::Event::Key {
                     key,
                     pressed,
                     physical_key: Some(key),
@@ -333,6 +337,150 @@ fn transfer_field_frame(h: &mut EditUi, key: Key, presses: &[bool]) {
             .iter()
             .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
     );
+}
+
+#[test]
+fn transfer_field_paste_waits_for_copy_or_cut_and_stops_on_write_failure() {
+    for key in [Key::C, Key::X] {
+        for fail in [false, true] {
+            let mut h = EditUi::new();
+            h.open("data.bin", &[0; 64], false);
+            focus_go_to(&mut h);
+            h.key(Key::A, EditUi::ctrl(), None);
+            h.app.ws.test_clipboard(Some("9"), fail);
+            let clipboard = h.app.ws.clipboard_for_test();
+            let hold = clipboard.lock().unwrap();
+            transfer_field_keys(
+                &mut h,
+                [(key, true), (key, false), (Key::V, true), (Key::V, false)],
+            );
+            drop(hold);
+            phase3b_wait(&mut h, |h| !h.app.ws.busy());
+            h.frame(vec![]);
+            let field = &h.app.number.as_ref().unwrap().start;
+            assert_eq!(field, if fail && key == Key::X { "" } else { "0" });
+            assert_eq!(
+                h.app.ws.clipboard_text().as_deref(),
+                Some(if fail { "9" } else { "0" })
+            );
+            assert_eq!(
+                h.app.ws.failure.as_ref().map(|s| s.lines().count()),
+                fail.then_some(1)
+            );
+        }
+    }
+}
+
+#[test]
+fn transfer_two_quick_pastes_reject_an_out_of_range_address() {
+    for together in [true, false] {
+        let mut h = EditUi::new();
+        let data = [0; 64];
+        h.open("data.bin", &data, false);
+        hex_select(&mut h, 63, 4);
+        h.frame(vec![egui::Event::Paste("AA".into())]);
+        transfer_ready(&mut h);
+        let field = *find_texts(&h.frame(vec![]), "4").last().unwrap();
+        status_click(&mut h, field);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.app.ws.test_clipboard(Some("9"), false);
+        let clipboard = h.app.ws.clipboard_for_test();
+        let hold = clipboard.lock().unwrap();
+        if together {
+            transfer_field_frame(&mut h, Key::V, &[true, false, true, false]);
+        } else {
+            for _ in 0..2 {
+                transfer_field_keys(
+                    &mut h,
+                    [
+                        (Key::ControlLeft, true),
+                        (Key::V, true),
+                        (Key::V, false),
+                        (Key::ControlLeft, false),
+                    ],
+                );
+            }
+        }
+        drop(hold);
+        phase3b_wait(&mut h, |h| {
+            !h.app.ws.busy() && h.app.transfer.as_ref().unwrap().failed()
+        });
+        let out = h.frame(vec![]);
+        assert!(!find_texts(&out, "99").is_empty());
+        assert!(!h.app.transfer.as_ref().unwrap().ready());
+        assert!(h.app.ws.failure.is_none());
+        phase3b_data(&h, &data);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+}
+
+#[test]
+fn transfer_exit_before_picker_or_confirmation_error_is_drawn() {
+    for confirm in [false, true] {
+        let mut h = EditUi::new();
+        h.open("target.bin", &[0x33], false);
+        if confirm {
+            let path = h.temp.0.join("source.bin");
+            std::fs::write(&path, [0xaa]).unwrap();
+            transfer_picker(&mut h, "source.bin");
+            transfer_ready(&mut h);
+            std::fs::remove_file(path).unwrap();
+            h.click("覆寫 / Overwrite 1 Bytes");
+            if h.app.pending_error.is_none() {
+                phase3b_wait(&mut h, |h| h.app.pending_error.is_some());
+            }
+        } else {
+            transfer_picker(&mut h, "missing.bin");
+        }
+        let error = h.app.ws.failure.clone().unwrap();
+        phase3b_data(&h, &[0x33]);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(h.app.ws.exit_failure, Some(error));
+    }
+}
+
+#[test]
+fn transfer_exit_covered_error_waits_until_the_window_moves_away() {
+    for uncover in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 440.);
+        h.open("target.bin", &[0; 64], false);
+        h.frame(vec![egui::Event::Paste("AA BB CC DD".into())]);
+        transfer_ready(&mut h);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let dialog = |h: &EditUi| {
+            h.ctx
+                .memory(|m| m.area_rect(Id::unique("transfer-dialog")))
+                .unwrap()
+        };
+        let start = dialog(&h).min + egui::vec2(100., 14.);
+        let end = egui::pos2(100., h.screen.y - 46.);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(start)]);
+        h.frame(vec![button(start, true)]);
+        h.frame(vec![egui::Event::PointerMoved(end)]);
+        h.frame(vec![button(end, false)]);
+        h.app.ws.unseen_transfer_failure("hidden error".into());
+        let out = h.frame(vec![]);
+        assert!(dialog(&h).contains(status_readable_line(&out, "hidden error").unwrap()));
+        if uncover {
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+        }
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(
+            h.app.ws.exit_failure.as_deref(),
+            (!uncover).then_some("hidden error")
+        );
+    }
 }
 
 #[test]

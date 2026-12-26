@@ -646,6 +646,7 @@ pub(crate) struct Workspace {
     edit_work: Option<EditWork>,
     transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
     unseen_transfer_errors: Vec<std::ops::Range<usize>>,
+    pending_transfer_error: Option<std::ops::Range<usize>>,
     field_read_failed: bool,
     pending_copy: Option<EditTarget>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
@@ -1752,6 +1753,7 @@ impl Workspace {
         };
         // A genuine failure remains reportable even if cancellation raced it.
         let completion;
+        let mut transfer = false;
         let result: Result<(), Error> = match work.kind {
             EditWorkKind::Copy { target, slot } => {
                 let result = match joined {
@@ -1837,6 +1839,7 @@ impl Workspace {
                 completion: report,
             } => {
                 completion = report;
+                transfer = matches!(placement, Placement::Transfer(..));
                 match joined {
                     Ok(EditWorkResult::Prepared(Ok(_))) if cancelled => Err(Error::Cancelled),
                     Ok(EditWorkResult::Prepared(Err(e))) => Err(e),
@@ -1878,10 +1881,15 @@ impl Workspace {
             if matches!(e, Error::Cancelled) {
                 self.success("已取消 / Cancelled");
             } else {
-                self.record_failure(format!(
-                    "修改失敗 / Edit failed: {}",
-                    localized_edit_error(e)
-                ));
+                let error = format!("修改失敗 / Edit failed: {}", localized_edit_error(e));
+                if transfer {
+                    self.unseen_transfer_failure(error);
+                    if !self.picker_exit_pending {
+                        self.pending_transfer_error = self.unseen_transfer_errors.last().cloned();
+                    }
+                } else {
+                    self.record_failure(error);
+                }
             }
         }
         if completion {

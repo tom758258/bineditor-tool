@@ -266,6 +266,7 @@ pub(crate) struct App {
     size_dialog: Option<SizeDialog>,
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
+    paste_after_write: Option<Id>,
     focus_grid: bool,
     was_focused: bool,
     ime: bool,
@@ -334,6 +335,7 @@ impl App {
             size_dialog: None,
             pending_dialog: None,
             pending_error: None,
+            paste_after_write: None,
             focus_grid: false,
             was_focused: true,
             ime: false,
@@ -1061,8 +1063,9 @@ impl App {
             }
             Err(e) => {
                 self.import_target = None;
-                self.ws
-                    .record_failure(format!("無法啟動選檔 / Cannot start file picker: {e}"));
+                self.ws.unseen_transfer_failure(format!(
+                    "無法啟動選檔 / Cannot start file picker: {e}"
+                ));
             }
         }
     }
@@ -1089,7 +1092,8 @@ impl App {
                             self.transfer = Some(TransferDialog::file(target, r));
                             ctx.request_repaint();
                         } else {
-                            self.ws.record_failure("目標已變更 / Target changed".into());
+                            self.ws
+                                .unseen_transfer_failure("目標已變更 / Target changed".into());
                         }
                     }
                     Ok(Some(Ok(r))) => {
@@ -1097,7 +1101,7 @@ impl App {
                             || self.pending_open.is_some()
                             || self.ws.closing()
                         {
-                            self.ws.record_failure(
+                            self.ws.unseen_transfer_failure(
                                 "已有等候開啟或正在關閉 / A request is waiting or closing".into(),
                             );
                         } else if self.ws.open_incumbent() {
@@ -1106,13 +1110,13 @@ impl App {
                             self.ws.launch_open(r, ctx)
                         }
                     }
-                    Ok(Some(Err(e))) => self.ws.record_failure(e),
+                    Ok(Some(Err(e))) => self.ws.unseen_transfer_failure(e),
                     Ok(None) => self
                         .ws
                         .success("未選取檔案；可再試 / No file selected; retry available"),
                     Err(_) => self
                         .ws
-                        .record_failure("選檔工作異常結束 / File picker failed".into()),
+                        .unseen_transfer_failure("選檔工作異常結束 / File picker failed".into()),
                 }
             }
             if self.ws.picker_exit_pending() {
@@ -1619,20 +1623,16 @@ impl App {
             self.ws.queued = None;
         }
     }
-    fn work_status(&mut self, ui: &mut egui::Ui) {
+    fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+        let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
             let mut offset = 0;
-            let mut visible = error.len()..0;
             for line in error.split('\n') {
                 let row = ui.colored_label(ui.visuals().error_fg_color, line);
-                if ui.clip_rect().contains_rect(row.rect) {
-                    visible.start = visible.start.min(offset);
-                    visible.end = offset + line.len();
+                if ui.is_visible() && ui.clip_rect().contains_rect(row.rect) {
+                    rows.push((offset..offset + line.len(), row.rect));
                 }
                 offset += line.len() + 1;
-            }
-            if ui.is_visible() && !ui.ctx().will_discard() {
-                self.ws.status_presented(visible);
             }
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
@@ -1649,6 +1649,38 @@ impl App {
                 .unwrap_or_default()
                 .to_string_lossy();
             ui.label(format!("一件等候 / One waiting · {name}"));
+        }
+        rows
+    }
+    fn acknowledge_status(
+        &mut self,
+        ctx: &egui::Context,
+        mut rows: Vec<(std::ops::Range<usize>, egui::Rect)>,
+    ) {
+        if rows.is_empty() || ctx.will_discard() {
+            return;
+        }
+        // Use the current layout and paint list. Area memory also contains
+        // windows that closed since the previous frame.
+        let windows = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|layer| {
+                    layer.order > egui::Order::Background && m.areas().is_visible(layer)
+                })
+                .filter_map(|layer| m.area_rect(layer.id).map(|rect| (layer, rect)))
+                .collect::<Vec<_>>()
+        });
+        ctx.graphics(|g| {
+            for (layer, rect) in windows {
+                if g.get(layer).is_some_and(|paint| !paint.is_empty()) {
+                    rows.retain(|(_, row)| !rect.intersects(*row));
+                }
+            }
+        });
+        // A hidden line can split a run of visible messages.
+        for run in rows.chunk_by(|a, b| a.0.end + 1 == b.0.start) {
+            self.ws
+                .status_presented(run[0].0.start..run.last().unwrap().0.end);
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
@@ -2338,6 +2370,7 @@ impl App {
         }
         let mut retry = false;
         let mut dismiss = false;
+        let mut shown = false;
         egui::Window::new("工作進行中 / Edit work")
             .id(Id::unique(("pending-edit-dialog", serial)))
             .collapsible(false)
@@ -2354,7 +2387,8 @@ impl App {
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() * 0.45).clamp(1., 220.))
                         .show(ui, |ui| {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            let row = ui.colored_label(ui.visuals().error_fg_color, e);
+                            shown = ui.is_visible() && ui.clip_rect().contains_rect(row.rect);
                             if let Some((target, name)) = target {
                                 ui.label(format!(
                                     "目標 / Target: {}",
@@ -2403,6 +2437,11 @@ impl App {
                     }
                 }
             });
+        if matches!(self.pending_dialog, Some(PendingDialog::Transfer(_)))
+            && (dismiss || retry || shown && !ctx.will_discard())
+        {
+            self.ws.transfer_error_presented();
+        }
         if retry {
             let target = match self.pending_dialog.as_ref() {
                 Some(PendingDialog::Pattern(d)) => Some(d.target),
@@ -2680,11 +2719,12 @@ impl App {
         // Summary, warning and actions are outside the message viewport.
         // A full-width message can wrap and scroll without obscuring them.
         let body_height = status_ui.available_height().max(1.0);
-        egui::ScrollArea::vertical()
+        let status_rows = egui::ScrollArea::vertical()
             .id_salt("status-messages")
             .max_height(body_height)
             .auto_shrink([false, false])
-            .show(&mut status_ui, |ui| self.work_status(ui));
+            .show(&mut status_ui, |ui| self.work_status(ui))
+            .inner;
         if self.modal() {
             self.dialogs(&ctx)
         }
@@ -2698,6 +2738,7 @@ impl App {
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
         self.pending_edit_window(&ctx);
+        self.acknowledge_status(&ctx, status_rows);
         if ctx.output(|o| {
             o.commands
                 .iter()

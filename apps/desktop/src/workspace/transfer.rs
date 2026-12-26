@@ -113,17 +113,30 @@ impl Workspace {
         }
     }
 
-    pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) {
+    pub fn field_clipboard_busy(&self) -> bool {
+        self.field_work.is_some()
+    }
+
+    pub fn report_field_busy(&mut self) {
         self.field_submit_blocked = true;
-        if matches!(
-            self.field_pending,
-            Some(FieldRequest::Write(_) | FieldRequest::Cut(_))
-        ) {
-            self.unseen_transfer_failure(Self::busy_error().to_string());
-            return;
+        self.unseen_transfer_failure(
+            "剪貼簿有工作等候，請稍後再試 / Clipboard busy. Retry after it finishes.".into(),
+        );
+    }
+
+    pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) -> bool {
+        self.field_submit_blocked = true;
+        if self.field_pending.is_some() {
+            self.report_field_busy();
+            return false;
         }
         self.field_pending = Some(FieldRequest::Read(id));
-        self.poll_field(ctx);
+        // Only collect a running read once per frame, after the widget
+        // has consumed the previous result.
+        if self.field_work.is_none() {
+            self.poll_field(ctx);
+        }
+        self.field_work.is_some()
     }
 
     pub fn write_field(&mut self, text: String, ctx: &egui::Context) {
@@ -180,16 +193,22 @@ impl Workspace {
         let interrupted = ctx.input(|i| {
             !i.focused
                 || i.pointer.any_pressed()
-                || i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::Key { pressed: true, .. }
-                            | egui::Event::Ime(_)
-                            | egui::Event::Text(_)
-                            | egui::Event::Paste(_)
-                            | egui::Event::Cut
-                            | egui::Event::Copy
-                    )
+                || i.events.iter().any(|e| match e {
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => !matches!(
+                        key,
+                        egui::Key::Paste
+                            | egui::Key::ControlLeft
+                            | egui::Key::ControlRight
+                            | egui::Key::ShiftLeft
+                            | egui::Key::ShiftRight
+                    ),
+                    egui::Event::Ime(_)
+                    | egui::Event::Text(_)
+                    | egui::Event::Cut
+                    | egui::Event::Copy => true,
+                    _ => false,
                 })
         });
         if interrupted || !ctx.egui_wants_keyboard_input() {
@@ -220,7 +239,13 @@ impl Workspace {
         }
         if let Some(w) = self.field_work.take() {
             let result = w.job.join.join();
-            self.field_read_failed = w.reading && !matches!(result, Ok(Ok(_)));
+            let failed = !matches!(result, Ok(Ok(_)));
+            let queued_read = matches!(self.field_pending, Some(FieldRequest::Read(_)));
+            self.field_read_failed = failed && (w.reading || queued_read);
+            if failed && !w.reading && queued_read {
+                // Never read the old clipboard after a failed Copy or Cut.
+                self.field_pending = None;
+            }
             match result {
                 Ok(Ok(Some(paste))) if !w.job.signal.cancelled() => {
                     self.field_paste = Some(paste);
@@ -497,7 +522,13 @@ impl Workspace {
         self.unseen_transfer_errors
             .retain(|error| error.start < visible.start || error.end > visible.end);
     }
+    pub fn transfer_error_presented(&mut self) {
+        if let Some(range) = self.pending_transfer_error.take() {
+            self.status_presented(range);
+        }
+    }
     pub fn dismiss_failures(&mut self) {
+        self.pending_transfer_error = None;
         self.failure = None;
         self.unseen_transfer_errors.clear();
     }

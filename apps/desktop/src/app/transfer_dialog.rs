@@ -58,11 +58,22 @@ impl App {
 
     // Drop repeats before they can interrupt a pending field read.
     pub(super) fn check_field_focus(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if self.modal() && ctx.egui_wants_keyboard_input() {
             ctx.input_mut(|i| {
-                i.events.retain(|e| {
-                    !matches!(e, egui::Event::Key { repeat: true, .. })
-                        || field_shortcut(e).is_none()
+                i.events.retain_mut(|e| {
+                    let Some(shortcut) = field_shortcut(e) else {
+                        return true;
+                    };
+                    if let egui::Event::Key { key, repeat, .. } = e {
+                        if *repeat {
+                            return false;
+                        }
+                        // A fresh paste continues a pending read in the same field.
+                        if shortcut == Key::Paste {
+                            *key = Key::Paste;
+                        }
+                    }
+                    true
                 })
             });
         }
@@ -78,37 +89,81 @@ impl App {
         let Some(id) = ctx.memory(|m| m.focused()) else {
             return;
         };
-        let mut paste = false;
+        let mut pastes = 0;
+        let mut writes = false;
         let mut cut_queued = self.ws.cut_queued();
         let mut rejected = false;
+        let mut conflict = false;
+        let busy = self.ws.field_clipboard_busy();
+        let ready = self.ws.take_field_paste(id);
         ctx.input_mut(|i| {
-            let supplied = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
+            // Each native payload accounts for one shortcut, never the whole batch.
+            let mut supplied = i
+                .events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::Paste(_)))
+                .count();
             i.events.retain_mut(|event| {
                 match field_shortcut(event) {
                     Some(Key::Copy) => *event = egui::Event::Copy,
                     Some(Key::Cut) => *event = egui::Event::Cut,
                     Some(Key::Paste) => {
-                        paste = !supplied;
+                        if supplied > 0 {
+                            supplied -= 1;
+                        } else {
+                            pastes += 1;
+                        }
                         return false;
                     }
                     _ => {}
                 }
-                // Refuse before egui removes the selection. A frame has one text output.
-                if cut_queued && matches!(event, egui::Event::Copy | egui::Event::Cut) {
-                    rejected = true;
-                    return false;
+                if matches!(event, egui::Event::Paste(_)) {
+                    if writes {
+                        // A supplied payload can predate this frame's write.
+                        pastes += 1;
+                        return false;
+                    }
+                    if busy {
+                        // Never replace a supplied sample with an unrelated later read.
+                        conflict = true;
+                        return false;
+                    }
                 }
-                cut_queued |= matches!(event, egui::Event::Cut);
+                if matches!(event, egui::Event::Copy | egui::Event::Cut) {
+                    // Refuse before egui removes the selection.
+                    if cut_queued {
+                        rejected = true;
+                        return false;
+                    }
+                    if pastes > 0 {
+                        conflict = true;
+                        return false;
+                    }
+                    writes = true;
+                    cut_queued |= matches!(event, egui::Event::Cut);
+                }
                 true
             });
+            if let Some(text) = ready {
+                i.events.insert(0, egui::Event::Paste(text));
+            }
         });
         if rejected {
             self.ws.report_queued_cut();
         }
-        if paste {
-            self.ws.read_field(id, ctx);
-        } else if let Some(text) = self.ws.take_field_paste(id) {
-            ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+        if conflict || writes && pastes > 1 {
+            self.ws.report_field_busy();
+        }
+        if writes && pastes > 0 {
+            // egui only produces the selected text while drawing the widget.
+            self.ws.field_submit_blocked = true;
+            self.paste_after_write = Some(id);
+        } else {
+            for _ in 0..pastes {
+                if !self.ws.read_field(id, ctx) {
+                    break;
+                }
+            }
         }
     }
 
@@ -125,8 +180,16 @@ impl App {
                 }
             })
         });
+        let paste = self.paste_after_write.take();
         if let Some(text) = last {
             self.ws.write_field(text, ctx);
+            if let Some(id) = paste
+                && self.ws.field_clipboard_busy()
+            {
+                self.ws.read_field(id, ctx);
+            }
+        } else if paste.is_some() {
+            self.ws.report_field_busy();
         }
     }
 }
