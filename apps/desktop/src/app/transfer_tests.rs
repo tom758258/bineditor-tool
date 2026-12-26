@@ -1,0 +1,232 @@
+// Exercise the actual grid, menu, dialog and worker handoff with an isolated clipboard.
+fn transfer_ready(h: &mut EditUi) {
+    phase3b_wait(h, |h| {
+        h.app
+            .transfer
+            .as_ref()
+            .is_some_and(|d| d.ready() || d.failed())
+    });
+    assert!(h.app.transfer.as_ref().unwrap().ready());
+    h.frame(vec![]);
+}
+#[test]
+fn transfer_paste_snapshot_cancel_confirmation_and_modes() {
+    let mut h = EditUi::new();
+    let data = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    h.open("target.bin", &data, false);
+    h.key(Key::Insert, Modifiers::NONE, None);
+    hex_select(&mut h, 6, 2);
+    h.frame(vec![egui::Event::Paste("aa BB".into())]);
+    transfer_ready(&mut h);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(h.app.transfer.is_none());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    h.frame(vec![]);
+    h.app.ws.test_clipboard(Some("aaBB"), false);
+    h.key(Key::V, EditUi::ctrl(), None);
+    transfer_ready(&mut h);
+    h.app.ws.test_clipboard(Some("CC"), false);
+    h.click("覆寫 / Overwrite 2 Bytes");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    phase3b_data(&h, &[0, 1, 170, 187, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(h.tab().mode, EditMode::Insert);
+    assert_eq!(h.app.ws.history_summary().undo, 1);
+    h.frame(vec![]);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    phase3b_data(&h, &data);
+    hex_select(&mut h, 3, 2);
+    h.app.ws.test_clipboard(Some("aa\tbb\r\ncc"), false);
+    h.click("編輯 / Edit");
+    h.click(PASTE);
+    transfer_ready(&mut h);
+    h.click("插入資料 / Insert data");
+    transfer_ready(&mut h);
+    h.click("插入 / Insert 3 Bytes");
+    phase3b_data(&h, &data);
+    h.click("確認選區外寫入 / Confirm outside selection · 1 Bytes");
+    h.click("插入 / Insert 3 Bytes");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    phase3b_data(&h, &[0, 1, 170, 187, 204, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(
+        h.tab().position.selection,
+        Some(model::Selection {
+            anchor: 6,
+            cursor: 5
+        })
+    );
+    assert_eq!(std::fs::read(h.temp.0.join("target.bin")).unwrap(), data);
+}
+
+#[test]
+fn transfer_copy_readonly_gaps_busy_and_retry() {
+    let mut h = EditUi::new();
+    h.open("P.bin", &[0, 0x35, 0x46, 0xf7], true);
+    hex_select(&mut h, 3, 0);
+    h.frame(vec![egui::Event::Copy]);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("00 35 46 F7"));
+    h.key(Key::V, EditUi::ctrl(), None);
+    assert!(h.app.transfer.is_none());
+    phase3b_context_open(&mut h, "35");
+    let out = h.frame(vec![]);
+    assert!(find_text(&out, PASTE).is_none());
+    h.click(COPY);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.open("G.hex", HEX_A, false);
+    hex_select(&mut h, 0x1003, 0x1000);
+    h.key(Key::C, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(h.app.ws.failure.take().is_some());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("00 35 46 F7"));
+    hex_select(&mut h, 0x1000, 0x1000);
+    h.app.ws.test_clipboard(None, true);
+    h.key(Key::V, EditUi::ctrl(), None);
+    assert!(h.app.transfer.is_none());
+    assert!(h.app.ws.failure.take().is_some());
+    h.key(Key::C, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(h.app.ws.failure.take().is_some());
+    h.app.ws.test_clipboard(None, false);
+    h.key(Key::C, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA"));
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+}
+
+fn transfer_picker(h: &mut EditUi, name: &str) {
+    let path = h.temp.0.join(name);
+    h.app.import_target = Some(h.app.ws.edit_target().unwrap());
+    h.app.picker = Some(Picker {
+        join: thread::spawn(move || {
+            Some(OpenRequest::selected(path, OpenOptions::default()).map_err(|e| e.to_string()))
+        }),
+        ignored: false,
+    });
+    phase3b_wait(h, |h| h.app.picker.is_none());
+}
+#[test]
+fn transfer_file_relocation_fill_invalidates_confirmation() {
+    let mut h = EditUi::new();
+    let target = h.open("B.bin", &[0x11, 0x22, 0x33, 0x44], false);
+    std::fs::write(h.temp.0.join("A.hex"), HEX_A).unwrap();
+    hex_select(&mut h, 1, 0);
+    transfer_picker(&mut h, "A.hex");
+    phase3b_wait(&mut h, |h| {
+        h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
+    });
+    phase3b_replace_text(&mut h, "1000", "0");
+    transfer_ready(&mut h);
+    h.click("確認選區外寫入 / Confirm outside selection · 1 Bytes");
+    h.click("填補來源空缺 / Fill source gaps");
+    transfer_ready(&mut h);
+    h.click("覆寫 / Overwrite 4 Bytes");
+    assert_eq!(h.tab().content_version(), 0);
+    h.click("確認選區外寫入 / Confirm outside selection · 2 Bytes");
+    h.click("覆寫 / Overwrite 4 Bytes");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().id, target);
+    assert_eq!(h.app.ws.tabs.len(), 1);
+    phase3b_data(&h, &[170, 255, 255, 187]);
+    h.frame(vec![]);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    phase3b_data(&h, &[17, 34, 51, 68]);
+}
+#[test]
+fn transfer_alias_disk_version_and_late_copy() {
+    let mut h = EditUi::new();
+    let b = h.open("B.bin", &[0, 0], false);
+    let a = h.open("A.bin", &[17, 34], false);
+    std::fs::hard_link(h.temp.0.join("A.bin"), h.temp.0.join("alias.bin")).unwrap();
+    h.click("11");
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    hex_select(&mut h, 1, 0);
+    h.key(Key::C, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA 22"));
+    transfer_picker(&mut h, "alias.bin");
+    transfer_ready(&mut h);
+    h.click("覆寫 / Overwrite 2 Bytes");
+    phase3b_data(&h, &[170, 34]);
+    h.click("確認由目前文件的磁碟原檔匯入 / Import from this document's disk file");
+    h.click("覆寫 / Overwrite 2 Bytes");
+    h.app.ws.switch(b);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().id, b);
+    phase3b_data(&h, &[0, 0]);
+    h.app.ws.switch(a);
+    phase3b_data(&h, &[17, 34]);
+    h.app.ws.copy(&h.ctx);
+    h.app.ws.switch(b);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA 22"));
+    h.app.ws.switch(a);
+    h.app.ws.history_move_with_context(false, &h.ctx);
+    phase3b_data(&h, &[170, 34]);
+}
+
+#[test]
+fn transfer_grouped_addresses_text_focus_and_switch_cancel() {
+    let mut h = EditUi::new();
+    let first = h.open("first.bin", &[0; 10], false);
+    h.open("grouped.bin", &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], false);
+    h.app.ws.active_tab_mut().unwrap().position.unit = AddressUnit::FourBytes;
+    hex_select(&mut h, 9, 4);
+    h.key(Key::C, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(
+        h.app.ws.clipboard_text().as_deref(),
+        Some("04 05 06 07 08 09")
+    );
+    h.frame(vec![egui::Event::Paste("AA".into())]);
+    transfer_ready(&mut h);
+    for (w, height) in [(680., 440.), (1060., 640.), (1440., 900.)] {
+        h.screen = egui::vec2(w, height);
+        for _ in 0..4 {
+            h.frame(vec![]);
+        }
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "Overwrite 1 Bytes").is_some(), "{w}");
+        assert!(status_readable(&out, "取消 / Cancel").is_some());
+    }
+    let input = *find_texts(&h.frame(vec![]), "4").last().unwrap();
+    status_click(&mut h, input);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.app.ws.test_clipboard(Some("9"), false);
+    h.key(Key::V, EditUi::ctrl(), None);
+    transfer_ready(&mut h);
+    let out = h.frame(vec![]);
+    assert!(status_readable(&out, "Byte 0x9–0x9").is_some());
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert_eq!(h.tab().content_version(), 0);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    assert_eq!(h.tab().id, first);
+    assert!(h.app.transfer.is_none());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+}
+#[test]
+fn transfer_unknown_extension_and_changed_source_during_confirmation() {
+    let mut h = EditUi::new();
+    h.open("target.bin", &[0; 4], false);
+    let path = h.temp.0.join("測試 file.otp");
+    std::fs::write(&path, [0xaa, 0xbb]).unwrap();
+    transfer_picker(&mut h, "測試 file.otp");
+    phase3b_wait(&mut h, |h| {
+        h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
+    });
+    h.click("Binary");
+    transfer_ready(&mut h);
+    std::fs::write(&path, [0x11, 0x22]).unwrap();
+    h.click("覆寫 / Overwrite 2 Bytes");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(h.app.pending_error.is_some());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    phase3b_data(&h, &[0; 4]);
+    assert_eq!(std::fs::read(&path).unwrap(), [0x11, 0x22]);
+    h.frame(vec![]);
+    h.click("返回原文件設定 / Return to original settings");
+    transfer_ready(&mut h);
+    h.click("覆寫 / Overwrite 2 Bytes");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    phase3b_data(&h, &[0x11, 0x22, 0, 0]);
+}

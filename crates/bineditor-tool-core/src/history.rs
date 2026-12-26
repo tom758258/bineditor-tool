@@ -5,9 +5,13 @@ use sha2::{Digest, Sha256};
 use std::mem::size_of;
 #[path = "sparse_edit.rs"]
 mod sparse_edit;
+#[path = "transfer.rs"]
+mod transfer;
 use sparse_edit::Exchange;
 pub(super) use sparse_edit::HexState;
 pub use sparse_edit::SparsePreview;
+pub use transfer::{CLIPBOARD_LIMIT, TransferPlan, TransferPreview, TransferSource};
+use transfer::{WriteMask, mask_cost};
 
 pub const HISTORY_STEPS: usize = 200;
 pub const HISTORY_BYTES: u64 = 512 * 1024 * 1024;
@@ -255,6 +259,10 @@ pub struct HistorySummary {
     pub next_redo_operation: Option<EditOperation>,
 }
 pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
+    parse_bytes(text, EDIT_LIMIT, &mut NoControl)
+}
+
+fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, Error> {
     fn digit(b: u8) -> Result<u8, Error> {
         match b {
             b'0'..=b'9' => Ok(b - b'0'),
@@ -263,29 +271,40 @@ pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
             _ => Err(Error::InvalidPattern),
         }
     }
-    let mut count = 0usize;
-    for word in text.split_ascii_whitespace() {
-        if !word.len().is_multiple_of(2) {
+    let mut count = 0;
+    let mut high = None;
+    let mut bytes = Vec::new();
+    // Validate and bound decoded size before allocating the payload.
+    for decode in [false, true] {
+        if decode {
+            bytes = allocate_bytes(count)?;
+        }
+        for chunk in text.as_bytes().chunks(CHUNK) {
+            check_cancel(c)?;
+            for &b in chunk {
+                if high.is_none() && b.is_ascii_whitespace() {
+                    continue;
+                }
+                let n = digit(b)?;
+                if let Some(h) = high.take() {
+                    if decode {
+                        bytes.push(h | n);
+                    } else {
+                        count += 1;
+                        if count as u64 > limit {
+                            return Err(Error::ResourceLimit {
+                                requested: count as u64,
+                                limit,
+                            });
+                        }
+                    }
+                } else {
+                    high = Some(n << 4);
+                }
+            }
+        }
+        if count == 0 || high.is_some() {
             return Err(Error::InvalidPattern);
-        }
-        for b in word.bytes() {
-            digit(b)?;
-        }
-        count = count.checked_add(word.len() / 2).ok_or(Error::Overflow)?;
-    }
-    if count == 0 {
-        return Err(Error::InvalidPattern);
-    }
-    if count as u64 > EDIT_LIMIT {
-        return Err(Error::ResourceLimit {
-            requested: count as u64,
-            limit: EDIT_LIMIT,
-        });
-    }
-    let mut bytes = allocate_bytes(count)?;
-    for word in text.split_ascii_whitespace() {
-        for pair in word.as_bytes().as_chunks::<2>().0 {
-            bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
         }
     }
     Ok(bytes)
@@ -607,6 +626,8 @@ impl EditSnapshot {
                 entry: None,
                 move_token: None,
                 typing: None,
+                mask: None,
+                expected_evictions: None,
                 sparse: None,
             });
         }
@@ -831,6 +852,8 @@ impl EditSnapshot {
                     entry: None,
                     move_token: None,
                     typing: None,
+                    mask: None,
+                    expected_evictions: None,
                     sparse: None,
                 });
             }
@@ -871,6 +894,33 @@ impl EditSnapshot {
             None,
             control,
         )
+    }
+    fn plan_block(
+        &self,
+        index: usize,
+        different: usize,
+        blocks: &mut Vec<BlockChange>,
+        control: &mut dyn Control,
+    ) -> Result<(), Error> {
+        let base = index * BLOCK;
+        let existing = self.original.slots[index].as_ref();
+        match (existing, different) {
+            (Some(_), 0) => blocks.push(BlockChange::Remove(index)),
+            (Some(b), n) if b.different != n => blocks.push(BlockChange::Count(index, n)),
+            (None, n) if n > 0 => {
+                let end = (base + BLOCK).min(self.original.base as usize);
+                let bytes = copy_bytes(&self.data[base..end], end - base, control)?;
+                blocks.push(BlockChange::Add(
+                    index,
+                    OriginalBlock {
+                        bytes,
+                        different: n,
+                    },
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
     }
     // Explicit identity, version, span and mode are part of the checked edit contract.
     #[allow(clippy::too_many_arguments)]
@@ -941,22 +991,7 @@ impl EditSnapshot {
                     _ => {}
                 }
             }
-            match (existing, different) {
-                (Some(_), 0) => blocks.push(BlockChange::Remove(index)),
-                (Some(b), n) if b.different != n => blocks.push(BlockChange::Count(index, n)),
-                (None, n) if n > 0 => {
-                    let end = (base + BLOCK).min(self.original.base as usize);
-                    let bytes = copy_bytes(&self.data[base..end], end - base, control)?;
-                    blocks.push(BlockChange::Add(
-                        index,
-                        OriginalBlock {
-                            bytes,
-                            different: n,
-                        },
-                    ));
-                }
-                _ => {}
-            }
+            self.plan_block(index, different, &mut blocks, control)?;
             progress(
                 control,
                 Stage::PrepareEdit,
@@ -1031,6 +1066,8 @@ impl EditSnapshot {
             entry: Some(entry),
             move_token,
             typing: None,
+            mask: None,
+            expected_evictions: None,
             sparse: None,
         })
     }
@@ -1051,7 +1088,16 @@ impl Splice {
             old[address - self.write_len + self.removed]
         }
     }
-    fn apply(self, data: &mut Vec<u8>, new_len: usize) {
+    fn apply(self, data: &mut Vec<u8>, new_len: usize, mask: Option<&WriteMask>) {
+        if let Some(mask) = mask {
+            let mut at = 0;
+            for r in mask.iter() {
+                let end = at + r.len() as usize;
+                data[r.start as usize..r.end as usize].copy_from_slice(&self.write[at..end]);
+                at = end;
+            }
+            return;
+        }
         let old_len = data.len();
         if new_len > old_len {
             data.resize(new_len, 0);
@@ -1093,10 +1139,13 @@ pub struct PreparedEdit {
     move_token: Option<(u64, bool)>,
     typing: Option<u64>,
     sparse: Option<(Arc<HexState>, Arc<Exchange>)>,
+    mask: Option<WriteMask>,
+    expected_evictions: Option<usize>,
 }
 impl PreparedEdit {
     pub fn with_typing_time(mut self, ms: u64) -> Self {
-        if self.range.len() == 1
+        if self.expected_evictions.is_none()
+            && self.range.len() == 1
             && self.move_token.is_none()
             && matches!(
                 self.operation,
@@ -1117,6 +1166,7 @@ pub struct HistoryMove {
     range: ByteRange,
     payload: Arc<Vec<u8>>,
     sparse: Option<Arc<Exchange>>,
+    mask: Option<WriteMask>,
 }
 impl HistoryMove {
     pub fn redo(&self) -> bool {
@@ -1193,6 +1243,16 @@ impl HistoryMove {
     ) -> Result<PreparedEdit, Error> {
         snapshot.validate(self.id, version)?;
         check_cancel(control)?;
+        if let Some(mask) = &self.mask {
+            let mut p = if let Some(e) = &self.sparse {
+                let hex = snapshot.hex.as_ref().ok_or(Error::StaleEdit)?;
+                hex.replay_overlay(snapshot, mask, e, self.redo, control)?
+            } else {
+                snapshot.binary_overlay(mask, self.payload.clone(), replacement, control)?
+            };
+            p.move_token = Some((self.sequence, self.redo));
+            return Ok(p);
+        }
         if let Some(e) = &self.sparse {
             let hex = snapshot.hex.as_ref().ok_or(Error::StaleEdit)?;
             return hex.replay(
@@ -1276,6 +1336,7 @@ struct Entry {
     operation: EditOperation,
     exchange: Arc<Vec<u8>>,
     sparse: Option<Arc<Exchange>>,
+    mask: Option<WriteMask>,
     redo: bool,
     sequence: u64,
     #[cfg(test)]
@@ -1288,6 +1349,12 @@ impl Entry {
         if let Some(e) = &self.sparse {
             return e.range;
         }
+        if let Some(mask) = &self.mask {
+            return ByteRange {
+                start: self.start,
+                end: mask.last().unwrap().end,
+            };
+        }
         ByteRange::from_len(self.start, self.exchange.len() as u64).expect("validated history")
     }
     fn cost(&self) -> u64 {
@@ -1296,6 +1363,7 @@ impl Entry {
             return cost;
         }
         ENTRY_OVERHEAD
+            + mask_cost(&self.mask)
             + self
                 .sparse
                 .as_ref()
@@ -1487,6 +1555,7 @@ impl History {
             range: item.range(),
             payload: item.exchange.clone(),
             sparse: item.sparse.clone(),
+            mask: item.mask.clone(),
         })
     }
     pub fn undo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
@@ -1638,7 +1707,7 @@ impl History {
                         .merge(&exchange)?,
                 );
             }
-            let cost = ENTRY_OVERHEAD + exchange.cost();
+            let cost = ENTRY_OVERHEAD + exchange.cost() + mask_cost(&p.mask);
             #[cfg(test)]
             let cost = if moving {
                 old.and_then(|e| e.cost_override).unwrap_or(cost)
@@ -1649,6 +1718,9 @@ impl History {
                 return Err(Error::Allocation { requested: cost });
             }
             let (remove, evicted) = self.plan_budget(p.id, replace, moving, cost)?;
+            if p.expected_evictions.is_some_and(|n| n != evicted) {
+                return Err(Error::StaleEdit);
+            }
             #[cfg(test)]
             if self.fail_prepare {
                 return Err(Error::Allocation { requested: cost });
@@ -1665,6 +1737,7 @@ impl History {
                 operation: p.operation,
                 exchange: Arc::new(Vec::new()),
                 sparse: Some(exchange),
+                mask: p.mask,
                 redo: p.move_token.is_some_and(|(_, redo)| !redo),
                 sequence: entry_sequence,
                 #[cfg(test)]
@@ -1740,7 +1813,7 @@ impl History {
         } else {
             payload.capacity()
         };
-        let cost = ENTRY_OVERHEAD + capacity as u64;
+        let cost = ENTRY_OVERHEAD + capacity as u64 + mask_cost(&p.mask);
         #[cfg(test)]
         let cost = if moving {
             old.and_then(|e| e.cost_override).unwrap_or(cost)
@@ -1753,6 +1826,9 @@ impl History {
             return Err(Error::Allocation { requested: cost });
         }
         let (remove, evicted) = self.plan_budget(p.id, replace, moving, cost)?;
+        if p.expected_evictions.is_some_and(|n| n != evicted) {
+            return Err(Error::StaleEdit);
+        }
         #[cfg(test)]
         let cost_override = if moving {
             old.and_then(|e| e.cost_override)
@@ -1791,6 +1867,7 @@ impl History {
             p.splice.take().expect("prepared splice").apply(
                 Arc::get_mut(data).expect("checked exclusive data"),
                 p.new_len as usize,
+                p.mask.as_ref(),
             );
         }
         original.apply(p.blocks);
@@ -1812,6 +1889,7 @@ impl History {
             operation: p.operation,
             exchange: payload,
             sparse: None,
+            mask: p.mask,
             redo,
             sequence: entry_sequence,
             #[cfg(test)]

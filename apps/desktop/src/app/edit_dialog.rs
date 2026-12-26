@@ -138,7 +138,7 @@ pub(super) fn repeated_confirmation(ctx: &egui::Context) -> bool {
         })
     })
 }
-fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool, bool) {
+pub(super) fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool, bool) {
     let r = ui.text_edit_singleline(value);
     (enter && (r.has_focus() || r.lost_focus()), r.changed())
 }

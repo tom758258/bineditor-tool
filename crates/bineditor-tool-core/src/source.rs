@@ -154,6 +154,34 @@ impl SourceInfo {
         Ok(())
     }
 
+    pub(crate) fn verify_content(&self, c: &mut dyn crate::Control) -> Result<(), Error> {
+        use crate::document::{Stage, check_cancel, progress};
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = open_regular(self.path()).map_err(Error::SourceCheck)?;
+        self.verify(&file)?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut done = 0;
+        loop {
+            progress(c, Stage::VerifySource, done, Some(self.original_len()));
+            check_cancel(c)?;
+            let n = file.read(&mut buf).map_err(Error::SourceCheck)?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            if done > self.original_len() {
+                return Err(Error::SourceChanged);
+            }
+            hash.update(&buf[..n]);
+        }
+        if Some(hash.finalize().into()) != self.fingerprint {
+            return Err(Error::SourceChanged);
+        }
+        self.verify(&file)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

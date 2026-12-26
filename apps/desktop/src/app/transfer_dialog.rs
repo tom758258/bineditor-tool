@@ -1,0 +1,492 @@
+use super::*;
+use crate::workspace::{TransferInput, TransferReady, transfer_error};
+use bineditor_tool_core::{SourceInfo, TransferPlan, TransferSource};
+use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
+use std::{path::PathBuf, sync::Arc};
+
+impl App {
+    pub(super) fn transfer_target(&mut self) -> Option<EditTarget> {
+        if !self.settings_available() {
+            return None;
+        }
+        if self.ws.open_incumbent() || self.ws.queued.is_some() {
+            self.ws.record_failure(
+                "工作進行中，請稍後再試 / Work in progress. Retry when complete.".into(),
+            );
+            return None;
+        }
+        self.ws.edit_target()
+    }
+    pub(super) fn open_paste(&mut self, target: EditTarget, text: String, ctx: &egui::Context) {
+        let mut dialog = TransferDialog::new(target);
+        dialog.request(&mut self.ws, TransferInput::Text(text), ctx);
+        self.transfer = Some(dialog);
+        ctx.request_repaint();
+    }
+
+    // Native clipboard shortcut translation is disabled to retain key repeats
+    // and surface service errors. Text controls still receive egui events.
+    pub(super) fn route_text_clipboard(&mut self, ctx: &egui::Context) {
+        if !ctx.egui_wants_keyboard_input()
+            || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+        {
+            return;
+        }
+        ctx.input_mut(|i| {
+            for event in &mut i.events {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                let ctrl = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+                let win = cfg!(windows);
+                if *key == Key::Copy || (ctrl && (*key == Key::C || win && *key == Key::Insert)) {
+                    *event = egui::Event::Copy;
+                } else if *key == Key::Cut
+                    || (ctrl && *key == Key::X)
+                    || (win && modifiers.shift && *key == Key::Delete)
+                {
+                    *event = egui::Event::Cut;
+                } else if (*key == Key::Paste
+                    || ctrl && *key == Key::V
+                    || win && modifiers.shift && *key == Key::Insert)
+                    && let Some(text) = self.ws.clipboard_text()
+                {
+                    *event = egui::Event::Paste(text.replace("\r\n", "\n"));
+                }
+            }
+        });
+    }
+}
+
+pub(super) struct TransferDialog {
+    pub target: EditTarget,
+    pub path: Option<PathBuf>,
+    expected: Option<SourceInfo>,
+    format: FormatChoice,
+    source: Option<Arc<TransferSource>>,
+    start: String,
+    mode: EditMode,
+    fill_gaps: bool,
+    fill: String,
+    pending: Option<u64>,
+    plan: Option<Box<TransferPlan>>,
+    evictions: usize,
+    outside: bool,
+    same: bool,
+    error: Option<String>,
+}
+impl TransferDialog {
+    #[cfg(test)]
+    pub(super) fn ready(&self) -> bool {
+        self.plan.is_some()
+    }
+    #[cfg(test)]
+    pub(super) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+    fn new(target: EditTarget) -> Self {
+        Self {
+            target,
+            path: None,
+            expected: None,
+            format: FormatChoice::Auto,
+            source: None,
+            start: String::new(),
+            mode: EditMode::Overwrite,
+            fill_gaps: false,
+            fill: "FF".into(),
+            pending: None,
+            plan: None,
+            evictions: 0,
+            outside: false,
+            same: false,
+            error: None,
+        }
+    }
+    pub fn file(target: EditTarget, r: OpenRequest) -> Self {
+        Self {
+            path: Some(r.path),
+            expected: r.expected,
+            format: r.options.format,
+            ..Self::new(target)
+        }
+    }
+    pub fn cancel(&mut self, ws: &mut Workspace) {
+        if let Some(serial) = self.pending.take() {
+            ws.cancel_transfer(serial);
+        }
+        self.plan = None;
+        self.outside = false;
+        self.same = false;
+        self.error = None;
+    }
+    pub fn retry(&mut self) {
+        self.error = None;
+        self.outside = false;
+        self.same = false;
+        if self.path.is_some() {
+            self.source = None;
+            self.expected = None;
+        }
+    }
+    fn request(&mut self, ws: &mut Workspace, input: TransferInput, ctx: &egui::Context) {
+        match ws.request_transfer(self.target, input, ctx) {
+            Ok(serial) => self.pending = Some(serial),
+            Err(e) => self.error = Some(transfer_error(&e)),
+        }
+    }
+    fn has_gaps(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|s| s.bounds().len() != s.defined())
+    }
+    fn observe(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+        if !ws.target_valid(self.target) {
+            self.cancel(ws);
+            self.error = Some("目標已變更 / Target changed".into());
+            return;
+        }
+        if let Some(serial) = self.pending
+            && let Some(result) = ws.take_transfer(serial)
+        {
+            self.pending = None;
+            match result {
+                Ok(TransferReady::Source(src)) => {
+                    let start = if src.format() == Format::IntelHex {
+                        src.bounds().start()
+                    } else {
+                        self.target
+                            .selection
+                            .map_or(self.target.append, |s| s.range().start())
+                    };
+                    self.start = format!("{start:X}");
+                    self.source = Some(src);
+                }
+                Ok(TransferReady::Plan(plan)) => match ws.transfer_evictions(&plan) {
+                    Ok(n) => {
+                        self.evictions = n;
+                        self.plan = Some(plan);
+                    }
+                    Err(e) => self.error = Some(transfer_error(&e)),
+                },
+                Err(e) => self.error = Some(transfer_error(&e)),
+            }
+        }
+        if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
+            return;
+        }
+        let Some(source) = &self.source else {
+            if let Some(path) = &self.path {
+                match self.format.resolve(path) {
+                    Ok(_) => self.request(
+                        ws,
+                        TransferInput::File(path.clone(), self.format, self.expected.clone()),
+                        ctx,
+                    ),
+                    Err(e) => self.error = Some(transfer_error(&e)),
+                }
+            }
+            return;
+        };
+        let start = match model::parse(&self.start, Radix::Hex) {
+            Ok(a) => a,
+            Err(e) => {
+                self.error = Some(e.into());
+                return;
+            }
+        };
+        let fill = if self.has_gaps() && (self.fill_gaps || self.mode == EditMode::Insert) {
+            let value = self.fill.trim();
+            if value.len() != 2 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+                self.error = Some("填值須為一個 HEX Byte / Enter 00–FF".into());
+                return;
+            }
+            Some(u8::from_str_radix(value, 16).expect("two HEX digits"))
+        } else {
+            None
+        };
+        self.request(
+            ws,
+            TransferInput::Preview(source.clone(), start, self.mode, fill),
+            ctx,
+        );
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, ws: &mut Workspace, enter: bool) -> bool {
+        let mut changed = false;
+        if let Some(path) = &self.path {
+            ui.label(format!("來源 / Source · {}", path.display()));
+            ui.label("磁碟版本，不含分頁未儲存的修改 / Disk version, excludes unsaved tab edits");
+            let old = self.format;
+            ui.horizontal_wrapped(|ui| {
+                for (choice, label) in FORMATS {
+                    ui.radio_value(&mut self.format, choice, label);
+                }
+            });
+            if old != self.format {
+                self.cancel(ws);
+                self.source = None;
+            }
+        } else {
+            ui.label("剪貼簿 / Clipboard · HEX");
+        }
+        let Some(src) = self.source.as_ref() else {
+            return false;
+        };
+        let origin = src.bounds();
+        ui.label(format!(
+            "{} · 0x{:X}–0x{:X}",
+            if src.format() == Format::IntelHex {
+                "Intel HEX"
+            } else if self.path.is_some() {
+                "BIN"
+            } else {
+                "HEX"
+            },
+            origin.start(),
+            origin.end() - 1
+        ));
+        ui.label(format!(
+            "有效資料 / Defined {} · 跨度 / Span {} Bytes",
+            src.defined(),
+            origin.len()
+        ));
+        ui.horizontal_wrapped(|ui| {
+            changed |= ui
+                .radio_value(&mut self.mode, EditMode::Overwrite, "覆寫 / Overwrite")
+                .changed();
+            changed |= ui
+                .radio_value(&mut self.mode, EditMode::Insert, "插入資料 / Insert data")
+                .changed();
+            if ui
+                .button(format!("追加 / Append 0x{:X}", self.target.append))
+                .clicked()
+            {
+                self.mode = EditMode::Insert;
+                self.start = format!("{:X}", self.target.append);
+                changed = true;
+            }
+        });
+        ui.label("起點 / Absolute Byte address (HEX)");
+        let (mut focus, edited) = input(ui, &mut self.start, enter);
+        changed |= edited;
+        if self.has_gaps() {
+            if self.mode == EditMode::Overwrite {
+                changed |= ui
+                    .checkbox(&mut self.fill_gaps, "填補來源空缺 / Fill source gaps")
+                    .changed();
+            }
+            if self.fill_gaps || self.mode == EditMode::Insert {
+                ui.label("空缺填值 / Gap fill (00–FF)");
+                let (move_focus, edited) = input(ui, &mut self.fill, enter);
+                focus |= move_focus;
+                changed |= edited;
+            } else {
+                ui.label("保留空缺位置的原值 / Keep destination at gaps");
+            }
+        }
+        if changed {
+            self.cancel(ws);
+        }
+        focus
+    }
+    fn preview(&self, ui: &mut egui::Ui, ws: &Workspace) {
+        if let Some(t) = ws.active_tab() {
+            ui.label(format!(
+                "目標 / Target · {} · {}",
+                t.source_label(),
+                if t.format == Format::IntelHex {
+                    "Intel HEX"
+                } else {
+                    "BIN"
+                }
+            ));
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if self.target.bounds.is_empty() {
+                ui.label("空檔請明確追加 / Choose Append for an empty file");
+            }
+            return;
+        }
+        let Some(plan) = &self.plan else {
+            ui.label("等待預覽 / Waiting for preview");
+            return;
+        };
+        let p = plan.preview();
+        let addr = self.target.unit.display_address(p.range.start());
+        ui.strong(format!(
+            "Byte 0x{:X}–0x{:X} · 0x{:X} + {} ({} B)",
+            p.range.start(),
+            p.range.end() - 1,
+            addr.address,
+            addr.offset,
+            self.target.unit.bytes()
+        ));
+        ui.label(format!(
+            "寫入 / Write {} · 填補 / Fill {} · 區段 / Runs {}",
+            p.written, p.filled, p.segments
+        ));
+        ui.label(format!(
+            "相異或新增 / Changed or added {} · 選區外 / Outside {}",
+            p.changed, p.outside
+        ));
+        ui.label(format!(
+            "有效資料 / Defined {} → {} Bytes",
+            p.old_defined, p.new_defined
+        ));
+        ui.label(format!(
+            "歷史 / History {} Bytes · 淘汰 / Removed {}",
+            p.history_bytes, self.evictions
+        ));
+        if let Some(r) = p.moved_range {
+            ui.colored_label(
+                ui.visuals().hyperlink_color,
+                format!(
+                    "位移 / Shift 0x{:X}–0x{:X} +{} · {} Bytes / {} runs",
+                    r.start(),
+                    r.end() - 1,
+                    p.range.len(),
+                    p.moved,
+                    p.moved_segments
+                ),
+            );
+            ui.label(edit_dialog::HEX_SHIFT_WARNING);
+        } else if p.mode == EditMode::Insert {
+            ui.label("無搬移 / No movement");
+        }
+        let cell = |b: Option<u8>| b.map_or_else(|| "—".into(), |b| format!("{b:02X}"));
+        let mut previous = p.range.start();
+        for &(a, before, after, write) in &p.samples {
+            if a > previous {
+                ui.label(format!("… {} Bytes", a - previous));
+            }
+            let insert = p.mode == EditMode::Insert;
+            let (color, label) = if !write {
+                (ui.visuals().weak_text_color(), "保留 / Keep")
+            } else if insert || before.is_none() {
+                (edit_color(ui, true), "新增 / Add")
+            } else {
+                (edit_color(ui, false), "覆寫 / Write")
+            };
+            ui.colored_label(
+                color,
+                format!(
+                    "{a:08X}   {} → {}   {label}",
+                    if insert { "+".into() } else { cell(before) },
+                    cell(after)
+                ),
+            );
+            previous = a + 1;
+        }
+    }
+    pub fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        ws: &mut Workspace,
+        ime: bool,
+        allow: bool,
+    ) -> DialogAction {
+        let ctx = ui.ctx().clone();
+        let mut focus = false;
+        let enter = fresh_key(&ctx, Key::Enter);
+        let wide = ui.available_width() >= 760.;
+        egui::ScrollArea::vertical()
+            .max_height((ctx.content_rect().height() - 220.).clamp(72., 460.))
+            .show(ui, |ui| {
+                if wide {
+                    ui.columns(2, |cols| {
+                        focus = self.controls(&mut cols[0], ws, enter);
+                        self.observe(ws, &ctx);
+                        self.preview(&mut cols[1], ws);
+                    });
+                } else {
+                    focus = self.controls(ui, ws, enter);
+                    self.observe(ws, &ctx);
+                    ui.separator();
+                    self.preview(ui, ws);
+                }
+            });
+        if self.pending.is_some()
+            && let Some(progress) = ws.progress()
+        {
+            let stage = progress.value.map_or_else(String::new, |p| {
+                format!("{} · {}", stage_label(p.stage), p.processed)
+            });
+            ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
+        }
+        let same = self.plan.as_ref().is_some_and(|p| ws.same_file(p.file()));
+        if same {
+            ui.checkbox(
+                &mut self.same,
+                "確認由目前文件的磁碟原檔匯入 / Import from this document's disk file",
+            );
+        }
+        let outside = self.plan.as_ref().map_or(0, |p| p.preview().outside);
+        if outside > 0 {
+            ui.checkbox(
+                &mut self.outside,
+                format!("確認選區外寫入 / Confirm outside selection · {outside} Bytes"),
+            );
+        }
+        let mut action = DialogAction::Keep;
+        ui.horizontal_wrapped(|ui| {
+            let enabled = allow
+                && !ime
+                && self.plan.is_some()
+                && !ws.editing()
+                && (!same || self.same)
+                && (outside == 0 || self.outside);
+            let label = self.plan.as_ref().map_or_else(
+                || "套用 / Apply".into(),
+                |p| {
+                    let p = p.preview();
+                    let mode = match p.mode {
+                        EditMode::Overwrite => "覆寫 / Overwrite",
+                        EditMode::Insert if p.range.start() == self.target.append => {
+                            "追加 / Append"
+                        }
+                        EditMode::Insert => "插入 / Insert",
+                    };
+                    format!("{mode} {} Bytes", p.written)
+                },
+            );
+            let response = ui.add_enabled(enabled, egui::Button::new(label));
+            if focus && enabled {
+                response.request_focus();
+            }
+            if response.clicked() && enabled && !focus && !repeated_confirmation(&ctx) {
+                match ws.submit_transfer(
+                    self.target,
+                    *self.plan.take().unwrap(),
+                    self.evictions,
+                    self.outside,
+                    self.same,
+                    &ctx,
+                ) {
+                    Ok(()) => action = DialogAction::Pending,
+                    Err(e) => {
+                        self.cancel(ws);
+                        self.error = Some(transfer_error(&e));
+                    }
+                }
+            }
+            if ui.button("取消 / Cancel").clicked() {
+                action = DialogAction::Close;
+            }
+            if self.error.is_some()
+                && (self.path.is_some() || self.source.is_some())
+                && ui.button("重新預覽 / Retry").clicked()
+            {
+                self.retry();
+                ctx.request_repaint();
+            }
+        });
+        action
+    }
+}

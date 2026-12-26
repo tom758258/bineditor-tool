@@ -5,6 +5,7 @@ use bineditor_tool_core::{
     AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview,
     EditRequest, EditResult, Error, Format, FormatChoice, Fragment, History, HistorySummary,
     NoControl, OpenOptions, Permission, PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
+    TransferPlan, TransferSource,
 };
 use eframe::egui;
 use std::{
@@ -239,7 +240,7 @@ impl Tab {
                 }
                 self.tail_stop = result.mode == EditMode::Overwrite && byte + 1 == end;
             }
-            Placement::Batch(selection) if result.changed => {
+            Placement::Batch(selection) | Placement::Transfer(selection, _) if result.changed => {
                 let moved_selection = selection.filter(|s| {
                     result.mode == EditMode::Insert
                         && s.range().len() > 1
@@ -334,6 +335,13 @@ impl Signal {
 }
 pub(crate) fn localized_edit_error(e: &Error) -> String {
     match e {
+        Error::SourceChanged | Error::SourceCheck(_) => {
+            "來源已變更或無法查驗，請重新選取 / Source changed or unavailable. Select it again."
+                .into()
+        }
+        Error::StaleEdit => {
+            "目標或歷史已變更，請重新預覽 / Target or history changed. Preview again.".into()
+        }
         Error::HexShiftOverflow { last, shift } => format!(
             "位移後檔尾超界 / Shifted last address 0x{last:X} exceeds 0xFFFFFFFF (shift {shift} Bytes)"
         ),
@@ -416,7 +424,7 @@ fn task_with_signal<T: Send + 'static>(
 pub(crate) struct OpenRequest {
     pub path: PathBuf,
     pub options: OpenOptions,
-    expected: Option<SourceInfo>,
+    pub expected: Option<SourceInfo>,
     epoch: Option<u64>,
 }
 impl OpenRequest {
@@ -552,9 +560,20 @@ enum Placement {
     Typed(Option<u64>),
     Batch(Option<Selection>),
     Resize,
+    Transfer(Option<Selection>, u64),
     History,
 }
+mod transfer;
+pub(crate) use transfer::{TransferInput, TransferReady, message as transfer_error};
+
 enum EditWorkKind {
+    Transfer {
+        target: EditTarget,
+    },
+    Copy {
+        target: EditTarget,
+        slot: Arc<Mutex<Option<Document>>>,
+    },
     Create {
         unit: AddressUnit,
         epoch: u64,
@@ -569,6 +588,8 @@ enum EditWorkKind {
     },
 }
 enum EditWorkResult {
+    Transfer(Result<TransferReady, Error>),
+    Copy(Result<String, Error>),
     Created(Result<Document, Error>),
     Preview(Result<EditPreview, Error>),
     Prepared(Result<PreparedEdit, Error>),
@@ -582,9 +603,10 @@ impl EditWork {
     fn target(&self) -> Option<DocumentId> {
         match self.kind {
             EditWorkKind::Create { .. } => None,
-            EditWorkKind::Preview { target } | EditWorkKind::Commit { target, .. } => {
-                Some(target.id)
-            }
+            EditWorkKind::Copy { target, .. }
+            | EditWorkKind::Transfer { target }
+            | EditWorkKind::Preview { target }
+            | EditWorkKind::Commit { target, .. } => Some(target.id),
         }
     }
 }
@@ -607,6 +629,9 @@ pub(crate) struct Workspace {
     opening: Option<Opening>,
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
+    transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
+    pending_copy: Option<EditTarget>,
+    clipboard: transfer::Clipboard,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), String>>,
     pub queued: Option<OpenRequest>,
@@ -649,6 +674,15 @@ impl Workspace {
     pub fn switch(&mut self, id: DocumentId) {
         if self.active == Some(id) || !self.tabs.iter().any(|t| t.id == id) {
             return;
+        }
+        self.pending_copy = None;
+        if let Some(w) = &self.edit_work
+            && matches!(
+                w.kind,
+                EditWorkKind::Copy { .. } | EditWorkKind::Transfer { .. }
+            )
+        {
+            w.job.cancel();
         }
         self.epoch = self.epoch.wrapping_add(1);
         self.break_group();
@@ -1282,6 +1316,18 @@ impl Workspace {
     fn commit_result(&mut self, id: DocumentId, result: EditResult, placement: Placement) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.edit_committed(result, placement);
+            if let Placement::Transfer(_, written) = placement {
+                let status = if result.changed {
+                    "完成 / Complete"
+                } else {
+                    "無變更 / No change"
+                };
+                self.success(&format!(
+                    "{status} · 寫入 / Written {written} Bytes · 淘汰 / Removed {}",
+                    result.evicted
+                ));
+                return;
+            }
             let tail = t.tail_stop && matches!(placement, Placement::Typed(_));
             self.retain_edit_focus();
             match (result.evicted > 0, tail) {
@@ -1675,6 +1721,31 @@ impl Workspace {
         // A genuine failure remains reportable even if cancellation raced it.
         let completion;
         let result: Result<(), Error> = match work.kind {
+            EditWorkKind::Copy { target, slot } => {
+                let result = match joined {
+                    Ok(EditWorkResult::Copy(r)) => r,
+                    _ => Err(panic_error()),
+                };
+                self.finish_copy(target, slot, result, cancelled);
+                return;
+            }
+            EditWorkKind::Transfer { target } => {
+                let result = match joined {
+                    Ok(EditWorkResult::Transfer(r)) => r,
+                    _ => Err(panic_error()),
+                };
+                if cancelled || !self.target_valid(target) {
+                    if let Err(e) = result
+                        && !matches!(e, Error::Cancelled)
+                        && self.edit_blocked()
+                    {
+                        self.record_failure(transfer::message(&e));
+                    }
+                } else {
+                    self.transfer_result = Some((work.serial, target, result));
+                }
+                return;
+            }
             EditWorkKind::Create { unit, epoch } => {
                 completion = true;
                 match joined {
@@ -1811,6 +1882,7 @@ impl Workspace {
             return;
         }
         self.break_group();
+        self.pending_copy = None;
         let blocked = match which {
             Close::Page(id) => {
                 self.reading.as_ref().is_some_and(|r| r.key.id == id)
@@ -2061,6 +2133,14 @@ impl Workspace {
             }
         }
         self.poll_edit();
+        if let Some(target) = self.pending_copy
+            && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
+        {
+            self.pending_copy = None;
+            if self.copy_target() == Some(target) {
+                self.copy(ctx);
+            }
+        }
         if let Some(which) = self.closing {
             let ready = match which {
                 Close::Page(id) => {
