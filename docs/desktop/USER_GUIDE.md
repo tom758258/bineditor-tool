@@ -24,7 +24,7 @@ the empty workspace. No files or preferences are saved.
 
 BIN (length) and Intel HEX (defined bytes) support memory edits up to
 256 MiB. Explicit format choices also apply to .otp/.fpga. Requested
-read-only and capacity read-only remain browse-only.
+read-only and capacity read-only allow browsing and copying.
 
 Use File → New, the toolbar, the empty workspace or Ctrl+N to create a BIN.
 Choose an exact size (1 Byte through 256 MiB) or an inclusive final
@@ -100,7 +100,85 @@ confirmation. Cancel does not change data, selection or history.
 Esc, Backspace, Ctrl+Z, movement, selection, mode or tab changes and focus
 loss cancel a half-Byte draft. Text controls retain local text editing:
 Ctrl+A/Z/Y, copy, cut, paste and deletion apply to text, not the file.
-Clipboard operations on the data grid and saving are not available in this phase.
+
+### Import a file or copy and paste HEX
+
+Choose **File → Import file** (Ctrl+I) on an editable BIN or Intel HEX tab.
+Select the external file and check its format. Auto recognizes only .bin and
+.hex, ignoring case. For other extensions choose Binary or Intel HEX.
+An invalid HEX file is rejected in full. Import uses the disk version even if
+a tab has unsaved edits. Importing the current file, including through an
+alias, requires separate confirmation. To use a tab's current edits, copy
+from that tab instead.
+
+Use **Edit → Copy HEX** (Ctrl+C) or the grid context menu. Copy includes
+unsaved changes and reads from low to high address, even for reversed
+selections. Read-only tabs can copy. The result looks like `00 35 46 F7`. A gap
+or an oversized selection stops the operation before a clipboard write.
+Copying or cutting text in a field supersedes a pending grid copy. For a paged
+BIN, the editor rereads the selected bytes before delivery. If they differ,
+it leaves the clipboard unchanged and marks the source as changed. If the
+system rejects a write, check the clipboard before retrying.
+
+On Windows, the final check for import or paged BIN copy temporarily blocks
+writes and replacement of the source. If another program already has it
+open for writing, close that writer and preview the import again. For a
+paged BIN, reopen the tab before copying again.
+
+Choose **Edit → Paste HEX** (Ctrl+V) or use the grid context menu. Paste
+accepts complete hexadecimal bytes in either case, joined or separated by
+spaces, tabs or newlines. `aaBB` and `AA BB` are equivalent. `A A`, `0xAA`
+and half bytes are rejected. Copy and paste each accept up to 4 MiB of
+raw data (4,194,304 bytes). For larger inputs use file import.
+Clipboard access runs in the background. Keep a text field focused while
+pasting into it. Wait for the new value and preview before applying. Pasting
+clears prior confirmations. A click that interrupts the read cannot apply
+the old value. Typing, moving the caret or changing the selection before
+the read finishes cancels the pending paste. If the read fails, check the
+field before trying again.
+
+In a text field, release the copy, cut or paste shortcut before using it
+again. Two quick paste presses count separately. A paste immediately after
+a copy or cut waits for the write to succeed. With no text selected, copy
+and cut leave the clipboard unchanged and you can still paste.
+If the clipboard is busy and the editor cannot queue your action, check
+the field and retry.
+If a cut is queued behind another clipboard operation, the editor
+rejects further copies or cuts and keeps your selection. Retry after the cut
+finishes.
+
+When closing, cancelling work drops queued copies. A system write already
+in progress can finish. If a cut is pending, choose **Wait then close** or
+**Return** so the removed text can reach the clipboard. The editor warns you
+before exit about unseen clipboard, file selection and import errors, including
+messages covered by a dialog or below the visible preview. Cancelling
+exit keeps unseen errors for the next attempt. Viewing or dismissing an
+error clears that warning.
+
+During validation and decoding, progress counts input text
+bytes including whitespace. The preview keeps the original clipboard sample.
+Paste again to refresh it.
+
+Import and paste default to overwrite regardless of typing mode. BIN and paste
+start at the lower selection endpoint or cursor. Intel HEX starts at its lowest
+defined address. To relocate, enter an absolute hexadecimal **Byte** address,
+including zero. Display grouping does not scale this value. Relative distances
+are preserved. Only data is imported. Pointers and start records stay unchanged.
+
+- **Overwrite** must fit entirely inside the destination. For example, writing
+  AA — — BB over 11 22 33 44 keeps AA 22 33 BB. Enable **Fill source gaps**
+  for AA FF FF BB or set another fill byte. An explicit FF always writes FF.
+- **Insert** shifts the tail once by the full span. Gaps in the source are
+  filled (default FF). **Append** targets the end. An empty BIN or EOF-only
+  HEX starts at zero. A cleared HEX retains its previous first address.
+- Review the inclusive range, actual writes, differences, fill, movement and
+  history cost. Confirm writes outside a multibyte selection separately.
+  Short pastes leave the remaining bytes alone. Long pastes are never clipped.
+  Use Fill selection for repetition.
+
+Cancel before commit to leave the document unchanged. If the source changes,
+preview it again. Each changed transfer is one Undo/Redo step. Neither file is
+written. Saving and grid cut are unavailable. Discarding edits on close loses them.
 
 ### Delete a range or resize a BIN
 
@@ -217,5 +295,5 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. External import, copying/cutting/pasting Bytes in the grid, search/replacement,
+The window starts empty. Grid cut, search/replacement,
 comparison, saving, exporting and persistent settings are not provided yet.

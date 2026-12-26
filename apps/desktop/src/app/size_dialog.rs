@@ -607,16 +607,26 @@ impl SizeDialog {
             Preview::Ready(p, _) => self.risks(p),
             _ => (0, false),
         };
+        if ws.field_submit_blocked {
+            self.outside_confirmed = false;
+            self.clear_confirmed = false;
+        }
         if outside > 0 {
-            ui.checkbox(
-                &mut self.outside_confirmed,
-                format!("確認額外刪除 / Confirm outside selection: {outside} Bytes"),
+            ui.add_enabled(
+                !ws.field_submit_blocked,
+                egui::Checkbox::new(
+                    &mut self.outside_confirmed,
+                    format!("確認額外刪除 / Confirm outside selection: {outside} Bytes"),
+                ),
             );
         }
         if clear {
-            ui.checkbox(
-                &mut self.clear_confirmed,
-                "確認清空整份文件 / Confirm clearing the entire document",
+            ui.add_enabled(
+                !ws.field_submit_blocked,
+                egui::Checkbox::new(
+                    &mut self.clear_confirmed,
+                    "確認清空整份文件 / Confirm clearing the entire document",
+                ),
             );
         }
         if let Some(e) = &self.error {
@@ -630,6 +640,7 @@ impl SizeDialog {
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
             let enabled = allow_submit
+                && !ws.field_submit_blocked
                 && !ime
                 && !ws.editing()
                 && matches!(self.state, Preview::Ready(..))

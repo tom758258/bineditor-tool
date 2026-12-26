@@ -11,9 +11,9 @@ use std::{
 #[path = "history.rs"]
 mod history;
 pub use history::{
-    EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot, HISTORY_BYTES,
-    HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit, SparsePreview,
-    parse_hex_pattern,
+    CLIPBOARD_LIMIT, EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot,
+    HISTORY_BYTES, HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit,
+    SparsePreview, TransferPlan, TransferPreview, TransferSource, parse_hex_pattern,
 };
 use history::{HexState, Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
@@ -199,6 +199,8 @@ impl fmt::Display for HexErrorKind {
 #[derive(Debug)]
 pub enum Error {
     FormatRequired,
+    EmptySource,
+    UndefinedBytes,
     InvalidRange,
     Overflow,
     OutOfBounds {
@@ -251,6 +253,8 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::EmptySource => f.write_str("source has no data"),
+            Self::UndefinedBytes => f.write_str("selection contains undefined bytes"),
             Self::FormatRequired => write!(f, "explicit source format required"),
             Self::InvalidRange => write!(f, "invalid byte range"),
             Self::Overflow => write!(f, "byte address or length overflow"),
@@ -311,6 +315,8 @@ pub enum Stage {
     PrepareEdit,
     CreateDocument,
     PreviewEdit,
+    ValidateHexText,
+    DecodeHexText,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
