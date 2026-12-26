@@ -59,7 +59,11 @@ The insertion-mode status warns of a one-byte shift of following addresses.
 Batch previews distinguish the preparation width from actual data movement
 and display a warning about unchanged pointers, jump targets and start records.
 A shifted last-address overflow identifies the actual address that would exceed FFFFFFFF.
-Document details and work messages have separate scrolling regions in the fixed status area. Dismiss, Retry read and Withdraw remain available in the action row; a long message can be scrolled without hiding its control or changing the visible data grid.
+The fixed status area keeps the complete selection summary and cursor, format,
+mode and save state visible above work messages. The summary uses the full
+width and wraps on narrow windows; only long work messages scroll. Cancel,
+Dismiss, Retry read and Withdraw remain in the action row, without changing
+the visible data grid.
 After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
 HEX expansion/cropping remain unavailable; BIN size operations are unchanged.
@@ -187,10 +191,13 @@ below each HEX row; horizontal scrolling keeps the left address visible.
   dismisses it. Tab/Shift+Tab moves
   focus between controls.
 
-The two status lines identify the length, inclusive displayed-address
-endpoints, selected groups and Bytes (and for HEX, defined Bytes), writing
-mode and unsaved status. Hover shows address, offset and value, returning to
-the cursor when the pointer leaves.
+The two logical summary lines show the inclusive displayed-address endpoints,
+selected address count, selected Bytes and the file length, in hexadecimal and
+decimal. HEX also shows the selected and whole-file defined Byte counts.
+The second line shows address, group offset, actual Byte address and value at
+the pointer (or cursor when the pointer leaves), file format, mode, and
+modified/save state. Both lines remain visible without scrolling and may wrap
+when the window is narrow.
 
 ## Busy, cancellation and errors
 
@@ -201,7 +208,7 @@ edits cannot be queued to run automatically. Retain/review the input and
 submit again when available.
 The selected source is checked before waiting and at handoff; a changed or
 missing source is rejected and must be selected again.
-The progress area above the two status rows appears after a short delay and offers cancellation, which
+The progress and action area above the status summary appears after a short delay and offers cancellation, which
 cannot interrupt pending OS I/O or undo an already committed edit. After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or

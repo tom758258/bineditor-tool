@@ -6,7 +6,7 @@ use crate::{
 };
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
-    HISTORY_STEPS, OpenOptions, Stage,
+    HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod edit_dialog;
 mod size_dialog;
@@ -1557,43 +1557,17 @@ impl App {
             },
         );
     }
-    fn status(&mut self, ui: &mut egui::Ui) {
-        if let Some(t) = self.ws.active_tab() {
-            let unit = t.position.unit;
-            let display = |b| unit.display_address(b);
-            let dual = |n| format!("0x{n:X} ({n})");
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "長度 / Length: {} Bytes",
-                    dual(t.position.bounds.len())
-                ));
-                if let Some(byte) = self
-                    .grid
-                    .hover
-                    .or(t.position.selection.map(|s| s.cursor))
-                    .filter(|&b| t.position.contains(b))
-                {
-                    let d = display(byte);
-                    let value = match t.status_cell(byte) {
-                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
-                        value => value.label(),
-                    };
-                    ui.label(format!(
-                        "0x{:X} +{} · Byte {} · {value}",
-                        d.address,
-                        d.offset,
-                        dual(byte)
-                    ));
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if t.format == Format::IntelHex {
-                    ui.label(format!(
-                        "全檔已定義 / Document defined: {} Bytes",
-                        dual(t.defined_count())
-                    ));
-                }
-                if let Some(s) = t.position.selection {
+    // Two logical summary rows occupy the full status width. Wrapping on
+    // narrow windows is preferable to hiding any selection or cursor value.
+    // Only work messages scroll; the document summary never does.
+    fn status(&self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(t) = self.ws.active_tab() {
+                let unit = t.position.unit;
+                let display = |b| unit.display_address(b);
+                let dual = |n| format!("0x{n:X} ({n})");
+                let mut selection = if let Some(s) = t.position.selection {
                     let r = s.range();
                     let a = display(r.start()).address;
                     let z = display(r.end() - 1).address;
@@ -1602,14 +1576,14 @@ impl App {
                     } else {
                         format!("{}～{}", dual(a), dual(z))
                     };
-                    ui.label(format!(
+                    let mut text = format!(
                         "選取 / Selection {span} · {} 位址 / addresses · {} Bytes",
                         dual(z - a + 1),
                         dual(r.len())
-                    ));
+                    );
                     if t.format == Format::IntelHex {
-                        ui.label(format!(
-                            "已定義 / Defined: {}",
+                        text.push_str(&format!(
+                            " · 已定義 / Defined: {}",
                             t.selection_defined().map_or_else(
                                 || if t.invalid || t.error.is_some() {
                                     "無法取得 / Unavailable".into()
@@ -1620,21 +1594,68 @@ impl App {
                             )
                         ));
                     }
+                    text
                 } else {
-                    ui.label("空檔 / Empty file · 0 Bytes");
+                    "空檔 / Empty file · 0 Bytes".into()
+                };
+                selection.push_str(&format!(
+                    " · 長度 / Length: {} Bytes",
+                    dual(t.position.bounds.len())
+                ));
+                if t.format == Format::IntelHex {
+                    selection.push_str(&format!(
+                        " · 全檔定義 / File defined: {} Bytes",
+                        dual(t.defined_count())
+                    ));
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t.state_label());
-                if t.editable() {
-                    ui.label("尚無法儲存 / Save unavailable")
-                        .on_hover_text(MEMORY_NOTICE);
+                ui.label(selection);
+                let format = if t.format == Format::IntelHex {
+                    "HEX"
+                } else {
+                    "BIN"
+                };
+                let mut position = if let Some(byte) = self
+                    .grid
+                    .hover
+                    .or(t.position.selection.map(|s| s.cursor))
+                    .filter(|&b| t.position.contains(b))
+                {
+                    let d = display(byte);
+                    let value = match t.status_cell(byte) {
+                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
+                        value => value.label(),
+                    };
+                    format!(
+                        "0x{:X} +{} · Byte {} · {value} · {format}",
+                        d.address,
+                        d.offset,
+                        dual(byte)
+                    )
+                } else {
+                    format.to_owned()
+                };
+                if t.permission == Permission::Editable {
+                    position.push_str(match t.mode {
+                        EditMode::Overwrite => " · 覆寫 / Overwrite",
+                        EditMode::Insert => " · 插入 / Insert",
+                    });
+                    position.push_str(if t.modified() {
+                        " · 已修改 / Modified"
+                    } else {
+                        " · 未修改 / Unmodified"
+                    });
+                    position.push_str(" · 尚無法儲存 / Save unavailable");
+                    ui.label(position).on_hover_text(MEMORY_NOTICE);
+                } else {
+                    position.push_str(" · ");
+                    position.push_str(t.state_label());
+                    ui.label(position);
                 }
-            });
-        } else {
-            ui.label("無文件 / No document");
-            ui.label("工作區 / Workspace");
-        }
+            } else {
+                ui.label("無文件 / No document");
+                ui.label("工作區 / Workspace");
+            }
+        });
     }
     fn fresh_escape(&self, ctx: &egui::Context) -> bool {
         !self.ime
@@ -2418,7 +2439,11 @@ impl App {
             self.cancel_edit();
         }
         self.ws.demand_view(rows, &ctx);
+        status_ui.spacing_mut().item_spacing.y = 1.0;
         self.progress_status(&mut status_ui);
+        // Compact readable text throughout the status body; actions retain
+        // their normal control size.
+        status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
         if self.ws.active_tab().is_some_and(|t| {
             t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
         }) {
@@ -2427,23 +2452,15 @@ impl App {
                 edit_dialog::HEX_SHIFT_WARNING
             ));
         }
-        // Independent, bounded viewports: document details can wrap/scroll
-        // without consuming the message space, and errors cannot bury the
-        // byte position, warning or fixed action row above them.
-        status_ui.separator();
+        self.status(&mut status_ui);
+        // Summary, warning and actions are outside the message viewport.
+        // A full-width message can wrap and scroll without obscuring them.
         let body_height = status_ui.available_height().max(1.0);
-        status_ui.columns(2, |cols| {
-            egui::ScrollArea::vertical()
-                .id_salt("status-details")
-                .max_height(body_height)
-                .auto_shrink([false, false])
-                .show(&mut cols[0], |ui| self.status(ui));
-            egui::ScrollArea::vertical()
-                .id_salt("status-messages")
-                .max_height(body_height)
-                .auto_shrink([false, false])
-                .show(&mut cols[1], |ui| self.work_status(ui));
-        });
+        egui::ScrollArea::vertical()
+            .id_salt("status-messages")
+            .max_height(body_height)
+            .auto_shrink([false, false])
+            .show(&mut status_ui, |ui| self.work_status(ui));
         if self.modal() {
             self.dialogs(&ctx)
         }
@@ -4841,7 +4858,7 @@ mod tests {
             let selected: usize = out.shapes.iter().map(|s| highlights(&s.shape)).sum();
             // 3B also displays total document length. Only the actual selection
             // status must match the painted selection cells.
-            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("選取 / Selection") && t.galley.text().contains("0x200 (512) Bytes")));
+            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("選取 / Selection") && t.galley.text().contains("0x200 (512) 位址 / addresses · 0x200 (512) Bytes")));
             assert_eq!(all, selected > 2, "grid/status mismatch: {selected}");
             all
         }

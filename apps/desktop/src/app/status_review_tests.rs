@@ -38,6 +38,39 @@ fn status_click(h: &mut EditUi, p: Pos2) {
     h.frame(vec![event(false)]);
 }
 const STATUS_HIGH: &[u8] = b":02000004FFFFFC\n:01FFFC00AA5A\n:01FFFF00BB46\n:00000001FF\n";
+// Required summary must be readable on the initial viewport, never by
+// scrolling and never by matching a toolbar or grid label elsewhere.
+fn status_summary_visible(h: &mut EditUi, phrases: &[&str]) {
+    let out = h.frame(vec![]);
+    let bottom = h.screen.y - if h.screen.x < 900.0 { 168.0 } else { 128.0 };
+    let texts: Vec<_> = status_texts(&out)
+        .into_iter()
+        .filter(|(_, r, _)| r.min.y >= bottom - 0.5)
+        .collect();
+    for phrase in phrases {
+        assert!(
+            texts
+                .iter()
+                .any(|(s, r, c)| s.contains(phrase) && c.expand(0.5).contains_rect(*r)),
+            "summary not fully visible: {phrase:?} at {:?}: {texts:?}",
+            h.screen
+        );
+    }
+}
+const HIGH_SUMMARY: &[&str] = &[
+    "長度 / Length: 0x4 (4) Bytes",
+    "全檔定義 / File defined: 0x2 (2) Bytes",
+    "選取 / Selection 0xFFFFFFFC (4294967292)",
+    "0x1 (1) 位址 / addresses",
+    "0x1 (1) Bytes",
+    "已定義 / Defined: 0x1 (1)",
+    "Byte 0xFFFFFFFC (4294967292)",
+    "插入 / Insert",
+    "未修改 / Unmodified",
+    "HEX",
+    "尚無法儲存 / Save unavailable",
+];
+
 #[test]
 fn sparse_status_direct_shift_error_visible_and_dismissible() {
     for size in [
@@ -62,6 +95,7 @@ fn sparse_status_direct_shift_error_visible_and_dismissible() {
         let version = h.tab().content_version();
         let history = h.app.ws.history_summary();
         assert_eq!(history.redo, 1);
+        status_summary_visible(&mut h, HIGH_SUMMARY);
         h.typing(Key::A, "a");
         h.typing(Key::A, "a");
         assert!(
@@ -103,10 +137,12 @@ fn sparse_status_direct_shift_error_visible_and_dismissible() {
             status_readable(&out, "Byte 0xFFFFFFFC").is_some(),
             "current byte address clipped"
         );
+        status_summary_visible(&mut h, HIGH_SUMMARY);
         let p = status_readable(&out, "清除 / Dismiss").expect("dismiss clipped");
         status_click(&mut h, p);
         assert!(h.app.ws.failure.is_none());
         assert!(status_readable(&h.frame(vec![]), "Shifted last address").is_none());
+        status_summary_visible(&mut h, HIGH_SUMMARY);
         println!("direct shift failure and Dismiss visible at {size:?}");
     }
 }
@@ -217,7 +253,20 @@ fn sparse_status_outside_and_success_at_representative_viewports() {
         );
         assert_eq!(h.tab().cell(0x1004), Cell::Data(0xbb));
         assert_eq!(h.tab().defined_count(), 3);
+        status_summary_visible(
+            &mut h,
+            &[
+                "長度 / Length: 0x5 (5) Bytes",
+                "全檔定義 / File defined: 0x3 (3) Bytes",
+                "已修改 / Modified",
+                "尚無法儲存 / Save unavailable",
+            ],
+        );
         c_undo(&mut h);
+        status_summary_visible(
+            &mut h,
+            &["未修改 / Unmodified", "長度 / Length: 0x4 (4) Bytes"],
+        );
         assert_eq!(h.tab().defined_count(), 2);
         assert_eq!(h.tab().cell(0x1001), Cell::Gap);
         assert_eq!(h.tab().cell(0x1003), Cell::Data(0xbb));
@@ -268,6 +317,15 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
     assert!(status_readable(&out, "取消 / Cancel").is_some());
     assert!(status_readable(&out, "清除 / Dismiss").is_some());
     assert!(status_readable(&out, "Reading").is_some());
+    status_summary_visible(
+        &mut h,
+        &[
+            "長度 / Length: 0x80 (128) Bytes",
+            "0x1 (1) 位址 / addresses · 0x1 (1) Bytes",
+            "BIN",
+            "指定唯讀 / Requested read-only",
+        ],
+    );
     assert!(!cancelled());
     let anchor = status_readable_line(&out, "long error line").expect("first message row readable");
     let mut last = false;
@@ -288,6 +346,8 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
             assert!(status_readable(&out, "清除 / Dismiss").is_some());
             assert!(status_readable(&out, "取消 / Cancel").is_some());
             assert!(!cancelled(), "layout caused unrelated read demand");
+            assert!(status_readable(&out, "0x1 (1) 位址 / addresses · 0x1 (1) Bytes").is_some());
+            assert!(status_readable(&out, "長度 / Length: 0x80 (128) Bytes").is_some());
             if status_readable_line(&out, "END-ERROR-SENTINEL").is_some() {
                 last = true;
                 break;
@@ -350,4 +410,168 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
         std::fs::read(h.temp.0.join("read.bin")).unwrap(),
         [0xaa; 128]
     );
+}
+
+#[test]
+fn sparse_status_summary_exact_counts_without_scrolling() {
+    for size in [
+        egui::vec2(1060., 640.),
+        egui::vec2(680., 440.),
+        egui::vec2(1440., 900.),
+        egui::vec2(848., 512.),
+    ] {
+        let mut h = EditUi::new();
+        h.screen = size;
+        if size.x == 848. {
+            h.ctx.set_zoom_factor(1.25);
+        }
+        h.open("hole.hex", HEX_A, false);
+        h.key(Key::A, EditUi::ctrl(), None);
+        assert_eq!(h.tab().position.selection.unwrap().range().len(), 4);
+        assert_eq!(h.tab().selection_defined(), Some(2));
+        status_summary_visible(
+            &mut h,
+            &[
+                "選取 / Selection 0x1000 (4096)～0x1003 (4099)",
+                "0x4 (4) 位址 / addresses · 0x4 (4) Bytes",
+                "已定義 / Defined: 0x2 (2)",
+                "全檔定義 / File defined: 0x2 (2) Bytes",
+                "長度 / Length: 0x4 (4) Bytes",
+                "覆寫 / Overwrite",
+                "未修改 / Unmodified",
+                "HEX",
+            ],
+        );
+        let out = h.frame(vec![]);
+        let a = find_text(&out, "AA").unwrap();
+        let b = find_text(&out, "BB").unwrap();
+        status_click(&mut h, a + (b - a) / 3.);
+        h.key(
+            Key::ArrowRight,
+            Modifiers {
+                shift: true,
+                ..Modifiers::NONE
+            },
+            None,
+        );
+        assert_eq!(h.tab().position.selection.unwrap().range().start(), 0x1001);
+        assert_eq!(h.tab().position.selection.unwrap().range().len(), 2);
+        assert_eq!(h.tab().selection_defined(), Some(0));
+        h.key(Key::Insert, Modifiers::NONE, None);
+        status_summary_visible(
+            &mut h,
+            &[
+                "選取 / Selection 0x1001 (4097)～0x1002 (4098)",
+                "0x2 (2) 位址 / addresses · 0x2 (2) Bytes",
+                "已定義 / Defined: 0x0 (0)",
+                "全檔定義 / File defined: 0x2 (2) Bytes",
+                "長度 / Length: 0x4 (4) Bytes",
+                "插入 / Insert",
+                "未修改 / Unmodified",
+            ],
+        );
+        let rows = h.tab().visible_rows;
+        let grid_y = find_text(&h.frame(vec![]), "Address").unwrap().y;
+        h.app
+            .ws
+            .record_failure("synthetic selection summary and message".into());
+        status_summary_visible(
+            &mut h,
+            &[
+                "選取 / Selection 0x1001 (4097)～0x1002 (4098)",
+                "0x2 (2) 位址 / addresses · 0x2 (2) Bytes",
+                "已定義 / Defined: 0x0 (0)",
+            ],
+        );
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "synthetic selection summary and message").is_some());
+        status_click(&mut h, status_readable(&out, "清除 / Dismiss").unwrap());
+        assert_eq!(h.tab().visible_rows, rows);
+        assert_eq!(find_text(&h.frame(vec![]), "Address").unwrap().y, grid_y);
+        for (unit, range, count) in [
+            (
+                AddressUnit::TwoBytes,
+                "0x800 (2048)～0x801 (2049)",
+                "0x2 (2)",
+            ),
+            (AddressUnit::FourBytes, "0x400 (1024)", "0x1 (1)"),
+        ] {
+            h.app.ws.active_tab_mut().unwrap().position.unit = unit;
+            status_summary_visible(
+                &mut h,
+                &[
+                    range,
+                    &format!("{count} 位址 / addresses · 0x2 (2) Bytes"),
+                    "已定義 / Defined: 0x0 (0)",
+                ],
+            );
+        }
+        println!("sparse selection and grouped counts, first viewport, {size:?}");
+    }
+}
+
+#[test]
+fn status_summary_sparse_large_span_empty_and_read_only() {
+    let edge = b":0100000011EE\n:02000004FFFFFC\n:01FFFF00FF02\n:00000001FF\n";
+    for size in [
+        egui::vec2(1060., 640.),
+        egui::vec2(680., 440.),
+        egui::vec2(848., 512.),
+    ] {
+        let mut h = EditUi::new();
+        h.screen = size;
+        if size.x == 848. {
+            h.ctx.set_zoom_factor(1.25);
+        }
+        h.open("edge.hex", edge, false);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Insert, Modifiers::NONE, None);
+        assert_eq!(h.tab().position.bounds.len(), 1u64 << 32);
+        assert_eq!(h.tab().selection_defined(), Some(2));
+        // Pointer at the current cursor's concrete end, not a dense data buffer.
+        h.frame(vec![egui::Event::PointerGone]);
+        status_summary_visible(
+            &mut h,
+            &[
+                "選取 / Selection 0x0 (0)～0xFFFFFFFF (4294967295)",
+                "0x100000000 (4294967296) 位址 / addresses",
+                "0x100000000 (4294967296) Bytes",
+                "長度 / Length: 0x100000000 (4294967296) Bytes",
+                "全檔定義 / File defined: 0x2 (2) Bytes",
+                "已定義 / Defined: 0x2 (2)",
+                "插入 / Insert",
+                "未修改 / Unmodified",
+                "尚無法儲存 / Save unavailable",
+            ],
+        );
+        h.app.ws.record_failure("edge limit status error".into());
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "edge limit status error").is_some());
+        assert!(status_readable(&out, "0x100000000 (4294967296) 位址 / addresses").is_some());
+        assert!(status_readable(&out, "尚無法儲存 / Save unavailable").is_some());
+        status_click(&mut h, status_readable(&out, "清除 / Dismiss").unwrap());
+        h.open("empty.hex", b":00000001FF\n", false);
+        status_summary_visible(
+            &mut h,
+            &[
+                "空檔 / Empty file · 0 Bytes",
+                "長度 / Length: 0x0 (0) Bytes",
+                "全檔定義 / File defined: 0x0 (0) Bytes",
+                "HEX",
+                "覆寫 / Overwrite",
+            ],
+        );
+        h.open("bin.bin", &[0xaa, 0xbb, 0xcc], true);
+        h.key(Key::A, EditUi::ctrl(), None);
+        status_summary_visible(
+            &mut h,
+            &[
+                "選取 / Selection 0x0 (0)～0x2 (2)",
+                "0x3 (3) 位址 / addresses · 0x3 (3) Bytes",
+                "長度 / Length: 0x3 (3) Bytes",
+                "BIN",
+                "指定唯讀 / Requested read-only",
+            ],
+        );
+    }
 }
