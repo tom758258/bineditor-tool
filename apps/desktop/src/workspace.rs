@@ -255,6 +255,15 @@ impl Tab {
                         },
                         self.visible_rows,
                     );
+                } else if matches!(placement, Placement::Transfer(Some(s), _) if s.anchor > s.cursor)
+                {
+                    self.position.choose_selection(
+                        Selection {
+                            anchor: result.range.end() - 1,
+                            cursor: result.range.start(),
+                        },
+                        self.visible_rows,
+                    );
                 } else {
                     self.position.choose_range(result.range, self.visible_rows);
                 }

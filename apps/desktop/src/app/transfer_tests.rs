@@ -29,6 +29,13 @@ fn transfer_paste_snapshot_cancel_confirmation_and_modes() {
     h.click("覆寫 / Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0, 1, 170, 187, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(
+        h.tab().position.selection,
+        Some(model::Selection {
+            anchor: 3,
+            cursor: 2
+        })
+    );
     assert_eq!(h.tab().mode, EditMode::Insert);
     assert_eq!(h.app.ws.history_summary().undo, 1);
     h.frame(vec![]);
