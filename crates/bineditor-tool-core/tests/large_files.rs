@@ -388,3 +388,49 @@ fn sparse_test_guard_refuses_unconfirmed_extension_and_measures_errors() {
     );
     assert_eq!(common::join_size(3, 4, None).unwrap(), 0x4_0000_0003);
 }
+
+#[test]
+#[ignore = "actual 256 MiB edit boundary; execute explicitly, serially"]
+fn actual_bin_overwrite_threshold_3a() {
+    for n in [EDIT_LIMIT - 1, EDIT_LIMIT, EDIT_LIMIT + 1] {
+        let temp = Temp::new();
+        let p = temp.path("synthetic.bin");
+        preflight(&temp.path(""), n + 128 * 1024 * 1024, n + 256 * 1024 * 1024);
+        let mut f = File::create(&p).unwrap();
+        f.set_len(n).unwrap();
+        f.seek(SeekFrom::Start(n - 1)).unwrap();
+        f.write_all(&[0x47]).unwrap();
+        drop(f);
+        let mut d = Document::open(&p, OpenOptions::default()).unwrap();
+        let orig = d.source().clone();
+        let id = d.id();
+        let mut h = History::default();
+        let result = h.overwrite(&mut d, id, 0, n - 1, 0xaa, 0);
+        if n <= EDIT_LIMIT {
+            assert!(result.unwrap().changed);
+            check_data(&mut d, n - 1, &[0xaa]);
+            assert!(d.modified());
+            h.undo(&mut d, id, 1).unwrap();
+            check_data(&mut d, n - 1, &[0x47]);
+            assert!(!d.modified());
+        } else {
+            assert!(matches!(result, Err(Error::EditUnavailable)));
+            assert_eq!(d.version(), 0);
+            assert_eq!(h.summary(id).steps, 0);
+        }
+        assert!(d.source().same_snapshot(&orig));
+        assert_eq!(d.source().fingerprint(), orig.fingerprint());
+        let mut file = File::open(&p).unwrap();
+        file.seek(SeekFrom::Start(n - 1)).unwrap();
+        let mut b = [0];
+        std::io::Read::read_exact(&mut file, &mut b).unwrap();
+        assert_eq!(b, [0x47]);
+        assert_eq!(file.metadata().unwrap().len(), n);
+        println!(
+            "3A physical size {n}, eligible {}, version {}, {}",
+            d.can_edit(),
+            d.version(),
+            rss()
+        );
+    }
+}

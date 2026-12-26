@@ -2,8 +2,8 @@
 //! Results are adopted only for their exact tab and current request. No source writes.
 use crate::model::Position;
 use bineditor_tool_core::{
-    ByteRange, Control, Document, Error, Format, FormatChoice, Fragment, OpenOptions, Permission,
-    Progress, ReadMode, SourceInfo, StorageKind,
+    ByteRange, Control, Document, Error, Format, FormatChoice, Fragment, History, HistorySummary,
+    OpenOptions, Permission, Progress, ReadMode, SourceInfo, StorageKind,
 };
 use eframe::egui;
 use std::{
@@ -88,6 +88,7 @@ pub(crate) struct Tab {
     pub permission: Permission,
     pub storage: StorageKind,
     version: u64,
+    core_id: u64,
     defined: u64,
     pub position: Position,
     doc: Option<Document>,
@@ -98,6 +99,8 @@ pub(crate) struct Tab {
     cursor_value: Option<(u64, Cell)>,
     demand: Option<Demand>,
     pub visible_rows: u64,
+    pub hex_input: bool,
+    pub tail_stop: bool,
 }
 impl Tab {
     fn new(id: DocumentId, doc: Document) -> Self {
@@ -109,6 +112,7 @@ impl Tab {
             permission: doc.permission(),
             storage: doc.storage_kind(),
             version: doc.version(),
+            core_id: doc.id(),
             defined: doc.defined_bytes(),
             position: Position::new(doc.bounds()),
             doc: Some(doc),
@@ -119,6 +123,8 @@ impl Tab {
             cursor_value: None,
             demand: None,
             visible_rows: 1,
+            hex_input: true,
+            tail_stop: false,
         }
     }
     pub fn name(&self) -> String {
@@ -134,6 +140,9 @@ impl Tab {
         }
         if self.invalid || self.error.is_some() {
             return Cell::Unavailable;
+        }
+        if let Some(value) = self.doc.as_ref().and_then(|doc| doc.editable_byte(byte)) {
+            return Cell::Data(value);
         }
         self.view.as_ref().map_or(Cell::Pending, |v| v.cell(byte))
     }
@@ -177,8 +186,29 @@ impl Tab {
             && self.count_request() == key.count
             && self.cursor_request(key.range) == key.cursor
     }
+    pub fn content_version(&self) -> u64 {
+        self.version
+    }
+    pub fn editable(&self) -> bool {
+        !self.invalid && self.error.is_none() && self.doc.as_ref().is_some_and(Document::can_edit)
+    }
+    pub fn modified(&self) -> bool {
+        self.doc.as_ref().is_some_and(Document::modified)
+    }
+    pub fn modified_at(&self, byte: u64) -> bool {
+        self.doc.as_ref().is_some_and(|doc| doc.modified_at(byte))
+    }
     pub fn state_label(&self) -> &'static str {
         match self.permission {
+            Permission::Editable
+                if self.format == Format::Binary && self.storage == StorageKind::Contiguous =>
+            {
+                if self.modified() {
+                    "覆寫 · 修改 / Overwrite · Modified"
+                } else {
+                    "覆寫 / Overwrite · Memory only"
+                }
+            }
             Permission::Editable => "僅瀏覽 / Browse only",
             Permission::RequestedReadOnly => "指定唯讀 / Requested read-only",
             Permission::CapacityReadOnly => "超過 256 MiB，唯讀 / Capacity read-only",
@@ -405,6 +435,8 @@ pub(crate) enum Close {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub tabs: Vec<Tab>,
+    history: History,
+    pub discard_prompt: Option<Close>,
     pub active: Option<DocumentId>,
     next: u64,
     epoch: u64,
@@ -450,6 +482,7 @@ impl Workspace {
             return;
         }
         self.epoch = self.epoch.wrapping_add(1);
+        self.history.break_group();
         if let Some(old) = self.active_tab_mut() {
             old.demand = None;
         }
@@ -481,7 +514,7 @@ impl Workspace {
         self.opening.is_some()
     }
     pub fn closing(&self) -> bool {
-        self.closing.is_some() || self.exit_ready
+        self.closing.is_some() || self.exit_ready || self.discard_prompt.is_some()
     }
     pub fn open_incumbent(&self) -> bool {
         self.opening() || self.format_prompt.is_some()
@@ -623,6 +656,7 @@ impl Workspace {
         self.picker_exit_pending
             || self.close_prompt == Some(Close::Exit)
             || self.closing == Some(Close::Exit)
+            || self.discard_prompt == Some(Close::Exit)
     }
     pub(crate) fn record_failure(&mut self, error: String) {
         fn append(slot: &mut Option<String>, error: &str) {
@@ -685,10 +719,122 @@ impl Workspace {
             Err(e) => self.record_failure(format!("無法查驗來源 / Cannot verify source: {e}")),
         }
     }
-    pub fn request_close(&mut self, which: Close) {
-        if self.closing() {
+    pub fn history_summary(&self) -> HistorySummary {
+        self.history
+            .summary(self.active_tab().map_or(0, |t| t.core_id))
+    }
+    pub fn break_group(&mut self) {
+        self.history.break_group();
+    }
+    pub fn overwrite(&mut self, byte: u64, value: u8, time: u64) -> bool {
+        if self.closing() || self.close_prompt.is_some() || self.picker_exit_pending {
+            return false;
+        }
+        let Some(t) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active) else {
+            return false;
+        };
+        if !t.editable()
+            || t.tail_stop
+            || !t
+                .position
+                .selection
+                .is_some_and(|s| s.range().len() == 1 && s.cursor == byte)
+        {
+            self.success("選一格 / Select one editable Byte");
+            return false;
+        }
+        let result = self.history.overwrite(
+            t.doc.as_mut().unwrap(),
+            t.core_id,
+            t.version,
+            byte,
+            value,
+            time,
+        );
+        match result {
+            Ok(result) => {
+                t.version = result.version;
+                if result.changed {
+                    t.refresh();
+                }
+                let end = t.position.bounds.end() - 1;
+                if byte < end {
+                    t.position.choose(byte + 1, false, t.visible_rows);
+                    t.position.reveal_column = true;
+                }
+                t.tail_stop = byte == end;
+                if result.evicted > 0 {
+                    self.success("歷史已淘汰 / Older history removed");
+                } else if byte == end {
+                    self.success("檔尾 / End of file");
+                }
+                true
+            }
+            Err(e) => {
+                self.record_failure(format!("覆寫失敗 / Overwrite failed: {e}"));
+                false
+            }
+        }
+    }
+    pub fn history_move(&mut self, redo: bool) {
+        if self.closing() || self.close_prompt.is_some() || self.picker_exit_pending {
             return;
         }
+        self.history.break_group();
+        let Some(t) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active) else {
+            return;
+        };
+        if !t.editable() {
+            return;
+        }
+        let summary = self.history.summary(t.core_id);
+        if (redo && summary.redo == 0) || (!redo && summary.undo == 0) {
+            return;
+        }
+        let d = t.doc.as_mut().unwrap();
+        let result = if redo {
+            self.history.redo(d, t.core_id, t.version)
+        } else {
+            self.history.undo(d, t.core_id, t.version)
+        };
+        match result {
+            Ok(result) => {
+                t.version = result.version;
+                t.tail_stop = false;
+                t.refresh();
+                t.position.choose_range(result.range, t.visible_rows);
+                t.position.reveal_column = true;
+            }
+            Err(e) => self.record_failure(format!("歷史失敗 / History failed: {e}")),
+        }
+    }
+    pub fn dirty_names(&self, which: Close) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|t| {
+                t.modified()
+                    && match which {
+                        Close::Page(id) => t.id == id,
+                        _ => true,
+                    }
+            })
+            .map(Tab::name)
+            .collect()
+    }
+    pub fn answer_discard(&mut self, discard: bool) {
+        if let Some(which) = self.discard_prompt.take() {
+            if discard {
+                self.remove_closed(which);
+            } else if which == Close::Exit {
+                self.exit_failure = None;
+            }
+        }
+    }
+    pub fn request_close(&mut self, which: Close) {
+        if self.closing() || self.close_prompt.is_some() {
+            return;
+        }
+        self.history.break_group();
         let blocked = match which {
             Close::Page(id) => self.reading.as_ref().is_some_and(|r| r.key.id == id),
             Close::All | Close::Exit => {
@@ -750,9 +896,19 @@ impl Workspace {
         }
     }
     fn finish_close(&mut self, which: Close) {
+        self.closing = None;
+        if !self.dirty_names(which).is_empty() {
+            self.discard_prompt = Some(which);
+        } else {
+            self.remove_closed(which);
+        }
+    }
+    fn remove_closed(&mut self, which: Close) {
+        self.history.break_group();
         match which {
             Close::Page(id) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
+                    self.history.forget(self.tabs[i].core_id);
                     self.tabs.remove(i);
                     if self.active == Some(id) {
                         self.active = None;
@@ -765,6 +921,9 @@ impl Workspace {
                 }
             }
             Close::All | Close::Exit => {
+                for t in &self.tabs {
+                    self.history.forget(t.core_id);
+                }
                 self.tabs.clear();
                 self.active = None;
                 self.epoch = self.epoch.wrapping_add(1);
@@ -826,7 +985,11 @@ impl Workspace {
                     t.demand = None;
                 }
                 match reading.job.join.join() {
-                    Ok(ReadResult { doc, result }) => {
+                    Ok(ReadResult { doc, result })
+                        if t.doc.is_none()
+                            && doc.id() == t.core_id
+                            && doc.version() == t.version =>
+                    {
                         t.doc = Some(doc);
                         if closing_tab
                             && let Err(e) = &result
@@ -871,6 +1034,18 @@ impl Workspace {
                             _ => {}
                         }
                     }
+                    Ok(_) => {
+                        // An obsolete identity must never replace an existing
+                        // document; if ownership was unexpectedly lost fail closed.
+                        if t.doc.is_none() {
+                            t.invalid = true;
+                            t.error = Some("目標已變更 / Target changed".into());
+                        }
+                        if closing_tab {
+                            closing_error =
+                                Some(format!("{} · 目標已變更 / Target changed", t.name()));
+                        }
+                    }
                     Err(_) => {
                         if closing_tab {
                             closing_error = Some(format!(
@@ -878,13 +1053,14 @@ impl Workspace {
                                 t.name()
                             ));
                         }
-                        t.invalid = true;
-                        t.view = None;
-                        t.count = None;
-                        t.error = Some(
-                            "讀取工作異常結束，請關閉再開 / Read worker ended unexpectedly; reopen"
-                                .into(),
-                        );
+                        if t.doc.is_none() {
+                            t.invalid = true;
+                            t.view = None;
+                            t.count = None;
+                            t.error = Some(
+                                "讀取工作異常結束，請關閉再開 / Read worker ended unexpectedly; reopen".into(),
+                            );
+                        }
                     }
                 }
             } else {
@@ -943,6 +1119,19 @@ impl Workspace {
             return;
         }
         let range = t.position.visible_range(rows);
+        // Editable contiguous data never leaves its owning tab. The grid
+        // directly queries bounded cells; a small view is kept for matching
+        // demand bookkeeping, refreshed only when needed.
+        if t.editable() {
+            if t.view.as_ref().is_none_or(|v| v.range != range) {
+                match t.doc.as_mut().unwrap().read_range(range) {
+                    Ok(f) => t.view = Some(View::from_fragments(range, f)),
+                    Err(e) => t.error = Some(format!("讀取失敗 / Read failed: {e}")),
+                }
+            }
+            t.demand = None;
+            return;
+        }
         let count = t.count_request();
         let cursor = t.position.selection.map(|s| s.cursor);
         // Preserve the actual cursor cell before discarding a scrolled-away view.
@@ -1908,7 +2097,15 @@ pub(crate) mod tests {
         }
         let bin = temp.file("status.bin", &(0..96u8).collect::<Vec<_>>());
         let mut w = Workspace::default();
-        open(&mut w, bin, OpenOptions::default(), &ctx);
+        open(
+            &mut w,
+            bin,
+            OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+            &ctx,
+        );
         // First request starts with the cursor already offscreen.
         w.active_tab_mut().unwrap().position.scroll(3, 1);
         view(&mut w, &ctx, 1);
@@ -1930,6 +2127,52 @@ pub(crate) mod tests {
         assert_eq!(w.active_tab().unwrap().status_cell(53), Cell::Pending);
     }
 
+    #[test]
+    fn dirty_exit_wait_and_cancel_preserve_error_history_and_source() {
+        let ctx = egui::Context::default();
+        let temp = Temp::new();
+        for cancel in [false, true] {
+            let mut w = Workspace::default();
+            let original = temp.file("original.bin", b"ab");
+            open(&mut w, original.clone(), OpenOptions::default(), &ctx);
+            assert!(w.overwrite(0, 0xff, 0));
+            let original_id = w.active.unwrap();
+            let path = temp.0.join("closing.bin");
+            let request = OpenRequest::new(path.clone(), OpenOptions::default());
+            let (release, wait) = mpsc::channel();
+            w.opening = Some(Opening {
+                epoch: w.epoch,
+                path,
+                job: task(&ctx, "dirty-exit", move |_| {
+                    wait.recv().unwrap();
+                    (request, OpenOutcome::Failed(Error::SourceChanged))
+                })
+                .unwrap(),
+            });
+            w.request_close(Close::Exit);
+            w.answer_close(Some(cancel));
+            release.send(()).unwrap();
+            pump(&mut w, &ctx, |w| w.discard_prompt.is_some());
+            assert!(!w.exit_ready);
+            assert!(w.exit_failure.is_some() && w.failure.is_some());
+            w.answer_discard(false);
+            assert_eq!(w.active, Some(original_id));
+            assert!(w.active_tab().unwrap().modified());
+            assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0xff));
+            assert_eq!(w.history_summary().undo, 1);
+            assert!(w.failure.is_some());
+            w.request_close(Close::All);
+            assert_eq!(w.discard_prompt, Some(Close::All));
+            w.answer_discard(true);
+            assert!(w.tabs.is_empty());
+            assert_eq!(w.history_summary().steps, 0);
+            assert_eq!(fs::read(&original).unwrap(), b"ab");
+            open(&mut w, original, OpenOptions::default(), &ctx);
+            assert_ne!(w.active, Some(original_id));
+            assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(b'a'));
+            assert!(!w.active_tab().unwrap().modified());
+        }
+    }
     #[test]
     fn exit_wait_or_cancel_retains_real_failure_for_acknowledgement() {
         let ctx = egui::Context::default();

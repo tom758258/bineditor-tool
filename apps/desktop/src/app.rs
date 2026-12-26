@@ -36,6 +36,8 @@ const GRID_LABELS: [&str; 6] = [
     "欄標 / Columns",
     "次欄號 / Byte subcolumns",
 ];
+const EDIT_LABELS: [&str; 2] = ["復原 / Undo (Ctrl+Z)", "重做 / Redo (Ctrl+Y, Ctrl+Shift+Z)"];
+const MEMORY_NOTICE: &str = "僅在記憶體編輯，尚無法儲存 / Memory edits only; Save unavailable";
 const COMMAND_LABELS: [&str; 8] = [
     "開啟 / Open (Ctrl+O)",
     "唯讀開啟 / Open read-only",
@@ -81,6 +83,8 @@ enum Command {
     Collapse,
     Move(Move, bool),
     Context,
+    Undo,
+    Redo,
 }
 
 #[derive(Debug)]
@@ -284,14 +288,64 @@ impl App {
             || self.number.is_some()
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
+            || self.ws.discard_prompt.is_some()
             || self.ws.closing()
             || self.ws.picker_exit_pending()
+    }
+    fn cancel_edit(&mut self) {
+        self.grid.draft = None;
+        self.ws.break_group();
+    }
+    fn nibble(&mut self, n: u8, ctx: &egui::Context) {
+        let Some(tab) = self.ws.active_tab() else {
+            return;
+        };
+        let Some(selection) = tab.position.selection else {
+            return;
+        };
+        if !tab.editable() || !tab.hex_input || selection.range().len() != 1 {
+            self.ws.success("選一格 / Select one editable Byte");
+            self.cancel_edit();
+            return;
+        }
+        if tab.tail_stop {
+            self.ws.success("檔尾 / End of file");
+            self.cancel_edit();
+            return;
+        }
+        let (id, byte, version) = (tab.id, selection.cursor, tab.content_version());
+        if let Some((d, b, v, high)) = self
+            .grid
+            .draft
+            .take()
+            .filter(|(d, b, v, _)| (*d, *b, *v) == (id, byte, version))
+        {
+            debug_assert_eq!((d, b, v), (id, byte, version));
+            let ms = ctx.input(|i| (i.time * 1000.0).round() as u64);
+            if !self.ws.overwrite(byte, (high << 4) | n, ms) {
+                self.ws.break_group();
+            }
+        } else {
+            self.grid.draft = Some((id, byte, version, n));
+        }
+        ctx.request_repaint();
     }
     fn execute(&mut self, command: Command, ctx: &egui::Context) {
         if self.modal() {
             return;
         }
+        if matches!(command, Command::Undo | Command::Collapse) && self.grid.draft.is_some() {
+            self.cancel_edit();
+            self.focus_grid = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.cancel_edit();
         match command {
+            Command::Undo | Command::Redo => {
+                self.ws.history_move(command == Command::Redo);
+                self.focus_grid = true;
+            }
             Command::Open(read_only) => {
                 if self.ws.queued.is_some() {
                     self.ws.record_failure(
@@ -324,18 +378,21 @@ impl App {
             }
             Command::All => {
                 if let Some(t) = self.ws.active_tab_mut() {
+                    t.tail_stop = false;
                     t.position.all(t.visible_rows);
                     t.position.reveal_column = true;
                 }
             }
             Command::Collapse => {
                 if let Some(t) = self.ws.active_tab_mut() {
+                    t.tail_stop = false;
                     t.position.collapse()
                 }
                 self.focus_grid = true;
             }
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
+                    t.tail_stop = false;
                     t.position.key(m, shift, t.visible_rows)
                 }
             }
@@ -371,7 +428,8 @@ impl App {
             // consumed Escape (or other captured menu keys) against the grid.
             return;
         }
-        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
+        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
+            self.cancel_edit();
             return;
         }
         let (grid, grid_escape) = ctx.memory(|m| {
@@ -388,8 +446,22 @@ impl App {
             egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
                 if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd)
         });
+        let pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
+        let ime_frame = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        if ime_frame {
+            self.cancel_edit();
+            return;
+        }
+        let non_typing_text = events.iter().any(|e| match e {
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => true,
+            egui::Event::Text(text) => text.len() != 1,
+            _ => false,
+        });
+        if pointer_pressed || ime_frame || (!grid && !grid_escape) {
+            self.cancel_edit();
+        }
         let mut consumed = Vec::new();
-        for event in events {
+        for (index, event) in events.iter().cloned().enumerate() {
             if let egui::Event::Key {
                 key,
                 pressed: true,
@@ -416,6 +488,8 @@ impl App {
                         (Key::G, false) => Some(Command::Jump),
                         (Key::G, true) => Some(Command::Range),
                         (Key::A, false) if grid => Some(Command::All),
+                        (Key::Z, false) if grid => Some(Command::Undo),
+                        (Key::Y, false) | (Key::Z, true) if grid => Some(Command::Redo),
                         _ => None,
                     }
                 } else {
@@ -442,6 +516,10 @@ impl App {
                     if plain && !repeat {
                         match (key, shift) {
                             (Key::Escape, false) if grid_escape => Some(Command::Collapse),
+                            (Key::Backspace, false) if grid => {
+                                self.cancel_edit();
+                                None
+                            }
                             (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
                             _ => None,
                         }
@@ -464,11 +542,68 @@ impl App {
                     }
                     consumed.push((key, modifiers));
                     self.execute(c, ctx);
-                    if self.modal() || self.keyboard_menu {
+                    if self.modal()
+                        || self.keyboard_menu
+                        || matches!(c, Command::Cycle(_) | Command::Close(_))
+                    {
                         break;
                     }
                 } else if grid && !matches!(key, Key::Tab) {
                     consumed.push((key, modifiers));
+                    let digit = match key {
+                        Key::Num0 => Some(0),
+                        Key::Num1 => Some(1),
+                        Key::Num2 => Some(2),
+                        Key::Num3 => Some(3),
+                        Key::Num4 => Some(4),
+                        Key::Num5 => Some(5),
+                        Key::Num6 => Some(6),
+                        Key::Num7 => Some(7),
+                        Key::Num8 => Some(8),
+                        Key::Num9 => Some(9),
+                        Key::A => Some(10),
+                        Key::B => Some(11),
+                        Key::C => Some(12),
+                        Key::D => Some(13),
+                        Key::E => Some(14),
+                        Key::F => Some(15),
+                        _ => None,
+                    };
+                    if let Some(n) = digit.filter(|n| {
+                        plain
+                            && !repeat
+                            && (!shift || *n >= 10)
+                            && !pointer_pressed
+                            && !has_plain_tab
+                            && !non_typing_text
+                    }) {
+                        // A Key and its Text event describe one physical press.
+                        // If text accompanies the press it must be one matching
+                        // ASCII nibble, never multi-character input.
+                        let mut texts = events[index + 1..]
+                            .iter()
+                            .take_while(|e| !matches!(e, egui::Event::Key { .. }))
+                            .filter_map(|e| {
+                                if let egui::Event::Text(t) = e {
+                                    Some(t)
+                                } else {
+                                    None
+                                }
+                            });
+                        let valid = texts.next().is_none_or(|t| {
+                            t.len() == 1
+                                && t.as_bytes()[0].is_ascii_hexdigit()
+                                && t.chars().next().and_then(|c| c.to_digit(16))
+                                    == Some(u32::from(n))
+                        }) && texts.next().is_none();
+                        if valid {
+                            self.nibble(n, ctx);
+                        } else {
+                            self.cancel_edit();
+                        }
+                    } else if !repeat {
+                        self.cancel_edit();
+                    }
                 }
             }
         }
@@ -619,6 +754,23 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100))
         }
     }
+    fn history_hint(&self, redo: bool) -> String {
+        let s = self.ws.history_summary();
+        let next = if redo { s.next_redo } else { s.next_undo };
+        let operation = if redo { "Redo" } else { "Undo" };
+        let details = next.map_or("無歷史 / No history".into(), |r| {
+            format!(
+                "Overwrite · 0x{:X}–0x{:X} · {} Bytes",
+                r.start(),
+                r.end() - 1,
+                r.len()
+            )
+        });
+        format!(
+            "{operation}: {details}\nUndo {} · Redo {} · Total {}/200 · {} / 536870912 Bytes",
+            s.undo, s.redo, s.steps, s.bytes
+        )
+    }
     fn menu(&mut self, ui: &mut egui::Ui) {
         let mut command = None;
         let any = self.ws.active.is_some();
@@ -647,6 +799,27 @@ impl App {
                         {
                             command = Some(c);
                             ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("編輯 / Edit", |ui| {
+                    let summary = self.ws.history_summary();
+                    let editable = self.ws.active_tab().is_some_and(|t| t.editable());
+                    for (i, c, available) in [
+                        (
+                            0,
+                            Command::Undo,
+                            editable && (summary.undo > 0 || self.grid.draft.is_some()),
+                        ),
+                        (1, Command::Redo, editable && summary.redo > 0),
+                    ] {
+                        if ui
+                            .add_enabled(available, egui::Button::new(EDIT_LABELS[i]))
+                            .on_hover_text(self.history_hint(c == Command::Redo))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close();
                         }
                     }
                 });
@@ -698,6 +871,24 @@ impl App {
                 {
                     command = Some(Command::Jump)
                 }
+                let summary = self.ws.history_summary();
+                let editable = self.ws.active_tab().is_some_and(|t| t.editable());
+                for (label, c, available) in [
+                    (
+                        "復原 / Undo",
+                        Command::Undo,
+                        editable && (summary.undo > 0 || self.grid.draft.is_some()),
+                    ),
+                    ("重做 / Redo", Command::Redo, editable && summary.redo > 0),
+                ] {
+                    if ui
+                        .add_enabled(available, egui::Button::new(label))
+                        .on_hover_text(self.history_hint(c == Command::Redo))
+                        .clicked()
+                    {
+                        command = Some(c);
+                    }
+                }
                 if let Some(t) = self.ws.active_tab_mut() {
                     egui::ComboBox::from_id_salt("address-unit")
                         .selected_text(
@@ -713,7 +904,10 @@ impl App {
                                     .selectable_value(&mut t.position.unit, unit, label)
                                     .clicked()
                                 {
-                                    self.focus_grid = true
+                                    self.focus_grid = true;
+                                    self.grid.draft = None;
+                                    self.grid.broke_edit = true;
+                                    t.tail_stop = false;
                                 }
                             }
                         });
@@ -736,7 +930,14 @@ impl App {
                         for t in &self.ws.tabs {
                             ui.push_id(t.id, |ui| {
                                 let r = ui
-                                    .selectable_label(self.ws.active == Some(t.id), t.name())
+                                    .selectable_label(
+                                        self.ws.active == Some(t.id),
+                                        if t.modified() {
+                                            format!("● {}", t.name())
+                                        } else {
+                                            t.name()
+                                        },
+                                    )
                                     .on_hover_text(format!(
                                         "{}\n{} · {:?} / {:?}",
                                         t.path.to_string_lossy(),
@@ -927,10 +1128,13 @@ impl App {
                     ));
                 }
                 ui.label(t.state_label());
+                if t.editable() {
+                    ui.label(MEMORY_NOTICE);
+                }
             });
         } else {
             ui.label("無文件 / No document");
-            ui.label("唯讀工作區 / Read-only workspace");
+            ui.label("工作區 / Workspace");
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -953,6 +1157,31 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::Escape);
                 fresh
             });
+        if let Some(which) = self.ws.discard_prompt {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
+                ui.heading("未儲存 / Unsaved changes");
+                ui.label(MEMORY_NOTICE);
+                for name in self.ws.dirty_names(which) {
+                    ui.label(name);
+                }
+                if let Some(error) = &self.ws.exit_failure {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if ui.button("取消 / Cancel").clicked() {
+                    answer = Some(false);
+                }
+                if ui.button("捨棄 / Discard").clicked() {
+                    answer = Some(true);
+                }
+            });
+            if let Some(v) = answer.or(escape.then_some(false)) {
+                self.ws.answer_discard(v);
+                self.focus_grid = true;
+                ctx.request_repaint();
+            }
+            return;
+        }
         if let Some(which) = self.ws.close_prompt {
             let mut answer = None;
             egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
@@ -1191,6 +1420,7 @@ impl App {
                             && t.position.bounds == d.bounds
                             && t.position.selection.map(|s| s.range()) == Some(d.original)
                     }) {
+                        t.tail_stop = false;
                         t.position.choose_range(r, t.visible_rows);
                         t.position.reveal_column = true;
                     } else {
@@ -1209,6 +1439,7 @@ impl App {
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.cancel_edit();
             if let Some(picker) = &mut self.picker {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
@@ -1250,6 +1481,7 @@ impl App {
             ctx.request_repaint();
         }
         if !focused {
+            self.cancel_edit();
             self.grid.reset();
             self.ime = false;
             self.keyboard_menu = false;
@@ -1264,6 +1496,9 @@ impl App {
             && self.ws.active == Some(id)
         {
             self.execute(Command::All, &ctx);
+        }
+        if std::mem::take(&mut self.grid.broke_edit) {
+            self.ws.break_group();
         }
         self.keys(&ctx);
         let previous = self.theme;
@@ -1342,6 +1577,12 @@ impl App {
                 self.execute(c, &ctx);
             }
         }
+        if std::mem::take(&mut self.grid.broke_edit) {
+            self.ws.break_group();
+        }
+        if !ctx.memory(|m| m.has_focus(grid::grid_id())) {
+            self.cancel_edit();
+        }
         self.ws.demand_view(rows, &ctx);
         self.progress_status(&mut status_ui);
         self.status(&mut status_ui);
@@ -1405,6 +1646,323 @@ mod tests {
     fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
         find_texts(out, label).first().copied()
     }
+    struct EditUi {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        temp: crate::workspace::tests::Temp,
+    }
+    impl EditUi {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let app = App::empty(&ctx);
+            Self {
+                ctx,
+                app,
+                time: 0.,
+                temp: crate::workspace::tests::Temp::new(),
+            }
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.04;
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        egui::vec2(1000., 700.),
+                    )),
+                    time: Some(self.time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| self.app.frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        }
+        fn open(&mut self, name: &str, data: &[u8], read_only: bool) -> DocumentId {
+            let path = self.temp.0.join(name);
+            std::fs::write(&path, data).unwrap();
+            self.app.ws.launch_open(
+                OpenRequest::new(
+                    path,
+                    OpenOptions {
+                        read_only,
+                        ..Default::default()
+                    },
+                ),
+                &self.ctx,
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.app.ws.opening() {
+                self.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+            self.app.focus_grid = true;
+            self.frame(vec![]);
+            while self.app.ws.busy() {
+                self.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+            self.frame(vec![]);
+            self.app.ws.active.unwrap()
+        }
+        fn key(&mut self, key: Key, mods: Modifiers, text: Option<&str>) {
+            let mut events = vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }];
+            if let Some(text) = text {
+                events.push(egui::Event::Text(text.into()));
+            }
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: mods,
+            });
+            self.frame(events);
+        }
+        fn click(&mut self, label: &str) {
+            let out = self.frame(vec![]);
+            let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        fn tab(&self) -> &crate::workspace::Tab {
+            self.app.ws.active_tab().unwrap()
+        }
+        fn ctrl() -> Modifiers {
+            Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            }
+        }
+        fn typing(&mut self, key: Key, text: &str) {
+            self.key(key, Modifiers::NONE, Some(text));
+        }
+    }
+    #[test]
+    fn actual_frames_f18_g02_g11_and_read_only_focus() {
+        let mut h = EditUi::new();
+        let data = (0..10u8).collect::<Vec<_>>();
+        let id = h.open("a.bin", &data, false);
+        let t = h.app.ws.active_tab_mut().unwrap();
+        t.position.unit = AddressUnit::FourBytes;
+        t.position
+            .choose_range(ByteRange::new(4, 10).unwrap(), t.visible_rows);
+        h.click("09");
+        assert_eq!(
+            h.tab().position.selection.unwrap().range(),
+            ByteRange::new(9, 10).unwrap()
+        );
+        h.typing(Key::A, "a");
+        assert!(h.app.grid.draft.is_some());
+        assert_eq!(h.tab().cell(9), Cell::Data(9));
+        assert_eq!(h.tab().content_version(), 0);
+        h.typing(Key::A, "A");
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert!(h.tab().modified_at(9));
+        assert_eq!(h.tab().content_version(), 1);
+        assert!(h.tab().tail_stop);
+        h.typing(Key::B, "b");
+        h.typing(Key::B, "b");
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(9), Cell::Data(9));
+        assert!(!h.tab().modified());
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(h.tab().content_version(), 3);
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), data);
+        // New file, independent history. Undo first removes draft, then edit.
+        let other = h.open("b.bin", &data, false);
+        h.click("00");
+        h.typing(Key::F, "F");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "A");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        h.key(
+            Key::Z,
+            Modifiers {
+                shift: true,
+                ..EditUi::ctrl()
+            },
+            None,
+        );
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        let read = h.open("readonly.bin", &data, true);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        h.key(Key::Y, EditUi::ctrl(), None);
+        h.frame(vec![
+            egui::Event::Paste("AA".into()),
+            egui::Event::Text("FF".into()),
+        ]);
+        h.key(Key::Delete, Modifiers::NONE, None);
+        assert_eq!(h.tab().id, read);
+        assert!(!h.tab().editable());
+        assert!(!h.tab().modified());
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+        h.app.ws.switch(other);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.app.ws.switch(id);
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), data);
+        assert_eq!(std::fs::read(h.temp.0.join("readonly.bin")).unwrap(), data);
+    }
+    #[test]
+    fn actual_frames_draft_cancellation_and_rapid_grouping() {
+        let mut h = EditUi::new();
+        let data = vec![0x41; 33];
+        h.open("rapid.bin", &data, false);
+        // Direct selection is setup; edits/commands route through actual frames.
+        let t = h.app.ws.active_tab_mut().unwrap();
+        t.position.choose(15, false, t.visible_rows);
+        h.frame(vec![]);
+        h.typing(Key::A, "a");
+        h.typing(Key::Num5, "5");
+        assert_eq!(h.tab().cell(15), Cell::Data(0xa5));
+        h.typing(Key::B, "B");
+        h.typing(Key::Num2, "2");
+        assert_eq!(h.tab().cell(16), Cell::Data(0xb2));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(h.tab().content_version(), 2);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(15), Cell::Data(0x41));
+        assert_eq!(h.tab().cell(16), Cell::Data(0x41));
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(15), Cell::Data(0xa5));
+        assert_eq!(h.tab().cell(16), Cell::Data(0xb2));
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        for cancel in [Key::Escape, Key::Backspace, Key::ArrowRight] {
+            h.typing(Key::A, "a");
+            assert!(h.app.grid.draft.is_some());
+            h.key(cancel, Modifiers::NONE, None);
+            assert!(h.app.grid.draft.is_none());
+            assert_eq!(h.tab().content_version(), 4);
+        }
+        for _ in 0..2 {
+            h.frame(vec![
+                egui::Event::Key {
+                    key: Key::F,
+                    physical_key: Some(Key::F),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("f".into()),
+            ]);
+        }
+        assert!(h.app.grid.draft.is_some());
+        assert_eq!(h.tab().content_version(), 4);
+        h.frame(vec![egui::Event::Key {
+            key: Key::F,
+            physical_key: Some(Key::F),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.key(Key::A, EditUi::ctrl(), None);
+        let sel = h.tab().position.selection;
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().position.selection, sel);
+        assert_eq!(h.tab().content_version(), 4);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.typing(Key::A, "AA");
+        assert!(h.app.grid.draft.is_none());
+        h.key(
+            Key::B,
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Some("b"),
+        );
+        assert!(h.app.grid.draft.is_none());
+        h.frame(vec![
+            egui::Event::Text("FF".into()),
+            egui::Event::Paste("FF".into()),
+        ]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().content_version(), 4);
+        assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
+    }
+    #[test]
+    fn actual_frames_dirty_close_cancel_discard_and_clean_undo() {
+        let mut h = EditUi::new();
+        let a = h.open("a.bin", &[0, 1], false);
+        h.click("00");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().modified());
+        let b = h.open("b.bin", &[2, 3], false);
+        h.click("02");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert!(h.tab().modified());
+        h.app.ws.request_close(Close::Page(a));
+        assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(a)));
+        h.frame(vec![]);
+        h.click("取消 / Cancel");
+        assert!(h.app.ws.discard_prompt.is_none());
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        assert_eq!(h.tab().id, b);
+        h.app.ws.request_close(Close::All);
+        h.frame(vec![]);
+        h.click("取消 / Cancel");
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        h.app.ws.request_close(Close::Page(a));
+        h.frame(vec![]);
+        h.click("捨棄 / Discard");
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        assert_eq!(h.tab().id, b);
+        assert_eq!(h.app.ws.history_summary().steps, 1);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(!h.tab().modified());
+        h.app.ws.request_close(Close::All);
+        assert!(h.app.ws.discard_prompt.is_none());
+        assert!(h.app.ws.tabs.is_empty());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), [0, 1]);
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), [2, 3]);
+    }
     #[test]
     fn font_coverage_and_equal_data_width() {
         let ctx = egui::Context::default();
@@ -1413,6 +1971,8 @@ mod tests {
             let ui=FontId::proportional(14.0);
             for label in COMMAND_LABELS.into_iter()
                 .chain(GRID_LABELS)
+                .chain(EDIT_LABELS)
+                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {

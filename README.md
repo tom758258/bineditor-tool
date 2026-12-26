@@ -3,10 +3,9 @@
 [繁體中文](README.zh-TW.md)
 
 A native Windows and Linux binary/Intel HEX editor under development. The
-current version (0.1.0) opens real BIN and Intel HEX files into a read-only
+current version (0.1.0) opens real BIN and Intel HEX files into a
 workspace with independent tabs, sparse data display, exact byte navigation,
-and selection. Display grouping is 1, 2, or 4 bytes/address. No source can be
-modified or saved in this phase. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
+and selection. Display grouping is 1, 2, or 4 bytes/address. Editable memory BIN supports single-Byte HEX overwrite and per-document Undo/Redo with global limits. No source file can be saved or written in this phase. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
 ## Development
 
@@ -85,7 +84,7 @@ an explicit format overrides the suffix. An unknown suffix requires an explicit
 selection. Core never alters the source. It records the original path, canonical
 path, OS file identity, length and modification time; memory-loaded documents
 also record the SHA-256 of the raw source bytes (including HEX text/line endings).
-`Permission` describes future editing eligibility, not a write operation.
+`Permission` describes future editing eligibility, not a disk write operation.
 
 - BIN at or below 256 MiB uses contiguous memory; larger BIN stays read-only with
   1 MiB pages and a true eight-page LRU cache. Contiguous loads confirm EOF

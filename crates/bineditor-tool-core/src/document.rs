@@ -1,5 +1,21 @@
 use crate::{AddressUnit, SourceInfo, StartAddresses, binary, intel_hex};
-use std::{fmt, io, path::Path};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[path = "history.rs"]
+mod history;
+pub use history::{EditResult, HISTORY_BYTES, HISTORY_STEPS, History, HistorySummary};
+static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
+fn document_id() -> Result<u64, Error> {
+    NEXT_DOCUMENT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+        .map(|v| v + 1)
+        .map_err(|_| Error::Overflow)
+}
 
 pub const EDIT_LIMIT: u64 = 256 * 1024 * 1024;
 pub const PAGE_SIZE: u64 = 1024 * 1024;
@@ -209,6 +225,9 @@ pub enum Error {
         requested: u64,
     },
     Cancelled,
+    EditUnavailable,
+    StaleEdit,
+    NoHistory,
 }
 
 impl Error {
@@ -249,6 +268,9 @@ impl fmt::Display for Error {
             }
             Self::Allocation { requested } => write!(f, "cannot allocate {requested} bytes"),
             Self::Cancelled => write!(f, "cancelled"),
+            Self::EditUnavailable => f.write_str("editing unavailable for this document"),
+            Self::StaleEdit => f.write_str("document identity or version changed"),
+            Self::NoHistory => f.write_str("no matching history operation"),
         }
     }
 }
@@ -409,6 +431,9 @@ enum Storage {
 }
 
 pub struct Document {
+    id: u64,
+    version: u64,
+    original: HashMap<u64, u8>,
     format: Format,
     source: SourceInfo,
     permission: Permission,
@@ -451,6 +476,9 @@ impl Document {
                 source.verify(&file)?;
                 cancellation?;
                 return Ok(Self {
+                    id: document_id()?,
+                    version: 0,
+                    original: HashMap::new(),
                     format,
                     source,
                     permission: Permission::CapacityReadOnly,
@@ -492,6 +520,9 @@ impl Document {
             Permission::Editable
         };
         Ok(Self {
+            id: document_id()?,
+            version: 0,
+            original: HashMap::new(),
             format,
             source,
             permission,
@@ -537,7 +568,32 @@ impl Document {
     }
 
     pub fn version(&self) -> u64 {
-        0
+        self.version
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn can_edit(&self) -> bool {
+        self.format == Format::Binary
+            && self.permission == Permission::Editable
+            && self.defined <= EDIT_LIMIT
+            && matches!(self.storage, Storage::Contiguous(_))
+    }
+    pub fn modified(&self) -> bool {
+        !self.original.is_empty()
+    }
+    pub fn modified_at(&self, address: u64) -> bool {
+        self.original.contains_key(&address)
+    }
+    /// A lightweight memory-only query; never accesses a paged or sparse source.
+    pub fn editable_byte(&self, address: u64) -> Option<u8> {
+        if !self.can_edit() {
+            return None;
+        }
+        match &self.storage {
+            Storage::Contiguous(bytes) => bytes.get(usize::try_from(address).ok()?).copied(),
+            _ => None,
+        }
     }
     pub fn storage_kind(&self) -> StorageKind {
         match self.storage {
