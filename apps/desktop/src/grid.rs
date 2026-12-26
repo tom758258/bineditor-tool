@@ -251,7 +251,9 @@ pub(crate) fn draw(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let focused = ui.input(|i| i.focused);
     let down = ui.input(|i| i.pointer.primary_down());
-    if !focused || !interactive {
+    // A held selection may outlive a committed shrinking edit. In an empty
+    // document there is no Byte to extend to, even during edge auto-scroll.
+    if !focused || !interactive || tab.position.bounds.is_empty() {
         state.dragging = false;
     }
     if interactive && focused {
@@ -448,6 +450,14 @@ pub(crate) fn draw(
     } else {
         Color32::from_rgb(140, 225, 217)
     };
+    // An underline (not just color) distinguishes modifications while high
+    // contrast orange remains visible against the normal, current-row and
+    // selected-cell backgrounds in both themes.
+    let modified_underline = if visuals.dark_mode {
+        Color32::from_rgb(255, 190, 105)
+    } else {
+        Color32::from_rgb(145, 62, 0)
+    };
     let current = if visuals.dark_mode {
         Color32::from_rgb(45, 52, 60)
     } else {
@@ -557,13 +567,13 @@ pub(crate) fn draw(
                         x += 5.0;
                     }
                 }
-                if tab.modified_at(byte) {
+                if matches!(value, Cell::Data(_)) && tab.modified_at(byte) {
                     data_painter.line_segment(
                         [
                             Pos2::new(area.left() + 2.0, area.bottom() - 3.0),
                             Pos2::new(area.right() - 2.0, area.bottom() - 3.0),
                         ],
-                        Stroke::new(2.0, text),
+                        Stroke::new(2.0, modified_underline),
                     );
                 }
                 let label = if !ascii
@@ -813,6 +823,31 @@ mod tests {
             assert!(!state.dragging);
             frame(vec![Event::WindowFocused(true)], tab, &mut state);
         }
+        // A committed length update can arrive during a held pointer.
+        // The geometry layer receives new bounds independent of the data
+        // operation; an empty grid must stop dragging before edge arithmetic.
+        let old_bounds = tab.position.bounds;
+        let held = hex(1, 0);
+        frame(
+            vec![Event::PointerMoved(held), button(held, true)],
+            tab,
+            &mut state,
+        );
+        assert!(state.dragging);
+        tab.position.set_bounds(
+            bineditor_tool_core::ByteRange::new(0, 0).unwrap(),
+            tab.visible_rows,
+        );
+        let outside = Pos2::new(rect.right() + 5.0, rect.bottom() + 5.0);
+        frame(vec![Event::PointerMoved(outside)], tab, &mut state);
+        assert!(!state.dragging);
+        assert_eq!(tab.position.selection, None);
+        assert_eq!(state.hover, None);
+        frame(vec![button(outside, false)], tab, &mut state);
+        assert_eq!(tab.position.selection, None);
+        tab.position.set_bounds(old_bounds, tab.visible_rows);
+        frame(vec![], tab, &mut state);
+        assert_eq!(tab.position.selection.unwrap().cursor, 0);
         ws.request_close(Close::All);
     }
     #[test]

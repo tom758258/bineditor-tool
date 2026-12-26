@@ -1,4 +1,4 @@
-//! Read-only per-tab address and selection state. No byte storage is duplicated here.
+//! Per-tab address, selection and viewport state. No byte storage is duplicated here.
 use bineditor_tool_core::{AddressUnit, ByteRange, Error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,32 @@ impl Position {
             top: bounds.start() / 16,
             horizontal: 0.0,
             reveal_column: false,
+        }
+    }
+    /// Adopt committed bounds before displaying any new selection or cursor.
+    /// Clamp both endpoints independently to retain a reverse selection.
+    pub fn set_bounds(&mut self, bounds: ByteRange, visible: u64) {
+        let previous = self.bounds;
+        self.bounds = bounds;
+        self.top = self.top.clamp(self.first_row(), self.max_top(visible));
+        if bounds.is_empty() {
+            self.selection = None;
+            self.horizontal = 0.0;
+            self.reveal_column = false;
+            return;
+        }
+        let clamp = |byte: u64| byte.clamp(bounds.start(), bounds.end() - 1);
+        self.selection = Some(match self.selection {
+            Some(selection) => Selection {
+                anchor: clamp(selection.anchor),
+                cursor: clamp(selection.cursor),
+            },
+            None => Selection::single(bounds.start()),
+        });
+        // A newly nonempty document starts at its first real Byte.
+        if previous.is_empty() {
+            self.reveal(bounds.start(), visible);
+            self.reveal_column = true;
         }
     }
     pub fn contains(&self, byte: u64) -> bool {
@@ -107,15 +133,24 @@ impl Position {
         });
         self.reveal(byte, visible);
     }
-    pub fn choose_range(&mut self, range: ByteRange, visible: u64) {
-        if range.is_empty() || !self.contains(range.start()) || !self.contains(range.end() - 1) {
+    pub fn choose_selection(&mut self, selection: Selection, visible: u64) {
+        if !self.contains(selection.anchor) || !self.contains(selection.cursor) {
             return;
         }
-        self.selection = Some(Selection {
-            anchor: range.start(),
-            cursor: range.end() - 1,
-        });
-        self.reveal(range.end() - 1, visible);
+        self.selection = Some(selection);
+        self.reveal(selection.cursor, visible);
+    }
+    pub fn choose_range(&mut self, range: ByteRange, visible: u64) {
+        if range.is_empty() {
+            return;
+        }
+        self.choose_selection(
+            Selection {
+                anchor: range.start(),
+                cursor: range.end() - 1,
+            },
+            visible,
+        );
     }
     pub fn choose_group(&mut self, byte: u64, visible: u64) {
         if !self.contains(byte) {
@@ -135,7 +170,9 @@ impl Position {
         }
     }
     pub fn key(&mut self, m: Move, extend: bool, visible: u64) {
-        let Some(s) = self.selection else { return };
+        let Some(s) = self.selection.filter(|_| !self.bounds.is_empty()) else {
+            return;
+        };
         let p = s.cursor;
         let col = p % 16;
         let row = p / 16;
@@ -301,6 +338,65 @@ mod tests {
         assert_eq!(p.visible_range(1), range(0x1_0000_0010, 0x1_0000_0011));
         p.key(Move::Right, false, 1);
         assert_eq!(p.selection.unwrap().cursor, 0x1_0000_0010);
+    }
+    #[test]
+    fn committed_length_changes_keep_real_cursor_and_reverse_selection() {
+        let mut p = Position::new(range(0, 18));
+        p.unit = AddressUnit::FourBytes;
+        p.choose_selection(
+            Selection {
+                anchor: 17,
+                cursor: 15,
+            },
+            1,
+        );
+        assert_eq!(p.selection.unwrap().range(), range(15, 18));
+
+        p.set_bounds(range(0, 20), 1);
+        p.choose_selection(
+            Selection {
+                anchor: 19,
+                cursor: 17,
+            },
+            1,
+        );
+        assert_eq!(
+            p.selection,
+            Some(Selection {
+                anchor: 19,
+                cursor: 17
+            })
+        );
+        assert_eq!(p.selection.unwrap().range(), range(17, 20));
+        assert_eq!(p.top, 1);
+
+        // Undo a tail operation while its removed bytes were selected.
+        p.set_bounds(range(0, 16), 1);
+        assert_eq!(p.selection, Some(Selection::single(15)));
+        assert_eq!(p.top, 0);
+        assert_eq!(p.visible_range(1), range(0, 16));
+
+        p.horizontal = 120.0;
+        p.set_bounds(range(0, 0), 1);
+        assert_eq!(p.selection, None);
+        assert_eq!(p.visible_range(1), range(0, 0));
+        assert_eq!(p.horizontal, 0.0);
+        p.key(Move::Last, false, 1);
+        p.choose_range(range(0, 0), 1);
+        assert_eq!(p.selection, None);
+
+        p.set_bounds(range(0, 1), 1);
+        assert_eq!(p.selection, Some(Selection::single(0)));
+        assert_eq!(p.unit, AddressUnit::FourBytes);
+        assert_eq!(p.visible_range(1), range(0, 1));
+        p.choose_selection(
+            Selection {
+                anchor: 1,
+                cursor: 0,
+            },
+            1,
+        );
+        assert_eq!(p.selection, Some(Selection::single(0)));
     }
     #[test]
     fn range_lengths_and_invalid_numbers() {
