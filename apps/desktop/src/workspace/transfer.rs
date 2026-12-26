@@ -179,6 +179,23 @@ impl Workspace {
         self.field_paste = None;
     }
 
+    pub fn dragging_field(ctx: &egui::Context) -> bool {
+        let Some(id) = ctx.dragged_id() else {
+            return false;
+        };
+        // A short motion can become a drag on a later frame with no new event.
+        let started = ctx.drag_started_id() == Some(id);
+        ctx.memory(|m| m.has_focus(id))
+            && ctx.input(|i| {
+                let delta = if started {
+                    i.pointer.total_drag_delta().unwrap_or_default()
+                } else {
+                    i.pointer.delta()
+                };
+                delta != egui::Vec2::ZERO
+            })
+    }
+
     pub fn interrupts_field_paste(e: &egui::Event) -> bool {
         match e {
             egui::Event::Key {
@@ -215,7 +232,7 @@ impl Workspace {
             !i.focused
                 || i.pointer.any_pressed()
                 || i.events.iter().any(Self::interrupts_field_paste)
-        });
+        }) || Self::dragging_field(ctx);
         if interrupted || !ctx.egui_wants_keyboard_input() {
             self.field_paste = None;
             if matches!(self.field_pending, Some(FieldRequest::Read(_))) {
@@ -515,24 +532,25 @@ impl Workspace {
     }
     pub fn unseen_transfer_failure(&mut self, error: String) {
         // Track each occurrence separately, including identical service failures.
-        let len = error.len();
         // A pending picker starts request_close only after collection. Let
         // that call build the exit list once, including any later retry.
-        if self.picker_exit_pending {
-            Self::append_failure(&mut self.failure, &error);
-        } else {
-            self.record_failure(error);
-        }
-        let end = self.failure.as_ref().unwrap().len();
-        self.unseen_transfer_errors.push(end - len..end);
+        let exit = (!self.picker_exit_pending && self.exit_pending())
+            .then(|| Self::append_failure(&mut self.exit_failure, &error));
+        let status = Self::append_failure(&mut self.failure, &error);
+        self.unseen_transfer_errors
+            .push(UnseenTransferError { status, exit });
     }
     pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
         self.unseen_transfer_errors
-            .retain(|error| error.start < visible.start || error.end > visible.end);
+            .retain(|e| e.status.start < visible.start || e.status.end > visible.end);
     }
-    pub fn exit_errors_presented(&mut self) {
+    pub fn exit_errors_presented(&mut self, visible: std::ops::Range<usize>) {
         // Keep the current exit report for final acknowledgement after Discard.
-        self.unseen_transfer_errors.clear();
+        self.unseen_transfer_errors.retain(|e| {
+            e.exit
+                .as_ref()
+                .is_none_or(|r| r.start < visible.start || r.end > visible.end)
+        });
     }
     pub fn transfer_error_presented(&mut self) {
         if let Some(range) = self.pending_transfer_error.take() {
@@ -582,6 +600,9 @@ impl Workspace {
 
 #[cfg(test)]
 impl Workspace {
+    pub(crate) fn field_finished_for_test(&self) -> bool {
+        self.field_work.as_ref().is_some_and(|w| w.job.finished())
+    }
     pub(crate) fn clipboard_for_test(&self) -> Arc<Mutex<Clipboard>> {
         self.clipboard.clone()
     }

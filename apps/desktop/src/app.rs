@@ -1623,17 +1623,22 @@ impl App {
             self.ws.queued = None;
         }
     }
+    fn failure_rows(ui: &mut egui::Ui, error: &str) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for line in error.split('\n') {
+            let row = ui.colored_label(ui.visuals().error_fg_color, line);
+            if ui.is_visible() && ui.clip_rect().contains_rect(row.rect) {
+                rows.push((offset..offset + line.len(), row.rect));
+            }
+            offset += line.len() + 1;
+        }
+        rows
+    }
     fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
-            let mut offset = 0;
-            for line in error.split('\n') {
-                let row = ui.colored_label(ui.visuals().error_fg_color, line);
-                if ui.is_visible() && ui.clip_rect().contains_rect(row.rect) {
-                    rows.push((offset..offset + line.len(), row.rect));
-                }
-                offset += line.len() + 1;
-            }
+            rows = Self::failure_rows(ui, error);
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
         }
@@ -1923,13 +1928,14 @@ impl App {
                             ui.label(name);
                         }
                         if let Some(error) = &self.ws.exit_failure {
-                            let row = ui.colored_label(ui.visuals().error_fg_color, error);
-                            if which == Close::Exit
-                                && ui.is_visible()
-                                && ui.clip_rect().contains_rect(row.rect)
-                                && !ctx.will_discard()
-                            {
-                                self.ws.exit_errors_presented();
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let rows = Self::failure_rows(ui, error);
+                            if which == Close::Exit && !ctx.will_discard() {
+                                for run in rows.chunk_by(|a, b| a.0.end + 1 == b.0.start) {
+                                    self.ws.exit_errors_presented(
+                                        run[0].0.start..run.last().unwrap().0.end,
+                                    );
+                                }
                             }
                         }
                     });
@@ -2752,6 +2758,10 @@ impl App {
                 .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
         }) {
             self.ws.supersede_copy();
+        } else if let Some((id, count)) = self.paste_after_write.take() {
+            // No selection produced a write. Queue the paste before polling
+            // so a failed earlier write can still cancel its dependent read.
+            self.read_field_pastes(id, count, &ctx);
         }
         self.ws.poll(&ctx);
         self.poll_picker(&ctx);

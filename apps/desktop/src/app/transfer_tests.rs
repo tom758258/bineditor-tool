@@ -430,6 +430,75 @@ fn transfer_paste_keeps_the_order_of_text_and_selection_changes() {
 }
 
 #[test]
+fn transfer_drag_during_paste_keeps_the_new_selection() {
+    let mut h = EditUi::new();
+    h.open("data.bin", &[0; 64], false);
+    focus_go_to(&mut h);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("14".into())]);
+    h.time += 1.0; // Start a new gesture after the focus click.
+    let rect = status_texts(&h.frame(vec![]))
+        .into_iter()
+        .rfind(|(text, _, _)| text == "14")
+        .unwrap()
+        .1;
+    let right = rect.right_center();
+    let left = rect.left_center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![egui::Event::PointerMoved(right), button(right, true)]);
+    h.app.ws.test_clipboard(Some("9"), false);
+    let clipboard = h.app.ws.clipboard_for_test();
+    let hold = clipboard.lock().unwrap();
+    h.key(Key::V, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::PointerMoved(left)]);
+    h.frame(vec![button(left, false)]);
+    drop(hold);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    assert_eq!(h.app.number.as_ref().unwrap().start, "14");
+    h.frame(vec![egui::Event::Text("3".into())]);
+    assert_eq!(h.app.number.as_ref().unwrap().start, "3");
+}
+
+#[test]
+fn transfer_empty_copy_or_cut_cannot_bypass_a_failed_write() {
+    for key in [Key::C, Key::X] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.app.ws.test_clipboard(Some("9"), true);
+        let clipboard = h.app.ws.clipboard_for_test();
+        let hold = clipboard.lock().unwrap();
+        transfer_field_frame(&mut h, Key::X, &[true, false]);
+        drop(hold);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !h.app.ws.field_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        h.app.ws.test_clipboard(None, false);
+        transfer_field_keys(
+            &mut h,
+            [(key, true), (key, false), (Key::V, true), (Key::V, false)],
+        );
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert!(h.app.ws.failure.is_some());
+        assert!(h.app.number.as_ref().unwrap().start.is_empty());
+        h.key(Key::V, EditUi::ctrl(), None);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(h.app.number.as_ref().unwrap().start, "9");
+    }
+}
+
+#[test]
 fn transfer_two_quick_pastes_reject_an_out_of_range_address() {
     for together in [true, false] {
         let mut h = EditUi::new();
@@ -521,6 +590,56 @@ fn transfer_exit_reports_only_unseen_preview_failures() {
         h.app.ws.request_close(Close::Exit);
         assert_eq!(h.app.ws.exit_failure.is_some(), !reveal);
     }
+}
+
+#[test]
+fn transfer_exit_preserves_an_unshown_preview_start_error() {
+    let mut h = EditUi::new();
+    h.open("data.bin", &[0x33], false);
+    let target = h.app.ws.edit_target().unwrap();
+    let clipboard = h.app.ws.clipboard_for_test();
+    let hold = clipboard.lock().unwrap();
+    h.app.ws.write_field("AA".into(), &h.ctx);
+    h.app.open_paste(target, None, &h.ctx);
+    let mut dialog = h.app.transfer.take().unwrap();
+    assert!(dialog.failed());
+    dialog.cancel(&mut h.app.ws);
+    h.app.ws.request_close(Close::Exit);
+    drop(hold);
+    h.app.ws.answer_close(Some(false));
+    phase3b_wait(&mut h, |h| h.app.ws.exit_ready);
+    assert!(h.app.ws.exit_failure.is_some());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(std::fs::read(h.temp.0.join("data.bin")).unwrap(), [0x33]);
+}
+
+#[test]
+fn transfer_cancelled_exit_keeps_only_unread_occurrences() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("data.bin", &[0x33], false);
+    assert!(h.app.ws.overwrite(0, 0xaa, 0));
+    h.app.ws.record_failure("older\n".repeat(16));
+    for _ in 0..16 {
+        h.app.ws.unseen_transfer_failure("picker error".into());
+    }
+    h.app.ws.request_close(Close::Exit);
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let shown = status_texts(&h.frame(vec![]))
+        .into_iter()
+        .filter(|(s, rect, clip)| s == "picker error" && clip.contains_rect(*rect))
+        .count();
+    assert!((1..16).contains(&shown));
+    h.click("取消 / Cancel");
+    h.app.ws.request_close(Close::Exit);
+    let report = h.app.ws.exit_failure.clone().unwrap();
+    assert_eq!(report.lines().count(), 16 - shown);
+    h.click("捨棄 / Discard");
+    assert!(h.app.ws.exit_ready);
+    assert_eq!(h.app.ws.exit_failure, Some(report));
+    assert_eq!(std::fs::read(h.temp.0.join("data.bin")).unwrap(), [0x33]);
 }
 
 #[test]

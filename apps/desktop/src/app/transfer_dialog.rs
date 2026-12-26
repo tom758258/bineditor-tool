@@ -96,6 +96,7 @@ impl App {
         let mut conflict = false;
         let busy = self.ws.field_clipboard_busy();
         let ready = self.ws.take_field_paste(id);
+        let dragging_field = Workspace::dragging_field(ctx);
         ctx.input_mut(|i| {
             // Each native payload accounts for one shortcut, never the whole batch.
             let mut supplied = i
@@ -141,7 +142,10 @@ impl App {
                     }
                     writes = true;
                     cut_queued |= matches!(event, egui::Event::Cut);
-                } else if pastes > 0 && Workspace::interrupts_field_paste(event) {
+                } else if pastes > 0
+                    && (Workspace::interrupts_field_paste(event)
+                        || dragging_field && matches!(event, egui::Event::PointerMoved(_)))
+                {
                     // Match the next-frame rule. Never deliver an earlier
                     // read into a newer selection or after newly typed text.
                     pastes = 0;
@@ -168,7 +172,7 @@ impl App {
         }
     }
 
-    fn read_field_pastes(&mut self, id: Id, count: usize, ctx: &egui::Context) {
+    pub(super) fn read_field_pastes(&mut self, id: Id, count: usize, ctx: &egui::Context) {
         for _ in 0..count {
             if !self.ws.read_field(id, ctx) {
                 break;
@@ -189,17 +193,13 @@ impl App {
                 }
             })
         });
-        let paste = self.paste_after_write.take();
         if let Some(text) = last {
             self.ws.write_field(text, ctx);
-            if !self.ws.field_clipboard_busy() {
-                return;
+            if let Some((id, count)) = self.paste_after_write.take()
+                && self.ws.field_clipboard_busy()
+            {
+                self.read_field_pastes(id, count, ctx);
             }
-        }
-        // With no selection the widget has nothing to write. The following
-        // pastes can start immediately, subject to the normal queue limit.
-        if let Some((id, count)) = paste {
-            self.read_field_pastes(id, count, ctx);
         }
     }
 }
@@ -283,8 +283,12 @@ impl TransferDialog {
     fn request(&mut self, ws: &mut Workspace, input: TransferInput, ctx: &egui::Context) {
         match ws.request_transfer(self.target, input, ctx) {
             Ok(serial) => self.pending = Some(serial),
-            Err(e) => self.error = Some(transfer_error(&e)),
+            Err(e) => self.work_error(&e),
         }
+    }
+    fn work_error(&mut self, error: &Error) {
+        self.error = Some(transfer_error(error));
+        self.unseen_preview_error = true;
     }
     fn has_gaps(&self) -> bool {
         self.source
@@ -318,12 +322,11 @@ impl TransferDialog {
                         self.evictions = n;
                         self.plan = Some(plan);
                     }
-                    Err(e) => self.error = Some(transfer_error(&e)),
+                    Err(e) => self.work_error(&e),
                 },
                 Err(Error::Cancelled) => return,
-                Err(e) => self.error = Some(transfer_error(&e)),
+                Err(e) => self.work_error(&e),
             }
-            self.unseen_preview_error = self.error.is_some();
         }
         if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
             return;
@@ -643,7 +646,7 @@ impl TransferDialog {
                     Ok(()) => action = DialogAction::Pending,
                     Err(e) => {
                         self.cancel(ws);
-                        self.error = Some(transfer_error(&e));
+                        self.work_error(&e);
                     }
                 }
             }

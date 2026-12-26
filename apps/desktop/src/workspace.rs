@@ -633,6 +633,11 @@ pub(crate) enum Close {
     Exit,
 }
 
+struct UnseenTransferError {
+    status: std::ops::Range<usize>,
+    exit: Option<std::ops::Range<usize>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub tabs: Vec<Tab>,
@@ -645,7 +650,7 @@ pub(crate) struct Workspace {
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
     transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
-    unseen_transfer_errors: Vec<std::ops::Range<usize>>,
+    unseen_transfer_errors: Vec<UnseenTransferError>,
     pending_transfer_error: Option<std::ops::Range<usize>>,
     field_read_failed: bool,
     pending_copy: Option<EditTarget>,
@@ -917,14 +922,14 @@ impl Workspace {
             || self.closing == Some(Close::Exit)
             || self.discard_prompt == Some(Close::Exit)
     }
-    fn append_failure(slot: &mut Option<String>, error: &str) {
-        match slot {
-            Some(primary) => {
-                primary.push('\n');
-                primary.push_str(error);
-            }
-            None => *slot = Some(error.into()),
+    fn append_failure(slot: &mut Option<String>, error: &str) -> std::ops::Range<usize> {
+        if let Some(primary) = slot {
+            primary.push('\n');
         }
+        let list = slot.get_or_insert_with(String::new);
+        let start = list.len();
+        list.push_str(error);
+        start..list.len()
     }
     pub(crate) fn record_failure(&mut self, error: String) {
         if self.exit_pending() {
@@ -1884,7 +1889,8 @@ impl Workspace {
                 let error = format!("修改失敗 / Edit failed: {}", localized_edit_error(e));
                 if transfer {
                     self.unseen_transfer_failure(error);
-                    self.pending_transfer_error = self.unseen_transfer_errors.last().cloned();
+                    self.pending_transfer_error =
+                        self.unseen_transfer_errors.last().map(|e| e.status.clone());
                 } else {
                     self.record_failure(error);
                 }
@@ -1938,9 +1944,13 @@ impl Workspace {
             self.cancel_transfer(*serial);
         }
         if which == Close::Exit {
-            for range in &self.unseen_transfer_errors {
-                if let Some(error) = self.failure.as_deref().and_then(|s| s.get(range.clone())) {
-                    Self::append_failure(&mut self.exit_failure, error);
+            for unseen in &mut self.unseen_transfer_errors {
+                if let Some(error) = self
+                    .failure
+                    .as_deref()
+                    .and_then(|s| s.get(unseen.status.clone()))
+                {
+                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, error));
                 }
             }
         }
