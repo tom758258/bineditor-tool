@@ -361,6 +361,11 @@ impl App {
             return;
         }
         if let Some(target) = self.ws.edit_target() {
+            if !delete && target.format == Format::IntelHex {
+                self.ws
+                    .success("Intel HEX · 調整大小不可用 / Resize unavailable");
+                return;
+            }
             if delete && target.selection.is_none() {
                 self.ws.success("無選區 / No selection");
                 return;
@@ -386,11 +391,17 @@ impl App {
             return;
         }
         if let Some(target) = self.ws.edit_target() {
-            if kind != EditKind::Insert && target.selection.is_none() {
+            if target.selection.is_none()
+                && (kind != EditKind::Insert || (target.format == Format::IntelHex && !append))
+            {
                 self.ws.success("無選區 / No selection");
                 return;
             }
-            let name = self.ws.active_tab().map(|t| t.name()).unwrap_or_default();
+            let name = self
+                .ws
+                .active_tab()
+                .map(|t| t.source_label())
+                .unwrap_or_default();
             self.ws.retain_edit_focus();
             self.pattern_dialog = Some(PatternDialog::new(
                 target, name, kind, inline, append, initial,
@@ -1077,7 +1088,14 @@ impl App {
                         (
                             "序列寫入 / Sequence write (Enter)",
                             Command::Sequence,
-                            editable && settings && (selection || insert_mode),
+                            editable
+                                && settings
+                                && (selection
+                                    || (insert_mode
+                                        && self
+                                            .ws
+                                            .active_tab()
+                                            .is_some_and(|t| t.format == Format::Binary))),
                         ),
                         (
                             "重複寫入 / Repeat write (Ctrl+R)",
@@ -1102,7 +1120,12 @@ impl App {
                         (
                             "調整檔案大小 / Resize file",
                             Command::Resize,
-                            editable && settings,
+                            editable
+                                && settings
+                                && self
+                                    .ws
+                                    .active_tab()
+                                    .is_some_and(|t| t.format == Format::Binary),
                         ),
                     ] {
                         if ui
@@ -1471,6 +1494,12 @@ impl App {
                     "長度 / Length: {} Bytes",
                     dual(t.position.bounds.len())
                 ));
+                if t.format == Format::IntelHex {
+                    ui.label(format!(
+                        "全檔已定義 / Document defined: {} Bytes",
+                        dual(t.defined_count())
+                    ));
+                }
                 if let Some(s) = t.position.selection {
                     let r = s.range();
                     let a = display(r.start()).address;
@@ -1682,7 +1711,7 @@ impl App {
                     action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
                 });
             if escape && !matches!(action, DialogAction::Pending) {
-                d.cancel();
+                d.cancel_work(&mut self.ws);
                 action = DialogAction::Close;
             }
             match action {
@@ -2523,6 +2552,7 @@ mod tests {
     }
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
+    include!("app/sparse_edit_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();
@@ -2753,7 +2783,11 @@ mod tests {
         }
         h.open("valid.hex", b":01000000FF00\n:00000001FF\n", false);
         for redo in [false, true] {
-            check(&h, redo, false, "Browse only");
+            check(&h, redo, false, "No history");
+        }
+        h.open("readonly.hex", b":01000000FF00\n:00000001FF\n", true);
+        for redo in [false, true] {
+            check(&h, redo, false, "Requested read-only");
         }
         h.app.ws.switch(readonly);
         h.app.ws.active_tab_mut().unwrap().permission =
@@ -4145,7 +4179,14 @@ mod tests {
             let path = temp.0.join("sparse.hex");
             std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
             a.ws.launch_open(
-                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                OpenRequest::selected(
+                    path,
+                    OpenOptions {
+                        read_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
                 &ctx,
             );
             let mut time = 0.;
@@ -4444,7 +4485,14 @@ mod tests {
                 let path = temp.0.join("sparse.hex");
                 std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
                 app.ws.launch_open(
-                    OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                    OpenRequest::selected(
+                        path,
+                        OpenOptions {
+                            read_only: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
                     &ctx,
                 );
                 frame(&mut app, false, vec![]);

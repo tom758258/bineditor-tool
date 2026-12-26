@@ -1,8 +1,13 @@
-//! Transactional memory BIN editing. Originals compare fixed Byte addresses;
+//! Transactional memory editing. Originals compare fixed Byte addresses;
 //! history retains one exchange payload, independent of baseline data.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
+#[path = "sparse_edit.rs"]
+mod sparse_edit;
+use sparse_edit::Exchange;
+pub(super) use sparse_edit::HexState;
+pub use sparse_edit::SparsePreview;
 
 pub const HISTORY_STEPS: usize = 200;
 pub const HISTORY_BYTES: u64 = 512 * 1024 * 1024;
@@ -207,6 +212,7 @@ pub struct EditPreview {
     pub last: Vec<u8>,
     pub omitted: u64,
     pub pattern_sha256: [u8; 32],
+    pub sparse: Option<SparsePreview>,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryUsage {
@@ -217,6 +223,10 @@ pub struct MemoryUsage {
     pub original_bytes: u64,
     pub original_capacity: u64,
     pub original_index_bytes: u64,
+    /// Sparse live reference count and allocated index bytes. For HEX, the
+    /// immutable parsed baseline is reported separately from live owned writes.
+    pub sparse_run_count: usize,
+    pub sparse_run_index_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditResult {
@@ -318,24 +328,40 @@ pub struct EditSnapshot {
     version: u64,
     data: Arc<Vec<u8>>,
     original: Arc<Originals>,
+    hex: Option<Arc<HexState>>,
 }
 impl Document {
     pub fn edit_snapshot(&self) -> Result<EditSnapshot, Error> {
         if !self.can_edit() {
             return Err(Error::EditUnavailable);
         }
-        let Storage::Contiguous(data) = &self.storage else {
-            return Err(Error::EditUnavailable);
+        let (data, hex) = match &self.storage {
+            Storage::Contiguous(data) => (data.clone(), None),
+            Storage::EditableHex(hex) => (Arc::new(Vec::new()), Some(hex.clone())),
+            _ => return Err(Error::EditUnavailable),
         };
         Ok(EditSnapshot {
             id: self.id,
             version: self.version,
-            data: data.clone(),
+            data,
             original: self.original.clone(),
+            hex,
         })
     }
     /// Cheap capacity query for UI scheduling; unlike memory_usage this
     /// does not scan baseline slots.
+    pub fn append_address(&self) -> u64 {
+        match &self.storage {
+            Storage::EditableHex(h) if h.geom.bounds.is_empty() => h.geom.anchor,
+            _ => self.bounds.end(),
+        }
+    }
+    pub fn edit_work_estimate(&self) -> u64 {
+        match &self.storage {
+            Storage::EditableHex(h) => h.work(),
+            _ => 0,
+        }
+    }
     pub fn data_capacity(&self) -> u64 {
         match &self.storage {
             Storage::Contiguous(data) => data.capacity() as u64,
@@ -343,6 +369,19 @@ impl Document {
         }
     }
     pub fn memory_usage(&self) -> MemoryUsage {
+        if let Storage::EditableHex(h) = &self.storage {
+            return h.memory_usage();
+        }
+        if let Storage::Sparse(h) = &self.storage {
+            return MemoryUsage {
+                data_len: h.defined(),
+                baseline_len: h.defined(),
+                original_bytes: h.defined(),
+                original_capacity: h.arena_capacity(),
+                original_index_bytes: h.allocation_bytes() - h.arena_capacity(),
+                ..MemoryUsage::default()
+            };
+        }
         let (len, cap) = match &self.storage {
             Storage::Contiguous(data) => (data.len() as u64, data.capacity() as u64),
             _ => (0, 0),
@@ -368,6 +407,8 @@ impl Document {
                 .sum(),
             original_index_bytes: (self.original.slots.capacity()
                 * size_of::<Option<OriginalBlock>>()) as u64,
+            sparse_run_count: 0,
+            sparse_run_index_bytes: 0,
         }
     }
     pub fn validate_pattern(
@@ -452,6 +493,12 @@ impl EditSnapshot {
     ) -> Result<EditPreview, Error> {
         self.validate(id, version)?;
         check_cancel(control)?;
+        if let Some(hex) = &self.hex {
+            let EditRequest::Delete(range) = request else {
+                return Err(Error::EditUnavailable);
+            };
+            return hex.preview(id, version, range, EditOperation::Delete, &[], control);
+        }
         let old_len = self.data.len() as u64;
         let (operation, range, new_len) = request.validate(old_len)?;
         if let EditRequest::Expand { fill, .. } = request
@@ -512,6 +559,7 @@ impl EditSnapshot {
             last,
             omitted,
             pattern_sha256: [0; 32],
+            sparse: None,
         })
     }
     pub fn prepare_resize(
@@ -533,6 +581,12 @@ impl EditSnapshot {
     ) -> Result<PreparedEdit, Error> {
         self.validate(id, version)?;
         check_cancel(control)?;
+        if let Some(hex) = &self.hex {
+            let EditRequest::Delete(range) = request else {
+                return Err(Error::EditUnavailable);
+            };
+            return hex.prepare(id, version, range, EditOperation::Delete, &[], control);
+        }
         let old_len = self.data.len() as u64;
         let (operation, range, new_len) = request.validate(old_len)?;
         if range.is_empty() {
@@ -551,6 +605,7 @@ impl EditSnapshot {
                 entry: None,
                 move_token: None,
                 typing: None,
+                sparse: None,
             });
         }
         if let EditRequest::Expand { fill, .. } = request {
@@ -591,6 +646,9 @@ impl EditSnapshot {
         if pattern_len == 0 {
             return Err(Error::InvalidPattern);
         }
+        if let Some(hex) = &self.hex {
+            return hex.validate(start, len, mode);
+        }
         bounds_for(self.data.len() as u64, start, len, mode)
     }
     // Explicit identity, version, span and mode are part of the checked edit contract.
@@ -610,6 +668,10 @@ impl EditSnapshot {
             return Err(Error::InvalidPattern);
         }
         check_cancel(control)?;
+        if let Some(hex) = &self.hex {
+            let (range, _) = hex.validate(start, len, mode)?;
+            return hex.preview(id, version, range, mode.into(), pattern, control);
+        }
         let old_len = self.data.len() as u64;
         let (range, new_len) = bounds_for(old_len, start, len, mode)?;
         let changed_bytes = if mode == EditMode::Insert {
@@ -680,6 +742,7 @@ impl EditSnapshot {
             last,
             omitted: len - head as u64 - tail as u64,
             pattern_sha256,
+            sparse: None,
         })
     }
     /// Long work prepares an independent data buffer and only necessary
@@ -715,6 +778,10 @@ impl EditSnapshot {
         if pattern.is_empty() {
             return Err(Error::InvalidPattern);
         }
+        if let Some(hex) = &self.hex {
+            let (range, _) = hex.validate(start, len, mode)?;
+            return hex.prepare(id, version, range, mode.into(), pattern, control);
+        }
         let old_len = self.data.len() as u64;
         let (range, new_len) = bounds_for(old_len, start, len, mode)?;
         check_cancel(control)?;
@@ -747,6 +814,7 @@ impl EditSnapshot {
                     entry: None,
                     move_token: None,
                     typing: None,
+                    sparse: None,
                 });
             }
         }
@@ -946,6 +1014,7 @@ impl EditSnapshot {
             entry: Some(entry),
             move_token,
             typing: None,
+            sparse: None,
         })
     }
 }
@@ -1006,6 +1075,7 @@ pub struct PreparedEdit {
     entry: Option<Arc<Vec<u8>>>,
     move_token: Option<(u64, bool)>,
     typing: Option<u64>,
+    sparse: Option<(Arc<HexState>, Arc<Exchange>)>,
 }
 impl PreparedEdit {
     pub fn with_typing_time(mut self, ms: u64) -> Self {
@@ -1029,6 +1099,7 @@ pub struct HistoryMove {
     operation: EditOperation,
     range: ByteRange,
     payload: Arc<Vec<u8>>,
+    sparse: Option<Arc<Exchange>>,
 }
 impl HistoryMove {
     pub fn redo(&self) -> bool {
@@ -1048,6 +1119,17 @@ impl HistoryMove {
     }
     /// Checked resulting document length for this replay direction.
     pub fn resulting_len(&self, old_len: u64) -> Result<u64, Error> {
+        if let Some(e) = &self.sparse {
+            let (from, to) = if self.redo {
+                (e.before, e.after)
+            } else {
+                (e.after, e.before)
+            };
+            if old_len != from.bounds.len() {
+                return Err(Error::StaleEdit);
+            }
+            return Ok(to.bounds.len());
+        }
         match (self.mode, self.inserts()) {
             (EditMode::Overwrite, _) => {
                 bounds_for(
@@ -1090,6 +1172,18 @@ impl HistoryMove {
     ) -> Result<PreparedEdit, Error> {
         snapshot.validate(self.id, version)?;
         check_cancel(control)?;
+        if let Some(e) = &self.sparse {
+            let hex = snapshot.hex.as_ref().ok_or(Error::StaleEdit)?;
+            return hex.replay(
+                self.id,
+                version,
+                self.operation,
+                e,
+                self.sequence,
+                self.redo,
+                control,
+            );
+        }
         let n = self.payload.len();
         let start = self.range.start as usize;
         let old_len = snapshot.data.len() as u64;
@@ -1160,6 +1254,7 @@ struct Entry {
     mode: EditMode,
     operation: EditOperation,
     exchange: Arc<Vec<u8>>,
+    sparse: Option<Arc<Exchange>>,
     redo: bool,
     sequence: u64,
     #[cfg(test)]
@@ -1169,6 +1264,9 @@ const ENTRY_OVERHEAD: u64 =
     (size_of::<Option<Entry>>() + size_of::<Vec<u8>>() + 2 * size_of::<usize>()) as u64;
 impl Entry {
     fn range(&self) -> ByteRange {
+        if let Some(e) = &self.sparse {
+            return e.range;
+        }
         ByteRange::from_len(self.start, self.exchange.len() as u64).expect("validated history")
     }
     fn cost(&self) -> u64 {
@@ -1176,7 +1274,11 @@ impl Entry {
         if let Some(cost) = self.cost_override {
             return cost;
         }
-        ENTRY_OVERHEAD + self.exchange.capacity() as u64
+        ENTRY_OVERHEAD
+            + self
+                .sparse
+                .as_ref()
+                .map_or(self.exchange.capacity() as u64, |e| e.cost())
     }
 }
 pub struct History {
@@ -1355,6 +1457,7 @@ impl History {
             operation: item.operation,
             range: item.range(),
             payload: item.exchange.clone(),
+            sparse: item.sparse.clone(),
         })
     }
     pub fn undo(&mut self, doc: &mut Document, id: u64, version: u64) -> Result<EditResult, Error> {
@@ -1474,6 +1577,85 @@ impl History {
             });
         }
         let old = replace.and_then(|i| self.slots[i].as_ref());
+        if let Some((state, exchange)) = p.sparse.take() {
+            let mut exchange = exchange;
+            if !moving && let Some(e) = old {
+                exchange = Arc::new(
+                    e.sparse
+                        .as_ref()
+                        .ok_or(Error::StaleEdit)?
+                        .merge(&exchange)?,
+                );
+            }
+            let cost = ENTRY_OVERHEAD + exchange.cost();
+            #[cfg(test)]
+            let cost = if moving {
+                old.and_then(|e| e.cost_override).unwrap_or(cost)
+            } else {
+                self.next_cost.unwrap_or(cost)
+            };
+            if moving && cost != old.expect("history move").cost() {
+                return Err(Error::Allocation { requested: cost });
+            }
+            let (remove, evicted) = self.plan_budget(p.id, replace, moving, cost)?;
+            #[cfg(test)]
+            if self.fail_prepare {
+                return Err(Error::Allocation { requested: cost });
+            }
+            let entry_sequence = if moving {
+                sequence
+            } else {
+                old.map_or(sequence, |e| e.sequence)
+            };
+            let entry = Entry {
+                id: p.id,
+                start: exchange.range.start(),
+                mode: p.mode,
+                operation: p.operation,
+                exchange: Arc::new(Vec::new()),
+                sparse: Some(exchange),
+                redo: p.move_token.is_some_and(|(_, redo)| !redo),
+                sequence: entry_sequence,
+                #[cfg(test)]
+                cost_override: if moving {
+                    old.and_then(|e| e.cost_override)
+                } else {
+                    self.next_cost
+                },
+            };
+            if !matches!(doc.storage, Storage::EditableHex(_)) {
+                return Err(Error::StaleEdit);
+            }
+            doc.bounds = state.geom.bounds;
+            doc.defined = state.geom.defined;
+            doc.version = version;
+            doc.storage = Storage::EditableHex(state);
+            for (i, r) in remove.into_iter().enumerate() {
+                if r {
+                    self.slots[i] = None;
+                }
+            }
+            *self
+                .slots
+                .iter_mut()
+                .find(|e| e.is_none())
+                .expect("reserved history slot") = Some(entry);
+            self.sequence = sequence;
+            self.group = p
+                .typing
+                .filter(|_| !moving)
+                .map(|ms| (p.id, entry_sequence, ms));
+            return Ok(EditResult {
+                range: p.range,
+                version,
+                changed: true,
+                evicted,
+                mode: p.mode,
+                operation: p.operation,
+                old_len: p.old_len,
+                new_len: p.new_len,
+            });
+        }
         let mut payload = p.entry.take().expect("prepared payload");
         let mut reused = false;
         let start = if moving {
@@ -1588,6 +1770,7 @@ impl History {
             mode: p.mode,
             operation: p.operation,
             exchange: payload,
+            sparse: None,
             redo,
             sequence: entry_sequence,
             #[cfg(test)]
@@ -1799,6 +1982,12 @@ mod tests {
                 Format::IntelHex,
                 false,
             ),
+            (
+                "readonly.hex",
+                b":01000000FF00\n:00000001FF\n".to_vec(),
+                Format::IntelHex,
+                true,
+            ),
         ] {
             let p = temp.write(name, &content);
             let mut x = Document::open(
@@ -1809,7 +1998,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let expected = format == Format::Binary && !read_only;
+            let expected = !read_only;
             assert_eq!(put(&mut h, &mut x, 0, 0xa5, 0).is_ok(), expected);
             assert_eq!(x.modified(), expected);
             assert_eq!(std::fs::read(p).unwrap(), content);

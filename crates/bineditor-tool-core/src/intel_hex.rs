@@ -89,6 +89,27 @@ impl Sparse {
         &self.starts
     }
 
+    pub(crate) fn ranges(&self) -> impl ExactSizeIterator<Item = ByteRange> + '_ {
+        self.segments
+            .iter()
+            .map(|s| ByteRange::new(s.start, s.end).expect("validated segment"))
+    }
+    pub(crate) fn chunk_at(&self, address: u64) -> Option<&[u8]> {
+        let p = self
+            .pieces
+            .get(self.pieces.partition_point(|p| p.end() <= address))?;
+        (address >= p.start()).then(|| p.bytes(&self.arena, address, p.end()))
+    }
+    pub(crate) fn arena_capacity(&self) -> u64 {
+        self.arena.capacity() as u64
+    }
+    pub(crate) fn allocation_bytes(&self) -> u64 {
+        (self.arena.capacity()
+            + self.pieces.capacity() * std::mem::size_of::<Piece>()
+            + self.segments.capacity() * std::mem::size_of::<Segment>()
+            + self.starts.0.capacity() * std::mem::size_of::<StartRecord>()) as u64
+    }
+
     pub(crate) fn count_defined(
         &self,
         range: ByteRange,

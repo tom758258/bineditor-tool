@@ -20,11 +20,11 @@ Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. No files or preferences are saved.
 
-## Create and edit BIN in memory
+## Create BIN and edit BIN or Intel HEX in memory
 
-Only contiguous BIN with editable eligibility (at most 256 MiB) supports
-memory edits. Explicit Binary .otp/.fpga work the same way. Requested
-read-only, capacity read-only and Intel HEX stay browse-only.
+BIN (length) and Intel HEX (defined bytes) support memory edits up to
+256 MiB. Explicit format choices also apply to .otp/.fpga. Requested
+read-only and capacity read-only remain browse-only.
 
 Use File → New, the toolbar, the empty workspace or Ctrl+N to create a BIN.
 Choose an exact size (1 Byte through 256 MiB) or an inclusive final
@@ -46,6 +46,18 @@ tail, and advances to the first shifted original Byte. Use Edit → Append at EO
 opened BIN.
 Mode, display unit, and actual Byte addresses are independent. ASCII is
 for viewing and selection, not direct character editing.
+
+Intel HEX uses absolute byte addresses: a dash is an undefined gap, not FF.
+Typing or filling writes a real value; Undo restores the original gap.
+Overwrite cannot extend bounds. Insertion shifts all later data toward
+higher addresses; deletion shifts all later data toward lower addresses by the
+selected span, including its gaps. This changes firmware addresses without
+rewriting pointers, jump targets or start records. Preview reports the defined
+data count, moved segments and shift distance. An operation crossing byte
+address FFFFFFFF or the defined-data limit is rejected in full.
+After clearing, explicitly append at the prior first address; an original
+EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
+HEX expansion/cropping remain unavailable; BIN size operations are unchanged.
 
 With multiple Bytes selected, typing an initial HEX digit opens the sequence
 entry without changing the data or selection. Enter in the data grid opens
@@ -193,6 +205,5 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. Intel HEX destination editing,
-external import, copying/cutting/pasting Bytes in the grid, search/replacement,
+The window starts empty. External import, copying/cutting/pasting Bytes in the grid, search/replacement,
 comparison, saving, exporting and persistent settings are not provided yet.

@@ -12,10 +12,10 @@ use std::{
 mod history;
 pub use history::{
     EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot, HISTORY_BYTES,
-    HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit,
+    HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit, SparsePreview,
     parse_hex_pattern,
 };
-use history::{Originals, allocate_bytes};
+use history::{HexState, Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
 fn document_id() -> Result<u64, Error> {
     NEXT_DOCUMENT_ID
@@ -440,6 +440,7 @@ enum Storage {
     Contiguous(Arc<Vec<u8>>),
     Paged(binary::Paged),
     Sparse(intel_hex::Sparse),
+    EditableHex(Arc<HexState>),
 }
 
 pub struct Document {
@@ -514,6 +515,12 @@ impl Document {
                 let defined = sparse.defined();
                 (Storage::Sparse(sparse), bounds, defined, digest)
             }
+        };
+        let storage = match storage {
+            Storage::Sparse(s) if defined <= limits.edit && !options.read_only => {
+                Storage::EditableHex(Arc::new(HexState::new(s, control)?))
+            }
+            other => other,
         };
         progress(control, Stage::VerifySource, 0, Some(1));
         source.verify(&file)?;
@@ -628,6 +635,7 @@ impl Document {
         match &self.storage {
             Storage::Sparse(s) if range != self.bounds => s.count_defined(range, control),
             Storage::Sparse(_) => Ok(self.defined),
+            Storage::EditableHex(s) => Ok(s.count(range)),
             _ => Ok(range.len()),
         }
     }
@@ -639,18 +647,26 @@ impl Document {
         self.id
     }
     pub fn can_edit(&self) -> bool {
-        self.format == Format::Binary
-            && self.permission == Permission::Editable
+        self.permission == Permission::Editable
             && self.defined <= EDIT_LIMIT
-            && matches!(self.storage, Storage::Contiguous(_))
+            && matches!(
+                self.storage,
+                Storage::Contiguous(_) | Storage::EditableHex(_)
+            )
     }
     pub fn modified(&self) -> bool {
+        if let Storage::EditableHex(h) = &self.storage {
+            return h.dirty;
+        }
         self.can_edit()
             && (self.source.is_none()
                 || self.bounds.len() != self.original.base_len()
                 || self.original.has_diffs())
     }
     pub fn modified_at(&self, address: u64) -> bool {
+        if let Storage::EditableHex(h) = &self.storage {
+            return h.modified_at(address);
+        }
         let Some(value) = self.editable_byte(address) else {
             return false;
         };
@@ -667,6 +683,7 @@ impl Document {
         }
         match &self.storage {
             Storage::Contiguous(bytes) => bytes.get(usize::try_from(address).ok()?).copied(),
+            Storage::EditableHex(s) => s.byte(address),
             _ => None,
         }
     }
@@ -674,12 +691,13 @@ impl Document {
         match self.storage {
             Storage::Contiguous(_) => StorageKind::Contiguous,
             Storage::Paged(_) => StorageKind::Paged,
-            Storage::Sparse(_) => StorageKind::Sparse,
+            Storage::Sparse(_) | Storage::EditableHex(_) => StorageKind::Sparse,
         }
     }
     pub fn start_addresses(&self) -> Option<&StartAddresses> {
         match &self.storage {
             Storage::Sparse(s) => Some(s.starts()),
+            Storage::EditableHex(s) => Some(s.starts()),
             _ => None,
         }
     }
@@ -740,6 +758,7 @@ impl Document {
                 single_fragment(range.start(), bytes)
             }
             Storage::Sparse(s) => s.read(range, control),
+            Storage::EditableHex(s) => s.read(range, control),
         }
     }
 }

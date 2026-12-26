@@ -567,7 +567,7 @@ pub(crate) fn draw(
                         x += 5.0;
                     }
                 }
-                if matches!(value, Cell::Data(_)) && tab.modified_at(byte) {
+                if matches!(value, Cell::Data(_) | Cell::Gap) && tab.modified_at(byte) {
                     data_painter.line_segment(
                         [
                             Pos2::new(area.left() + 2.0, area.bottom() - 3.0),
