@@ -378,22 +378,33 @@ impl App {
             }
             Command::All => {
                 if let Some(t) = self.ws.active_tab_mut() {
-                    t.tail_stop = false;
+                    let before = t.position.selection;
                     t.position.all(t.visible_rows);
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                     t.position.reveal_column = true;
                 }
             }
             Command::Collapse => {
                 if let Some(t) = self.ws.active_tab_mut() {
-                    t.tail_stop = false;
-                    t.position.collapse()
+                    // Escape merely collapses a range; a no-op must not
+                    // unlock the last Byte after completing an overwrite.
+                    let before = t.position.selection;
+                    t.position.collapse();
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                 }
                 self.focus_grid = true;
             }
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
-                    t.tail_stop = false;
-                    t.position.key(m, shift, t.visible_rows)
+                    let before = t.position.selection;
+                    t.position.key(m, shift, t.visible_rows);
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                 }
             }
             Command::Context => {
@@ -470,6 +481,22 @@ impl App {
                 ..
             } = event
             {
+                // eframe also reports physical modifier key presses. They
+                // precede the actual shortcut or shifted HEX digit and are
+                // not standalone editor commands.
+                if matches!(
+                    key,
+                    Key::ShiftLeft
+                        | Key::ShiftRight
+                        | Key::ControlLeft
+                        | Key::ControlRight
+                        | Key::AltLeft
+                        | Key::AltRight
+                        | Key::SuperLeft
+                        | Key::SuperRight
+                ) {
+                    continue;
+                }
                 let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let shift = modifiers.shift;
@@ -907,7 +934,6 @@ impl App {
                                     self.focus_grid = true;
                                     self.grid.draft = None;
                                     self.grid.broke_edit = true;
-                                    t.tail_stop = false;
                                 }
                             }
                         });
@@ -1160,14 +1186,22 @@ impl App {
         if let Some(which) = self.ws.discard_prompt {
             let mut answer = None;
             egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
+                let screen = ctx.content_rect();
+                ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
                 ui.heading("未儲存 / Unsaved changes");
                 ui.label(MEMORY_NOTICE);
-                for name in self.ws.dirty_names(which) {
-                    ui.label(name);
-                }
-                if let Some(error) = &self.ws.exit_failure {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
+                // Keep decisions visible even with many dirty files or a
+                // long background failure. All details remain scrollable.
+                egui::ScrollArea::vertical()
+                    .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
+                    .show(ui, |ui| {
+                        for name in self.ws.dirty_names(which) {
+                            ui.label(name);
+                        }
+                        if let Some(error) = &self.ws.exit_failure {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                    });
                 if ui.button("取消 / Cancel").clicked() {
                     answer = Some(false);
                 }
@@ -1453,9 +1487,11 @@ impl App {
         if self.ws.exit_ready {
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
+                    ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
                     ui.heading("工作錯誤 / Work error");
                     egui::ScrollArea::vertical()
-                        .max_height(220.0)
+                        .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
                         .show(ui, |ui| {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
@@ -1650,6 +1686,7 @@ mod tests {
         ctx: egui::Context,
         app: App,
         time: f64,
+        screen: egui::Vec2,
         temp: crate::workspace::tests::Temp,
     }
     impl EditUi {
@@ -1661,6 +1698,7 @@ mod tests {
                 ctx,
                 app,
                 time: 0.,
+                screen: egui::vec2(1000., 700.),
                 temp: crate::workspace::tests::Temp::new(),
             }
         }
@@ -1668,10 +1706,7 @@ mod tests {
             self.time += 0.04;
             let mut out = self.ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Pos2::ZERO,
-                        egui::vec2(1000., 700.),
-                    )),
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen)),
                     time: Some(self.time),
                     focused: true,
                     events,
@@ -1761,6 +1796,188 @@ mod tests {
         fn typing(&mut self, key: Key, text: &str) {
             self.key(key, Modifiers::NONE, Some(text));
         }
+    }
+    #[test]
+    fn physical_modifiers_preserve_draft_and_completed_group() {
+        let mut h = EditUi::new();
+        h.open("physical.bin", &[0, 1, 2, 3], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        // Distinct modifier events precede the native shortcut key.
+        h.key(Key::ControlLeft, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_some());
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().content_version(), 1);
+        h.key(Key::ControlRight, EditUi::ctrl(), None);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+
+        // Explicitly reselect the next Byte, then mixed-case adjacent typing.
+        h.click("01");
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for (first, second, expected) in [
+            (Key::ShiftLeft, Key::B, 0xab),
+            (Key::ShiftRight, Key::C, 0xac),
+        ] {
+            h.typing(Key::A, "a");
+            h.key(first, shift, None);
+            assert!(h.app.grid.draft.is_some());
+            h.key(
+                second,
+                shift,
+                Some(if second == Key::B { "B" } else { "C" }),
+            );
+            assert_eq!(
+                h.tab().cell(if expected == 0xab { 1 } else { 2 }),
+                Cell::Data(expected)
+            );
+        }
+        assert_eq!(h.app.ws.history_summary().undo, 2);
+        // Modifier-only presses preserve draft, unsupported chords still cancel.
+        h.typing(Key::A, "a");
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for key in [Key::AltLeft, Key::AltRight, Key::SuperLeft, Key::SuperRight] {
+            h.key(key, alt, None);
+            assert!(h.app.grid.draft.is_some());
+        }
+        h.key(Key::F, alt, Some("f"));
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(3), Cell::Data(3));
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.tab().cell(2), Cell::Data(2));
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+    }
+
+    #[test]
+    fn eof_latch_survives_noop_navigation_and_view_commands() {
+        let mut h = EditUi::new();
+        h.open("tail.bin", &[0x12, 0x34], false);
+        h.click("34");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        for (key, mods) in [
+            (Key::Escape, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::End, Modifiers::NONE),
+            (Key::End, EditUi::ctrl()),
+            (Key::PageDown, Modifiers::NONE),
+            (Key::Backspace, Modifiers::NONE),
+        ] {
+            h.key(key, mods, None);
+            h.typing(Key::C, "c");
+            h.typing(Key::D, "d");
+            assert_eq!(h.tab().cell(1), Cell::Data(0xab), "{key:?}");
+            assert_eq!(h.tab().content_version(), 1);
+        }
+        h.click("1 Byte");
+        h.click("4 Bytes");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xab));
+        h.click("AB"); // explicit reselect, same address intentionally permitted
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+        h.key(Key::ArrowLeft, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.typing(Key::E, "e");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xef));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("tail.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+        // Ctrl+A in an already-single-Byte file is another no-op.
+        h.open("one.bin", &[0x12], false);
+        h.click("12");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+    }
+
+    #[test]
+    fn many_dirty_tabs_and_long_errors_keep_close_actions_accessible() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 440.);
+        for n in 0..25 {
+            let name = format!("{n}-{}.bin", "long-filename-".repeat(12));
+            h.open(&name, &[0], false);
+            assert!(h.app.ws.overwrite(0, 0xff, 0));
+        }
+        for screen in [egui::vec2(680., 440.), egui::vec2(1000., 700.)] {
+            h.screen = screen;
+            h.app.ws.request_close(Close::Exit);
+            let failure = "Long failure: ".repeat(150);
+            h.app.ws.exit_failure = Some(failure.clone());
+            h.app.ws.failure = Some(failure.clone());
+            h.app.ws.request_close(Close::Exit);
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            let out = h.frame(vec![]);
+            for label in ["取消 / Cancel", "捨棄 / Discard"] {
+                let pos = find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"));
+                assert!(pos.x >= 0. && pos.x <= screen.x && pos.y >= 0. && pos.y <= screen.y);
+            }
+            h.click("取消 / Cancel");
+            assert!(h.app.ws.discard_prompt.is_none());
+            assert_eq!(h.app.ws.tabs.len(), 25);
+            // The ordinary error remains available after cancelling exit.
+            assert_eq!(h.app.ws.failure.as_deref(), Some(failure.as_str()));
+            assert_eq!(h.app.ws.history_summary().steps, 25);
+        }
+        h.screen = egui::vec2(680., 440.);
+        h.app.ws.request_close(Close::All);
+        h.app.ws.request_close(Close::All);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.click("捨棄 / Discard");
+        assert!(h.app.ws.tabs.is_empty());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        for file in std::fs::read_dir(&h.temp.0).unwrap() {
+            assert_eq!(std::fs::read(file.unwrap().path()).unwrap(), [0]);
+        }
+
+        // Confirmation to discard is not an acknowledgement of work errors:
+        // the separate Exit action must still be reachable in this viewport.
+        h.open("exit-error.bin", &[0], false);
+        assert!(h.app.ws.overwrite(0, 0xff, 0));
+        h.app.ws.request_close(Close::Exit);
+        let failure = "Long unbroken error: ".repeat(150);
+        h.app.ws.exit_failure = Some(failure.clone());
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.click("捨棄 / Discard");
+        assert!(h.app.ws.exit_ready);
+        assert_eq!(h.app.ws.exit_failure.as_deref(), Some(failure.as_str()));
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "結束 / Exit").expect("visible error acknowledgement");
+        assert!(pos.x >= 0. && pos.x <= h.screen.x && pos.y >= 0. && pos.y <= h.screen.y);
+        h.click("結束 / Exit");
+        assert!(h.app.ws.exit_failure.is_none());
+        assert_eq!(std::fs::read(h.temp.0.join("exit-error.bin")).unwrap(), [0]);
     }
     #[test]
     fn actual_frames_f18_g02_g11_and_read_only_focus() {
