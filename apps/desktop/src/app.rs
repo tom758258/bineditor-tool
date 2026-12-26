@@ -1595,7 +1595,7 @@ impl App {
                 .inner
                 .clicked()
         {
-            self.ws.failure = None;
+            self.ws.dismiss_failures();
         }
         if self
             .ws
@@ -1619,9 +1619,21 @@ impl App {
             self.ws.queued = None;
         }
     }
-    fn work_status(&self, ui: &mut egui::Ui) {
+    fn work_status(&mut self, ui: &mut egui::Ui) {
         if let Some(error) = &self.ws.failure {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            let mut offset = 0;
+            let mut visible = error.len()..0;
+            for line in error.split('\n') {
+                let row = ui.colored_label(ui.visuals().error_fg_color, line);
+                if ui.clip_rect().contains_rect(row.rect) {
+                    visible.start = visible.start.min(offset);
+                    visible.end = offset + line.len();
+                }
+                offset += line.len() + 1;
+            }
+            if ui.is_visible() && !ui.ctx().will_discard() {
+                self.ws.status_presented(visible);
+            }
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
         }
@@ -2530,7 +2542,7 @@ impl App {
         } else {
             None
         };
-        self.ws.check_field_focus(&ctx);
+        self.check_field_focus(&ctx);
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
@@ -2673,7 +2685,6 @@ impl App {
             .max_height(body_height)
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui));
-        self.ws.status_presented();
         if self.modal() {
             self.dialogs(&ctx)
         }

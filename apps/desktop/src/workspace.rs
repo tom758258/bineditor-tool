@@ -645,7 +645,8 @@ pub(crate) struct Workspace {
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
     transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
-    unseen_transfer_error: Option<String>,
+    unseen_transfer_errors: Vec<std::ops::Range<usize>>,
+    field_read_failed: bool,
     pending_copy: Option<EditTarget>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
     field_work: Option<transfer::FieldWork>,
@@ -1930,10 +1931,12 @@ impl Workspace {
         {
             self.cancel_transfer(*serial);
         }
-        if which == Close::Exit
-            && let Some(error) = self.unseen_transfer_error.take()
-        {
-            Self::append_failure(&mut self.exit_failure, &error);
+        if which == Close::Exit {
+            for range in &self.unseen_transfer_errors {
+                if let Some(error) = self.failure.as_deref().and_then(|s| s.get(range.clone())) {
+                    Self::append_failure(&mut self.exit_failure, error);
+                }
+            }
         }
         self.pending_copy = None;
         let blocked = match which {
@@ -4922,7 +4925,7 @@ pub(crate) mod tests {
             pump(&mut w, &ctx, |w| !w.busy());
             let failure = w.failure.clone().unwrap();
             if shown {
-                w.status_presented();
+                w.status_presented(0..failure.len());
             }
             w.request_close(Close::Exit);
             assert_eq!(w.exit_failure, (!shown).then_some(failure));

@@ -127,6 +127,10 @@ impl Workspace {
     }
 
     pub fn write_field(&mut self, text: String, ctx: &egui::Context) {
+        if self.cut_queued() {
+            self.report_queued_cut();
+            return;
+        }
         self.supersede_copy();
         let cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
         self.field_pending = Some(if cut {
@@ -138,13 +142,22 @@ impl Workspace {
     }
 
     pub fn cut_pending(&self) -> bool {
-        self.field_work.as_ref().is_some_and(|w| w.cut)
-            || matches!(self.field_pending, Some(FieldRequest::Cut(_)))
+        self.field_work.as_ref().is_some_and(|w| w.cut) || self.cut_queued()
+    }
+
+    pub fn cut_queued(&self) -> bool {
+        matches!(self.field_pending, Some(FieldRequest::Cut(_)))
+    }
+
+    pub fn report_queued_cut(&mut self) {
+        self.unseen_transfer_failure(
+            "剪貼簿有工作等候，請稍後再試 / Cut queued. Retry after it finishes.".into(),
+        );
     }
 
     pub(super) fn cancel_field_work(&mut self) {
         // A Cut has already removed the selected text from the field.
-        if !matches!(self.field_pending, Some(FieldRequest::Cut(_))) {
+        if !self.cut_queued() {
             self.field_pending = None;
         }
         if let Some(w) = &self.field_work {
@@ -159,10 +172,11 @@ impl Workspace {
             || matches!(self.field_pending, Some(FieldRequest::Read(_)))
             || self.field_paste.is_some()
             || self.field_submit_blocked
-                && (self.unseen_transfer_error.is_some()
+                && (self.field_read_failed
                     || ctx.input(|i| {
                         i.pointer.any_released() || i.pointer.any_down() && !i.pointer.any_pressed()
                     }));
+        self.field_read_failed = false;
         let interrupted = ctx.input(|i| {
             !i.focused
                 || i.pointer.any_pressed()
@@ -205,7 +219,9 @@ impl Workspace {
             return;
         }
         if let Some(w) = self.field_work.take() {
-            match w.job.join.join() {
+            let result = w.job.join.join();
+            self.field_read_failed = w.reading && !matches!(result, Ok(Ok(_)));
+            match result {
                 Ok(Ok(Some(paste))) if !w.job.signal.cancelled() => {
                     self.field_paste = Some(paste);
                     ctx.request_repaint();
@@ -468,14 +484,22 @@ impl Workspace {
         }
     }
     pub fn unseen_transfer_failure(&mut self, error: String) {
-        // A close request can arrive before the status row paints this error.
-        if !self.exit_pending() {
-            Self::append_failure(&mut self.unseen_transfer_error, &error);
-        }
+        // Track each occurrence separately, including identical service failures.
+        let len = error.len();
         self.record_failure(error);
+        // Picker errors already go to exit_failure before request_close runs.
+        if !self.picker_exit_pending {
+            let end = self.failure.as_ref().unwrap().len();
+            self.unseen_transfer_errors.push(end - len..end);
+        }
     }
-    pub fn status_presented(&mut self) {
-        self.unseen_transfer_error = None;
+    pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
+        self.unseen_transfer_errors
+            .retain(|error| error.start < visible.start || error.end > visible.end);
+    }
+    pub fn dismiss_failures(&mut self) {
+        self.failure = None;
+        self.unseen_transfer_errors.clear();
     }
     pub fn same_file(&self, file: Option<&SourceInfo>) -> bool {
         self.active_tab()

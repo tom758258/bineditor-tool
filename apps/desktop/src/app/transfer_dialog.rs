@@ -4,6 +4,29 @@ use bineditor_tool_core::{Error, SourceInfo, TransferPlan, TransferSource};
 use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
 use std::{path::PathBuf, sync::Arc};
 
+fn field_shortcut(event: &egui::Event) -> Option<Key> {
+    let egui::Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+        ..
+    } = *event
+    else {
+        return None;
+    };
+    let ctrl = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
+    match key {
+        Key::Copy | Key::Cut | Key::Paste => Some(key),
+        Key::C if ctrl => Some(Key::Copy),
+        Key::X if ctrl => Some(Key::Cut),
+        Key::V if ctrl => Some(Key::Paste),
+        Key::Insert if cfg!(windows) && ctrl => Some(Key::Copy),
+        Key::Insert if cfg!(windows) && modifiers.shift => Some(Key::Paste),
+        Key::Delete if cfg!(windows) && modifiers.shift => Some(Key::Cut),
+        _ => None,
+    }
+}
+
 impl App {
     pub(super) fn transfer_target(&mut self) -> Option<EditTarget> {
         if !self.settings_available() {
@@ -33,8 +56,19 @@ impl App {
         ctx.request_repaint();
     }
 
-    // Native clipboard shortcut translation is disabled to retain key repeats
-    // and surface service errors. Text controls still receive egui events.
+    // Drop repeats before they can interrupt a pending field read.
+    pub(super) fn check_field_focus(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(e, egui::Event::Key { repeat: true, .. })
+                        || field_shortcut(e).is_none()
+                })
+            });
+        }
+        self.ws.check_field_focus(ctx);
+    }
+
     pub(super) fn route_text_clipboard(&mut self, ctx: &egui::Context) {
         if !ctx.egui_wants_keyboard_input()
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
@@ -45,36 +79,32 @@ impl App {
             return;
         };
         let mut paste = false;
+        let mut cut_queued = self.ws.cut_queued();
+        let mut rejected = false;
         ctx.input_mut(|i| {
             let supplied = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
-            for event in &mut i.events {
-                let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    continue;
-                };
-                let ctrl = modifiers.ctrl && !modifiers.shift && !modifiers.alt;
-                let win = cfg!(windows);
-                if *key == Key::Copy || (ctrl && (*key == Key::C || win && *key == Key::Insert)) {
-                    *event = egui::Event::Copy;
-                } else if *key == Key::Cut
-                    || (ctrl && *key == Key::X)
-                    || (win && modifiers.shift && *key == Key::Delete)
-                {
-                    *event = egui::Event::Cut;
-                } else if (*key == Key::Paste
-                    || ctrl && *key == Key::V
-                    || win && modifiers.shift && *key == Key::Insert)
-                    && !supplied
-                {
-                    paste = true;
+            i.events.retain_mut(|event| {
+                match field_shortcut(event) {
+                    Some(Key::Copy) => *event = egui::Event::Copy,
+                    Some(Key::Cut) => *event = egui::Event::Cut,
+                    Some(Key::Paste) => {
+                        paste = !supplied;
+                        return false;
+                    }
+                    _ => {}
                 }
-            }
+                // Refuse before egui removes the selection. A frame has one text output.
+                if cut_queued && matches!(event, egui::Event::Copy | egui::Event::Cut) {
+                    rejected = true;
+                    return false;
+                }
+                cut_queued |= matches!(event, egui::Event::Cut);
+                true
+            });
         });
+        if rejected {
+            self.ws.report_queued_cut();
+        }
         if paste {
             self.ws.read_field(id, ctx);
         } else if let Some(text) = self.ws.take_field_paste(id) {

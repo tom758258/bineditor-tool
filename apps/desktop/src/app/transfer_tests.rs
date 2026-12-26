@@ -273,49 +273,144 @@ fn transfer_pasting_into_start_cannot_apply_the_previous_address() {
 }
 
 #[test]
+fn transfer_exit_keeps_only_clipped_errors_until_seen_or_dismissed() {
+    for dismiss in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 440.);
+        h.open("data.bin", &[0], false);
+        let w = &mut h.app.ws;
+        w.unseen_transfer_failure("failed".into());
+        w.record_failure("history\n".repeat(10));
+        w.unseen_transfer_failure("failed".into());
+        let out = h.frame(vec![]);
+        assert!(status_readable_line(&out, "failed").is_some());
+        if dismiss {
+            h.click("清除 / Dismiss");
+        }
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(
+            h.app.ws.exit_failure.as_deref(),
+            (!dismiss).then_some("failed")
+        );
+    }
+}
+
+fn focus_go_to(h: &mut EditUi) {
+    h.key(Key::G, EditUi::ctrl(), None);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    let field = *find_texts(&h.frame(vec![]), "0").last().unwrap();
+    status_click(h, field);
+}
+
+fn transfer_field_frame(h: &mut EditUi, key: Key, presses: &[bool]) {
+    let mut out = h.ctx.run_ui(
+        egui::RawInput {
+            events: presses
+                .iter()
+                .map(|&pressed| egui::Event::Key {
+                    key,
+                    pressed,
+                    physical_key: Some(key),
+                    repeat: false,
+                    modifiers: EditUi::ctrl(),
+                })
+                .collect(),
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+            focused: true,
+            ..Default::default()
+        },
+        |ui| {
+            h.app.frame(ui);
+            h.app.send_text_output(ui.ctx());
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        !out.platform_output
+            .commands
+            .iter()
+            .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+    );
+}
+
+#[test]
+fn transfer_held_field_shortcuts_do_not_cancel_or_repeat() {
+    let mut h = EditUi::new();
+    h.open("data.bin", &[0; 64], false);
+    focus_go_to(&mut h);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.app.ws.test_clipboard(Some("3"), false);
+    let clipboard = h.app.ws.clipboard_for_test();
+    let hold = clipboard.lock().unwrap();
+    transfer_field_frame(&mut h, Key::V, &[true]);
+    transfer_field_frame(&mut h, Key::V, &[true]);
+    drop(hold);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    transfer_field_frame(&mut h, Key::V, &[true]);
+    assert!(!h.app.ws.busy());
+    assert_eq!(h.app.number.as_ref().unwrap().start, "3");
+    transfer_field_frame(&mut h, Key::V, &[false]);
+    h.key(Key::V, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    assert_eq!(h.app.number.as_ref().unwrap().start, "33");
+    h.key(Key::A, EditUi::ctrl(), None);
+    transfer_field_frame(&mut h, Key::C, &[true]);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("33"));
+    h.app.ws.test_clipboard(Some("external"), false);
+    transfer_field_frame(&mut h, Key::C, &[true, false]);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("external"));
+}
+
+#[test]
+fn transfer_queued_cut_survives_later_copy_and_cut() {
+    let mut h = EditUi::new();
+    h.open("data.bin", &[0; 64], false);
+    focus_go_to(&mut h);
+    let clipboard = h.app.ws.clipboard_for_test();
+    let hold = clipboard.lock().unwrap();
+    for (text, key) in [
+        ("12", Key::C),
+        ("23", Key::X),
+        ("34", Key::C),
+        ("45", Key::X),
+    ] {
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text(text.into())]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        transfer_field_frame(&mut h, key, &[true, false]);
+        if text == "23" {
+            assert_eq!(h.app.number.as_ref().unwrap().start, "");
+        }
+    }
+    assert_eq!(h.app.number.as_ref().unwrap().start, "45");
+    assert!(h.app.ws.failure.is_some() && h.app.ws.cut_pending());
+    h.app.ws.request_close(Close::Exit);
+    h.app.ws.answer_close(Some(false));
+    drop(hold);
+    phase3b_wait(&mut h, |h| h.app.ws.exit_ready);
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("23"));
+}
+
+#[test]
 fn transfer_newer_text_copy_and_cut_supersede_waiting_grid_copy() {
     for key in [Key::C, Key::X] {
         let mut h = EditUi::new();
         h.open("read.bin", &[0xaa, 0xbb], true);
         let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
         h.key(Key::C, EditUi::ctrl(), None);
-        h.key(Key::G, EditUi::ctrl(), None);
-        for _ in 0..6 {
-            h.frame(vec![]);
-        }
-        let field = *find_texts(&h.frame(vec![]), "0").last().unwrap();
-        status_click(&mut h, field);
+        focus_go_to(&mut h);
         h.key(Key::A, EditUi::ctrl(), None);
         h.frame(vec![egui::Event::Text("12".into())]);
         h.key(Key::A, EditUi::ctrl(), None);
-        let events = [true, false].map(|pressed| egui::Event::Key {
-            key,
-            pressed,
-            physical_key: Some(key),
-            repeat: false,
-            modifiers: EditUi::ctrl(),
-        });
-        let mut out = h.ctx.run_ui(
-            egui::RawInput {
-                events: events.into(),
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
-                focused: true,
-                ..Default::default()
-            },
-            |ui| {
-                h.app.frame(ui);
-                h.app.send_text_output(ui.ctx());
-            },
-        );
-        out.textures_delta.clear();
+        transfer_field_frame(&mut h, key, &[true, false]);
         assert_eq!(h.app.ws.cut_pending(), key == Key::X);
         release.send(()).unwrap();
-        assert!(
-            !out.platform_output
-                .commands
-                .iter()
-                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
-        );
         phase3b_wait(&mut h, |h| !h.app.ws.busy());
         assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("12"));
     }

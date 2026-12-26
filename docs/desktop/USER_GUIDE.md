@@ -120,6 +120,11 @@ BIN, the editor rereads the selected bytes before delivery. If they differ,
 it leaves the clipboard unchanged and marks the source as changed. If the
 system rejects a write, check the clipboard before retrying.
 
+On Windows, the final check for import or paged BIN copy temporarily blocks
+writes and replacement of the source. If another program already has it
+open for writing, close that writer and preview the import again. For a
+paged BIN, reopen the tab before copying again.
+
 Choose **Edit → Paste HEX** (Ctrl+V) or use the grid context menu. Paste
 accepts complete hexadecimal bytes in either case, joined or separated by
 spaces, tabs or newlines. `aaBB` and `AA BB` are equivalent. `A A`, `0xAA`
@@ -130,10 +135,16 @@ pasting into it. Wait for the new value and preview before applying. Pasting
 clears prior confirmations. A click that interrupts the read cannot apply
 the old value. If the read fails, check the field before trying again.
 
+In a text field, release the copy, cut or paste shortcut before using it
+again. If a cut is queued behind another clipboard operation, the editor
+rejects further copies or cuts and keeps your selection. Retry after the cut
+finishes.
+
 When closing, cancelling work drops queued copies. A system write already
 in progress can finish. If a cut is pending, choose **Wait then close** or
-**Return** so the removed text can reach the clipboard. Unseen clipboard
-errors are shown before exit.
+**Return** so the removed text can reach the clipboard. Clipboard errors outside
+the visible status area are shown before exit unless you scroll to them
+or choose **Dismiss**.
 
 During validation and decoding, progress counts input text
 bytes including whitespace. The preview keeps the original clipboard sample.

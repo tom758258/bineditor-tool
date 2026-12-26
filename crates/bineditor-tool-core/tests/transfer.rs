@@ -274,6 +274,56 @@ fn transfer_stale_disk_snapshot_cancel_and_noop_keep_redo() {
     assert_eq!(cells(&d, 0, 2), [Some(170), Some(187)]);
 }
 
+#[cfg(windows)]
+#[test]
+fn transfer_verification_excludes_writers_and_releases_the_file() {
+    use std::fs::File;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    struct Writer<'a>(&'a std::path::Path, bool);
+    impl Control for Writer<'_> {
+        fn progress(&mut self, p: Progress) {
+            if p.stage == Stage::VerifySource && p.processed == 65536 {
+                let err = File::options().write(true).open(self.0).unwrap_err();
+                assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+                self.1 = true;
+            }
+        }
+    }
+
+    let tmp = Temp::new();
+    let bytes = vec![0xaa; 65537];
+    let path = tmp.write("source.bin", &bytes);
+    let src = TransferSource::open(&path, FormatChoice::Auto, &mut NoControl).unwrap();
+    let info = src.file().unwrap();
+    let text = "AA ".repeat(65536) + "AA";
+    let d = Document::open(
+        tmp.write("dst.bin", vec![0; bytes.len()]),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let preview = || plan(&d, &src, 0, EditMode::Overwrite, None).unwrap();
+    let writer = File::options().write(true).open(&path).unwrap();
+    assert!(matches!(
+        preview().confirm(0, false, &mut NoControl),
+        Err(Error::SourceCheck(_))
+    ));
+    assert!(matches!(
+        info.verify_hex_copy(d.bounds(), &text, &mut NoControl),
+        Err(Error::SourceCheck(_))
+    ));
+    drop(writer);
+
+    let mut probe = Writer(&path, false);
+    preview().confirm(0, false, &mut probe).unwrap();
+    assert!(probe.1);
+    probe.1 = false;
+    info.verify_hex_copy(d.bounds(), &text, &mut probe).unwrap();
+    assert!(probe.1);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    File::options().write(true).open(&path).unwrap();
+}
+
 #[test]
 fn transfer_empty_anchor_and_copy_gaps() {
     let tmp = Temp::new();
