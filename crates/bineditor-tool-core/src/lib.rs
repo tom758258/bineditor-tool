@@ -158,9 +158,10 @@ mod source;
 mod test_support;
 
 pub use document::{
-    ByteRange, Control, Document, EDIT_LIMIT, Error, Format, FormatChoice, Fragment,
-    HEX_WORK_BUDGET, HexErrorKind, MAX_CACHED_PAGES, MAX_READ_BYTES, NoControl, OpenOptions,
-    PAGE_SIZE, Permission, Progress, ReadMode, ReadStats, Stage, StorageKind,
+    ByteRange, Control, Document, EDIT_LIMIT, EditResult, Error, Format, FormatChoice, Fragment,
+    HEX_WORK_BUDGET, HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistorySummary,
+    MAX_CACHED_PAGES, MAX_READ_BYTES, NoControl, OpenOptions, PAGE_SIZE, Permission, Progress,
+    ReadMode, ReadStats, Stage, StorageKind,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};

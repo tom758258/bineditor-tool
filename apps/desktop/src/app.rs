@@ -4,7 +4,9 @@ use crate::{
     model::{self, AddressMode, Move, Radix, SpanMode},
     workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
 };
-use bineditor_tool_core::{AddressUnit, ByteRange, Format, FormatChoice, OpenOptions, Stage};
+use bineditor_tool_core::{
+    AddressUnit, ByteRange, Format, FormatChoice, HISTORY_BYTES, HISTORY_STEPS, OpenOptions, Stage,
+};
 use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
 };
@@ -36,6 +38,8 @@ const GRID_LABELS: [&str; 6] = [
     "欄標 / Columns",
     "次欄號 / Byte subcolumns",
 ];
+const EDIT_LABELS: [&str; 2] = ["復原 / Undo (Ctrl+Z)", "重做 / Redo (Ctrl+Y, Ctrl+Shift+Z)"];
+const MEMORY_NOTICE: &str = "僅在記憶體編輯，尚無法儲存 / Memory edits only; Save unavailable";
 const COMMAND_LABELS: [&str; 8] = [
     "開啟 / Open (Ctrl+O)",
     "唯讀開啟 / Open read-only",
@@ -81,6 +85,8 @@ enum Command {
     Collapse,
     Move(Move, bool),
     Context,
+    Undo,
+    Redo,
 }
 
 #[derive(Debug)]
@@ -217,6 +223,9 @@ pub(crate) struct App {
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<DocumentId>,
+    // A toolbar Undo press that already canceled a HEX draft through the
+    // normal pointer/focus rules. Its eventual click must not undo history.
+    undo_draft_press: Option<DocumentId>,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -275,6 +284,7 @@ impl App {
             keyboard_menu: false,
             keyboard_anchor: None,
             context_select_all: None,
+            undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
@@ -284,14 +294,65 @@ impl App {
             || self.number.is_some()
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
+            || self.ws.discard_prompt.is_some()
             || self.ws.closing()
             || self.ws.picker_exit_pending()
+    }
+    fn cancel_edit(&mut self) {
+        self.grid.draft = None;
+        self.ws.break_group();
+    }
+    fn nibble(&mut self, n: u8, ctx: &egui::Context) {
+        let Some(tab) = self.ws.active_tab() else {
+            return;
+        };
+        let Some(selection) = tab.position.selection else {
+            return;
+        };
+        if !tab.editable() || !tab.hex_input || selection.range().len() != 1 {
+            self.ws.success("選一格 / Select one editable Byte");
+            self.cancel_edit();
+            return;
+        }
+        if tab.tail_stop {
+            self.ws.success("檔尾 / End of file");
+            self.cancel_edit();
+            return;
+        }
+        let (id, byte, version) = (tab.id, selection.cursor, tab.content_version());
+        self.ws.retain_edit_focus();
+        if let Some((d, b, v, high)) = self
+            .grid
+            .draft
+            .take()
+            .filter(|(d, b, v, _)| (*d, *b, *v) == (id, byte, version))
+        {
+            debug_assert_eq!((d, b, v), (id, byte, version));
+            let ms = ctx.input(|i| (i.time * 1000.0).round() as u64);
+            if !self.ws.overwrite(byte, (high << 4) | n, ms) {
+                self.ws.break_group();
+            }
+        } else {
+            self.grid.draft = Some((id, byte, version, n));
+        }
+        ctx.request_repaint();
     }
     fn execute(&mut self, command: Command, ctx: &egui::Context) {
         if self.modal() {
             return;
         }
+        if matches!(command, Command::Undo | Command::Collapse) && self.grid.draft.is_some() {
+            self.cancel_edit();
+            self.focus_grid = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.cancel_edit();
         match command {
+            Command::Undo | Command::Redo => {
+                self.ws.history_move(command == Command::Redo);
+                self.focus_grid = true;
+            }
             Command::Open(read_only) => {
                 if self.ws.queued.is_some() {
                     self.ws.record_failure(
@@ -324,19 +385,33 @@ impl App {
             }
             Command::All => {
                 if let Some(t) = self.ws.active_tab_mut() {
+                    let before = t.position.selection;
                     t.position.all(t.visible_rows);
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                     t.position.reveal_column = true;
                 }
             }
             Command::Collapse => {
                 if let Some(t) = self.ws.active_tab_mut() {
-                    t.position.collapse()
+                    // Escape merely collapses a range; a no-op must not
+                    // unlock the last Byte after completing an overwrite.
+                    let before = t.position.selection;
+                    t.position.collapse();
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                 }
                 self.focus_grid = true;
             }
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
-                    t.position.key(m, shift, t.visible_rows)
+                    let before = t.position.selection;
+                    t.position.key(m, shift, t.visible_rows);
+                    if t.position.selection != before {
+                        t.tail_stop = false;
+                    }
                 }
             }
             Command::Context => {
@@ -371,7 +446,8 @@ impl App {
             // consumed Escape (or other captured menu keys) against the grid.
             return;
         }
-        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
+        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
+            self.cancel_edit();
             return;
         }
         let (grid, grid_escape) = ctx.memory(|m| {
@@ -388,8 +464,22 @@ impl App {
             egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
                 if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd)
         });
+        let pointer_pressed = ctx.input(|i| i.pointer.any_pressed());
+        let ime_frame = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        if ime_frame {
+            self.cancel_edit();
+            return;
+        }
+        let non_typing_text = events.iter().any(|e| match e {
+            egui::Event::Paste(_) | egui::Event::PasteImage(_) => true,
+            egui::Event::Text(text) => text.len() != 1,
+            _ => false,
+        });
+        if pointer_pressed || ime_frame || (!grid && !grid_escape) {
+            self.cancel_edit();
+        }
         let mut consumed = Vec::new();
-        for event in events {
+        for (index, event) in events.iter().cloned().enumerate() {
             if let egui::Event::Key {
                 key,
                 pressed: true,
@@ -398,6 +488,22 @@ impl App {
                 ..
             } = event
             {
+                // eframe also reports physical modifier key presses. They
+                // precede the actual shortcut or shifted HEX digit and are
+                // not standalone editor commands.
+                if matches!(
+                    key,
+                    Key::ShiftLeft
+                        | Key::ShiftRight
+                        | Key::ControlLeft
+                        | Key::ControlRight
+                        | Key::AltLeft
+                        | Key::AltRight
+                        | Key::SuperLeft
+                        | Key::SuperRight
+                ) {
+                    continue;
+                }
                 let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
                 let shift = modifiers.shift;
@@ -416,6 +522,8 @@ impl App {
                         (Key::G, false) => Some(Command::Jump),
                         (Key::G, true) => Some(Command::Range),
                         (Key::A, false) if grid => Some(Command::All),
+                        (Key::Z, false) if grid => Some(Command::Undo),
+                        (Key::Y, false) | (Key::Z, true) if grid => Some(Command::Redo),
                         _ => None,
                     }
                 } else {
@@ -442,6 +550,10 @@ impl App {
                     if plain && !repeat {
                         match (key, shift) {
                             (Key::Escape, false) if grid_escape => Some(Command::Collapse),
+                            (Key::Backspace, false) if grid => {
+                                self.cancel_edit();
+                                None
+                            }
                             (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
                             _ => None,
                         }
@@ -464,11 +576,68 @@ impl App {
                     }
                     consumed.push((key, modifiers));
                     self.execute(c, ctx);
-                    if self.modal() || self.keyboard_menu {
+                    if self.modal()
+                        || self.keyboard_menu
+                        || matches!(c, Command::Cycle(_) | Command::Close(_))
+                    {
                         break;
                     }
                 } else if grid && !matches!(key, Key::Tab) {
                     consumed.push((key, modifiers));
+                    let digit = match key {
+                        Key::Num0 => Some(0),
+                        Key::Num1 => Some(1),
+                        Key::Num2 => Some(2),
+                        Key::Num3 => Some(3),
+                        Key::Num4 => Some(4),
+                        Key::Num5 => Some(5),
+                        Key::Num6 => Some(6),
+                        Key::Num7 => Some(7),
+                        Key::Num8 => Some(8),
+                        Key::Num9 => Some(9),
+                        Key::A => Some(10),
+                        Key::B => Some(11),
+                        Key::C => Some(12),
+                        Key::D => Some(13),
+                        Key::E => Some(14),
+                        Key::F => Some(15),
+                        _ => None,
+                    };
+                    if let Some(n) = digit.filter(|n| {
+                        plain
+                            && !repeat
+                            && (!shift || *n >= 10)
+                            && !pointer_pressed
+                            && !has_plain_tab
+                            && !non_typing_text
+                    }) {
+                        // A Key and its Text event describe one physical press.
+                        // If text accompanies the press it must be one matching
+                        // ASCII nibble, never multi-character input.
+                        let mut texts = events[index + 1..]
+                            .iter()
+                            .take_while(|e| !matches!(e, egui::Event::Key { .. }))
+                            .filter_map(|e| {
+                                if let egui::Event::Text(t) = e {
+                                    Some(t)
+                                } else {
+                                    None
+                                }
+                            });
+                        let valid = texts.next().is_none_or(|t| {
+                            t.len() == 1
+                                && t.as_bytes()[0].is_ascii_hexdigit()
+                                && t.chars().next().and_then(|c| c.to_digit(16))
+                                    == Some(u32::from(n))
+                        }) && texts.next().is_none();
+                        if valid {
+                            self.nibble(n, ctx);
+                        } else {
+                            self.cancel_edit();
+                        }
+                    } else if !repeat {
+                        self.cancel_edit();
+                    }
                 }
             }
         }
@@ -619,7 +788,37 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100))
         }
     }
-    fn menu(&mut self, ui: &mut egui::Ui) {
+    fn history_action(&self, redo: bool) -> (bool, String) {
+        let s = self.ws.history_summary();
+        let next = if redo { s.next_redo } else { s.next_undo };
+        let operation = if redo { "Redo" } else { "Undo" };
+        let draft = !redo && self.grid.draft.is_some();
+        let (available, details) = match self.ws.active_tab() {
+            None => (false, "無文件 / No document".into()),
+            Some(t) if t.invalid => (false, "失效 / Invalid".into()),
+            Some(t) if t.error.is_some() => (false, "讀取失敗 / Read failed".into()),
+            Some(t) if !t.editable() => (false, t.state_label().into()),
+            Some(_) if draft => (true, "取消 HEX / Cancel draft".into()),
+            Some(_) => match next {
+                Some(r) => (
+                    true,
+                    format!(
+                        "Overwrite · 0x{:X}–0x{:X} · {} Bytes",
+                        r.start(),
+                        r.end() - 1,
+                        r.len()
+                    ),
+                ),
+                None => (false, "無歷史 / No history".into()),
+            },
+        };
+        let hint = format!(
+            "{operation}: {details}\nUndo {} · Redo {} · Total {}/{} · {} / {} Bytes",
+            s.undo, s.redo, s.steps, HISTORY_STEPS, s.bytes, HISTORY_BYTES
+        );
+        (available, hint)
+    }
+    fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let mut command = None;
         let any = self.ws.active.is_some();
         let selection = self
@@ -647,6 +846,20 @@ impl App {
                         {
                             command = Some(c);
                             ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("編輯 / Edit", |ui| {
+                    for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
+                        let (available, hint) = self.history_action(c == Command::Redo);
+                        if ui
+                            .add_enabled(available, egui::Button::new(EDIT_LABELS[i]))
+                            .on_hover_text(&hint)
+                            .on_disabled_hover_text(&hint)
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close();
                         }
                     }
                 });
@@ -698,6 +911,43 @@ impl App {
                 {
                     command = Some(Command::Jump)
                 }
+                for (label, c) in [
+                    ("復原 / Undo", Command::Undo),
+                    ("重做 / Redo", Command::Redo),
+                ] {
+                    let (available, hint) = self.history_action(c == Command::Redo);
+                    let undo = c == Command::Undo;
+                    let draft_press =
+                        undo && draft_at_press.is_some_and(|id| Some(id) == self.ws.active);
+                    // A draft-only Undo stays enabled for this gesture even
+                    // after the generic pointer cancellation clears the draft.
+                    let draft_gesture = undo
+                        && self
+                            .undo_draft_press
+                            .is_some_and(|id| Some(id) == self.ws.active);
+                    let response = ui
+                        .add_enabled(
+                            available || draft_press || draft_gesture,
+                            egui::Button::new(label),
+                        )
+                        .on_hover_text(&hint)
+                        .on_disabled_hover_text(&hint);
+                    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+                    if draft_press && (response.is_pointer_button_down_on() || pointer_click) {
+                        self.undo_draft_press = draft_at_press;
+                    }
+                    if response.clicked() {
+                        // Keyboard/accessibility activation is not the pending
+                        // pointer gesture and must not consume its intent.
+                        if undo && pointer_click && self.undo_draft_press.take().is_some() {
+                            self.cancel_edit();
+                            self.focus_grid = true;
+                            ui.ctx().request_repaint();
+                        } else {
+                            command = Some(c);
+                        }
+                    }
+                }
                 if let Some(t) = self.ws.active_tab_mut() {
                     egui::ComboBox::from_id_salt("address-unit")
                         .selected_text(
@@ -713,7 +963,9 @@ impl App {
                                     .selectable_value(&mut t.position.unit, unit, label)
                                     .clicked()
                                 {
-                                    self.focus_grid = true
+                                    self.focus_grid = true;
+                                    self.grid.draft = None;
+                                    self.grid.broke_edit = true;
                                 }
                             }
                         });
@@ -736,7 +988,14 @@ impl App {
                         for t in &self.ws.tabs {
                             ui.push_id(t.id, |ui| {
                                 let r = ui
-                                    .selectable_label(self.ws.active == Some(t.id), t.name())
+                                    .selectable_label(
+                                        self.ws.active == Some(t.id),
+                                        if t.modified() {
+                                            format!("● {}", t.name())
+                                        } else {
+                                            t.name()
+                                        },
+                                    )
                                     .on_hover_text(format!(
                                         "{}\n{} · {:?} / {:?}",
                                         t.path.to_string_lossy(),
@@ -927,10 +1186,13 @@ impl App {
                     ));
                 }
                 ui.label(t.state_label());
+                if t.editable() {
+                    ui.label(MEMORY_NOTICE);
+                }
             });
         } else {
             ui.label("無文件 / No document");
-            ui.label("唯讀工作區 / Read-only workspace");
+            ui.label("工作區 / Workspace");
         }
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -953,6 +1215,39 @@ impl App {
                 i.consume_key(Modifiers::NONE, Key::Escape);
                 fresh
             });
+        if let Some(which) = self.ws.discard_prompt {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
+                let screen = ctx.content_rect();
+                ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
+                ui.heading("未儲存 / Unsaved changes");
+                ui.label(MEMORY_NOTICE);
+                // Keep decisions visible even with many dirty files or a
+                // long background failure. All details remain scrollable.
+                egui::ScrollArea::vertical()
+                    .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
+                    .show(ui, |ui| {
+                        for name in self.ws.dirty_names(which) {
+                            ui.label(name);
+                        }
+                        if let Some(error) = &self.ws.exit_failure {
+                            ui.colored_label(ui.visuals().error_fg_color, error);
+                        }
+                    });
+                if ui.button("取消 / Cancel").clicked() {
+                    answer = Some(false);
+                }
+                if ui.button("捨棄 / Discard").clicked() {
+                    answer = Some(true);
+                }
+            });
+            if let Some(v) = answer.or(escape.then_some(false)) {
+                self.ws.answer_discard(v);
+                self.focus_grid = true;
+                ctx.request_repaint();
+            }
+            return;
+        }
         if let Some(which) = self.ws.close_prompt {
             let mut answer = None;
             egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
@@ -1191,6 +1486,7 @@ impl App {
                             && t.position.bounds == d.bounds
                             && t.position.selection.map(|s| s.range()) == Some(d.original)
                     }) {
+                        t.tail_stop = false;
                         t.position.choose_range(r, t.visible_rows);
                         t.position.reveal_column = true;
                     } else {
@@ -1209,6 +1505,7 @@ impl App {
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.cancel_edit();
             if let Some(picker) = &mut self.picker {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
@@ -1222,9 +1519,11 @@ impl App {
         if self.ws.exit_ready {
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
+                    ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
                     ui.heading("工作錯誤 / Work error");
                     egui::ScrollArea::vertical()
-                        .max_height(220.0)
+                        .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
                         .show(ui, |ui| {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
@@ -1250,6 +1549,7 @@ impl App {
             ctx.request_repaint();
         }
         if !focused {
+            self.cancel_edit();
             self.grid.reset();
             self.ime = false;
             self.keyboard_menu = false;
@@ -1265,12 +1565,29 @@ impl App {
         {
             self.execute(Command::All, &ctx);
         }
+        if std::mem::take(&mut self.grid.broke_edit) {
+            self.ws.break_group();
+        }
+        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        // Keyboard routing cancels the draft before the toolbar sees a
+        // pointer press. Know whether that gesture started with a draft;
+        // only the actual Undo response may claim it.
+        let draft_at_press = if primary_pressed {
+            self.undo_draft_press = None;
+            self.grid.draft.map(|(id, _, _, _)| id)
+        } else {
+            None
+        };
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
-            self.menu(ui);
+            self.menu(ui, draft_at_press);
             self.tabs(ui)
         });
+        // A released/canceled press cannot suppress a later, unrelated Undo.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.undo_draft_press = None;
+        }
         #[cfg(target_os = "linux")]
         self.system_theme
             .update(&ctx, self.theme, previous != self.theme);
@@ -1342,6 +1659,12 @@ impl App {
                 self.execute(c, &ctx);
             }
         }
+        if std::mem::take(&mut self.grid.broke_edit) {
+            self.ws.break_group();
+        }
+        if !ctx.memory(|m| m.has_focus(grid::grid_id())) {
+            self.cancel_edit();
+        }
         self.ws.demand_view(rows, &ctx);
         self.progress_status(&mut status_ui);
         self.status(&mut status_ui);
@@ -1405,6 +1728,951 @@ mod tests {
     fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
         find_texts(out, label).first().copied()
     }
+    struct EditUi {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+        screen: egui::Vec2,
+        temp: crate::workspace::tests::Temp,
+    }
+    impl EditUi {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let app = App::empty(&ctx);
+            Self {
+                ctx,
+                app,
+                time: 0.,
+                screen: egui::vec2(1000., 700.),
+                temp: crate::workspace::tests::Temp::new(),
+            }
+        }
+        fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.frame_with_focus(events, true)
+        }
+        fn frame_with_focus(
+            &mut self,
+            events: Vec<egui::Event>,
+            focused: bool,
+        ) -> egui::FullOutput {
+            self.time += 0.04;
+            let mut out = self.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen)),
+                    time: Some(self.time),
+                    focused,
+                    events,
+                    ..Default::default()
+                },
+                |ui| self.app.frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        }
+        fn open(&mut self, name: &str, data: &[u8], read_only: bool) -> DocumentId {
+            let path = self.temp.0.join(name);
+            std::fs::write(&path, data).unwrap();
+            self.app.ws.launch_open(
+                OpenRequest::new(
+                    path,
+                    OpenOptions {
+                        read_only,
+                        ..Default::default()
+                    },
+                ),
+                &self.ctx,
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.app.ws.opening() {
+                self.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+            self.app.focus_grid = true;
+            self.frame(vec![]);
+            while self.app.ws.busy() {
+                self.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+            self.frame(vec![]);
+            self.app.ws.active.unwrap()
+        }
+        fn key(&mut self, key: Key, mods: Modifiers, text: Option<&str>) {
+            let mut events = vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }];
+            if let Some(text) = text {
+                events.push(egui::Event::Text(text.into()));
+            }
+            events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: mods,
+            });
+            self.frame(events);
+        }
+        fn click(&mut self, label: &str) {
+            let out = self.frame(vec![]);
+            let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+        fn right_click(&mut self, label: &str) {
+            let out = self.frame(vec![]);
+            let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert!(egui::Popup::is_any_open(&self.ctx));
+            self.key(Key::Escape, Modifiers::NONE, None);
+            self.frame(vec![]);
+            assert!(!egui::Popup::is_any_open(&self.ctx));
+        }
+        fn tab(&self) -> &crate::workspace::Tab {
+            self.app.ws.active_tab().unwrap()
+        }
+        fn ctrl() -> Modifiers {
+            Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            }
+        }
+        fn typing(&mut self, key: Key, text: &str) {
+            self.key(key, Modifiers::NONE, Some(text));
+        }
+    }
+    #[test]
+    fn toolbar_undo_click_cancels_draft_before_committed_history() {
+        let mut h = EditUi::new();
+        let id = h.open("toolbar-draft.bin", &[0, 1, 2], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        assert!(h.app.grid.draft.is_some());
+        let summary = h.app.ws.history_summary();
+        let version = h.tab().content_version();
+        assert_eq!(summary.undo, 1);
+        assert!(h.app.history_action(false).1.contains("Cancel draft"));
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "復原 / Undo").unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        assert_eq!(h.tab().content_version(), version);
+        // Real mouse clicks span two frames; leave one held frame between.
+        h.frame(vec![]);
+        h.frame(vec![press(false)]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().id, id);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.tab().content_version(), version);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.tab().content_version(), version + 1);
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert!(!h.tab().modified());
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-draft.bin")).unwrap(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn toolbar_draft_cancel_has_no_stale_gesture_and_preserves_redo() {
+        let mut h = EditUi::new();
+        h.open("toolbar-boundaries.bin", &[0, 1, 2, 3], false);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // No history: Undo is enabled only because of the half-byte.
+        h.click("00");
+        h.typing(Key::A, "a");
+        assert!(h.app.history_action(false).0);
+        h.click("復原 / Undo");
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().content_version(), 0);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert!(!h.app.history_action(false).0);
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.click("02");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        h.click("01");
+        h.typing(Key::A, "a");
+        let summary = h.app.ws.history_summary();
+        assert_eq!((summary.undo, summary.redo), (1, 1));
+        let version = h.tab().content_version();
+        // A short physical click can be delivered in a single frame.
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            press(pos, true),
+            press(pos, false),
+        ]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().content_version(), version);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        // The canceled draft has no stale nibble and a drag-off gesture
+        // cannot swallow the next legitimate Undo click.
+        h.typing(Key::C, "c");
+        assert!(h.app.grid.draft.is_some());
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let outside = egui::pos2(pos.x, pos.y - 30.0);
+        h.frame(vec![egui::Event::PointerMoved(outside)]);
+        h.frame(vec![press(outside, false)]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        assert_eq!(h.tab().content_version(), version);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 2);
+        // Redo is still a normal history move.
+        h.click("重做 / Redo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-boundaries.bin")).unwrap(),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn held_toolbar_draft_gesture_does_not_undo_different_tab_or_survive_focus_loss() {
+        let mut h = EditUi::new();
+        let a = h.open("held-a.bin", &[0, 1], false);
+        h.click("00");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        let b = h.open("held-b.bin", &[2, 3], false);
+        h.click("02");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        h.app.ws.switch(a);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.click("01");
+        h.typing(Key::F, "f");
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(b));
+        h.frame(vec![press(false)]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xcd));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(2));
+        h.app.ws.switch(a);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        h.click("01");
+        h.typing(Key::F, "f");
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        h.frame_with_focus(vec![], false);
+        h.frame(vec![press(false)]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+    }
+
+    #[test]
+    fn ordinary_focus_and_menu_paths_do_not_create_toolbar_draft_intent() {
+        let mut h = EditUi::new();
+        h.open("toolbar-focus.bin", &[0, 1, 2], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        let summary = h.app.ws.history_summary();
+        h.click("02"); // ordinary pointer reselection
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.typing(Key::B, "b");
+        h.frame_with_focus(vec![], false);
+        h.frame(vec![]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click("01");
+        h.typing(Key::C, "c");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.typing(Key::D, "d");
+        // Opening the Edit menu is an ordinary focus change. Its eventual
+        // Undo command (now with no draft) still moves committed history.
+        h.click("編輯 / Edit");
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click(EDIT_LABELS[0]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-focus.bin")).unwrap(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn history_action_reasons_are_shared_and_match_current_document() {
+        let mut h = EditUi::new();
+        fn check(h: &EditUi, redo: bool, enabled: bool, reason: &str) {
+            let (available, hint) = h.app.history_action(redo);
+            assert_eq!(available, enabled);
+            assert!(hint.contains(reason), "{hint}");
+            assert!(hint.contains(&format!("/{}", HISTORY_STEPS)));
+            assert!(hint.contains(&format!("/ {} Bytes", HISTORY_BYTES)));
+            let font = FontId::proportional(14.);
+            h.ctx
+                .fonts_mut(|f| assert!(f.has_glyphs(&font, &hint.replace('\n', " ")), "{hint}"));
+        }
+        h.frame(vec![]);
+        for redo in [false, true] {
+            check(&h, redo, false, "No document");
+        }
+        let a = h.open("history.bin", &[0], false);
+        for redo in [false, true] {
+            check(&h, redo, false, "No history");
+        }
+        h.click("00");
+        h.typing(Key::A, "a");
+        check(&h, false, true, "Cancel draft");
+        h.typing(Key::B, "b");
+        check(&h, false, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        check(&h, true, false, "No history");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        check(&h, true, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        let readonly = h.open("readonly.bin", &[0], true);
+        for redo in [false, true] {
+            check(&h, redo, false, "Requested read-only");
+        }
+        h.open("valid.hex", b":01000000FF00\n:00000001FF\n", false);
+        for redo in [false, true] {
+            check(&h, redo, false, "Browse only");
+        }
+        h.app.ws.switch(readonly);
+        h.app.ws.active_tab_mut().unwrap().permission =
+            bineditor_tool_core::Permission::CapacityReadOnly;
+        for redo in [false, true] {
+            check(&h, redo, false, "Capacity read-only");
+        }
+        // A disabled button must show its tooltip, not just compute a reason.
+        fn has_text(out: &egui::FullOutput, needle: &str) -> bool {
+            fn find(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text().contains(needle),
+                    egui::Shape::Vec(v) => v.iter().any(|s| find(s, needle)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|s| find(&s.shape, needle))
+        }
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "復原 / Undo").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        assert!((0..60).any(|_| has_text(
+            &h.frame(vec![]),
+            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
+        )));
+        h.click("編輯 / Edit");
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, EDIT_LABELS[0]).unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        assert!((0..60).any(|_| has_text(
+            &h.frame(vec![]),
+            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
+        )));
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.ws.switch(a);
+        check(&h, true, true, "Overwrite");
+    }
+
+    #[test]
+    fn right_click_relocation_uses_actual_hex_or_ascii_column() {
+        let mut h = EditUi::new();
+        h.open("right-click.bin", b"qwxy", false);
+        h.click("q");
+        assert!(!h.tab().hex_input);
+        h.right_click("71"); // context click inside the same selected Byte
+        assert!(!h.tab().hex_input);
+        h.right_click("77");
+        assert!(h.tab().hex_input);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+        h.typing(Key::A, "a");
+        h.typing(Key::A, "a");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xaa));
+        h.right_click("y");
+        assert!(!h.tab().hex_input);
+        h.typing(Key::B, "b");
+        h.typing(Key::B, "b");
+        assert_eq!(h.tab().cell(3), Cell::Data(b'y'));
+        h.click("79");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().tail_stop);
+        // Context invocation at the existing selection is not a reselect.
+        h.right_click("AB");
+        assert!(h.tab().tail_stop);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(3), Cell::Data(0xab));
+        h.right_click("71");
+        assert!(!h.tab().tail_stop);
+        assert!(h.tab().hex_input);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xcd));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("right-click.bin")).unwrap(),
+            b"qwxy"
+        );
+    }
+
+    fn check_open_completion_during_edit(committed: bool) {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        let mut h = EditUi::new();
+        let a = h.open("a.bin", &[0, 1, 2], false);
+        let path = h.temp.0.join("b.bin");
+        std::fs::write(&path, [9, 8, 7]).unwrap();
+        h.click("00");
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, false);
+        h.typing(Key::A, "a");
+        if committed {
+            h.typing(Key::B, "b");
+            assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        } else {
+            assert!(h.app.grid.draft.is_some());
+        }
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        assert_eq!(h.app.ws.active, Some(a), "committed={committed}");
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        if committed {
+            h.typing(Key::C, "c");
+            h.typing(Key::D, "d");
+            assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+        } else {
+            assert!(h.app.grid.draft.is_some());
+            h.typing(Key::B, "b");
+        }
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(
+            h.app.ws.tabs.iter().find(|t| t.id != a).unwrap().cell(0),
+            Cell::Data(9)
+        );
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), [0, 1, 2]);
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), [9, 8, 7]);
+    }
+    #[test]
+    fn open_completion_after_draft_or_byte_does_not_steal_edit_focus_draft() {
+        check_open_completion_during_edit(false);
+    }
+    #[test]
+    fn open_completion_after_draft_or_byte_does_not_steal_edit_focus_byte() {
+        check_open_completion_during_edit(true);
+    }
+    #[test]
+    fn existing_tab_open_completion_preserves_active_hex_edit_and_existing_data() {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        for repeat in [false, true] {
+            let mut h = EditUi::new();
+            let a = h.open("active.bin", &[0, 1, 2], false);
+            let b = h.open("existing.bin", &[9, 8, 7], false);
+            h.click("09");
+            h.typing(Key::E, "e");
+            h.typing(Key::F, "f");
+            h.app.ws.switch(a);
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            h.click("00");
+            let path = h.temp.0.join("existing.bin");
+            let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, repeat);
+            // Exercise one path with A_ and the other after a confirmed Byte.
+            h.typing(Key::A, "a");
+            if repeat {
+                h.typing(Key::B, "b");
+            }
+            release.send(()).unwrap();
+            wait_for_checked_open(&h.app.ws);
+            h.frame(vec![]);
+            assert_eq!(h.app.ws.active, Some(a), "repeat={repeat}");
+            assert_eq!(h.app.ws.tabs.len(), 2);
+            if repeat {
+                h.typing(Key::C, "c");
+                h.typing(Key::D, "d");
+                assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+            } else {
+                assert!(h.app.grid.draft.is_some());
+                h.typing(Key::B, "b");
+            }
+            assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+            h.app.ws.switch(b);
+            assert_eq!(h.tab().cell(0), Cell::Data(0xef));
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+            assert_eq!(
+                std::fs::read(h.temp.0.join("existing.bin")).unwrap(),
+                [9, 8, 7]
+            );
+        }
+    }
+
+    #[test]
+    fn open_completion_while_idle_still_activates_new_tab() {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        let mut h = EditUi::new();
+        let a = h.open("idle-a.bin", &[1], false);
+        let path = h.temp.0.join("idle-b.bin");
+        std::fs::write(&path, [2]).unwrap();
+        h.click("01");
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, false);
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        assert_ne!(h.app.ws.active, Some(a));
+        assert_eq!(h.tab().cell(0), Cell::Data(2));
+    }
+
+    #[test]
+    fn physical_modifiers_preserve_draft_and_completed_group() {
+        let mut h = EditUi::new();
+        h.open("physical.bin", &[0, 1, 2, 3], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        // Distinct modifier events precede the native shortcut key.
+        h.key(Key::ControlLeft, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_some());
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().content_version(), 1);
+        h.key(Key::ControlRight, EditUi::ctrl(), None);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+
+        // Explicitly reselect the next Byte, then mixed-case adjacent typing.
+        h.click("01");
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for (first, second, expected) in [
+            (Key::ShiftLeft, Key::B, 0xab),
+            (Key::ShiftRight, Key::C, 0xac),
+        ] {
+            h.typing(Key::A, "a");
+            h.key(first, shift, None);
+            assert!(h.app.grid.draft.is_some());
+            h.key(
+                second,
+                shift,
+                Some(if second == Key::B { "B" } else { "C" }),
+            );
+            assert_eq!(
+                h.tab().cell(if expected == 0xab { 1 } else { 2 }),
+                Cell::Data(expected)
+            );
+        }
+        assert_eq!(h.app.ws.history_summary().undo, 2);
+        // Modifier-only presses preserve draft, unsupported chords still cancel.
+        h.typing(Key::A, "a");
+        let alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        for key in [Key::AltLeft, Key::AltRight, Key::SuperLeft, Key::SuperRight] {
+            h.key(key, alt, None);
+            assert!(h.app.grid.draft.is_some());
+        }
+        h.key(Key::F, alt, Some("f"));
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(3), Cell::Data(3));
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.tab().cell(2), Cell::Data(2));
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+    }
+
+    #[test]
+    fn eof_latch_survives_noop_navigation_and_view_commands() {
+        let mut h = EditUi::new();
+        h.open("tail.bin", &[0x12, 0x34], false);
+        h.click("34");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        for (key, mods) in [
+            (Key::Escape, Modifiers::NONE),
+            (Key::ArrowRight, Modifiers::NONE),
+            (Key::ArrowDown, Modifiers::NONE),
+            (Key::End, Modifiers::NONE),
+            (Key::End, EditUi::ctrl()),
+            (Key::PageDown, Modifiers::NONE),
+            (Key::Backspace, Modifiers::NONE),
+        ] {
+            h.key(key, mods, None);
+            h.typing(Key::C, "c");
+            h.typing(Key::D, "d");
+            assert_eq!(h.tab().cell(1), Cell::Data(0xab), "{key:?}");
+            assert_eq!(h.tab().content_version(), 1);
+        }
+        h.click("1 Byte");
+        h.click("4 Bytes");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xab));
+        h.click("AB"); // explicit reselect, same address intentionally permitted
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+        h.key(Key::ArrowLeft, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.typing(Key::E, "e");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xef));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("tail.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+        // Ctrl+A in an already-single-Byte file is another no-op.
+        h.open("one.bin", &[0x12], false);
+        h.click("12");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+    }
+
+    #[test]
+    fn many_dirty_tabs_and_long_errors_keep_close_actions_accessible() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 440.);
+        for n in 0..25 {
+            let name = format!("{n}-{}.bin", "long-filename-".repeat(12));
+            h.open(&name, &[0], false);
+            assert!(h.app.ws.overwrite(0, 0xff, 0));
+        }
+        for screen in [egui::vec2(680., 440.), egui::vec2(1000., 700.)] {
+            h.screen = screen;
+            h.app.ws.request_close(Close::Exit);
+            let failure = "Long failure: ".repeat(150);
+            h.app.ws.exit_failure = Some(failure.clone());
+            h.app.ws.failure = Some(failure.clone());
+            h.app.ws.request_close(Close::Exit);
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            let out = h.frame(vec![]);
+            for label in ["取消 / Cancel", "捨棄 / Discard"] {
+                let pos = find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"));
+                assert!(pos.x >= 0. && pos.x <= screen.x && pos.y >= 0. && pos.y <= screen.y);
+            }
+            h.click("取消 / Cancel");
+            assert!(h.app.ws.discard_prompt.is_none());
+            assert_eq!(h.app.ws.tabs.len(), 25);
+            // The ordinary error remains available after cancelling exit.
+            assert_eq!(h.app.ws.failure.as_deref(), Some(failure.as_str()));
+            assert_eq!(h.app.ws.history_summary().steps, 25);
+        }
+        h.screen = egui::vec2(680., 440.);
+        h.app.ws.request_close(Close::All);
+        h.app.ws.request_close(Close::All);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.click("捨棄 / Discard");
+        assert!(h.app.ws.tabs.is_empty());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        for file in std::fs::read_dir(&h.temp.0).unwrap() {
+            assert_eq!(std::fs::read(file.unwrap().path()).unwrap(), [0]);
+        }
+
+        // Confirmation to discard is not an acknowledgement of work errors:
+        // the separate Exit action must still be reachable in this viewport.
+        h.open("exit-error.bin", &[0], false);
+        assert!(h.app.ws.overwrite(0, 0xff, 0));
+        h.app.ws.request_close(Close::Exit);
+        let failure = "Long unbroken error: ".repeat(150);
+        h.app.ws.exit_failure = Some(failure.clone());
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.click("捨棄 / Discard");
+        assert!(h.app.ws.exit_ready);
+        assert_eq!(h.app.ws.exit_failure.as_deref(), Some(failure.as_str()));
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "結束 / Exit").expect("visible error acknowledgement");
+        assert!(pos.x >= 0. && pos.x <= h.screen.x && pos.y >= 0. && pos.y <= h.screen.y);
+        h.click("結束 / Exit");
+        assert!(h.app.ws.exit_failure.is_none());
+        assert_eq!(std::fs::read(h.temp.0.join("exit-error.bin")).unwrap(), [0]);
+    }
+    #[test]
+    fn actual_frames_f18_g02_g11_and_read_only_focus() {
+        let mut h = EditUi::new();
+        let data = (0..10u8).collect::<Vec<_>>();
+        let id = h.open("a.bin", &data, false);
+        let t = h.app.ws.active_tab_mut().unwrap();
+        t.position.unit = AddressUnit::FourBytes;
+        t.position
+            .choose_range(ByteRange::new(4, 10).unwrap(), t.visible_rows);
+        h.click("09");
+        assert_eq!(
+            h.tab().position.selection.unwrap().range(),
+            ByteRange::new(9, 10).unwrap()
+        );
+        h.typing(Key::A, "a");
+        assert!(h.app.grid.draft.is_some());
+        assert_eq!(h.tab().cell(9), Cell::Data(9));
+        assert_eq!(h.tab().content_version(), 0);
+        h.typing(Key::A, "A");
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert!(h.tab().modified_at(9));
+        assert_eq!(h.tab().content_version(), 1);
+        assert!(h.tab().tail_stop);
+        h.typing(Key::B, "b");
+        h.typing(Key::B, "b");
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(9), Cell::Data(9));
+        assert!(!h.tab().modified());
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(h.tab().content_version(), 3);
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), data);
+        // New file, independent history. Undo first removes draft, then edit.
+        let other = h.open("b.bin", &data, false);
+        h.click("00");
+        h.typing(Key::F, "F");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "A");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        h.key(
+            Key::Z,
+            Modifiers {
+                shift: true,
+                ..EditUi::ctrl()
+            },
+            None,
+        );
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        let read = h.open("readonly.bin", &data, true);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        h.key(Key::Y, EditUi::ctrl(), None);
+        h.frame(vec![
+            egui::Event::Paste("AA".into()),
+            egui::Event::Text("FF".into()),
+        ]);
+        h.key(Key::Delete, Modifiers::NONE, None);
+        assert_eq!(h.tab().id, read);
+        assert!(!h.tab().editable());
+        assert!(!h.tab().modified());
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+        h.app.ws.switch(other);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.app.ws.switch(id);
+        assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), data);
+        assert_eq!(std::fs::read(h.temp.0.join("readonly.bin")).unwrap(), data);
+    }
+    #[test]
+    fn actual_frames_draft_cancellation_and_rapid_grouping() {
+        let mut h = EditUi::new();
+        let data = vec![0x41; 33];
+        h.open("rapid.bin", &data, false);
+        // Direct selection is setup; edits/commands route through actual frames.
+        let t = h.app.ws.active_tab_mut().unwrap();
+        t.position.choose(15, false, t.visible_rows);
+        h.frame(vec![]);
+        h.typing(Key::A, "a");
+        h.typing(Key::Num5, "5");
+        assert_eq!(h.tab().cell(15), Cell::Data(0xa5));
+        h.typing(Key::B, "B");
+        h.typing(Key::Num2, "2");
+        assert_eq!(h.tab().cell(16), Cell::Data(0xb2));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(h.tab().content_version(), 2);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(15), Cell::Data(0x41));
+        assert_eq!(h.tab().cell(16), Cell::Data(0x41));
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert_eq!(h.tab().cell(15), Cell::Data(0xa5));
+        assert_eq!(h.tab().cell(16), Cell::Data(0xb2));
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        for cancel in [Key::Escape, Key::Backspace, Key::ArrowRight] {
+            h.typing(Key::A, "a");
+            assert!(h.app.grid.draft.is_some());
+            h.key(cancel, Modifiers::NONE, None);
+            assert!(h.app.grid.draft.is_none());
+            assert_eq!(h.tab().content_version(), 4);
+        }
+        for _ in 0..2 {
+            h.frame(vec![
+                egui::Event::Key {
+                    key: Key::F,
+                    physical_key: Some(Key::F),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                },
+                egui::Event::Text("f".into()),
+            ]);
+        }
+        assert!(h.app.grid.draft.is_some());
+        assert_eq!(h.tab().content_version(), 4);
+        h.frame(vec![egui::Event::Key {
+            key: Key::F,
+            physical_key: Some(Key::F),
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.key(Key::A, EditUi::ctrl(), None);
+        let sel = h.tab().position.selection;
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().position.selection, sel);
+        assert_eq!(h.tab().content_version(), 4);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.typing(Key::A, "AA");
+        assert!(h.app.grid.draft.is_none());
+        h.key(
+            Key::B,
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            Some("b"),
+        );
+        assert!(h.app.grid.draft.is_none());
+        h.frame(vec![
+            egui::Event::Text("FF".into()),
+            egui::Event::Paste("FF".into()),
+        ]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().content_version(), 4);
+        assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
+    }
+    #[test]
+    fn actual_frames_dirty_close_cancel_discard_and_clean_undo() {
+        let mut h = EditUi::new();
+        let a = h.open("a.bin", &[0, 1], false);
+        h.click("00");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().modified());
+        let b = h.open("b.bin", &[2, 3], false);
+        h.click("02");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert!(h.tab().modified());
+        h.app.ws.request_close(Close::Page(a));
+        assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(a)));
+        h.frame(vec![]);
+        h.click("取消 / Cancel");
+        assert!(h.app.ws.discard_prompt.is_none());
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        assert_eq!(h.tab().id, b);
+        h.app.ws.request_close(Close::All);
+        h.frame(vec![]);
+        h.click("取消 / Cancel");
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        h.app.ws.request_close(Close::Page(a));
+        h.frame(vec![]);
+        h.click("捨棄 / Discard");
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        assert_eq!(h.tab().id, b);
+        assert_eq!(h.app.ws.history_summary().steps, 1);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(!h.tab().modified());
+        h.app.ws.request_close(Close::All);
+        assert!(h.app.ws.discard_prompt.is_none());
+        assert!(h.app.ws.tabs.is_empty());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), [0, 1]);
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), [2, 3]);
+    }
     #[test]
     fn font_coverage_and_equal_data_width() {
         let ctx = egui::Context::default();
@@ -1413,6 +2681,8 @@ mod tests {
             let ui=FontId::proportional(14.0);
             for label in COMMAND_LABELS.into_iter()
                 .chain(GRID_LABELS)
+                .chain(EDIT_LABELS)
+                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {

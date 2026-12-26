@@ -20,11 +20,33 @@ Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. No files or preferences are saved.
 
-All tabs are browse-only: the status distinguishes future editable
-eligibility, requested read-only and capacity read-only (>256 MiB defined
-bytes). Typing HEX, Cut, Paste, Delete, Undo and Redo never modify the bytes.
-No editing or save command is provided. The numeric text fields remain
-normal text editors.
+## Edit in memory
+
+Only contiguous BIN with editable eligibility (at most 256 MiB) supports
+single-byte overwrite. Explicit Binary .otp/.fpga work the same way.
+Requested read-only, capacity read-only and Intel HEX stay browse-only.
+Click one HEX cell, then type two 0–9/A–F digits: the first is a draft,
+the second commits one Byte and advances one Byte, independent of display unit.
+At the last Byte input stops until you reposition. Esc, Backspace, Ctrl+Z,
+movement, selection, tab change and focus loss cancel a half-byte draft.
+ASCII and multiple selections are not editing targets. Paste, Cut, Delete,
+Insert, saving and batch operations are not available in the grid.
+Numeric text fields retain normal text editing.
+
+Undo (Ctrl+Z; first cancels any draft) and Redo (Ctrl+Y or Ctrl+Shift+Z)
+are available from the Edit menu or toolbar. Adjacent automatic typing
+within 1,000 ms between complete changed bytes groups into one undo entry;
+other commands break the group. Undo/Redo are per tab. All tabs and both
+stacks together retain at most 200 entries and 512 MiB of history, evicting
+whole oldest reachable entries as necessary. A too-large single entry is
+rejected without modifying content. Underlines mark changed bytes and the
+tab dot indicates unsaved differences even if old history was evicted.
+Undo or manual overwrite back to the opened value removes its marker.
+
+Memory changes cannot be saved yet. Closing any modified tab, closing all,
+or exiting shows Discard / Cancel after any background cleanup; only explicit
+Discard loses changes and the tab's history. Cancel is safe. Reopening an
+unchanged source already open preserves its edits and history.
 
 ## Navigate and select
 
@@ -63,7 +85,7 @@ and value in the second line, returning to the cursor when the pointer leaves.
 
 ## Busy, cancellation and errors
 
-Large opens and visible reads use background jobs. A second open can wait
+Opens and read-only/sparse visible reads use background jobs. Editable BIN stays in memory. A second open can wait
 or cancel the current open then wait; only one waiting request is retained.
 The selected source is checked before waiting and at handoff; a changed or
 missing source is rejected and must be selected again.
@@ -76,5 +98,5 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. Editing, copying bytes from the grid, saving,
+The window starts empty. Batch editing, copying bytes from the grid, saving,
 comparison and persistent settings are not provided yet.

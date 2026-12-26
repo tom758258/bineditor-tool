@@ -32,12 +32,16 @@ pub(crate) struct GridState {
     drag_col: u64,
     pub hover: Option<u64>,
     pub context_valid: bool,
+    pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
+    pub broke_edit: bool,
 }
 impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.hover = None;
-        self.context_valid = false
+        self.context_valid = false;
+        self.draft = None;
+        self.broke_edit = true;
     }
 }
 #[derive(Clone, Copy)]
@@ -82,6 +86,11 @@ impl Layout {
     }
     fn row_y(self, row: u64) -> f32 {
         self.rect.top() + self.header + row as f32 * self.row
+    }
+    fn on_hex(self, p: Pos2) -> bool {
+        let y = p.y - self.rect.top() - self.header;
+        let ascii_row = self.below && y.rem_euclid(self.row) >= self.line;
+        !ascii_row && (0..16).any(|col| p.x >= self.hex_x(col) && p.x < self.hex_x(col) + self.cell)
     }
     fn hit(self, p: Pos2, tab: &Tab, rows: u64) -> Option<u64> {
         if !self.rect.contains(p)
@@ -261,6 +270,10 @@ pub(crate) fn draw(
             && ui.input(|i| i.pointer.primary_pressed())
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
+            tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+            tab.tail_stop = false;
+            state.draft = None;
+            state.broke_edit = true;
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
             response.request_focus();
@@ -273,6 +286,10 @@ pub(crate) fn draw(
             && !response.double_clicked()
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
+            tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+            tab.tail_stop = false;
+            state.draft = None;
+            state.broke_edit = true;
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
             response.request_focus();
@@ -281,6 +298,9 @@ pub(crate) fn draw(
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
             tab.position.choose_group(byte, rows);
+            state.draft = None;
+            state.broke_edit = true;
+            tab.tail_stop = false;
         }
         if state.dragging && !down && ui.input(|i| i.pointer.primary_released()) {
             // A genuine double-click already selected the complete display group.
@@ -336,6 +356,8 @@ pub(crate) fn draw(
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
         if response.secondary_clicked() {
+            state.draft = None;
+            state.broke_edit = true;
             let target = pointer.and_then(|p| layout.hit(p, tab, rows));
             state.context_valid = target.is_some();
             if let Some(byte) = target {
@@ -343,6 +365,12 @@ pub(crate) fn draw(
                     let r = s.range();
                     byte >= r.start() && byte < r.end()
                 }) {
+                    // Relocation through a context click has the same input
+                    // column and EOF consequences as other pointer selections.
+                    // A context click inside the existing selection is not a
+                    // reselect and keeps its mode/latch.
+                    tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+                    tab.tail_stop = false;
                     tab.position.choose(byte, false, rows)
                 }
                 response.request_focus()
@@ -529,10 +557,27 @@ pub(crate) fn draw(
                         x += 5.0;
                     }
                 }
+                if tab.modified_at(byte) {
+                    data_painter.line_segment(
+                        [
+                            Pos2::new(area.left() + 2.0, area.bottom() - 3.0),
+                            Pos2::new(area.right() - 2.0, area.bottom() - 3.0),
+                        ],
+                        Stroke::new(2.0, text),
+                    );
+                }
+                let label = if !ascii
+                    && state.draft.is_some_and(|(id, b, v, _)| {
+                        id == tab.id && b == byte && v == tab.content_version()
+                    }) {
+                    format!("{:X}_", state.draft.unwrap().3)
+                } else {
+                    glyph(value, ascii)
+                };
                 data_painter.text(
                     area.center(),
                     Align2::CENTER_CENTER,
-                    glyph(value, ascii),
+                    label,
                     font.clone(),
                     if matches!(value, Cell::Data(_)) {
                         text
