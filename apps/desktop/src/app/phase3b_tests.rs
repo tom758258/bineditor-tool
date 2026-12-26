@@ -1140,15 +1140,20 @@ fn r3_preview_and_submit_copy_failure_retries() {
     h.key(Key::R, EditUi::ctrl(), None);
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("11 FF".into())]);
-    let out = h.frame(vec![]);
-    assert!(find_text(&out, "無變更 / No change").is_some());
-    assert!(
-        find_text(
-            &out,
-            "歷史資料 / History payload: 0x0 (0) Bytes; allocation checked at commit"
-        )
-        .is_some()
-    );
+    // The actual native source label can be much longer under Windows.
+    // Validate the preview contract and scroll the rendered label into view.
+    h.app.pattern_dialog.as_mut().unwrap().name =
+        format!("C:/{}preview.bin", "long source folder/".repeat(16));
+    h.frame(vec![]);
+    let p = h.app.pattern_dialog.as_ref().unwrap().ready_preview().unwrap();
+    assert_eq!(p.history_payload_bytes, 0);
+    assert_eq!(p.changed_bytes, 0);
+    assert_eq!(p.before_first, [0x11, 0xff]);
+    assert_eq!(p.first, [0x11, 0xff]);
+    h.scroll_pattern_labels(&[
+        "無變更 / No change",
+        "歷史資料 / History payload: 0x0 (0) Bytes; allocation checked at commit",
+    ]);
     let history = h.app.ws.history_summary();
     h.click("覆寫 / Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none());

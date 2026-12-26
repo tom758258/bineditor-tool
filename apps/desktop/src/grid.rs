@@ -268,10 +268,22 @@ pub(crate) fn draw(
                 tab.position.scroll(-amount as i64, rows);
             }
         }
+        // An outside cell has no editable address. Keep the existing
+        // selection for viewing, but never route subsequent typing into it.
+        if ((response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()))
+            || response.clicked())
+            && pointer.and_then(|p| layout.hit(p, tab, rows)).is_none()
+        {
+            tab.outside_input_blocked = true;
+            state.draft = None;
+            state.broke_edit = true;
+            state.dragging = false;
+        }
         if response.is_pointer_button_down_on()
             && ui.input(|i| i.pointer.primary_pressed())
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
+            tab.outside_input_blocked = false;
             tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
             tab.tail_stop = false;
             state.draft = None;
@@ -288,6 +300,7 @@ pub(crate) fn draw(
             && !response.double_clicked()
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
+            tab.outside_input_blocked = false;
             tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
             tab.tail_stop = false;
             state.draft = None;
@@ -299,6 +312,8 @@ pub(crate) fn draw(
         if response.double_clicked()
             && let Some(byte) = pointer.and_then(|p| layout.hit(p, tab, rows))
         {
+            tab.outside_input_blocked = false;
+            tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
             tab.position.choose_group(byte, rows);
             state.draft = None;
             state.broke_edit = true;
@@ -362,6 +377,9 @@ pub(crate) fn draw(
             state.broke_edit = true;
             let target = pointer.and_then(|p| layout.hit(p, tab, rows));
             state.context_valid = target.is_some();
+            if target.is_none() {
+                tab.outside_input_blocked = true;
+            }
             if let Some(byte) = target {
                 if !tab.position.selection.is_some_and(|s| {
                     let r = s.range();
@@ -371,6 +389,7 @@ pub(crate) fn draw(
                     // column and EOF consequences as other pointer selections.
                     // A context click inside the existing selection is not a
                     // reselect and keeps its mode/latch.
+                    tab.outside_input_blocked = false;
                     tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
                     tab.tail_stop = false;
                     tab.position.choose(byte, false, rows)
@@ -567,7 +586,7 @@ pub(crate) fn draw(
                         x += 5.0;
                     }
                 }
-                if matches!(value, Cell::Data(_)) && tab.modified_at(byte) {
+                if matches!(value, Cell::Data(_) | Cell::Gap) && tab.modified_at(byte) {
                     data_painter.line_segment(
                         [
                             Pos2::new(area.left() + 2.0, area.bottom() - 3.0),

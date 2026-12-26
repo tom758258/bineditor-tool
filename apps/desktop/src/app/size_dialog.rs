@@ -2,10 +2,13 @@
 //! this dialog owns only input representation, preview and confirmation.
 use super::{
     Radix,
-    edit_dialog::{DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample},
+    edit_dialog::{
+        DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample, sparse_info,
+        sparse_sample,
+    },
     model,
 };
-use crate::workspace::{EditTarget, Workspace};
+use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EDIT_LIMIT, EditOperation, EditPreview, EditRequest, Error,
 };
@@ -33,6 +36,7 @@ enum Form {
 enum Preview {
     Idle,
     Ready(EditPreview, EditRequest),
+    Pending(u64, EditRequest),
     Error(String),
 }
 pub(super) struct SizeDialog {
@@ -178,6 +182,12 @@ impl SizeDialog {
     pub(super) fn is_delete(&self) -> bool {
         matches!(self.form, Form::Delete { .. })
     }
+    pub(super) fn cancel_work(&mut self, ws: &mut Workspace) {
+        if let Preview::Pending(serial, _) = self.state {
+            ws.cancel_preview(serial);
+        }
+        self.cancel();
+    }
     pub(super) fn cancel(&mut self) {
         self.state = Preview::Idle;
         self.outside_confirmed = false;
@@ -195,10 +205,10 @@ impl SizeDialog {
                 by_length,
             } => {
                 let r = delete_range(start, second, *by_length, self.radix)?;
-                if r.end() > self.target.len {
+                if r.end() > self.target.bounds.end() || r.start() < self.target.bounds.start() {
                     return Err(byte_range_error(&Error::OutOfBounds {
                         requested: r,
-                        bounds: ByteRange::new(0, self.target.len).unwrap(),
+                        bounds: self.target.bounds,
                     }));
                 }
                 Ok(EditRequest::Delete(r))
@@ -378,20 +388,35 @@ impl SizeDialog {
         }
         (move_focus, field_changed || mode_changed)
     }
-    fn observe(&mut self, ws: &mut Workspace, changed: bool, allow_submit: bool) {
+    fn observe(
+        &mut self,
+        ws: &mut Workspace,
+        changed: bool,
+        allow_submit: bool,
+        ctx: &egui::Context,
+    ) {
         if changed {
-            self.cancel();
+            self.cancel_work(ws);
             self.error = None;
         }
         if !ws.target_valid(self.target) {
-            self.cancel();
+            self.cancel_work(ws);
             self.state = Preview::Error("目標已變更 / Target changed".into());
+        }
+        if let Preview::Pending(serial, request) = self.state
+            && let Some(result) = ws.take_preview(serial)
+        {
+            self.state = match result {
+                Ok(p) => Preview::Ready(p, request),
+                Err(e) => Preview::Error(byte_range_error(&e)),
+            };
         }
         if allow_submit && matches!(self.state, Preview::Idle) && !ws.editing() {
             self.state = match self.request() {
                 Err(e) => Preview::Error(e),
-                Ok(request) => match ws.resize_preview(self.target, request) {
-                    Ok(p) => Preview::Ready(p, request),
+                Ok(request) => match ws.request_resize_preview(self.target, request, ctx) {
+                    Ok(PreviewResult::Ready(p)) => Preview::Ready(p, request),
+                    Ok(PreviewResult::Pending(serial)) => Preview::Pending(serial, request),
                     Err(e) => Preview::Error(byte_range_error(&e)),
                 },
             };
@@ -413,6 +438,13 @@ impl SizeDialog {
         };
         (outside, p.old_len > 0 && p.new_len == 0)
     }
+    #[cfg(test)]
+    pub(super) fn ready_preview(&self) -> Option<&EditPreview> {
+        match &self.state {
+            Preview::Ready(preview, _) => Some(preview),
+            _ => None,
+        }
+    }
     fn preview_ui(&self, ui: &mut egui::Ui) {
         ui.label(format!("目標 / Target: {}", self.name));
         ui.label(format!(
@@ -420,7 +452,7 @@ impl SizeDialog {
             dual(self.target.len)
         ));
         match &self.state {
-            Preview::Idle => {
+            Preview::Idle | Preview::Pending(..) => {
                 ui.label("等待預覽 / Waiting for preview");
             }
             Preview::Error(e) => {
@@ -432,6 +464,7 @@ impl SizeDialog {
                     dual(p.old_len),
                     dual(p.new_len)
                 ));
+                sparse_info(ui, p);
                 if p.range.is_empty() {
                     ui.label("無變更 / No change");
                 } else {
@@ -478,13 +511,25 @@ impl SizeDialog {
                         ui.label("搬移 / Move: 0 Bytes");
                     }
                     ui.label("修改前 / Before");
-                    if p.before_first.is_empty() {
+                    if let Some(s) = &p.sparse {
+                        sparse_sample(ui, &s.before_cells, &s.before_tail, p.before_omitted, color);
+                    } else if p.before_first.is_empty() {
                         ui.label("無原值 / No previous Bytes");
                     } else {
                         sample(ui, &p.before_first, &p.before_last, p.before_omitted, color);
                     }
                     ui.label("修改後 / After");
-                    if p.first.is_empty() {
+                    if let Some(s) = &p.sparse
+                        && !s.after_cells.is_empty()
+                    {
+                        sparse_sample(
+                            ui,
+                            &s.after_cells,
+                            &s.after_tail,
+                            s.after_omitted,
+                            ui.visuals().text_color(),
+                        );
+                    } else if p.first.is_empty() {
                         ui.label("檔尾 / EOF");
                     } else {
                         sample(
@@ -499,7 +544,14 @@ impl SizeDialog {
                             },
                         );
                     }
-                    let prefix = ByteRange::new(0, p.range.start()).expect("validated prefix");
+                    let prefix = if let Some(s) = &p.sparse {
+                        let start = s.new_bounds.start();
+                        let end = p.range.start().min(s.new_bounds.end()).max(start);
+                        ByteRange::new(start, end).expect("clipped prefix")
+                    } else {
+                        ByteRange::new(self.target.bounds.start(), p.range.start())
+                            .expect("validated prefix")
+                    };
                     ui.label(format!(
                         "保留前段 / Retained prefix: {}",
                         range_label(prefix)
@@ -535,7 +587,7 @@ impl SizeDialog {
                 let mut body = |controls: &mut egui::Ui, preview: &mut egui::Ui| {
                     let changed;
                     (move_focus, changed) = self.controls(controls, enter);
-                    self.observe(ws, changed, allow_submit);
+                    self.observe(ws, changed, allow_submit, &ctx);
                     self.preview_ui(preview);
                 };
                 if wide {
@@ -546,7 +598,7 @@ impl SizeDialog {
                 } else {
                     let changed;
                     (move_focus, changed) = self.controls(ui, enter);
-                    self.observe(ws, changed, allow_submit);
+                    self.observe(ws, changed, allow_submit, &ctx);
                     ui.separator();
                     self.preview_ui(ui);
                 }
@@ -608,7 +660,7 @@ impl SizeDialog {
                         }
                     }
                     Err(e) => {
-                        self.cancel();
+                        self.cancel_work(ws);
                         self.error = Some(byte_range_error(&e));
                     }
                 }
@@ -621,7 +673,7 @@ impl SizeDialog {
                 ctx.request_repaint();
             }
             if ui.button("取消 / Cancel").clicked() {
-                self.cancel();
+                self.cancel_work(ws);
                 action = DialogAction::Close;
             }
         });

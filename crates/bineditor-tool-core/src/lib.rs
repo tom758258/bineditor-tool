@@ -201,7 +201,8 @@ pub use document::{
     EditResult, EditSnapshot, Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET,
     HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistoryMove, HistorySummary,
     MAX_CACHED_PAGES, MAX_READ_BYTES, MemoryUsage, NoControl, OpenOptions, PAGE_SIZE, Permission,
-    PreparedEdit, Progress, ReadMode, ReadStats, Stage, StorageKind, parse_hex_pattern,
+    PreparedEdit, Progress, ReadMode, ReadStats, SparsePreview, Stage, StorageKind,
+    parse_hex_pattern,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};

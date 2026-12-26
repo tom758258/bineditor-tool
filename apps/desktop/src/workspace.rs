@@ -4,7 +4,7 @@ use crate::model::{Position, Selection};
 use bineditor_tool_core::{
     AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview,
     EditRequest, EditResult, Error, Format, FormatChoice, Fragment, History, HistorySummary,
-    OpenOptions, Permission, PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
+    NoControl, OpenOptions, Permission, PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
 };
 use eframe::egui;
 use std::{
@@ -104,6 +104,7 @@ pub(crate) struct Tab {
     demand: Option<Demand>,
     pub visible_rows: u64,
     pub hex_input: bool,
+    pub outside_input_blocked: bool,
     pub tail_stop: bool,
     pub mode: EditMode,
     edit_busy: bool,
@@ -130,6 +131,7 @@ impl Tab {
             demand: None,
             visible_rows: 1,
             hex_input: true,
+            outside_input_blocked: false,
             tail_stop: false,
             mode: EditMode::Overwrite,
             edit_busy: false,
@@ -158,8 +160,8 @@ impl Tab {
         if self.invalid || self.error.is_some() {
             return Cell::Unavailable;
         }
-        if let Some(value) = self.doc.as_ref().and_then(|doc| doc.editable_byte(byte)) {
-            return Cell::Data(value);
+        if let Some(doc) = self.doc.as_ref().filter(|d| d.can_edit()) {
+            return doc.editable_byte(byte).map_or(Cell::Gap, Cell::Data);
         }
         self.view.as_ref().map_or(Cell::Pending, |v| v.cell(byte))
     }
@@ -172,6 +174,9 @@ impl Tab {
             cell => cell,
         }
     }
+    pub fn defined_count(&self) -> u64 {
+        self.defined
+    }
     pub fn selection_defined(&self) -> Option<u64> {
         let r = self.position.selection?.range();
         if self.invalid || self.error.is_some() {
@@ -182,6 +187,9 @@ impl Tab {
         }
         if r == self.position.bounds {
             return Some(self.defined);
+        }
+        if let Some(doc) = self.doc.as_ref().filter(|d| d.can_edit()) {
+            return doc.defined_in(r, &mut NoControl).ok();
         }
         self.count.filter(|(range, _)| *range == r).map(|(_, n)| n)
     }
@@ -254,10 +262,13 @@ impl Tab {
             }
             Placement::Resize | Placement::History if result.changed => {
                 let end = self.position.bounds.end();
-                if end == 0 {
+                if self.position.bounds.is_empty() {
                     self.position.selection = None;
                 } else {
-                    let start = result.range.start().min(end - 1);
+                    let start = result
+                        .range
+                        .start()
+                        .clamp(self.position.bounds.start(), end - 1);
                     let end = if result.new_len < result.old_len {
                         start + 1
                     } else {
@@ -282,17 +293,12 @@ impl Tab {
     }
     pub fn state_label(&self) -> &'static str {
         match self.permission {
-            Permission::Editable
-                if self.format == Format::Binary && self.storage == StorageKind::Contiguous =>
-            {
-                match (self.mode, self.modified()) {
-                    (EditMode::Overwrite, true) => "覆寫 · 修改 / Overwrite · Modified",
-                    (EditMode::Overwrite, false) => "覆寫 / Overwrite · Memory only",
-                    (EditMode::Insert, true) => "插入 · 修改 / Insert · Modified",
-                    (EditMode::Insert, false) => "插入 / Insert · Memory only",
-                }
-            }
-            Permission::Editable => "僅瀏覽 / Browse only",
+            Permission::Editable => match (self.mode, self.modified()) {
+                (EditMode::Overwrite, true) => "覆寫 · 修改 / Overwrite · Modified",
+                (EditMode::Overwrite, false) => "覆寫 / Overwrite · Memory only",
+                (EditMode::Insert, true) => "插入 · 修改 / Insert · Modified",
+                (EditMode::Insert, false) => "插入 / Insert · Memory only",
+            },
             Permission::RequestedReadOnly => "指定唯讀 / Requested read-only",
             Permission::CapacityReadOnly => "超過 256 MiB，唯讀 / Capacity read-only",
         }
@@ -301,6 +307,7 @@ impl Tab {
         self.demand = None;
         self.view = None;
         self.error = None;
+        self.count = None;
         self.cursor_value = None;
     }
 }
@@ -325,10 +332,19 @@ impl Signal {
         self.cancel.load(Ordering::Acquire)
     }
 }
+pub(crate) fn localized_edit_error(e: &Error) -> String {
+    match e {
+        Error::HexShiftOverflow { last, shift } => format!(
+            "位移後檔尾超界 / Shifted last address 0x{last:X} exceeds 0xFFFFFFFF (shift {shift} Bytes)"
+        ),
+        _ => e.to_string(),
+    }
+}
 struct Reporter {
     signal: Arc<Signal>,
     ctx: egui::Context,
     last: Option<Instant>,
+    stage: Option<bineditor_tool_core::Stage>,
 }
 impl Reporter {
     fn new(signal: Arc<Signal>, ctx: egui::Context) -> Self {
@@ -336,6 +352,7 @@ impl Reporter {
             signal,
             ctx,
             last: None,
+            stage: None,
         }
     }
 }
@@ -348,12 +365,14 @@ impl Control for Reporter {
         if self
             .last
             .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(150))
+            || self.stage != Some(p.stage)
             || p.total == Some(p.processed)
         {
             if let Ok(mut slot) = self.signal.progress.lock() {
                 *slot = Some(p)
             }
             self.last = Some(now);
+            self.stage = Some(p.stage);
             self.ctx.request_repaint();
         }
     }
@@ -512,6 +531,10 @@ pub(crate) struct EditTarget {
     pub version: u64,
     pub selection: Option<Selection>,
     pub len: u64,
+    pub bounds: ByteRange,
+    pub append: u64,
+    pub format: Format,
+    pub mode: EditMode,
     pub unit: AddressUnit,
 }
 // Preview metadata is bounded; keep it inline rather than add an infallible
@@ -939,6 +962,13 @@ impl Workspace {
             version: t.version,
             selection: t.position.selection,
             len: t.position.bounds.len(),
+            bounds: t.position.bounds,
+            append: t
+                .doc
+                .as_ref()
+                .map_or(t.position.bounds.end(), Document::append_address),
+            format: t.format,
+            mode: t.mode,
             unit: t.position.unit,
         }
     }
@@ -1041,7 +1071,11 @@ impl Workspace {
         // Insertion preview only calculates moved range and bounded snippets;
         // overwrite scans its actual write span, and both hash the input.
         let scan = if mode == EditMode::Overwrite { len } else { 0 };
-        if scan.saturating_add(pattern.len() as u64) <= SYNC_EDIT_BYTES {
+        if scan
+            .saturating_add(pattern.len() as u64)
+            .saturating_add(t.doc.as_ref().unwrap().edit_work_estimate())
+            <= SYNC_EDIT_BYTES
+        {
             return self
                 .preview(target, start, &pattern, len, mode)
                 .map(PreviewResult::Ready);
@@ -1062,6 +1096,45 @@ impl Workspace {
                 mode,
                 c,
             ))
+        })
+        .map_err(|source| Error::Io {
+            operation: "start preview",
+            source,
+        })?;
+        self.preview_result = None;
+        self.tabs
+            .iter_mut()
+            .find(|t| t.id == target.id)
+            .unwrap()
+            .edit_busy = true;
+        self.edit_work = Some(EditWork {
+            serial,
+            kind: EditWorkKind::Preview { target },
+            job,
+        });
+        self.retain_edit_focus();
+        Ok(PreviewResult::Pending(serial))
+    }
+    pub fn request_resize_preview(
+        &mut self,
+        target: EditTarget,
+        request: EditRequest,
+        ctx: &egui::Context,
+    ) -> Result<PreviewResult, Error> {
+        let t = self.target_tab(target)?;
+        if t.doc.as_ref().unwrap().edit_work_estimate() <= SYNC_EDIT_BYTES {
+            return self
+                .resize_preview(target, request)
+                .map(PreviewResult::Ready);
+        }
+        if !self.large_available() {
+            return Err(Self::busy_error());
+        }
+        let core_id = t.core_id;
+        let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
+        let serial = self.next_id();
+        let job = task(ctx, "preview-resize", move |c| {
+            EditWorkResult::Preview(snapshot.preview_resize(core_id, target.version, request, c))
         })
         .map_err(|source| Error::Io {
             operation: "start preview",
@@ -1269,6 +1342,14 @@ impl Workspace {
     }
     fn variable_work(t: &Tab, start: u64, new_len: u64) -> u64 {
         let old_len = t.position.bounds.len();
+        if t.format == Format::IntelHex {
+            return t.defined.saturating_add(
+                t.doc
+                    .as_ref()
+                    .expect("editable document")
+                    .edit_work_estimate(),
+            );
+        }
         let moved = old_len.saturating_sub(start);
         let changed_len = new_len.abs_diff(old_len);
         let mut work = moved.saturating_add(changed_len);
@@ -1305,9 +1386,14 @@ impl Workspace {
         )?;
         // The immutable background snapshot produces the exact prepared edit;
         // global history budget is not reserved until the UI commits it.
+        let sparse = t.format == Format::IntelHex;
+        if preview.operation != EditOperation::from(mode) {
+            return Err(Error::StaleEdit);
+        }
         let work_len = match mode {
-            EditMode::Overwrite => len,
-            EditMode::Insert => Self::variable_work(t, start, preview.new_len),
+            EditMode::Overwrite => len.saturating_add(t.doc.as_ref().unwrap().edit_work_estimate()),
+            EditMode::Insert => Self::variable_work(t, start, preview.new_len)
+                .saturating_add(if sparse { len } else { 0 }),
         };
         if work_len.max(pattern.len() as u64) > SYNC_EDIT_BYTES {
             let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
@@ -1318,6 +1404,9 @@ impl Workspace {
                 true,
                 ctx,
                 move |c| {
+                    if sparse {
+                        return snapshot.prepare_confirmed_sparse(&expected, &pattern, c);
+                    }
                     let actual = snapshot.preview_pattern(
                         core_id,
                         target.version,
@@ -1334,6 +1423,25 @@ impl Workspace {
                 },
             )
         } else {
+            if sparse {
+                let prepared = t
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .edit_snapshot()?
+                    .prepare_confirmed_sparse(
+                        preview,
+                        &pattern,
+                        &mut bineditor_tool_core::NoControl,
+                    )?;
+                self.break_group();
+                let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
+                let result = self
+                    .history
+                    .commit_prepared(t.doc.as_mut().unwrap(), prepared)?;
+                self.commit_result(target.id, result, Placement::Batch(target.selection));
+                return Ok(());
+            }
             let actual = self.preview(target, start, &pattern, len, mode)?;
             if &actual != preview {
                 return Err(Error::StaleEdit);
@@ -1376,21 +1484,58 @@ impl Workspace {
         // A resize preview reads bounded snippets and validates the entire
         // direction/range. Recompute from the captured revision before any
         // mutable work, including zero-length or same-size no-op requests.
-        let actual = t
-            .doc
-            .as_ref()
-            .unwrap()
-            .preview_resize(core_id, target.version, request)?;
-        if &actual != preview {
+        if preview.id != core_id
+            || preview.version != target.version
+            || preview.old_len != target.len
+        {
+            return Err(Error::StaleEdit);
+        }
+        let sparse = t.format == Format::IntelHex;
+        if sparse
+            && (request != EditRequest::Delete(preview.range)
+                || preview.operation != EditOperation::Delete)
+        {
             return Err(Error::StaleEdit);
         }
         let work_len = Self::variable_work(t, preview.range.start(), preview.new_len);
-        if work_len > SYNC_EDIT_BYTES && preview.old_len != preview.new_len {
+        if work_len > SYNC_EDIT_BYTES
+            && (preview.old_len != preview.new_len || t.format == Format::IntelHex)
+        {
             let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
+            let expected = preview.clone();
             self.start_preparation(target, Placement::Resize, true, ctx, move |c| {
+                if sparse {
+                    return snapshot.prepare_confirmed_sparse(&expected, &[], c);
+                }
+                if snapshot.preview_resize(core_id, target.version, request, c)? != expected {
+                    return Err(Error::StaleEdit);
+                }
                 snapshot.prepare_resize(core_id, target.version, request, c)
             })
         } else {
+            if sparse {
+                let prepared = t
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .edit_snapshot()?
+                    .prepare_confirmed_sparse(preview, &[], &mut bineditor_tool_core::NoControl)?;
+                self.break_group();
+                let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
+                let result = self
+                    .history
+                    .commit_prepared(t.doc.as_mut().unwrap(), prepared)?;
+                self.commit_result(target.id, result, Placement::Resize);
+                return Ok(());
+            }
+            let actual =
+                t.doc
+                    .as_ref()
+                    .unwrap()
+                    .preview_resize(core_id, target.version, request)?;
+            if &actual != preview {
+                return Err(Error::StaleEdit);
+            }
             self.break_group();
             let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
             let result = self.history.apply_resize(
@@ -1425,8 +1570,9 @@ impl Workspace {
                 .as_ref()
                 .unwrap()
                 .validate_pattern(core_id, target.version, byte, 1, 1, mode)?;
-            if mode == EditMode::Insert
-                && Self::variable_work(t, byte, target.len + 1) > SYNC_EDIT_BYTES
+            if (mode == EditMode::Insert
+                && Self::variable_work(t, byte, target.len + 1) > SYNC_EDIT_BYTES)
+                || t.doc.as_ref().unwrap().edit_work_estimate() > SYNC_EDIT_BYTES
             {
                 let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
                 self.start_preparation(target, Placement::Typed(Some(time)), false, ctx, move |c| {
@@ -1448,7 +1594,10 @@ impl Workspace {
             }
         })();
         if let Err(e) = result {
-            self.record_failure(format!("修改失敗 / Edit failed: {e}"));
+            self.record_failure(format!(
+                "修改失敗 / Edit failed: {}",
+                localized_edit_error(&e)
+            ));
             false
         } else {
             true
@@ -1467,14 +1616,21 @@ impl Workspace {
                 return Ok(());
             }
             let replay = self.history.prepare_move(core_id, redo)?;
-            let work_len = match replay.operation() {
-                EditOperation::Overwrite => replay.range().len(),
-                EditOperation::Insert
-                | EditOperation::Expand
-                | EditOperation::Delete
-                | EditOperation::Crop => {
-                    let new_len = replay.resulting_len(target.len)?;
-                    Self::variable_work(t, replay.range().start(), new_len)
+            let work_len = if let Some(work) = replay.sparse_work_estimate() {
+                work.saturating_add(t.doc.as_ref().unwrap().edit_work_estimate())
+            } else {
+                match replay.operation() {
+                    EditOperation::Overwrite => replay
+                        .range()
+                        .len()
+                        .saturating_add(t.doc.as_ref().unwrap().edit_work_estimate()),
+                    EditOperation::Insert
+                    | EditOperation::Expand
+                    | EditOperation::Delete
+                    | EditOperation::Crop => {
+                        let new_len = replay.resulting_len(target.len)?;
+                        Self::variable_work(t, replay.range().start(), new_len)
+                    }
                 }
             };
             if work_len > SYNC_EDIT_BYTES {
@@ -1549,7 +1705,10 @@ impl Workspace {
                     && let Err(ref e) = result
                     && !matches!(e, Error::Cancelled | Error::StaleEdit)
                 {
-                    self.record_failure(format!("預覽失敗 / Preview failed: {e}"));
+                    self.record_failure(format!(
+                        "預覽失敗 / Preview failed: {}",
+                        localized_edit_error(e)
+                    ));
                 }
                 if self.active == Some(target.id) {
                     self.retain_edit_focus();
@@ -1604,11 +1763,14 @@ impl Workspace {
             if matches!(e, Error::Cancelled) {
                 self.success("已取消 / Cancelled");
             } else {
-                self.record_failure(format!("修改失敗 / Edit failed: {e}"));
+                self.record_failure(format!(
+                    "修改失敗 / Edit failed: {}",
+                    localized_edit_error(e)
+                ));
             }
         }
         if completion {
-            self.edit_completion = Some(result.map_err(|e| e.to_string()));
+            self.edit_completion = Some(result.map_err(|e| localized_edit_error(&e)));
         }
     }
     pub fn dirty_names(&self, which: Close) -> Vec<String> {
@@ -4292,7 +4454,15 @@ pub(crate) mod tests {
         ] {
             let source_error = matches!(error, Error::SourceChanged);
             let mut w = Workspace::default();
-            open(&mut w, hex.clone(), OpenOptions::default(), &ctx);
+            open(
+                &mut w,
+                hex.clone(),
+                OpenOptions {
+                    read_only: true,
+                    ..Default::default()
+                },
+                &ctx,
+            );
             view(&mut w, &ctx, 1);
             let serial = w.next_id();
             let t = w.active_tab_mut().unwrap();
@@ -4451,5 +4621,156 @@ pub(crate) mod tests {
                 assert_eq!(w.failure.is_some(), real_failure);
             }
         }
+    }
+    #[test]
+    fn sparse_background_prepare_cancel_and_cross_page_commit() {
+        let tmp = Temp::new();
+        let source = b":01000000AA55\n:020000040010EA\n:01000300BB41\n:00000001FF\n";
+        let a_path = tmp.file("sparse-work.hex", source);
+        let b_path = tmp.file("other.bin", b"\x00\x01");
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, a_path.clone(), OpenOptions::default(), &ctx);
+        let a = w.active.unwrap();
+        open(&mut w, b_path.clone(), OpenOptions::default(), &ctx);
+        let b = w.active.unwrap();
+        w.switch(a);
+        let target = w.edit_target().unwrap();
+        let len = SYNC_EDIT_BYTES + 17;
+        let p = preview_wait(&mut w, &ctx, target, 1, &[0xff], len, EditMode::Overwrite);
+        w.submit(target, &p, vec![0xff], &ctx).unwrap();
+        assert!(w.editing());
+        w.switch(b);
+        assert!(w.type_byte(0, 0x22, 0, &ctx));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !w.edit_work.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        w.cancel_edit_work();
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert!(matches!(w.take_edit_completion(), Some(Err(_))));
+        assert_eq!(w.active, Some(b));
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0x22));
+        let t = w.tabs.iter().find(|t| t.id == a).unwrap();
+        assert_eq!(t.cell(1), Cell::Gap);
+        assert_eq!(t.defined_count(), 2);
+        assert_eq!(t.version, 0);
+        assert_eq!(w.history_summary().steps, 1);
+        w.switch(a);
+        let target = w.edit_target().unwrap();
+        let p = preview_wait(&mut w, &ctx, target, 1, &[0xff], len, EditMode::Overwrite);
+        w.submit(target, &p, vec![0xff], &ctx).unwrap();
+        w.switch(b);
+        w.history_move_with_context(false, &ctx);
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert!(matches!(w.take_edit_completion(), Some(Ok(()))));
+        assert_eq!(w.active, Some(b));
+        assert_eq!(w.history_summary().redo, 1);
+        let t = w.tabs.iter().find(|t| t.id == a).unwrap();
+        assert_eq!(t.cell(1), Cell::Data(0xff));
+        assert_eq!(t.cell(len), Cell::Data(0xff));
+        assert_eq!(t.cell(len + 1), Cell::Gap);
+        assert_eq!(t.defined_count(), len + 2);
+        assert_eq!(t.version, 1);
+        assert!(t.modified());
+        w.switch(a);
+        w.history_move_with_context(false, &ctx);
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert_eq!(w.active_tab().unwrap().defined_count(), 2);
+        assert!(!w.active_tab().unwrap().modified());
+        assert_eq!(fs::read(a_path).unwrap(), source);
+        assert_eq!(fs::read(b_path).unwrap(), [0, 1]);
+    }
+    #[test]
+    fn sparse_review_large_empty_insert_and_clear_replay_are_background() {
+        let tmp = Temp::new();
+        let source = b":00000001FF\n";
+        let path = tmp.file("empty.hex", source);
+        let bpath = tmp.file("other.bin", &[1, 2]);
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, path.clone(), OpenOptions::default(), &ctx);
+        let a = w.active.unwrap();
+        open(&mut w, bpath.clone(), OpenOptions::default(), &ctx);
+        let b = w.active.unwrap();
+        w.switch(a);
+        let len = SYNC_EDIT_BYTES + 17;
+        let target = w.edit_target().unwrap();
+        let p = preview_wait(&mut w, &ctx, target, 0, &[0xaa], len, EditMode::Insert);
+        w.submit(target, &p, vec![0xaa], &ctx).unwrap();
+        assert!(
+            w.editing(),
+            "large empty insertion must be cancellable before adoption"
+        );
+        w.switch(b);
+        assert!(w.type_byte(0, 0x22, 1, &ctx));
+        w.cancel_edit_work();
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert!(matches!(w.take_edit_completion(), Some(Err(_))));
+        w.switch(a);
+        assert_eq!(w.active_tab().unwrap().defined_count(), 0);
+        assert_eq!(w.active_tab().unwrap().version, 0);
+        let target = w.edit_target().unwrap();
+        let p = preview_wait(&mut w, &ctx, target, 0, &[0xaa], len, EditMode::Insert);
+        w.submit(target, &p, vec![0xaa], &ctx).unwrap();
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert!(matches!(w.take_edit_completion(), Some(Ok(()))));
+        assert_eq!(w.active_tab().unwrap().defined_count(), len);
+        let target = w.edit_target().unwrap();
+        let req = EditRequest::Delete(ByteRange::new(0, len).unwrap());
+        let p = w.resize_preview(target, req).unwrap();
+        w.submit_resize(target, &p, req, &ctx).unwrap();
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert!(matches!(w.take_edit_completion(), Some(Ok(()))));
+        assert_eq!(w.active_tab().unwrap().defined_count(), 0);
+        let version = w.active_tab().unwrap().version;
+        let summary = w.history_summary();
+        w.history_move_with_context(false, &ctx);
+        assert!(
+            w.editing(),
+            "large clear Undo must be cancellable before adoption"
+        );
+        w.cancel_edit_work();
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert_eq!(w.active_tab().unwrap().defined_count(), 0);
+        assert_eq!(w.active_tab().unwrap().version, version);
+        assert_eq!(w.history_summary(), summary);
+        w.history_move_with_context(false, &ctx);
+        assert!(w.editing());
+        w.switch(b);
+        w.history_move_with_context(false, &ctx);
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert_eq!(w.active, Some(b));
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(1));
+        w.switch(a);
+        assert_eq!(w.active_tab().unwrap().defined_count(), len);
+        assert_eq!(w.active_tab().unwrap().cell(len - 1), Cell::Data(0xaa));
+        w.history_move_with_context(true, &ctx);
+        pump(&mut w, &ctx, |w| !w.editing());
+        assert_eq!(w.active_tab().unwrap().defined_count(), 0);
+        assert_eq!(fs::read(path).unwrap(), source);
+        assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
+    }
+    #[test]
+    fn sparse_review_reporter_resets_completed_previous_stage() {
+        use bineditor_tool_core::Stage;
+        let signal = Signal::new();
+        let mut reporter = Reporter::new(signal.clone(), egui::Context::default());
+        reporter.progress(Progress {
+            stage: Stage::PreviewEdit,
+            processed: 10,
+            total: Some(10),
+        });
+        assert_eq!(signal.progress.lock().unwrap().unwrap().processed, 10);
+        reporter.progress(Progress {
+            stage: Stage::PrepareEdit,
+            processed: 0,
+            total: None,
+        });
+        let p = signal.progress.lock().unwrap().unwrap();
+        assert_eq!(p.stage, Stage::PrepareEdit);
+        assert_eq!(p.processed, 0);
+        assert_eq!(p.total, None);
     }
 }

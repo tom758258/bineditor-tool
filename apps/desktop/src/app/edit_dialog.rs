@@ -35,7 +35,10 @@ enum Amount {
 
 // Keep the Core's structured range context, and explain the actionable
 // distinction between extending an overwrite and using an insertion.
-fn pattern_error(mode: EditMode, error: &Error) -> String {
+fn pattern_error(mode: EditMode, error: &Error, sparse: bool) -> String {
+    if sparse {
+        return crate::workspace::localized_edit_error(error);
+    }
     if mode == EditMode::Overwrite
         && let Error::OutOfBounds { requested, bounds } = error
         && requested.end() > bounds.end()
@@ -179,6 +182,70 @@ pub(super) fn sample(
     }
     if !last.is_empty() {
         ui.colored_label(color, hex(last));
+    }
+}
+pub(super) fn sparse_sample(
+    ui: &mut egui::Ui,
+    first: &[Option<u8>],
+    last: &[Option<u8>],
+    omitted: u64,
+    color: egui::Color32,
+) {
+    let format = |cells: &[Option<u8>]| {
+        cells
+            .iter()
+            .map(|v| v.map_or_else(|| "—".into(), |b| format!("{b:02X}")))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    ui.colored_label(color, format(first));
+    if omitted > 0 {
+        ui.label(format!("… {} Bytes", dual(omitted)));
+    }
+    if !last.is_empty() {
+        ui.colored_label(color, format(last));
+    }
+}
+pub(super) const HEX_SHIFT_WARNING: &str = "位移不修正指標, 跳址目標或 03/05 起始記錄 / Shift does not update pointers, jump targets or 03/05 start records";
+pub(super) fn sparse_info(ui: &mut egui::Ui, p: &EditPreview) {
+    if let Some(s) = &p.sparse {
+        ui.label(format!(
+            "有效資料 / Defined: {} → {} Bytes",
+            dual(s.old_defined),
+            dual(s.new_defined)
+        ));
+        if s.moved_segments > 0 {
+            ui.label(format!(
+                "移動區段 / Moved segments: {} · 位移 / Shift: {} Bytes",
+                s.moved_segments,
+                dual(s.shift_bytes)
+            ));
+            ui.label(HEX_SHIFT_WARNING);
+        } else if p.operation != bineditor_tool_core::EditOperation::Overwrite {
+            ui.label(format!(
+                "處理長度 / Operation length: {} Bytes · 無搬移 / No movement",
+                dual(p.range.len())
+            ));
+        }
+        if p.operation == bineditor_tool_core::EditOperation::Delete {
+            ui.label(format!(
+                "移除 / Removed: {} Bytes · 未定義 / Gaps: {}",
+                dual(s.removed_defined),
+                dual(p.range.len() - s.removed_defined)
+            ));
+        } else {
+            ui.label(format!(
+                "新增有效資料 / Newly defined: {} Bytes",
+                dual(s.new_defined - s.old_defined)
+            ));
+        }
+        for (label, r) in [("Before", s.old_bounds), ("After", s.new_bounds)] {
+            ui.label(if r.is_empty() {
+                format!("{label}: 0 Bytes")
+            } else {
+                format!("{label}: 0x{:X}–0x{:X}", r.start(), r.end() - 1)
+            });
+        }
     }
 }
 fn pattern_sample(len: u64, pattern: &[u8]) -> (Vec<u8>, Vec<u8>, u64) {
@@ -474,11 +541,13 @@ impl PatternDialog {
     fn request(&self) -> Result<Request<'_>, String> {
         let pattern = self.parsed.bytes()?;
         let start = if self.params.append && self.params.kind == EditKind::Insert {
-            self.target.len
+            self.target.append
         } else if let Some(s) = self.target.selection {
             s.range().start()
-        } else if self.params.kind == EditKind::Insert {
-            0
+        } else if self.params.kind == EditKind::Insert
+            && self.target.format == bineditor_tool_core::Format::Binary
+        {
+            self.target.append
         } else {
             return Err("無選區 / No selection".into());
         };
@@ -534,7 +603,11 @@ impl PatternDialog {
         {
             self.state = match r {
                 Ok(p) => State::Ready(p),
-                Err(e) => State::Error(pattern_error(self.params.kind.mode(), &e)),
+                Err(e) => State::Error(pattern_error(
+                    self.params.kind.mode(),
+                    &e,
+                    self.target.format == bineditor_tool_core::Format::IntelHex,
+                )),
             };
         }
         if !ws.target_valid(self.target) {
@@ -561,7 +634,11 @@ impl PatternDialog {
             ) {
                 Ok(PreviewResult::Ready(p)) => State::Ready(p),
                 Ok(PreviewResult::Pending(serial)) => State::Pending(serial),
-                Err(e) => State::Error(pattern_error(self.params.kind.mode(), &e)),
+                Err(e) => State::Error(pattern_error(
+                    self.params.kind.mode(),
+                    &e,
+                    self.target.format == bineditor_tool_core::Format::IntelHex,
+                )),
             },
         };
     }
@@ -695,6 +772,13 @@ impl PatternDialog {
                     ),
         )
     }
+    #[cfg(test)]
+    pub(super) fn ready_preview(&self) -> Option<&EditPreview> {
+        match &self.state {
+            State::Ready(preview) => Some(preview),
+            _ => None,
+        }
+    }
     pub(super) fn preview_pending(&self) -> bool {
         matches!(self.state, State::Pending(_))
     }
@@ -745,6 +829,7 @@ impl PatternDialog {
                     dual(p.old_len),
                     dual(p.new_len)
                 ));
+                sparse_info(ui, p);
                 if let Some(r) = p.moved_range {
                     ui.colored_label(
                         if ui.visuals().dark_mode {
@@ -778,7 +863,17 @@ impl PatternDialog {
                     ui.label("無變更 / No change");
                 }
                 ui.label("修改前 / Before");
-                if p.before_first.is_empty() {
+                if let Some(s) = &p.sparse
+                    && !s.before_cells.is_empty()
+                {
+                    sparse_sample(
+                        ui,
+                        &s.before_cells,
+                        &s.before_tail,
+                        p.before_omitted,
+                        ui.visuals().text_color(),
+                    );
+                } else if p.before_first.is_empty() {
                     ui.label("無原值 / No previous Bytes");
                 } else {
                     sample(
@@ -906,8 +1001,13 @@ impl PatternDialog {
             {
                 let result = self.request().and_then(|r| copy_pattern(r.pattern));
                 match result.and_then(|pattern| {
-                    ws.submit(self.target, p, pattern, &ctx)
-                        .map_err(|e| pattern_error(self.params.kind.mode(), &e))
+                    ws.submit(self.target, p, pattern, &ctx).map_err(|e| {
+                        pattern_error(
+                            self.params.kind.mode(),
+                            &e,
+                            self.target.format == bineditor_tool_core::Format::IntelHex,
+                        )
+                    })
                 }) {
                     Ok(()) => {
                         action = if ws.completion_pending() {
@@ -948,13 +1048,16 @@ mod tests {
             requested: bineditor_tool_core::ByteRange::new(3, 5).unwrap(),
             bounds: bineditor_tool_core::ByteRange::new(0, 4).unwrap(),
         };
-        let hint = pattern_error(EditMode::Overwrite, &error);
+        let hint = pattern_error(EditMode::Overwrite, &error, false);
         assert!(hint.contains("Expand file first"));
         assert!(hint.contains("0x3～0x4"));
         assert!(hint.contains("EOF 0x3"));
         assert!(hint.contains("Missing 0x1 (1) Bytes"));
         assert!(!hint.contains("ByteRange"));
-        assert_eq!(pattern_error(EditMode::Insert, &error), error.to_string());
+        assert_eq!(
+            pattern_error(EditMode::Insert, &error, false),
+            error.to_string()
+        );
         for error in [
             Error::StaleEdit,
             Error::Cancelled,
@@ -967,7 +1070,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                pattern_error(EditMode::Overwrite, &error),
+                pattern_error(EditMode::Overwrite, &error, false),
                 error.to_string()
             );
         }

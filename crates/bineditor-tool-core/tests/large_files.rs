@@ -440,3 +440,204 @@ fn actual_bin_overwrite_threshold_3a() {
         );
     }
 }
+
+fn verify_text_hash(path: &std::path::Path, doc: &Document) {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut f = File::open(path).unwrap();
+    let mut hash = Sha256::new();
+    let mut b = vec![0; 128 * 1024];
+    loop {
+        let n = f.read(&mut b).unwrap();
+        if n == 0 {
+            break;
+        }
+        hash.update(&b[..n]);
+    }
+    let digest: [u8; 32] = hash.finalize().into();
+    assert_eq!(doc.source_opt().unwrap().fingerprint(), Some(digest));
+}
+#[test]
+#[ignore = "actual sparse 4 GiB span; manual, serial"]
+fn actual_sparse_edit_wide() {
+    let t = Temp::new();
+    let path = t.path("wide.hex");
+    preflight(&t.path(""), 64 * 1024 * 1024, 128 * 1024 * 1024);
+    generate(&path, &[(0, 65536), (0xffff0000, 65536)], false, false, 128);
+    let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+    let mut h = History::default();
+    let id = d.id();
+    assert_eq!(d.defined_bytes(), 131072);
+    assert_eq!(d.bounds().len(), 1 << 32);
+    for (a, v) in [(0x10000, 0x11), (0xfffeffff, 0xff)] {
+        {
+            let ver = d.version();
+            h.overwrite(&mut d, id, ver, a, v, 0)
+        }
+        .unwrap();
+        assert_eq!(d.editable_byte(a), Some(v));
+        h.break_group();
+    }
+    assert_eq!(d.defined_bytes(), 131074);
+    h.undo(&mut d, id, 2).unwrap();
+    h.undo(&mut d, id, 3).unwrap();
+    assert_eq!(d.defined_bytes(), 131072);
+    assert!(!d.modified());
+    h.redo(&mut d, id, 4).unwrap();
+    h.redo(&mut d, id, 5).unwrap();
+    assert_eq!(d.defined_bytes(), 131074);
+    assert_eq!(d.bounds().len(), 1 << 32);
+    verify_text_hash(&path, &d);
+    println!(
+        "wide actual {:?} {:?} {}",
+        d.memory_usage(),
+        h.summary(id),
+        rss()
+    );
+}
+#[test]
+#[ignore = "actual 256 MiB HEX with inner holes, 4 serial physical files"]
+fn actual_sparse_edit_threshold() {
+    let q = EDIT_LIMIT;
+    for (n, dup) in [(q - 1, false), (q, false), (q + 1, false), (q, true)] {
+        let t = Temp::new();
+        let path = t.path("capacity.hex");
+        preflight(&t.path(""), 850 * 1024 * 1024, 1536 * 1024 * 1024);
+        // Same fixed known A5 bytes, with 0/1/2 interior holes. Power-of
+        // two page boundaries are split so each base record remains exact.
+        let ranges = if n == q - 1 {
+            vec![(0, 0x1000), (0x1002, q + 1 - 0x1002)]
+        } else if n == q {
+            vec![(0, 0x1000), (0x1001, q + 1 - 0x1001)]
+        } else {
+            vec![(0, q + 1)]
+        };
+        let mut split = Vec::new();
+        for (mut start, mut len) in ranges {
+            while len > 0 {
+                let take = len.min(65536 - (start & 65535));
+                split.push((start, take));
+                start += take;
+                len -= take;
+            }
+        }
+        let begin = Instant::now();
+        generate(&path, &split, false, dup, 128);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let id = d.id();
+        let mut h = History::default();
+        assert_eq!(d.defined_bytes(), n);
+        if n <= q {
+            assert!(d.can_edit());
+            if n == q - 1 {
+                h.overwrite(&mut d, id, 0, 0x1000, 0xff, 0).unwrap();
+                assert_eq!(d.defined_bytes(), q);
+                assert!(h.overwrite(&mut d, id, 1, 0x1001, 0xff, 0).is_err());
+                h.undo(&mut d, id, 1).unwrap();
+                assert_eq!(d.defined_bytes(), q - 1);
+            } else {
+                let summary = h.summary(id);
+                assert!(
+                    h.apply_pattern(&mut d, id, 0, 0xfff, &[0x22, 0xff], 2, EditMode::Overwrite)
+                        .is_err()
+                );
+                assert_eq!(d.editable_byte(0xfff), Some(0xa5));
+                assert_eq!(d.editable_byte(0x1000), None);
+                assert_eq!(h.summary(id), summary);
+                h.overwrite(&mut d, id, 0, 0xfff, 0x22, 0).unwrap();
+                assert_eq!(d.defined_bytes(), q);
+                h.undo(&mut d, id, 1).unwrap();
+            }
+            assert!(!d.modified());
+        } else {
+            assert!(!d.can_edit());
+            assert!(matches!(
+                h.overwrite(&mut d, id, 0, 0xfff, 0x22, 0),
+                Err(Error::EditUnavailable)
+            ));
+        }
+        verify_text_hash(&path, &d);
+        println!(
+            "threshold {n} duplicate={dup} {:?} elapsed={:?} {}",
+            d.memory_usage(),
+            begin.elapsed(),
+            rss()
+        );
+    }
+}
+#[test]
+#[ignore = "actual sparse exchange and physical cross-document history budget"]
+fn actual_sparse_history_capacity() {
+    let t = Temp::new();
+    let path = t.path("holes.hex");
+    preflight(&t.path(""), 64 * 1024 * 1024, 1700 * 1024 * 1024);
+    let n = 16 * 1024 * 1024;
+    generate(&path, &[(0, 1), (n - 1, 1)], false, false, 1);
+    let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+    let id = d.id();
+    let mut h = History::default();
+    h.apply_pattern(&mut d, id, 0, 0, &[0xff], n, EditMode::Overwrite)
+        .unwrap();
+    let cost = h.summary(id).bytes;
+    for _ in 0..3 {
+        {
+            let v = d.version();
+            h.undo(&mut d, id, v)
+        }
+        .unwrap();
+        assert_eq!(h.summary(id).bytes, cost);
+        assert_eq!(d.defined_bytes(), 2);
+        assert_eq!(d.editable_byte(1), None);
+        {
+            let v = d.version();
+            h.redo(&mut d, id, v)
+        }
+        .unwrap();
+        assert_eq!(h.summary(id).bytes, cost);
+        assert_eq!(d.defined_bytes(), n);
+        assert_eq!(d.editable_byte(n - 2), Some(0xff));
+    }
+    let mut b = Document::new_bin(EDIT_LIMIT, &[0]).unwrap();
+    let bid = b.id();
+    h.apply_pattern(&mut b, bid, 0, 0, &[1], EDIT_LIMIT, EditMode::Overwrite)
+        .unwrap();
+    h.apply_pattern(
+        &mut b,
+        bid,
+        1,
+        0,
+        &[2],
+        EDIT_LIMIT - n - 1024 * 1024,
+        EditMode::Overwrite,
+    )
+    .unwrap();
+    let prior = h.summary(id);
+    assert!(prior.bytes < HISTORY_BYTES && prior.bytes > HISTORY_BYTES - 2 * 1024 * 1024);
+    let r = h
+        .apply_pattern(
+            &mut b,
+            bid,
+            2,
+            0,
+            &[3],
+            2 * 1024 * 1024,
+            EditMode::Overwrite,
+        )
+        .unwrap();
+    assert_eq!(r.evicted, 1);
+    assert_eq!(h.summary(id).undo, 0);
+    assert!(d.modified());
+    let cost = h.summary(bid).bytes;
+    h.undo(&mut b, bid, 3).unwrap();
+    h.redo(&mut b, bid, 4).unwrap();
+    assert_eq!(h.summary(bid).bytes, cost);
+    h.forget(id);
+    verify_text_hash(&path, &d);
+    println!(
+        "history prior {:?}, after {:?}; HEX {:?}; {}",
+        prior,
+        h.summary(bid),
+        d.memory_usage(),
+        rss()
+    );
+}

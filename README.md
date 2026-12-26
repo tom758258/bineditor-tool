@@ -8,7 +8,9 @@ workspace with independent tabs, sparse data display, exact byte navigation,
 and selection. Display grouping is 1, 2, or 4 bytes/address. Editable contiguous
 BIN supports new unnamed documents, single-Byte HEX overwrite/insertion,
 pattern writes, repetition, filling a selection, range deletion, expansion and
-cropping (including clearing). Undo/Redo is per document
+cropping (including clearing). Editable Intel HEX supports sparse overwrite,
+insertion, repetition, selection fill and absolute range deletion (including
+clearing), but not expansion/cropping. Undo/Redo is per document
 with global limits. All changes are in memory: saving and writing sources
 remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
@@ -137,11 +139,12 @@ The ignored `actual_short_record_capacity_34` additionally verifies 16-byte
 records at 128/192/256 MiB and 128-byte records at 192/256 MiB without raising
 the working-allocation ceiling.
 
-### Memory BIN editing
+### Memory BIN and Intel HEX editing
 
 - Editable contiguous BIN documents and new unnamed BIN documents are limited
-  to 256 MiB. Requested read-only files, capacity-read-only files and Intel HEX
-  are not editable in this phase.
+  to 256 MiB. Intel HEX editing is limited to 256 MiB of defined data,
+  independent of address span. Requested read-only and capacity-read-only
+  files remain protected.
 - Core validates whole operations before committing them. Overwrite cannot
   extend a document; insertion and expansion can grow it up to the limit.
   Range deletion shifts the surviving tail forward; cropping removes the tail.
@@ -151,7 +154,13 @@ the working-allocation ceiling.
   opened snapshot. Original values are retained lazily in 4 KiB blocks for
   differences at the **same Byte address**, not the identity of shifted data.
   Baseline bytes removed by shortening are retained until restored, independently
-  of history eviction.
+  of history eviction. Intel HEX uses the immutable parsed baseline shared
+  with current sparse spans, comparing values and definition state at the same
+  absolute address. Explicit FF differs from a gap. Overwrite may define holes
+  inside existing bounds; insertion/deletion shift absolute addresses (including
+  holes). Preview shows affected ranges, defined count and shift. Clearing
+  retains the previous start for explicit append (EOF-only input starts at 0).
+  Edits cannot cross the 32-bit address boundary. HEX expand/crop are unavailable.
 - Undo and Redo jointly retain at most 200 entries and 512 MiB of history
   across all documents. A single entry that exceeds the limit is rejected;
   older reachable entries can be evicted only after preparation succeeds.
@@ -161,7 +170,7 @@ the working-allocation ceiling.
 
 ## Limitations
 
-Intel HEX editing, import, grid clipboard operations,
+Import, grid clipboard operations,
 search/replacement, comparison, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the

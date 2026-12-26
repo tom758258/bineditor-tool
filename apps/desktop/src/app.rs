@@ -6,7 +6,7 @@ use crate::{
 };
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
-    HISTORY_STEPS, OpenOptions, Stage,
+    HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod edit_dialog;
 mod size_dialog;
@@ -361,6 +361,11 @@ impl App {
             return;
         }
         if let Some(target) = self.ws.edit_target() {
+            if !delete && target.format == Format::IntelHex {
+                self.ws
+                    .success("Intel HEX · 調整大小不可用 / Resize unavailable");
+                return;
+            }
             if delete && target.selection.is_none() {
                 self.ws.success("無選區 / No selection");
                 return;
@@ -386,11 +391,17 @@ impl App {
             return;
         }
         if let Some(target) = self.ws.edit_target() {
-            if kind != EditKind::Insert && target.selection.is_none() {
+            if target.selection.is_none()
+                && (kind != EditKind::Insert || (target.format == Format::IntelHex && !append))
+            {
                 self.ws.success("無選區 / No selection");
                 return;
             }
-            let name = self.ws.active_tab().map(|t| t.name()).unwrap_or_default();
+            let name = self
+                .ws
+                .active_tab()
+                .map(|t| t.source_label())
+                .unwrap_or_default();
             self.ws.retain_edit_focus();
             self.pattern_dialog = Some(PatternDialog::new(
                 target, name, kind, inline, append, initial,
@@ -413,7 +424,7 @@ impl App {
         let Some(selection) = tab.position.selection else {
             return;
         };
-        if !tab.editable() || !tab.hex_input {
+        if !tab.editable() || !tab.hex_input || tab.outside_input_blocked {
             let reason = if tab.can_edit() && !tab.editable() {
                 "工作進行中 / Work in progress"
             } else {
@@ -536,6 +547,10 @@ impl App {
                 if let Some(t) = self.ws.active_tab_mut() {
                     let before = t.position.selection;
                     t.position.all(t.visible_rows);
+                    if t.outside_input_blocked && t.position.selection.is_some() {
+                        t.outside_input_blocked = false;
+                        t.hex_input = true;
+                    }
                     if t.position.selection != before {
                         t.tail_stop = false;
                     }
@@ -559,6 +574,10 @@ impl App {
                     let before = t.position.selection;
                     t.position.key(m, shift, t.visible_rows);
                     if t.position.selection != before {
+                        if t.outside_input_blocked {
+                            t.outside_input_blocked = false;
+                            t.hex_input = true;
+                        }
                         t.tail_stop = false;
                     }
                 }
@@ -1002,6 +1021,19 @@ impl App {
                 None => (false, "無歷史 / No history".into()),
             },
         };
+        let details = if available && !draft {
+            if let Some((from, to)) = if redo {
+                s.next_redo_defined
+            } else {
+                s.next_undo_defined
+            } {
+                format!("{details} (Address span) · 有效資料 / Defined: {from} → {to} Bytes")
+            } else {
+                details
+            }
+        } else {
+            details
+        };
         let hint = format!(
             "{operation}: {details}\nUndo {} · Redo {} · Total {}/{} · {} / {} Bytes",
             s.undo, s.redo, s.steps, HISTORY_STEPS, s.bytes, HISTORY_BYTES
@@ -1019,6 +1051,21 @@ impl App {
                 "無選區 / No selection"
             }
             _ => "",
+        }
+    }
+    fn edit_menu_disabled_hint(&self, command: Command, insert_mode: bool) -> &str {
+        let sparse = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.format == Format::IntelHex);
+        let reason = self.edit_disabled_hint(
+            matches!(command, Command::Repeat(_) | Command::Delete)
+                || command == Command::Sequence && (!insert_mode || sparse),
+        );
+        if reason.is_empty() && sparse && command == Command::Resize {
+            "Intel HEX · 調整大小不可用 / Resize unavailable"
+        } else {
+            reason
         }
     }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
@@ -1077,7 +1124,14 @@ impl App {
                         (
                             "序列寫入 / Sequence write (Enter)",
                             Command::Sequence,
-                            editable && settings && (selection || insert_mode),
+                            editable
+                                && settings
+                                && (selection
+                                    || (insert_mode
+                                        && self
+                                            .ws
+                                            .active_tab()
+                                            .is_some_and(|t| t.format == Format::Binary))),
                         ),
                         (
                             "重複寫入 / Repeat write (Ctrl+R)",
@@ -1102,7 +1156,12 @@ impl App {
                         (
                             "調整檔案大小 / Resize file",
                             Command::Resize,
-                            editable && settings,
+                            editable
+                                && settings
+                                && self
+                                    .ws
+                                    .active_tab()
+                                    .is_some_and(|t| t.format == Format::Binary),
                         ),
                     ] {
                         if ui
@@ -1110,10 +1169,7 @@ impl App {
                             .on_disabled_hover_text(if !settings && c != Command::ToggleMode {
                                 settings_hint
                             } else {
-                                self.edit_disabled_hint(
-                                    matches!(c, Command::Repeat(_) | Command::Delete)
-                                        || c == Command::Sequence && !insert_mode,
-                                )
+                                self.edit_menu_disabled_hint(c, insert_mode)
                             })
                             .clicked()
                         {
@@ -1249,8 +1305,24 @@ impl App {
                     } else {
                         "覆寫 / Overwrite"
                     };
+                    // Both mode labels occupy the same width, including
+                    // fractional scaling near a toolbar wrap boundary.
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let width = ui.fonts_mut(|f| {
+                        ["覆寫 / Overwrite", "插入 / Insert"]
+                            .iter()
+                            .map(|text| {
+                                f.layout_no_wrap((*text).into(), font.clone(), egui::Color32::WHITE)
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0, f32::max)
+                    }) + 2.0 * ui.spacing().button_padding.x;
+                    let button = egui::Button::new(label)
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(width, 0.0));
                     if ui
-                        .add_enabled(editable, egui::Button::new(label))
+                        .add_enabled(editable, button)
                         .on_hover_text("Insert")
                         .on_disabled_hover_text(self.edit_disabled_hint(false))
                         .clicked()
@@ -1346,41 +1418,57 @@ impl App {
             self.execute(Command::Close(Close::Page(id)), ui.ctx())
         }
     }
-    fn work_status(&mut self, ui: &mut egui::Ui) {
-        if let Some(error) = self.ws.failure.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.small_button("清除 / Dismiss").clicked() {
-                    self.ws.failure = None;
-                }
-            });
+    // Keep actions outside the scrollable message text, so even a very
+    // long accumulated failure cannot bury Dismiss, Retry or Withdraw.
+    fn work_status_actions(&mut self, ui: &mut egui::Ui) {
+        if self.ws.failure.is_some()
+            && ui
+                .push_id("status-dismiss", |ui| ui.small_button("清除 / Dismiss"))
+                .inner
+                .clicked()
+        {
+            self.ws.failure = None;
+        }
+        if self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.error.is_some() && !t.invalid)
+            && ui
+                .push_id("status-retry", |ui| {
+                    ui.small_button("重試讀取 / Retry read")
+                })
+                .inner
+                .clicked()
+        {
+            self.ws.retry_read();
+        }
+        if self.ws.queued.is_some()
+            && ui
+                .push_id("status-withdraw", |ui| ui.small_button("撤回 / Withdraw"))
+                .inner
+                .clicked()
+        {
+            self.ws.queued = None;
+        }
+    }
+    fn work_status(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.ws.failure {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
         }
         if let Some(t) = self.ws.active_tab()
-            && let Some(e) = t.error.clone()
+            && let Some(e) = &t.error
         {
-            let retry = !t.invalid;
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-                if retry && ui.button("重試讀取 / Retry read").clicked() {
-                    self.ws.retry_read()
-                }
-            });
+            ui.colored_label(ui.visuals().error_fg_color, e);
         }
         if let Some(queued) = &self.ws.queued {
             let name = queued
                 .path
                 .file_name()
                 .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("一件等候 / One waiting · {name}"));
-                if ui.button("撤回 / Withdraw").clicked() {
-                    self.ws.queued = None
-                }
-            });
+                .to_string_lossy();
+            ui.label(format!("一件等候 / One waiting · {name}"));
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
@@ -1391,7 +1479,7 @@ impl App {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_min_height(24.0);
-                if let Some(report) = self.ws.progress().filter(|r| {
+                let report = self.ws.progress().filter(|r| {
                     !(r.editing
                         && ((self.pending_dialog.is_some()
                             && self.pending_error.is_none()
@@ -1400,7 +1488,8 @@ impl App {
                                 .pattern_dialog
                                 .as_ref()
                                 .is_some_and(PatternDialog::preview_pending)))
-                }) {
+                });
+                if let Some(report) = &report {
                     let opening = report.opening;
                     let editing = report.editing;
                     let cancelled = report.cancelling;
@@ -1429,6 +1518,11 @@ impl App {
                             self.ws.cancel_read()
                         }
                     }
+                }
+                self.work_status_actions(ui);
+                if let Some(report) = report {
+                    let opening = report.opening;
+                    let editing = report.editing;
                     let mut text = format!(
                         "{} · {:.1}s",
                         if editing {
@@ -1443,12 +1537,14 @@ impl App {
                     if let Some(p) = report.value {
                         let stage = stage_label(p.stage);
                         if let Some(total) = p.total.filter(|v| *v > 0) {
-                            ui.add(
-                                egui::ProgressBar::new(
-                                    (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
-                                )
-                                .desired_width(80.0),
-                            );
+                            if ui.available_width() >= 200.0 {
+                                ui.add(
+                                    egui::ProgressBar::new(
+                                        (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                                    )
+                                    .desired_width(80.0),
+                                );
+                            }
                             text.push_str(&format!(" · {stage} · {} / {total}", p.processed));
                         } else {
                             text.push_str(&format!(" · {stage} · {}", p.processed));
@@ -1461,30 +1557,33 @@ impl App {
             },
         );
     }
-    fn status(&mut self, ui: &mut egui::Ui) {
-        if let Some(t) = self.ws.active_tab() {
-            let unit = t.position.unit;
-            let display = |b| unit.display_address(b);
-            let dual = |n| format!("0x{n:X} ({n})");
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "長度 / Length: {} Bytes",
-                    dual(t.position.bounds.len())
-                ));
-                if let Some(s) = t.position.selection {
+    // Two logical summary rows occupy the full status width. Wrapping on
+    // narrow windows is preferable to hiding any selection or cursor value.
+    // Only work messages scroll; the document summary never does.
+    fn status(&self, ui: &mut egui::Ui) {
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(t) = self.ws.active_tab() {
+                let unit = t.position.unit;
+                let display = |b| unit.display_address(b);
+                let dual = |n| format!("0x{n:X} ({n})");
+                let mut selection = if let Some(s) = t.position.selection {
                     let r = s.range();
                     let a = display(r.start()).address;
                     let z = display(r.end() - 1).address;
-                    ui.label(format!(
-                        "選取 / Selection {}～{} · {} 位址 / addresses · {} Bytes",
-                        dual(a),
-                        dual(z),
+                    let span = if a == z {
+                        dual(a)
+                    } else {
+                        format!("{}～{}", dual(a), dual(z))
+                    };
+                    let mut text = format!(
+                        "選取 / Selection {span} · {} 位址 / addresses · {} Bytes",
                         dual(z - a + 1),
                         dual(r.len())
-                    ));
+                    );
                     if t.format == Format::IntelHex {
-                        ui.label(format!(
-                            "已定義 / Defined: {}",
+                        text.push_str(&format!(
+                            " · 已定義 / Defined: {}",
                             t.selection_defined().map_or_else(
                                 || if t.invalid || t.error.is_some() {
                                     "無法取得 / Unavailable".into()
@@ -1495,12 +1594,27 @@ impl App {
                             )
                         ));
                     }
+                    text
                 } else {
-                    ui.label("空檔 / Empty file · 0 Bytes");
+                    "空檔 / Empty file · 0 Bytes".into()
+                };
+                selection.push_str(&format!(
+                    " · 長度 / Length: {} Bytes",
+                    dual(t.position.bounds.len())
+                ));
+                if t.format == Format::IntelHex {
+                    selection.push_str(&format!(
+                        " · 全檔定義 / File defined: {} Bytes",
+                        dual(t.defined_count())
+                    ));
                 }
-            });
-            ui.horizontal_wrapped(|ui| {
-                if let Some(byte) = self
+                ui.label(selection);
+                let format = if t.format == Format::IntelHex {
+                    "HEX"
+                } else {
+                    "BIN"
+                };
+                let mut position = if let Some(byte) = self
                     .grid
                     .hover
                     .or(t.position.selection.map(|s| s.cursor))
@@ -1511,22 +1625,37 @@ impl App {
                         Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
                         value => value.label(),
                     };
-                    ui.label(format!(
-                        "0x{:X} +{} · Byte {} · {value}",
+                    format!(
+                        "0x{:X} +{} · Byte {} · {value} · {format}",
                         d.address,
                         d.offset,
                         dual(byte)
-                    ));
+                    )
+                } else {
+                    format.to_owned()
+                };
+                if t.permission == Permission::Editable {
+                    position.push_str(match t.mode {
+                        EditMode::Overwrite => " · 覆寫 / Overwrite",
+                        EditMode::Insert => " · 插入 / Insert",
+                    });
+                    position.push_str(if t.modified() {
+                        " · 已修改 / Modified"
+                    } else {
+                        " · 未修改 / Unmodified"
+                    });
+                    position.push_str(" · 尚無法儲存 / Save unavailable");
+                    ui.label(position).on_hover_text(MEMORY_NOTICE);
+                } else {
+                    position.push_str(" · ");
+                    position.push_str(t.state_label());
+                    ui.label(position);
                 }
-                ui.label(t.state_label());
-                if t.editable() {
-                    ui.label(MEMORY_NOTICE);
-                }
-            });
-        } else {
-            ui.label("無文件 / No document");
-            ui.label("工作區 / Workspace");
-        }
+            } else {
+                ui.label("無文件 / No document");
+                ui.label("工作區 / Workspace");
+            }
+        });
     }
     fn fresh_escape(&self, ctx: &egui::Context) -> bool {
         !self.ime
@@ -1682,7 +1811,7 @@ impl App {
                     action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
                 });
             if escape && !matches!(action, DialogAction::Pending) {
-                d.cancel();
+                d.cancel_work(&mut self.ws);
                 action = DialogAction::Close;
             }
             match action {
@@ -1936,6 +2065,10 @@ impl App {
                     }) {
                         t.tail_stop = false;
                         t.position.choose_range(r, t.visible_rows);
+                        if t.outside_input_blocked {
+                            t.outside_input_blocked = false;
+                            t.hex_input = true;
+                        }
                         t.position.reveal_column = true;
                     } else {
                         self.ws.record_failure("目標已變更 / Target changed".into())
@@ -2117,7 +2250,9 @@ impl App {
                 if let Some(mut d) = self.pattern_dialog.take() {
                     d.cancel(&mut self.ws);
                 }
-                self.size_dialog = None;
+                if let Some(mut d) = self.size_dialog.take() {
+                    d.cancel_work(&mut self.ws);
+                }
                 self.pending_open = None;
                 self.ws.request_close(Close::Exit)
             }
@@ -2304,11 +2439,26 @@ impl App {
             self.cancel_edit();
         }
         self.ws.demand_view(rows, &ctx);
+        status_ui.spacing_mut().item_spacing.y = 1.0;
         self.progress_status(&mut status_ui);
+        // Compact readable text throughout the status body; actions retain
+        // their normal control size.
+        status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
+        if self.ws.active_tab().is_some_and(|t| {
+            t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
+        }) {
+            status_ui.label(format!(
+                "後段位址 +1 / Following addresses +1 · {}",
+                edit_dialog::HEX_SHIFT_WARNING
+            ));
+        }
         self.status(&mut status_ui);
-        status_ui.separator();
+        // Summary, warning and actions are outside the message viewport.
+        // A full-width message can wrap and scroll without obscuring them.
+        let body_height = status_ui.available_height().max(1.0);
         egui::ScrollArea::vertical()
-            .max_height(status_ui.available_height())
+            .id_salt("status-messages")
+            .max_height(body_height)
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui));
         if self.modal() {
@@ -2484,6 +2634,60 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
         }
+        // A preview label may be below the fold (especially with longer source
+        // paths or different platform font metrics). Verify the painted,
+        // clipped output by scrolling the actual dialog rather than assuming
+        // every label fits into its first frame.
+        fn scroll_pattern_labels(&mut self, labels: &[&str]) {
+            fn visible_text(out: &egui::FullOutput, label: &str) -> bool {
+                fn contains(shape: &egui::Shape, clip: egui::Rect, label: &str) -> bool {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            t.galley.text() == label
+                                && clip.contains(t.pos + t.galley.rect.center().to_vec2())
+                        }
+                        egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, clip, label)),
+                        _ => false,
+                    }
+                }
+                out.shapes
+                    .iter()
+                    .any(|s| contains(&s.shape, s.clip_rect, label))
+            }
+            let out = self.frame(vec![]);
+            let mut remaining: Vec<_> = labels
+                .iter()
+                .copied()
+                .filter(|label| !visible_text(&out, label))
+                .collect();
+            if remaining.is_empty() {
+                return;
+            }
+            // The path/preview and settings belong to the same vertical
+            // scroll area. Its settings label initially lies within it.
+            let pos = find_text(&out, "HEX 序列 / HEX pattern")
+                .unwrap_or_else(|| panic!("pattern scroll anchor not found: {remaining:?}"));
+            for _ in 0..24 {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -48.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                for _ in 0..4 {
+                    let out = self.frame(vec![]);
+                    remaining.retain(|label| !visible_text(&out, label));
+                    if remaining.is_empty() {
+                        return;
+                    }
+                }
+            }
+            panic!("preview labels not reachable by scrolling: {remaining:?}");
+        }
         fn right_click(&mut self, label: &str) {
             let out = self.frame(vec![]);
             let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
@@ -2523,6 +2727,8 @@ mod tests {
     }
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
+    include!("app/sparse_edit_tests.rs");
+    include!("app/status_review_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();
@@ -2753,7 +2959,11 @@ mod tests {
         }
         h.open("valid.hex", b":01000000FF00\n:00000001FF\n", false);
         for redo in [false, true] {
-            check(&h, redo, false, "Browse only");
+            check(&h, redo, false, "No history");
+        }
+        h.open("readonly.hex", b":01000000FF00\n:00000001FF\n", true);
+        for redo in [false, true] {
+            check(&h, redo, false, "Requested read-only");
         }
         h.app.ws.switch(readonly);
         h.app.ws.active_tab_mut().unwrap().permission =
@@ -3335,6 +3545,7 @@ mod tests {
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
                 .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
+                .chain([edit_dialog::HEX_SHIFT_WARNING, "後段位址 +1 / Following addresses +1", "處理長度 / Operation length", "無搬移 / No movement", "位移後檔尾超界 / Shifted last address"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
@@ -4145,7 +4356,14 @@ mod tests {
             let path = temp.0.join("sparse.hex");
             std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
             a.ws.launch_open(
-                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                OpenRequest::selected(
+                    path,
+                    OpenOptions {
+                        read_only: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
                 &ctx,
             );
             let mut time = 0.;
@@ -4444,7 +4662,14 @@ mod tests {
                 let path = temp.0.join("sparse.hex");
                 std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
                 app.ws.launch_open(
-                    OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                    OpenRequest::selected(
+                        path,
+                        OpenOptions {
+                            read_only: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
                     &ctx,
                 );
                 frame(&mut app, false, vec![]);
@@ -4633,7 +4858,7 @@ mod tests {
             let selected: usize = out.shapes.iter().map(|s| highlights(&s.shape)).sum();
             // 3B also displays total document length. Only the actual selection
             // status must match the painted selection cells.
-            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("選取 / Selection") && t.galley.text().contains("0x200 (512) Bytes")));
+            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("選取 / Selection") && t.galley.text().contains("0x200 (512) 位址 / addresses · 0x200 (512) Bytes")));
             assert_eq!(all, selected > 2, "grid/status mismatch: {selected}");
             all
         }
