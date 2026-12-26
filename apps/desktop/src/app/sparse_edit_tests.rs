@@ -69,7 +69,13 @@ fn sparse_frames_fill_reverse_batches_and_narrow_preview(){
     h.frame(vec![]);
     h.click("取消 / Cancel");h.frame(vec![]);assert_eq!(orig,h.tab().position.selection);
     h.app.open_pattern(EditKind::Fill,false,false,"AA 55".into());
-    let out=h.frame(vec![]);assert!(c_texts(&out).iter().any(|t|t.contains("AA — — BB")));
+    h.app.pattern_dialog.as_mut().unwrap().name =
+        format!("C:/{}fill.hex", "long source folder/".repeat(16));
+    h.frame(vec![]);
+    let p = h.app.pattern_dialog.as_ref().unwrap().ready_preview().unwrap();
+    assert_eq!(p.sparse.as_ref().unwrap().before_cells, [Some(0xaa), None, None, Some(0xbb)]);
+    assert_eq!(p.first, [0xaa, 0x55, 0xaa, 0x55]);
+    h.scroll_pattern_labels(&["AA — — BB"]);
     h.click("填滿選區 / Fill selection 4 Bytes");
     phase3b_wait(&mut h,|h|h.app.pattern_dialog.is_none()&&!h.app.ws.busy());
     hex_values(&h,0x1000..0x1004,&[Some(0xaa),Some(0x55),Some(0xaa),Some(0x55)]);
@@ -79,4 +85,106 @@ fn sparse_frames_fill_reverse_batches_and_narrow_preview(){
     let pos=find_text(&out,"取消 / Cancel").expect("cancel");assert!(pos.y<h.screen.y);
     h.click("取消 / Cancel");assert!(h.app.pattern_dialog.is_none());
     assert_eq!(h.tab().defined_count(),2);
+}
+
+#[test]
+fn sparse_empty_append_requires_explicit_eof_after_dialog_changes() {
+    let mut h = EditUi::new();
+    let source = b":02000004FFFFFC\n:01FFFF00A55C\n:00000001FF\n";
+    let id = h.open("high-empty.hex", source, false);
+    hex_select(&mut h, 0xffff_ffff, 0xffff_ffff);
+    c_delete(&mut h);
+    h.click("確認清空整份文件 / Confirm clearing the entire document");
+    h.click("刪除 / Delete 1 Bytes");
+    c_settle(&mut h);
+    let summary = h.app.ws.history_summary();
+    let version = h.tab().content_version();
+    assert!(h.tab().position.selection.is_none());
+    assert!(h.tab().position.bounds.is_empty());
+    assert_eq!(h.app.ws.edit_target().unwrap().append, 0xffff_ffff);
+    assert_eq!(h.app.edit_menu_disabled_hint(Command::Sequence, true), "無選區 / No selection");
+    assert_eq!(h.app.edit_menu_disabled_hint(Command::Resize, false), "Intel HEX · 調整大小不可用 / Resize unavailable");
+    h.click("編輯 / Edit");
+    h.click("檔尾追加 / Append at EOF");
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("FF".into())]);
+    h.click("檔尾追加 / Append at EOF");
+    let out = h.frame(vec![]);
+    assert!(find_text(&out, "無選區 / No selection").is_some(), "unchecked append still permits an implicit no-cursor insertion");
+    assert!(find_text(&out, "游標起點 / Starting at cursor").is_none());
+    h.key(Key::Enter, Modifiers::NONE, None);
+    h.click("套用 / Apply");
+    assert!(h.app.pattern_dialog.is_some());
+    assert_eq!(h.tab().content_version(), version);
+    assert_eq!(h.app.ws.history_summary(), summary);
+    assert!(h.tab().position.bounds.is_empty());
+    h.click("覆寫 / Overwrite");
+    h.click("插入 / Insert");
+    assert!(find_text(&h.frame(vec![]), "無選區 / No selection").is_some());
+    h.click("檔尾追加 / Append at EOF");
+    h.click("取消 / Cancel");
+    assert_eq!(h.app.ws.history_summary(), summary);
+    assert!(h.tab().position.bounds.is_empty());
+
+    h.click("編輯 / Edit");
+    h.click("檔尾追加 / Append at EOF");
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("FF FF".into())]);
+    assert!(find_text(&h.frame(vec![]), "套用 / Apply").is_some());
+    assert_eq!(h.app.ws.history_summary(), summary);
+    h.click("取消 / Cancel");
+    assert_eq!(h.tab().content_version(), version);
+
+    h.click("編輯 / Edit");
+    h.click("檔尾追加 / Append at EOF");
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("FF".into())]);
+    h.click("插入 / Insert 1 Bytes");
+    phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    assert_eq!(h.tab().id, id);
+    assert_eq!(h.tab().position.bounds, ByteRange::new(0xffff_ffff, 0x1_0000_0000).unwrap());
+    assert_eq!(h.tab().cell(0xffff_ffff), Cell::Data(0xff));
+    c_undo(&mut h);
+    assert!(h.tab().position.bounds.is_empty());
+    c_undo(&mut h);
+    assert_eq!(h.tab().cell(0xffff_ffff), Cell::Data(0xa5));
+    assert!(!h.tab().modified());
+    c_redo(&mut h);
+    c_redo(&mut h);
+    assert_eq!(h.tab().cell(0xffff_ffff), Cell::Data(0xff));
+    assert_eq!(std::fs::read(h.temp.0.join("high-empty.hex")).unwrap(), source);
+
+    // A source containing only EOF has no cursor and a different append
+    // anchor (zero). Explicit append remains its sole valid insertion path.
+    let empty = b":00000001FF\n";
+    h.open("only-eof.hex", empty, false);
+    assert_eq!(h.app.ws.edit_target().unwrap().append, 0);
+    h.key(Key::Insert, Modifiers::NONE, None);
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert!(h.app.pattern_dialog.is_none());
+    h.click("編輯 / Edit");
+    h.click("檔尾追加 / Append at EOF");
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("11".into())]);
+    h.click("檔尾追加 / Append at EOF");
+    assert!(find_text(&h.frame(vec![]), "無選區 / No selection").is_some());
+    h.click("檔尾追加 / Append at EOF");
+    h.click("插入 / Insert 1 Bytes");
+    phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    assert_eq!(h.tab().position.bounds, ByteRange::new(0, 1).unwrap());
+    assert_eq!(h.tab().cell(0), Cell::Data(0x11));
+    c_undo(&mut h);
+    assert!(h.tab().position.bounds.is_empty());
+    assert!(!h.tab().modified());
+    c_redo(&mut h);
+    assert_eq!(h.tab().cell(0), Cell::Data(0x11));
+    // A valid selected insertion must continue to work without Append.
+    hex_select(&mut h, 0, 0);
+    h.key(Key::Enter, Modifiers::NONE, None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("22".into())]);
+    h.click("插入 / Insert 1 Bytes");
+    phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    hex_values(&h, 0..2, &[Some(0x22), Some(0x11)]);
+    assert_eq!(std::fs::read(h.temp.0.join("only-eof.hex")).unwrap(), empty);
 }

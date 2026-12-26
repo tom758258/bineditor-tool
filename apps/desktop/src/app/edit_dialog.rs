@@ -535,7 +535,9 @@ impl PatternDialog {
             self.target.append
         } else if let Some(s) = self.target.selection {
             s.range().start()
-        } else if self.params.kind == EditKind::Insert {
+        } else if self.params.kind == EditKind::Insert
+            && self.target.format == bineditor_tool_core::Format::Binary
+        {
             self.target.append
         } else {
             return Err("無選區 / No selection".into());
@@ -760,6 +762,13 @@ impl PatternDialog {
                         self.rounding,
                     ),
         )
+    }
+    #[cfg(test)]
+    pub(super) fn ready_preview(&self) -> Option<&EditPreview> {
+        match &self.state {
+            State::Ready(preview) => Some(preview),
+            _ => None,
+        }
     }
     pub(super) fn preview_pending(&self) -> bool {
         matches!(self.state, State::Pending(_))

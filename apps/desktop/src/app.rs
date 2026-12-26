@@ -1032,6 +1032,21 @@ impl App {
             _ => "",
         }
     }
+    fn edit_menu_disabled_hint(&self, command: Command, insert_mode: bool) -> &str {
+        let sparse = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.format == Format::IntelHex);
+        let reason = self.edit_disabled_hint(
+            matches!(command, Command::Repeat(_) | Command::Delete)
+                || command == Command::Sequence && (!insert_mode || sparse),
+        );
+        if reason.is_empty() && sparse && command == Command::Resize {
+            "Intel HEX · 調整大小不可用 / Resize unavailable"
+        } else {
+            reason
+        }
+    }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let mut command = None;
         let any = self.ws.active.is_some();
@@ -1133,10 +1148,7 @@ impl App {
                             .on_disabled_hover_text(if !settings && c != Command::ToggleMode {
                                 settings_hint
                             } else {
-                                self.edit_disabled_hint(
-                                    matches!(c, Command::Repeat(_) | Command::Delete)
-                                        || c == Command::Sequence && !insert_mode,
-                                )
+                                self.edit_menu_disabled_hint(c, insert_mode)
                             })
                             .clicked()
                         {
@@ -2512,6 +2524,60 @@ mod tests {
                 pressed: false,
                 modifiers: Modifiers::NONE,
             }]);
+        }
+        // A preview label may be below the fold (especially with longer source
+        // paths or different platform font metrics). Verify the painted,
+        // clipped output by scrolling the actual dialog rather than assuming
+        // every label fits into its first frame.
+        fn scroll_pattern_labels(&mut self, labels: &[&str]) {
+            fn visible_text(out: &egui::FullOutput, label: &str) -> bool {
+                fn contains(shape: &egui::Shape, clip: egui::Rect, label: &str) -> bool {
+                    match shape {
+                        egui::Shape::Text(t) => {
+                            t.galley.text() == label
+                                && clip.contains(t.pos + t.galley.rect.center().to_vec2())
+                        }
+                        egui::Shape::Vec(shapes) => shapes.iter().any(|s| contains(s, clip, label)),
+                        _ => false,
+                    }
+                }
+                out.shapes
+                    .iter()
+                    .any(|s| contains(&s.shape, s.clip_rect, label))
+            }
+            let out = self.frame(vec![]);
+            let mut remaining: Vec<_> = labels
+                .iter()
+                .copied()
+                .filter(|label| !visible_text(&out, label))
+                .collect();
+            if remaining.is_empty() {
+                return;
+            }
+            // The path/preview and settings belong to the same vertical
+            // scroll area. Its settings label initially lies within it.
+            let pos = find_text(&out, "HEX 序列 / HEX pattern")
+                .unwrap_or_else(|| panic!("pattern scroll anchor not found: {remaining:?}"));
+            for _ in 0..24 {
+                self.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -48.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+                for _ in 0..4 {
+                    let out = self.frame(vec![]);
+                    remaining.retain(|label| !visible_text(&out, label));
+                    if remaining.is_empty() {
+                        return;
+                    }
+                }
+            }
+            panic!("preview labels not reachable by scrolling: {remaining:?}");
         }
         fn right_click(&mut self, label: &str) {
             let out = self.frame(vec![]);
