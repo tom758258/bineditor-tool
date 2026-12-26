@@ -223,6 +223,9 @@ pub(crate) struct App {
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<DocumentId>,
+    // A toolbar Undo press that already canceled a HEX draft through the
+    // normal pointer/focus rules. Its eventual click must not undo history.
+    undo_draft_press: Option<DocumentId>,
 }
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -281,6 +284,7 @@ impl App {
             keyboard_menu: false,
             keyboard_anchor: None,
             context_select_all: None,
+            undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
@@ -814,7 +818,7 @@ impl App {
         );
         (available, hint)
     }
-    fn menu(&mut self, ui: &mut egui::Ui) {
+    fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let mut command = None;
         let any = self.ws.active.is_some();
         let selection = self
@@ -912,13 +916,36 @@ impl App {
                     ("重做 / Redo", Command::Redo),
                 ] {
                     let (available, hint) = self.history_action(c == Command::Redo);
-                    if ui
-                        .add_enabled(available, egui::Button::new(label))
+                    let undo = c == Command::Undo;
+                    let draft_press =
+                        undo && draft_at_press.is_some_and(|id| Some(id) == self.ws.active);
+                    // A draft-only Undo stays enabled for this gesture even
+                    // after the generic pointer cancellation clears the draft.
+                    let draft_gesture = undo
+                        && self
+                            .undo_draft_press
+                            .is_some_and(|id| Some(id) == self.ws.active);
+                    let response = ui
+                        .add_enabled(
+                            available || draft_press || draft_gesture,
+                            egui::Button::new(label),
+                        )
                         .on_hover_text(&hint)
-                        .on_disabled_hover_text(&hint)
-                        .clicked()
-                    {
-                        command = Some(c);
+                        .on_disabled_hover_text(&hint);
+                    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+                    if draft_press && (response.is_pointer_button_down_on() || pointer_click) {
+                        self.undo_draft_press = draft_at_press;
+                    }
+                    if response.clicked() {
+                        // Keyboard/accessibility activation is not the pending
+                        // pointer gesture and must not consume its intent.
+                        if undo && pointer_click && self.undo_draft_press.take().is_some() {
+                            self.cancel_edit();
+                            self.focus_grid = true;
+                            ui.ctx().request_repaint();
+                        } else {
+                            command = Some(c);
+                        }
                     }
                 }
                 if let Some(t) = self.ws.active_tab_mut() {
@@ -1541,12 +1568,26 @@ impl App {
         if std::mem::take(&mut self.grid.broke_edit) {
             self.ws.break_group();
         }
+        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        // Keyboard routing cancels the draft before the toolbar sees a
+        // pointer press. Know whether that gesture started with a draft;
+        // only the actual Undo response may claim it.
+        let draft_at_press = if primary_pressed {
+            self.undo_draft_press = None;
+            self.grid.draft.map(|(id, _, _, _)| id)
+        } else {
+            None
+        };
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
-            self.menu(ui);
+            self.menu(ui, draft_at_press);
             self.tabs(ui)
         });
+        // A released/canceled press cannot suppress a later, unrelated Undo.
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            self.undo_draft_press = None;
+        }
         #[cfg(target_os = "linux")]
         self.system_theme
             .update(&ctx, self.theme, previous != self.theme);
@@ -1708,12 +1749,19 @@ mod tests {
             }
         }
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.frame_with_focus(events, true)
+        }
+        fn frame_with_focus(
+            &mut self,
+            events: Vec<egui::Event>,
+            focused: bool,
+        ) -> egui::FullOutput {
             self.time += 0.04;
             let mut out = self.ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, self.screen)),
                     time: Some(self.time),
-                    focused: true,
+                    focused,
                     events,
                     ..Default::default()
                 },
@@ -1825,6 +1873,201 @@ mod tests {
             self.key(key, Modifiers::NONE, Some(text));
         }
     }
+    #[test]
+    fn toolbar_undo_click_cancels_draft_before_committed_history() {
+        let mut h = EditUi::new();
+        let id = h.open("toolbar-draft.bin", &[0, 1, 2], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        assert!(h.app.grid.draft.is_some());
+        let summary = h.app.ws.history_summary();
+        let version = h.tab().content_version();
+        assert_eq!(summary.undo, 1);
+        assert!(h.app.history_action(false).1.contains("Cancel draft"));
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "復原 / Undo").unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        assert_eq!(h.tab().content_version(), version);
+        // Real mouse clicks span two frames; leave one held frame between.
+        h.frame(vec![]);
+        h.frame(vec![press(false)]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().id, id);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().cell(1), Cell::Data(1));
+        assert_eq!(h.tab().content_version(), version);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.tab().content_version(), version + 1);
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert!(!h.tab().modified());
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-draft.bin")).unwrap(),
+            [0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn toolbar_draft_cancel_has_no_stale_gesture_and_preserves_redo() {
+        let mut h = EditUi::new();
+        h.open("toolbar-boundaries.bin", &[0, 1, 2, 3], false);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // No history: Undo is enabled only because of the half-byte.
+        h.click("00");
+        h.typing(Key::A, "a");
+        assert!(h.app.history_action(false).0);
+        h.click("復原 / Undo");
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().content_version(), 0);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert!(!h.app.history_action(false).0);
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        h.click("02");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        h.click("01");
+        h.typing(Key::A, "a");
+        let summary = h.app.ws.history_summary();
+        assert_eq!((summary.undo, summary.redo), (1, 1));
+        let version = h.tab().content_version();
+        // A short physical click can be delivered in a single frame.
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            press(pos, true),
+            press(pos, false),
+        ]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.tab().content_version(), version);
+        assert_eq!(h.app.ws.history_summary(), summary);
+        // The canceled draft has no stale nibble and a drag-off gesture
+        // cannot swallow the next legitimate Undo click.
+        h.typing(Key::C, "c");
+        assert!(h.app.grid.draft.is_some());
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
+        let outside = egui::pos2(pos.x, pos.y - 30.0);
+        h.frame(vec![egui::Event::PointerMoved(outside)]);
+        h.frame(vec![press(outside, false)]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        assert_eq!(h.tab().content_version(), version);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 2);
+        // Redo is still a normal history move.
+        h.click("重做 / Redo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xff));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-boundaries.bin")).unwrap(),
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn held_toolbar_draft_gesture_does_not_undo_different_tab_or_survive_focus_loss() {
+        let mut h = EditUi::new();
+        let a = h.open("held-a.bin", &[0, 1], false);
+        h.click("00");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        let b = h.open("held-b.bin", &[2, 3], false);
+        h.click("02");
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        h.app.ws.switch(a);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.click("01");
+        h.typing(Key::F, "f");
+        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(b));
+        h.frame(vec![press(false)]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xcd));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(2));
+        h.app.ws.switch(a);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        h.click("01");
+        h.typing(Key::F, "f");
+        h.frame(vec![egui::Event::PointerMoved(pos), press(true)]);
+        h.frame_with_focus(vec![], false);
+        h.frame(vec![press(false)]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        h.click("復原 / Undo");
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+    }
+
+    #[test]
+    fn ordinary_focus_and_menu_paths_do_not_create_toolbar_draft_intent() {
+        let mut h = EditUi::new();
+        h.open("toolbar-focus.bin", &[0, 1, 2], false);
+        h.click("00");
+        h.typing(Key::F, "f");
+        h.typing(Key::F, "f");
+        h.typing(Key::A, "a");
+        let summary = h.app.ws.history_summary();
+        h.click("02"); // ordinary pointer reselection
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.typing(Key::B, "b");
+        h.frame_with_focus(vec![], false);
+        h.frame(vec![]);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click("01");
+        h.typing(Key::C, "c");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.typing(Key::D, "d");
+        // Opening the Edit menu is an ordinary focus change. Its eventual
+        // Undo command (now with no draft) still moves committed history.
+        h.click("編輯 / Edit");
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.app.ws.history_summary(), summary);
+        h.click(EDIT_LABELS[0]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0));
+        assert_eq!(h.app.ws.history_summary().redo, 1);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("toolbar-focus.bin")).unwrap(),
+            [0, 1, 2]
+        );
+    }
+
     #[test]
     fn history_action_reasons_are_shared_and_match_current_document() {
         let mut h = EditUi::new();
