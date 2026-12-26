@@ -107,7 +107,7 @@ fn copy_pattern(pattern: &[u8]) -> Result<Vec<u8>, String> {
     Ok(owned)
 }
 
-fn dual(n: u64) -> String {
+pub(super) fn dual(n: u64) -> String {
     format!("0x{n:X} ({n})")
 }
 fn hex(bytes: &[u8]) -> String {
@@ -117,10 +117,10 @@ fn hex(bytes: &[u8]) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-fn fresh_key(ctx: &egui::Context, key: Key) -> bool {
+pub(super) fn fresh_key(ctx: &egui::Context, key: Key) -> bool {
     ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key:k, pressed:true, repeat:false, modifiers, .. } if *k == key && *modifiers == Modifiers::NONE)))
 }
-fn repeated_confirmation(ctx: &egui::Context) -> bool {
+pub(super) fn repeated_confirmation(ctx: &egui::Context) -> bool {
     ctx.input(|i| {
         i.events.iter().any(|e| {
             matches!(
@@ -158,7 +158,7 @@ fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: &mut bool) -> bool
     }
     output.response.changed()
 }
-fn edit_color(ui: &egui::Ui, insert: bool) -> egui::Color32 {
+pub(super) fn edit_color(ui: &egui::Ui, insert: bool) -> egui::Color32 {
     match (ui.visuals().dark_mode, insert) {
         (true, true) => egui::Color32::from_rgb(92, 213, 173),
         (false, true) => egui::Color32::from_rgb(0, 105, 76),
@@ -166,7 +166,13 @@ fn edit_color(ui: &egui::Ui, insert: bool) -> egui::Color32 {
         (false, false) => egui::Color32::from_rgb(154, 65, 0),
     }
 }
-fn sample(ui: &mut egui::Ui, first: &[u8], last: &[u8], omitted: u64, color: egui::Color32) {
+pub(super) fn sample(
+    ui: &mut egui::Ui,
+    first: &[u8],
+    last: &[u8],
+    omitted: u64,
+    color: egui::Color32,
+) {
     ui.colored_label(color, hex(first));
     if omitted > 0 {
         ui.label(format!("… {} Bytes", dual(omitted)));

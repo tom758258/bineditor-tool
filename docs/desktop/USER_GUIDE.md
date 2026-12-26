@@ -79,8 +79,38 @@ confirmation. Cancel does not change data, selection or history.
 Esc, Backspace, Ctrl+Z, movement, selection, mode or tab changes and focus
 loss cancel a half-Byte draft. Text controls retain local text editing:
 Ctrl+A/Z/Y, copy, cut, paste and deletion apply to text, not the file.
-Clipboard operations on the data grid, range deletion, resize, and saving
-are not available in this phase.
+Clipboard operations on the data grid and saving are not available in this phase.
+
+### Delete a range or resize a BIN
+
+Select a real Byte or range, then press Delete while the grid is focused,
+choose Edit → Delete range, or use the editable grid context menu. This only
+opens a preview. The initial range uses exact Byte offsets, regardless of
+display grouping or selection direction. Set the start and inclusive end or
+the start and positive length, in DEC or HEX. Deleting moves the remaining
+tail forward; review the removed values, the new join or EOF, the shift,
+retained prefix and history payload. Deleting beyond the original selection
+requires a separate confirmation; deleting the entire document also requires
+the clear-document checkbox. Cancel preserves the original selection and data.
+
+Choose Edit → Resize file, then Expand or Crop. Enter an exact target size
+in Bytes or an inclusive final display address using the tab's 1/2/4-byte
+unit. With four Bytes per address, final address 2 means 12 Bytes; final
+address 0 means 4 Bytes, not zero. Direct size 5 remains 5 Bytes. Conversion
+between representations does not round an incomplete display group; enter
+an explicit target if exact conversion is impossible. Expand appends one
+complete HEX Byte (default FF) as many times as needed up to 256 MiB;
+Crop keeps the requested prefix. A direction mismatch is rejected, while an
+unchanged valid size is a no-op and preserves Redo. Hidden fill input does
+not affect Crop. Only exact size 0 or deleting the whole actual range can
+clear a file; both require explicit confirmation.
+
+The preview shows the actual old/new size, operation range, removed or added
+values, moved data, and the history payload (the complete allocation charge
+is checked at commit). Changing inputs or retrying requires fresh preview
+and confirmation. Once a file is cleared, its tab remains available: expand,
+append, or undo/redo to restore content. Commands requiring an existing Byte
+are unavailable on an empty file. No source bytes are changed on disk.
 
 ## Undo, Redo and closing
 
@@ -88,8 +118,8 @@ Undo (Ctrl+Z; first cancels a draft, also from the toolbar) and Redo (Ctrl+Y
 or Ctrl+Shift+Z) are available from the Edit menu or toolbar. Consecutive
 complete Bytes typed in the same mode, with at most 1,000 ms between adjacent
 automatic advances and no intervening command, share a history entry.
-Each confirmed batch has its own entry. Undo/Redo are per tab, and insertion
-can be undone back to the original length, including an empty opened BIN.
+Each confirmed batch has its own entry. Undo/Redo are per tab, and all size-changing
+operations can be undone and redone, including transitions to and from an empty BIN.
 All tabs and both stacks together retain at most 200 entries and 512 MiB
 of history, evicting whole oldest reachable entries as necessary after
 a successful preparation. A too-large single entry is rejected without
@@ -98,7 +128,7 @@ modifying content. History is not saved to disk.
 Orange underlines mark actual differences at the **same Byte address**
 compared to the opened snapshot or the initial fill of an unnamed document.
 New tail Bytes always receive a marker. Insertion does not automatically mark
-every shifted Byte if its value at that address is unchanged. Returning to the
+every shifted Byte if its value at that address is unchanged. Deleted baseline addresses have no visible cell but remain tracked. Returning to the
 baseline removes the marker; evicting history does not. Opened source tabs
 are unsaved when their length or contents differ from their baseline. Unnamed
 tabs remain unsaved even at their original contents.
@@ -163,6 +193,6 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. Range deletion, resize, Intel HEX destination editing,
+The window starts empty. Intel HEX destination editing,
 external import, copying/cutting/pasting Bytes in the grid, search/replacement,
 comparison, saving, exporting and persistent settings are not provided yet.

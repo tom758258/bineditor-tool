@@ -2,9 +2,9 @@
 //! Results are adopted only for their exact tab and current request. No source writes.
 use crate::model::{Position, Selection};
 use bineditor_tool_core::{
-    AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditPreview, EditResult,
-    Error, Format, FormatChoice, Fragment, History, HistorySummary, OpenOptions, Permission,
-    PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
+    AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview,
+    EditRequest, EditResult, Error, Format, FormatChoice, Fragment, History, HistorySummary,
+    OpenOptions, Permission, PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
 };
 use eframe::egui;
 use std::{
@@ -252,13 +252,17 @@ impl Tab {
                 self.position.reveal_column = true;
                 self.tail_stop = false;
             }
-            Placement::History if result.changed => {
+            Placement::Resize | Placement::History if result.changed => {
                 let end = self.position.bounds.end();
                 if end == 0 {
                     self.position.selection = None;
                 } else {
                     let start = result.range.start().min(end - 1);
-                    let end = result.range.end().min(end).max(start + 1);
+                    let end = if result.new_len < result.old_len {
+                        start + 1
+                    } else {
+                        result.range.end().min(end).max(start + 1)
+                    };
                     self.position.choose_range(
                         ByteRange::new(start, end).expect("bounded history placement"),
                         self.visible_rows,
@@ -508,6 +512,7 @@ pub(crate) struct EditTarget {
     pub version: u64,
     pub selection: Option<Selection>,
     pub len: u64,
+    pub unit: AddressUnit,
 }
 // Preview metadata is bounded; keep it inline rather than add an infallible
 // heap allocation on the allocation-failure-sensitive preview path.
@@ -523,6 +528,7 @@ pub(crate) enum PreviewResult {
 enum Placement {
     Typed(Option<u64>),
     Batch(Option<Selection>),
+    Resize,
     History,
 }
 enum EditWorkKind {
@@ -933,6 +939,7 @@ impl Workspace {
             version: t.version,
             selection: t.position.selection,
             len: t.position.bounds.len(),
+            unit: t.position.unit,
         }
     }
     pub fn edit_target(&self) -> Option<EditTarget> {
@@ -1116,6 +1123,14 @@ impl Workspace {
         }
         self.success("新增成功 / Created");
     }
+    pub fn edit_work_serial(&self) -> Option<u64> {
+        self.edit_work.as_ref().map(|w| w.serial)
+    }
+    pub fn cancel_edit_serial(&mut self, serial: u64) {
+        if self.edit_work_serial() == Some(serial) {
+            self.cancel_edit_work();
+        }
+    }
     pub fn dialog_work_serial(&self) -> Option<u64> {
         self.edit_work
             .as_ref()
@@ -1252,7 +1267,7 @@ impl Workspace {
         self.retain_edit_focus();
         Ok(())
     }
-    fn insertion_work(t: &Tab, start: u64, new_len: u64) -> u64 {
+    fn variable_work(t: &Tab, start: u64, new_len: u64) -> u64 {
         let old_len = t.position.bounds.len();
         let moved = old_len.saturating_sub(start);
         let changed_len = new_len.abs_diff(old_len);
@@ -1292,7 +1307,7 @@ impl Workspace {
         // global history budget is not reserved until the UI commits it.
         let work_len = match mode {
             EditMode::Overwrite => len,
-            EditMode::Insert => Self::insertion_work(t, start, preview.new_len),
+            EditMode::Insert => Self::variable_work(t, start, preview.new_len),
         };
         if work_len.max(pattern.len() as u64) > SYNC_EDIT_BYTES {
             let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
@@ -1338,6 +1353,58 @@ impl Workspace {
             Ok(())
         }
     }
+    pub fn request_resize_preview(
+        &mut self,
+        target: EditTarget,
+        request: EditRequest,
+        _ctx: &egui::Context,
+    ) -> Result<PreviewResult, Error> {
+        let t = self.target_tab(target)?;
+        t.doc
+            .as_ref()
+            .unwrap()
+            .preview_resize(t.core_id, target.version, request)
+            .map(PreviewResult::Ready)
+    }
+    pub fn submit_resize(
+        &mut self,
+        target: EditTarget,
+        preview: &EditPreview,
+        request: EditRequest,
+        ctx: &egui::Context,
+    ) -> Result<(), Error> {
+        let t = self.target_tab(target)?;
+        let core_id = t.core_id;
+        // A resize preview reads bounded snippets and validates the entire
+        // direction/range. Recompute from the captured revision before any
+        // mutable work, including zero-length or same-size no-op requests.
+        let actual = t
+            .doc
+            .as_ref()
+            .unwrap()
+            .preview_resize(core_id, target.version, request)?;
+        if &actual != preview {
+            return Err(Error::StaleEdit);
+        }
+        let work_len = Self::variable_work(t, preview.range.start(), preview.new_len);
+        if work_len > SYNC_EDIT_BYTES && preview.old_len != preview.new_len {
+            let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
+            self.start_preparation(target, Placement::Resize, true, ctx, move |c| {
+                snapshot.prepare_resize(core_id, target.version, request, c)
+            })
+        } else {
+            self.break_group();
+            let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
+            let result = self.history.apply_resize(
+                t.doc.as_mut().unwrap(),
+                core_id,
+                target.version,
+                request,
+            )?;
+            self.commit_result(target.id, result, Placement::Resize);
+            Ok(())
+        }
+    }
     #[cfg(test)]
     pub fn overwrite(&mut self, byte: u64, value: u8, time: u64) -> bool {
         self.type_byte(byte, value, time, &egui::Context::default())
@@ -1361,7 +1428,7 @@ impl Workspace {
                 .unwrap()
                 .validate_pattern(core_id, target.version, byte, 1, 1, mode)?;
             if mode == EditMode::Insert
-                && Self::insertion_work(t, byte, target.len + 1) > SYNC_EDIT_BYTES
+                && Self::variable_work(t, byte, target.len + 1) > SYNC_EDIT_BYTES
             {
                 let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
                 self.start_preparation(target, Placement::Typed(Some(time)), false, ctx, move |c| {
@@ -1402,10 +1469,18 @@ impl Workspace {
                 return Ok(());
             }
             let replay = self.history.prepare_move(core_id, redo)?;
-            let work_len = match replay.mode() {
-                EditMode::Overwrite => replay.range().len(),
-                EditMode::Insert => {
-                    let new_len = if redo {
+            let work_len = match replay.operation() {
+                EditOperation::Overwrite => replay.range().len(),
+                EditOperation::Insert
+                | EditOperation::Expand
+                | EditOperation::Delete
+                | EditOperation::Crop => {
+                    let inserts = match replay.operation() {
+                        EditOperation::Insert | EditOperation::Expand => redo,
+                        EditOperation::Delete | EditOperation::Crop => !redo,
+                        EditOperation::Overwrite => unreachable!(),
+                    };
+                    let new_len = if inserts {
                         target
                             .len
                             .checked_add(replay.range().len())
@@ -1416,7 +1491,7 @@ impl Workspace {
                             .checked_sub(replay.range().len())
                             .ok_or(Error::StaleEdit)?
                     };
-                    Self::insertion_work(t, replay.range().start(), new_len)
+                    Self::variable_work(t, replay.range().start(), new_len)
                 }
             };
             if work_len > SYNC_EDIT_BYTES {
@@ -2286,6 +2361,572 @@ pub(crate) mod tests {
         }
     }
 
+    fn resize_preview(w: &mut Workspace, c: &egui::Context, request: EditRequest) -> EditPreview {
+        let target = w.edit_target().unwrap();
+        match w.request_resize_preview(target, request, c).unwrap() {
+            PreviewResult::Ready(preview) => preview,
+            PreviewResult::Pending(_) => panic!("bounded resize preview should be ready"),
+        }
+    }
+    fn resize(w: &mut Workspace, c: &egui::Context, request: EditRequest) {
+        let target = w.edit_target().unwrap();
+        let p = resize_preview(w, c, request);
+        w.submit_resize(target, &p, request, c).unwrap();
+    }
+    #[test]
+    fn phase3c_resize_placement_clear_replay_and_retry() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let source = tmp.file("3c.bin", &[0, 1, 2, 3, 4]);
+        let mut w = Workspace::default();
+        open(&mut w, source.clone(), OpenOptions::default(), &c);
+        let a = w.active.unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.position.unit = AddressUnit::FourBytes;
+        t.position.choose_selection(
+            Selection {
+                anchor: 3,
+                cursor: 1,
+            },
+            1,
+        );
+        t.mode = EditMode::Insert;
+        let target = w.edit_target().unwrap();
+        let del = EditRequest::Delete(ByteRange::new(1, 4).unwrap());
+        let p = resize_preview(&mut w, &c, del);
+        assert_eq!(p.before_first, [1, 2, 3]);
+        assert_eq!(p.moved_bytes, 1);
+        assert_eq!(w.edit_target(), Some(target));
+        w.active_tab_mut().unwrap().position.unit = AddressUnit::Byte;
+        assert!(matches!(
+            w.submit_resize(target, &p, del, &c),
+            Err(Error::StaleEdit)
+        ));
+        assert!(matches!(w.retry_target(target), Err(Error::StaleEdit)));
+        w.active_tab_mut().unwrap().position.unit = AddressUnit::FourBytes;
+        w.submit_resize(target, &p, del, &c).unwrap();
+        assert_eq!(data(w.active_tab().unwrap()), [0, 4]);
+        assert_eq!(
+            w.active_tab().unwrap().position.selection,
+            Some(Selection::single(1))
+        );
+        assert_eq!(
+            w.history_summary().next_undo_operation,
+            Some(EditOperation::Delete)
+        );
+        w.history_move_with_context(false, &c);
+        assert_eq!(data(w.active_tab().unwrap()), [0, 1, 2, 3, 4]);
+        assert_eq!(
+            w.active_tab().unwrap().position.selection.unwrap().range(),
+            ByteRange::new(1, 4).unwrap()
+        );
+        assert!(!w.active_tab().unwrap().modified());
+        w.history_move_with_context(true, &c);
+        assert_eq!(
+            w.active_tab().unwrap().position.selection,
+            Some(Selection::single(1))
+        );
+        w.history_move_with_context(false, &c);
+        let h = w.history_summary();
+        let target = w.edit_target().unwrap();
+        resize(
+            &mut w,
+            &c,
+            EditRequest::Expand {
+                target: 5,
+                fill: 0xff,
+            },
+        );
+        assert_eq!(w.edit_target(), Some(target));
+        assert_eq!(w.history_summary(), h);
+        resize(
+            &mut w,
+            &c,
+            EditRequest::Expand {
+                target: 7,
+                fill: 0xff,
+            },
+        );
+        assert_eq!(data(w.active_tab().unwrap()), [0, 1, 2, 3, 4, 0xff, 0xff]);
+        assert_eq!(
+            w.active_tab().unwrap().position.selection.unwrap().range(),
+            ByteRange::new(5, 7).unwrap()
+        );
+        resize(&mut w, &c, EditRequest::Crop { target: 3 });
+        assert_eq!(data(w.active_tab().unwrap()), [0, 1, 2]);
+        assert_eq!(
+            w.active_tab().unwrap().position.selection,
+            Some(Selection::single(2))
+        );
+        resize(&mut w, &c, EditRequest::Crop { target: 0 });
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.id, a);
+        assert_eq!(t.position.selection, None);
+        assert_eq!(t.defined, 0);
+        assert_eq!(t.mode, EditMode::Insert);
+        assert_eq!(t.position.unit, AddressUnit::FourBytes);
+        assert!(t.modified() && t.editable());
+        w.history_move_with_context(false, &c);
+        assert_eq!(data(w.active_tab().unwrap()), [0, 1, 2]);
+        w.history_move_with_context(true, &c);
+        assert_eq!(w.active_tab().unwrap().position.selection, None);
+        resize(
+            &mut w,
+            &c,
+            EditRequest::Expand {
+                target: 2,
+                fill: 0xaa,
+            },
+        );
+        assert_eq!(data(w.active_tab().unwrap()), [0xaa; 2]);
+        w.history_move_with_context(false, &c);
+        assert_eq!(w.active_tab().unwrap().position.selection, None);
+        assert_eq!(fs::read(source).unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn phase3c_background_resize_cancel_failure_and_cross_tab() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(270_000, vec![0x44], AddressUnit::Byte, &c)
+            .unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        w.take_edit_completion().unwrap().unwrap();
+        let a = w.active.unwrap();
+        w.new_bin(4, vec![0x11], AddressUnit::Byte, &c).unwrap();
+        let b = w.active.unwrap();
+        for fail in [false, true] {
+            w.switch(a);
+            let target = w.edit_target().unwrap();
+            let req = EditRequest::Crop { target: 0 };
+            let start = w.history_summary();
+            let release = hold_resize_edit(&mut w, &c, req, fail);
+            let serial = w.dialog_work_serial().unwrap();
+            w.switch(b);
+            w.active_tab_mut().unwrap().position.choose(0, false, 1);
+            assert!(w.type_byte(0, if fail { 0x33 } else { 0x22 }, 0, &c));
+            release.send(()).unwrap();
+            wait_for_edit_finished(&w);
+            w.cancel_dialog_work(serial);
+            w.poll(&c);
+            let err = w.take_edit_completion().unwrap().unwrap_err();
+            assert!(
+                err.contains(if fail { "allocate" } else { "cancelled" }),
+                "{err}"
+            );
+            assert_eq!(w.active, Some(b));
+            assert!(w.retry_target(target).is_ok());
+            let h = w.history_summary();
+            assert_eq!((h.undo, h.redo), (start.undo, start.redo));
+            assert_eq!(w.active_tab().unwrap().position.bounds.len(), 270_000);
+            assert_eq!(w.active_tab().unwrap().content_version(), target.version);
+        }
+        // Production submit uses genuine background preparation/reap.
+        resize(&mut w, &c, EditRequest::Crop { target: 0 });
+        assert!(w.editing());
+        w.switch(b);
+        pump(&mut w, &c, |w| !w.editing());
+        w.take_edit_completion().unwrap().unwrap();
+        assert_eq!(w.active, Some(b));
+        assert_eq!(data(w.active_tab().unwrap()), [0x33, 0x11, 0x11, 0x11]);
+        w.switch(a);
+        assert_eq!(w.active_tab().unwrap().position.selection, None);
+        w.history_move_with_context(false, &c);
+        assert!(w.editing());
+        pump(&mut w, &c, |w| !w.editing());
+        assert_eq!(w.active_tab().unwrap().position.bounds.len(), 270_000);
+        assert_eq!(w.active_tab().unwrap().cell(269_999), Cell::Data(0x44));
+    }
+
+    #[test]
+    fn phase3c_delayed_resize_recomputes_global_eviction_after_other_tab_undo() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![0x11], AddressUnit::Byte, &c).unwrap();
+        let b = w.active.unwrap();
+        assert!(w.type_byte(0, 0x22, 0, &c));
+        w.new_bin(270_000, vec![0x44], AddressUnit::Byte, &c)
+            .unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        w.take_edit_completion().unwrap().unwrap();
+        let a = w.active.unwrap();
+        for i in 0..199 {
+            w.break_group();
+            w.active_tab_mut().unwrap().position.choose(0, false, 1);
+            assert!(w.type_byte(0, if i % 2 == 0 { 0x55 } else { 0x66 }, i, &c));
+        }
+        let a_target = w.edit_target().unwrap();
+        let initial = w.history_summary();
+        assert_eq!((initial.undo, initial.steps), (199, 200));
+        let request = EditRequest::Crop { target: 0 };
+        for (index, fail, cancel) in [(0, false, true), (1, true, false), (2, false, false)] {
+            w.switch(a);
+            let release = hold_resize_edit(&mut w, &c, request, fail);
+            let serial = w.dialog_work_serial().unwrap();
+            w.switch(b);
+            if index == 0 {
+                w.history_move_with_context(false, &c);
+            }
+            assert_eq!(
+                (
+                    w.history_summary().undo,
+                    w.history_summary().redo,
+                    w.history_summary().steps
+                ),
+                (0, 1, 200)
+            );
+            assert_eq!(data(w.active_tab().unwrap()), [0x11; 4]);
+            release.send(()).unwrap();
+            wait_for_edit_finished(&w);
+            if cancel {
+                w.cancel_dialog_work(serial);
+            }
+            w.poll(&c);
+            let result = w.take_edit_completion().unwrap();
+            assert_eq!(w.active, Some(b));
+            assert_eq!(
+                (
+                    w.history_summary().undo,
+                    w.history_summary().redo,
+                    w.history_summary().steps
+                ),
+                (0, 1, 200)
+            );
+            if cancel || fail {
+                assert!(result.is_err());
+                w.switch(a);
+                assert_eq!(w.edit_target(), Some(a_target));
+                assert_eq!(w.history_summary().undo, 199);
+                assert_eq!(w.history_summary().bytes, initial.bytes);
+                assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0x55));
+            } else {
+                result.unwrap();
+            }
+        }
+        // B's originally oldest operation moved to the most recent redo
+        // entry while A prepared. A1, not B1, must be evicted.
+        w.history_move_with_context(true, &c);
+        assert_eq!(data(w.active_tab().unwrap()), [0x22, 0x11, 0x11, 0x11]);
+        assert_eq!(w.history_summary().steps, 200);
+        w.switch(a);
+        assert_eq!(w.history_summary().undo, 199);
+        assert_eq!(w.active_tab().unwrap().position.selection, None);
+        w.history_move_with_context(false, &c);
+        pump(&mut w, &c, |w| !w.editing());
+        for _ in 0..198 {
+            w.history_move_with_context(false, &c);
+        }
+        assert_eq!(w.history_summary().undo, 0);
+        assert_eq!(w.active_tab().unwrap().position.bounds.len(), 270_000);
+        assert_eq!(
+            w.active_tab().unwrap().cell(0),
+            Cell::Data(0x55),
+            "A1 is evicted, not B1"
+        );
+    }
+
+    fn long_3c_pump(w: &mut Workspace, c: &egui::Context, done: impl Fn(&Workspace) -> bool) {
+        let start = Instant::now();
+        while !done(w) {
+            w.poll(c);
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "large worker not reaped"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    fn large_3c_source(tmp: &Temp, n: u64, alternating: bool) -> PathBuf {
+        use std::io::Write;
+        let path = tmp.0.join("large.bin");
+        let chunk: Vec<u8> = (0..1_048_576)
+            .map(|i| if alternating && i % 2 == 0 { 0 } else { 0xff })
+            .collect();
+        let mut f = fs::File::create(&path).unwrap();
+        for _ in 0..n / (chunk.len() as u64) {
+            f.write_all(&chunk).unwrap();
+        }
+        assert_eq!(f.metadata().unwrap().len(), n);
+        path
+    }
+    fn verify_large_3c_data(w: &mut Workspace, n: u64, value: impl Fn(u64) -> u8) {
+        let t = w.active_tab_mut().unwrap();
+        assert_eq!(t.position.bounds.len(), n);
+        assert_eq!(t.defined, n);
+        let d = t.doc.as_mut().unwrap();
+        for p in (0..n).step_by(1_048_576) {
+            let range = ByteRange::new(p, (p + 1_048_576).min(n)).unwrap();
+            let got = d.read_range(range).unwrap();
+            assert_eq!(got.len(), 1);
+            let Fragment::Data { start, bytes } = &got[0] else {
+                panic!("editable BIN returned a gap");
+            };
+            assert_eq!(*start, p);
+            assert_eq!(bytes.len() as u64, range.len());
+            for (i, b) in bytes.iter().enumerate() {
+                assert_eq!(*b, value(p + i as u64), "byte {}", p + i as u64);
+            }
+        }
+    }
+    fn verify_large_3c_source(path: &std::path::Path, n: u64, value: impl Fn(u64) -> u8) {
+        use std::io::Read;
+        let mut f = fs::File::open(path).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), n);
+        let mut chunk = vec![0; 1_048_576];
+        for p in (0..n).step_by(chunk.len()) {
+            f.read_exact(&mut chunk).unwrap();
+            for (i, b) in chunk.iter().enumerate() {
+                assert_eq!(*b, value(p + i as u64));
+            }
+        }
+        assert_eq!(f.read(&mut chunk).unwrap(), 0);
+    }
+    fn large_3c_dispatch(
+        w: &mut Workspace,
+        c: &egui::Context,
+        label: &str,
+        req: Option<EditRequest>,
+        redo: bool,
+        b: DocumentId,
+    ) {
+        let a = w.active.unwrap();
+        let began = Instant::now();
+        if let Some(req) = req {
+            resize(w, c, req);
+        } else {
+            w.history_move_with_context(redo, c);
+        }
+        let dispatch = began.elapsed();
+        let background = w.editing();
+        let mut other_ms = 0.;
+        if background {
+            let tick = Instant::now();
+            w.switch(b);
+            w.active_tab_mut().unwrap().position.choose(0, false, 1);
+            assert!(w.type_byte(0, 0x77, 0, c));
+            assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0x77));
+            other_ms = tick.elapsed().as_secs_f64() * 1000.;
+        }
+        long_3c_pump(w, c, |w| !w.editing());
+        if let Some(r) = w.take_edit_completion() {
+            r.unwrap();
+        }
+        if background {
+            assert_eq!(w.active, Some(b));
+            w.switch(a);
+        }
+        assert!(w.failure.is_none(), "{:?}", w.failure);
+        let t = w.active_tab().unwrap();
+        let m = t.doc.as_ref().unwrap().memory_usage();
+        let h = w.history_summary();
+        let peak = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .map(str::to_owned)
+        });
+        println!(
+            "{label} bg={background} dispatch_ms={:.3} total_ms={:.3} other_tab_ms={other_ms:.3} memory={m:?} history={h:?} peak={peak:?}",
+            dispatch.as_secs_f64() * 1000.,
+            began.elapsed().as_secs_f64() * 1000.
+        );
+    }
+    #[test]
+    #[ignore = "manual 240 MiB actual Workspace remove/replay"]
+    fn phase3c_actual_large_front_and_tail_delete() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let n = 240 * 1024 * 1024;
+        let src = large_3c_source(&tmp, n, true);
+        let mut w = Workspace::default();
+        w.launch_open(OpenRequest::new(src.clone(), OpenOptions::default()), &c);
+        long_3c_pump(&mut w, &c, |w| !w.opening());
+        let a = w.active.unwrap();
+        w.new_bin(4, vec![0x22], AddressUnit::Byte, &c).unwrap();
+        let b = w.active.unwrap();
+        w.switch(a);
+        let orig = |i: u64| if i % 2 == 0 { 0 } else { 0xff };
+        let del = EditRequest::Delete(ByteRange::new(0, 1).unwrap());
+        let target = w.edit_target().unwrap();
+        let history = w.history_summary();
+        resize(&mut w, &c, del);
+        let work = w.edit_work.as_ref().unwrap();
+        let started = Instant::now();
+        while !work.job.finished()
+            && work
+                .job
+                .signal
+                .progress
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|p| p.processed == 0)
+        {
+            assert!(started.elapsed() < Duration::from_secs(180));
+            thread::yield_now();
+        }
+        let progress = *work.job.signal.progress.lock().unwrap();
+        let serial = w.dialog_work_serial().unwrap();
+        let cancel = Instant::now();
+        w.cancel_dialog_work(serial);
+        long_3c_pump(&mut w, &c, |w| !w.editing());
+        assert!(
+            w.take_edit_completion()
+                .unwrap()
+                .unwrap_err()
+                .contains("cancelled")
+        );
+        assert_eq!(w.edit_target(), Some(target));
+        assert_eq!(w.history_summary(), history);
+        assert!(!w.active_tab().unwrap().modified());
+        println!(
+            "front-delete cancel progress={progress:?} reap_ms={:.3}",
+            cancel.elapsed().as_secs_f64() * 1000.
+        );
+        large_3c_dispatch(&mut w, &c, "front-delete", Some(del), false, b);
+        verify_large_3c_data(&mut w, n - 1, |i| orig(i + 1));
+        assert_eq!(
+            w.active_tab()
+                .unwrap()
+                .doc
+                .as_ref()
+                .unwrap()
+                .memory_usage()
+                .original_blocks,
+            61_440
+        );
+        // Exactly one byte payload, not a stored copy of moved tail.
+        assert!(w.history_summary().bytes < 1024);
+        large_3c_dispatch(&mut w, &c, "front-undo", None, false, b);
+        verify_large_3c_data(&mut w, n, orig);
+        assert!(!w.active_tab().unwrap().modified());
+        large_3c_dispatch(&mut w, &c, "front-redo", None, true, b);
+        verify_large_3c_data(&mut w, n - 1, |i| orig(i + 1));
+        large_3c_dispatch(&mut w, &c, "front-undo-again", None, false, b);
+        let tail = EditRequest::Delete(ByteRange::new(n - 1, n).unwrap());
+        large_3c_dispatch(&mut w, &c, "tail-delete", Some(tail), false, b);
+        verify_large_3c_data(&mut w, n - 1, orig);
+        assert_eq!(
+            w.active_tab()
+                .unwrap()
+                .doc
+                .as_ref()
+                .unwrap()
+                .memory_usage()
+                .original_blocks,
+            1
+        );
+        verify_large_3c_source(&src, n, orig);
+    }
+    #[test]
+    #[ignore = "manual 256 MiB actual Workspace clear/replay"]
+    fn phase3c_actual_large_clear_and_replay() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let n = 256 * 1024 * 1024;
+        let src = large_3c_source(&tmp, n, false);
+        let mut w = Workspace::default();
+        w.launch_open(OpenRequest::new(src.clone(), OpenOptions::default()), &c);
+        long_3c_pump(&mut w, &c, |w| !w.opening());
+        let a = w.active.unwrap();
+        w.new_bin(4, vec![0x22], AddressUnit::Byte, &c).unwrap();
+        let b = w.active.unwrap();
+        w.switch(a);
+        let target = w.edit_target().unwrap();
+        assert!(
+            w.request_resize_preview(
+                target,
+                EditRequest::Expand {
+                    target: n + 1,
+                    fill: 0xff
+                },
+                &c
+            )
+            .is_err()
+        );
+        assert_eq!(w.edit_target(), Some(target));
+        w.active_tab_mut().unwrap().position.choose(n - 1, false, 1);
+        w.toggle_mode();
+        assert!(!w.type_byte(n - 1, 0xaa, 0, &c));
+        assert_eq!(w.active_tab().unwrap().position.bounds.len(), n);
+        assert_eq!(w.active_tab().unwrap().cell(n - 1), Cell::Data(0xff));
+        assert_eq!(w.history_summary().steps, 0);
+        w.failure
+            .take()
+            .expect("over-limit insertion error retained");
+        w.toggle_mode();
+        assert!(w.type_byte(n - 1, 0xaa, 0, &c));
+        assert_eq!(w.active_tab().unwrap().cell(n - 1), Cell::Data(0xaa));
+        w.history_move_with_context(false, &c);
+        assert!(!w.active_tab().unwrap().modified());
+        resize(&mut w, &c, EditRequest::Crop { target: n - 1 });
+        resize(
+            &mut w,
+            &c,
+            EditRequest::Expand {
+                target: n,
+                fill: 0xff,
+            },
+        );
+        assert!(!w.editing());
+        assert!(!w.active_tab().unwrap().modified());
+        assert_eq!(w.active_tab().unwrap().position.bounds.len(), n);
+        println!("at 256MiB: growth refused, last overwrite/replay and crop/expand passed");
+        large_3c_dispatch(
+            &mut w,
+            &c,
+            "clear",
+            Some(EditRequest::Crop { target: 0 }),
+            false,
+            b,
+        );
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.position.selection, None);
+        assert_eq!(
+            t.doc.as_ref().unwrap().memory_usage().original_blocks,
+            65_536
+        );
+        assert!(t.modified());
+        large_3c_dispatch(&mut w, &c, "clear-undo", None, false, b);
+        verify_large_3c_data(&mut w, n, |_| 0xff);
+        assert_eq!(
+            w.active_tab()
+                .unwrap()
+                .doc
+                .as_ref()
+                .unwrap()
+                .memory_usage()
+                .original_blocks,
+            0
+        );
+        assert!(!w.active_tab().unwrap().modified());
+        large_3c_dispatch(&mut w, &c, "clear-redo", None, true, b);
+        for i in 1..=4 {
+            let started = Instant::now();
+            resize(
+                &mut w,
+                &c,
+                EditRequest::Expand {
+                    target: i,
+                    fill: 0xff,
+                },
+            );
+            assert!(
+                !w.editing(),
+                "small expansion after clear unexpectedly started large work"
+            );
+            assert_eq!(data(w.active_tab().unwrap()), vec![0xff; i as usize]);
+            w.history_move_with_context(false, &c);
+            assert!(!w.editing());
+            w.history_move_with_context(true, &c);
+            assert!(!w.editing());
+            println!(
+                "small-refill-replay {i} total_ms={:.3}",
+                started.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        verify_large_3c_source(&src, n, |_| 0xff);
+    }
+
     #[test]
     #[ignore = "manual real 240 MiB Workspace timing"]
     fn phase3b_tail_work_benchmark() {
@@ -2679,6 +3320,31 @@ pub(crate) mod tests {
             assert!(Instant::now() < end, "edit worker not finished");
             std::thread::yield_now();
         }
+    }
+
+    pub(crate) fn hold_resize_edit(
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        request: EditRequest,
+        fail: bool,
+    ) -> mpsc::Sender<()> {
+        let target = ws.edit_target().unwrap();
+        let t = ws.active_tab().unwrap();
+        let snapshot = t.doc.as_ref().unwrap().edit_snapshot().unwrap();
+        let id = t.core_id;
+        let (release, wait) = mpsc::channel();
+        ws.start_preparation(target, Placement::Resize, true, ctx, move |c| {
+            wait.recv().map_err(|_| Error::Cancelled)?;
+            let prepared = snapshot.prepare_resize(id, target.version, request, c)?;
+            if fail {
+                return Err(Error::Allocation {
+                    requested: target.len,
+                });
+            }
+            Ok(prepared)
+        })
+        .unwrap();
+        release
     }
 
     pub(crate) fn hold_actual_open(

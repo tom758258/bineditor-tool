@@ -197,11 +197,11 @@ mod source;
 mod test_support;
 
 pub use document::{
-    ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditPreview, EditResult, EditSnapshot,
-    Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET, HISTORY_BYTES, HISTORY_STEPS,
-    HexErrorKind, History, HistoryMove, HistorySummary, MAX_CACHED_PAGES, MAX_READ_BYTES,
-    MemoryUsage, NoControl, OpenOptions, PAGE_SIZE, Permission, PreparedEdit, Progress, ReadMode,
-    ReadStats, Stage, StorageKind, parse_hex_pattern,
+    ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview, EditRequest,
+    EditResult, EditSnapshot, Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET,
+    HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistoryMove, HistorySummary,
+    MAX_CACHED_PAGES, MAX_READ_BYTES, MemoryUsage, NoControl, OpenOptions, PAGE_SIZE, Permission,
+    PreparedEdit, Progress, ReadMode, ReadStats, Stage, StorageKind, parse_hex_pattern,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};

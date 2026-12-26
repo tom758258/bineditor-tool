@@ -7,7 +7,8 @@ current version (0.1.0) opens real BIN and Intel HEX files into a
 workspace with independent tabs, sparse data display, exact byte navigation,
 and selection. Display grouping is 1, 2, or 4 bytes/address. Editable contiguous
 BIN supports new unnamed documents, single-Byte HEX overwrite/insertion,
-pattern writes, repetition and filling a selection. Undo/Redo is per document
+pattern writes, repetition, filling a selection, range deletion, expansion and
+cropping (including clearing). Undo/Redo is per document
 with global limits. All changes are in memory: saving and writing sources
 remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
@@ -142,10 +143,15 @@ the working-allocation ceiling.
   to 256 MiB. Requested read-only files, capacity-read-only files and Intel HEX
   are not editable in this phase.
 - Core validates whole operations before committing them. Overwrite cannot
-  extend a document; insertion can grow it up to the limit. A new document's
+  extend a document; insertion and expansion can grow it up to the limit.
+  Range deletion shifts the surviving tail forward; cropping removes the tail.
+  Clearing requires an explicit confirmation; an empty BIN remains editable.
+  Expansion repeats one fill Byte (default FF). A new document's
   initial fill is its comparison baseline. Opened BIN documents use their
   opened snapshot. Original values are retained lazily in 4 KiB blocks for
   differences at the **same Byte address**, not the identity of shifted data.
+  Baseline bytes removed by shortening are retained until restored, independently
+  of history eviction.
 - Undo and Redo jointly retain at most 200 entries and 512 MiB of history
   across all documents. A single entry that exceeds the limit is rejected;
   older reachable entries can be evicted only after preparation succeeds.
@@ -155,7 +161,7 @@ the working-allocation ceiling.
 
 ## Limitations
 
-Range deletion, resizing, Intel HEX editing, import, grid clipboard operations,
+Intel HEX editing, import, grid clipboard operations,
 search/replacement, comparison, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the

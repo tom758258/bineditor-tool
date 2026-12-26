@@ -5,14 +5,16 @@ use crate::{
     workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
 };
 use bineditor_tool_core::{
-    AddressUnit, ByteRange, EditMode, Format, FormatChoice, HISTORY_BYTES, HISTORY_STEPS,
-    OpenOptions, Stage,
+    AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
+    HISTORY_STEPS, OpenOptions, Stage,
 };
 mod edit_dialog;
+mod size_dialog;
 use edit_dialog::{DialogAction, EditKind, NewDialog, PatternDialog};
 use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
 };
+use size_dialog::SizeDialog;
 use std::{
     thread::{self, JoinHandle},
     time::Duration,
@@ -108,6 +110,8 @@ enum Command {
     Sequence,
     Repeat(EditKind),
     Append,
+    Delete,
+    Resize,
 }
 
 #[derive(Debug)]
@@ -225,6 +229,7 @@ impl NumberDialog {
 enum PendingDialog {
     New(NewDialog),
     Pattern(Box<PatternDialog>),
+    Size(Box<SizeDialog>),
 }
 struct Picker {
     join: JoinHandle<Option<Result<OpenRequest, String>>>,
@@ -244,6 +249,7 @@ pub(crate) struct App {
     number: Option<NumberDialog>,
     new_dialog: Option<NewDialog>,
     pattern_dialog: Option<PatternDialog>,
+    size_dialog: Option<SizeDialog>,
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
     focus_grid: bool,
@@ -309,6 +315,7 @@ impl App {
             number: None,
             new_dialog: None,
             pattern_dialog: None,
+            size_dialog: None,
             pending_dialog: None,
             pending_error: None,
             focus_grid: false,
@@ -327,6 +334,7 @@ impl App {
             || self.number.is_some()
             || self.new_dialog.is_some()
             || self.pattern_dialog.is_some()
+            || self.size_dialog.is_some()
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
             || self.ws.discard_prompt.is_some()
@@ -337,8 +345,51 @@ impl App {
         self.grid.draft = None;
         self.ws.break_group();
     }
-    fn open_pattern(&mut self, kind: EditKind, inline: bool, append: bool, initial: String) {
+    // A failed/cancelled operation owns its input until the user retries or
+    // dismisses it. An unrelated new settings window must not overwrite it.
+    // This does not block independent small typed edits in another tab.
+    fn settings_available(&mut self) -> bool {
+        if self.pending_dialog.is_some() {
+            self.ws
+                .success("請先處理原設定 / Resolve previous settings first");
+            return false;
+        }
+        true
+    }
+    fn open_size(&mut self, delete: bool) {
+        if !self.settings_available() {
+            return;
+        }
         if let Some(target) = self.ws.edit_target() {
+            if delete && target.selection.is_none() {
+                self.ws.success("無選區 / No selection");
+                return;
+            }
+            let name = self
+                .ws
+                .active_tab()
+                .map(|t| t.source_label())
+                .unwrap_or_default();
+            self.ws.retain_edit_focus();
+            self.size_dialog = Some(if delete {
+                SizeDialog::delete(target, name)
+            } else {
+                SizeDialog::resize(target, name)
+            });
+            self.grid.reset();
+        } else {
+            self.ws.success("無法編輯 / Editing unavailable");
+        }
+    }
+    fn open_pattern(&mut self, kind: EditKind, inline: bool, append: bool, initial: String) {
+        if !self.settings_available() {
+            return;
+        }
+        if let Some(target) = self.ws.edit_target() {
+            if kind != EditKind::Insert && target.selection.is_none() {
+                self.ws.success("無選區 / No selection");
+                return;
+            }
             let name = self.ws.active_tab().map(|t| t.name()).unwrap_or_default();
             self.ws.retain_edit_focus();
             self.pattern_dialog = Some(PatternDialog::new(
@@ -420,9 +471,13 @@ impl App {
             Command::Undo | Command::Redo => {
                 self.ws
                     .history_move_with_context(command == Command::Redo, ctx);
+                self.grid.reset();
                 self.focus_grid = true;
             }
             Command::New => {
+                if !self.settings_available() {
+                    return;
+                }
                 self.new_dialog = Some(NewDialog::default());
                 self.grid.reset();
             }
@@ -445,6 +500,8 @@ impl App {
             }
             Command::Repeat(kind) => self.open_pattern(kind, false, false, String::new()),
             Command::Append => self.open_pattern(EditKind::Insert, false, true, String::new()),
+            Command::Delete => self.open_size(true),
+            Command::Resize => self.open_size(false),
             Command::Open(read_only) => {
                 if self.ws.queued.is_some() {
                     self.ws.record_failure(
@@ -650,6 +707,7 @@ impl App {
                             (Key::Escape, false) if grid_escape => Some(Command::Collapse),
                             (Key::Insert, false) if grid => Some(Command::ToggleMode),
                             (Key::Enter, false) if grid => Some(Command::Sequence),
+                            (Key::Delete, false) if grid => Some(Command::Delete),
                             (Key::Backspace, false) if grid => {
                                 self.cancel_edit();
                                 None
@@ -805,6 +863,7 @@ impl App {
                             Command::Repeat(EditKind::Overwrite),
                         ),
                         ("填滿選區 / Fill selection", Command::Repeat(EditKind::Fill)),
+                        ("範圍刪除 / Delete range", Command::Delete),
                     ] {
                         if ui.button(label).clicked() {
                             command = Some(c);
@@ -907,10 +966,10 @@ impl App {
     fn history_action(&self, redo: bool) -> (bool, String) {
         let s = self.ws.history_summary();
         let next = if redo { s.next_redo } else { s.next_undo };
-        let mode = if redo {
-            s.next_redo_mode
+        let edit_operation = if redo {
+            s.next_redo_operation
         } else {
-            s.next_undo_mode
+            s.next_undo_operation
         };
         let operation = if redo { "Redo" } else { "Undo" };
         let draft = !redo && self.grid.draft.is_some();
@@ -928,10 +987,12 @@ impl App {
                     true,
                     format!(
                         "{} · 0x{:X}–0x{:X} · {} Bytes",
-                        if mode == Some(EditMode::Insert) {
-                            "Insert"
-                        } else {
-                            "Overwrite"
+                        match edit_operation {
+                            Some(EditOperation::Insert) => "Insert",
+                            Some(EditOperation::Delete) => "刪除 / Delete",
+                            Some(EditOperation::Expand) => "擴充 / Expand",
+                            Some(EditOperation::Crop) => "裁切 / Crop",
+                            _ => "Overwrite",
                         },
                         r.start(),
                         r.end() - 1,
@@ -969,10 +1030,20 @@ impl App {
             .is_some_and(|t| t.position.selection.is_some());
         let enabled = !self.modal();
         let editable = self.ws.active_tab().is_some_and(|t| t.editable());
+        let settings = self.pending_dialog.is_none();
+        let insert_mode = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.mode == EditMode::Insert);
+        let settings_hint = "請先處理原設定 / Resolve previous settings first";
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("檔案 / File", |ui| {
-                    if ui.button("新增 / New (Ctrl+N)").clicked() {
+                    if ui
+                        .add_enabled(settings, egui::Button::new("新增 / New (Ctrl+N)"))
+                        .on_disabled_hover_text(settings_hint)
+                        .clicked()
+                    {
                         command = Some(Command::New);
                         ui.close();
                     }
@@ -1006,25 +1077,44 @@ impl App {
                         (
                             "序列寫入 / Sequence write (Enter)",
                             Command::Sequence,
-                            editable,
+                            editable && settings && (selection || insert_mode),
                         ),
                         (
                             "重複寫入 / Repeat write (Ctrl+R)",
                             Command::Repeat(EditKind::Overwrite),
-                            editable,
+                            editable && settings && selection,
                         ),
                         (
                             "填滿選區 / Fill selection",
                             Command::Repeat(EditKind::Fill),
-                            editable && selection,
+                            editable && settings && selection,
                         ),
-                        ("檔尾追加 / Append at EOF", Command::Append, editable),
+                        (
+                            "檔尾追加 / Append at EOF",
+                            Command::Append,
+                            editable && settings,
+                        ),
+                        (
+                            "範圍刪除 / Delete range (Delete)",
+                            Command::Delete,
+                            editable && settings && selection,
+                        ),
+                        (
+                            "調整檔案大小 / Resize file",
+                            Command::Resize,
+                            editable && settings,
+                        ),
                     ] {
                         if ui
                             .add_enabled(allowed, egui::Button::new(label))
-                            .on_disabled_hover_text(
-                                self.edit_disabled_hint(c == Command::Repeat(EditKind::Fill)),
-                            )
+                            .on_disabled_hover_text(if !settings && c != Command::ToggleMode {
+                                settings_hint
+                            } else {
+                                self.edit_disabled_hint(
+                                    matches!(c, Command::Repeat(_) | Command::Delete)
+                                        || c == Command::Sequence && !insert_mode,
+                                )
+                            })
                             .clicked()
                         {
                             command = Some(c);
@@ -1079,7 +1169,12 @@ impl App {
         });
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("新增 / New").on_hover_text("Ctrl+N").clicked() {
+                if ui
+                    .add_enabled(settings, egui::Button::new("新增 / New"))
+                    .on_hover_text("Ctrl+N")
+                    .on_disabled_hover_text(settings_hint)
+                    .clicked()
+                {
                     command = Some(Command::New);
                 }
                 if ui
@@ -1134,9 +1229,16 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(editable, egui::Button::new("重複寫入 / Repeat"))
+                    .add_enabled(
+                        editable && settings && selection,
+                        egui::Button::new("重複寫入 / Repeat"),
+                    )
                     .on_hover_text("Ctrl+R")
-                    .on_disabled_hover_text(self.edit_disabled_hint(false))
+                    .on_disabled_hover_text(if !settings {
+                        settings_hint
+                    } else {
+                        self.edit_disabled_hint(true)
+                    })
                     .clicked()
                 {
                     command = Some(Command::Repeat(EditKind::Overwrite));
@@ -1297,24 +1399,34 @@ impl App {
                             || self
                                 .pattern_dialog
                                 .as_ref()
-                                .is_some_and(PatternDialog::preview_pending)))
+                                .is_some_and(PatternDialog::preview_pending)
+                            || self
+                                .size_dialog
+                                .as_ref()
+                                .is_some_and(SizeDialog::preview_pending)))
                 }) {
                     let opening = report.opening;
                     let editing = report.editing;
                     let cancelled = report.cancelling;
-                    if ui
-                        .add_enabled(
-                            !cancelled,
-                            egui::Button::new(if cancelled {
-                                "正在取消 / Cancelling"
-                            } else {
-                                "取消 / Cancel"
-                            }),
-                        )
-                        .clicked()
-                    {
+                    let serial = self.ws.edit_work_serial();
+                    let clicked = ui
+                        .push_id(("status-cancel", opening, editing, serial), |ui| {
+                            ui.add_enabled(
+                                !cancelled,
+                                egui::Button::new(if cancelled {
+                                    "正在取消 / Cancelling"
+                                } else {
+                                    "取消 / Cancel"
+                                }),
+                            )
+                            .clicked()
+                        })
+                        .inner;
+                    if clicked {
                         if editing {
-                            self.ws.cancel_edit_work()
+                            if let Some(serial) = serial {
+                                self.ws.cancel_edit_serial(serial);
+                            }
                         } else if opening {
                             self.ws.cancel_open()
                         } else {
@@ -1392,7 +1504,12 @@ impl App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if let Some(byte) = self.grid.hover.or(t.position.selection.map(|s| s.cursor)) {
+                if let Some(byte) = self
+                    .grid
+                    .hover
+                    .or(t.position.selection.map(|s| s.cursor))
+                    .filter(|&b| t.position.contains(b))
+                {
                     let d = display(byte);
                     let value = match t.status_cell(byte) {
                         Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
@@ -1441,7 +1558,9 @@ impl App {
         }
         // Esc belongs first to the uppermost dropdown, not its owning dialog.
         let popup_escape = escape_pressed
-            && (self.new_dialog.is_some() || self.pattern_dialog.is_some())
+            && (self.new_dialog.is_some()
+                || self.pattern_dialog.is_some()
+                || self.size_dialog.is_some())
             && egui::Popup::is_any_open(ctx);
         if popup_escape {
             egui::Popup::close_all(ctx);
@@ -1542,6 +1661,40 @@ impl App {
                 DialogAction::Close => self.focus_grid = true,
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::New(d));
+                    self.pending_error = None;
+                    self.focus_grid = true;
+                }
+            }
+            return;
+        }
+        if let Some(mut d) = self.size_dialog.take() {
+            let mut action = DialogAction::Keep;
+            let title = if d.is_delete() {
+                "範圍刪除 / Delete range"
+            } else {
+                "調整檔案大小 / Resize file"
+            };
+            egui::Window::new(title)
+                .id(Id::unique("size-dialog"))
+                .collapsible(false)
+                .resizable(false)
+                .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
+                .show(ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
+                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                });
+            if escape && !matches!(action, DialogAction::Pending) {
+                d.cancel(&mut self.ws);
+                action = DialogAction::Close;
+            }
+            match action {
+                DialogAction::Keep => self.size_dialog = Some(d),
+                DialogAction::Close => {
+                    self.grid.reset();
+                    self.focus_grid = true;
+                }
+                DialogAction::Pending => {
+                    self.pending_dialog = Some(PendingDialog::Size(Box::new(d)));
                     self.pending_error = None;
                     self.focus_grid = true;
                 }
@@ -1833,18 +1986,22 @@ impl App {
             .show(ctx, |ui| {
                 if let Some(e) = &self.pending_error {
                     ui.colored_label(ui.visuals().error_fg_color, e);
-                    let label =
-                        if let Some(PendingDialog::Pattern(d)) = self.pending_dialog.as_ref() {
-                            ui.label(format!(
-                                "目標 / Target: {}",
-                                self.ws
-                                    .retry_target_name(d.target)
-                                    .unwrap_or_else(|| d.name.clone())
-                            ));
-                            "返回原文件設定 / Return to original settings"
-                        } else {
-                            "返回設定 / Return to settings"
-                        };
+                    let target = match self.pending_dialog.as_ref() {
+                        Some(PendingDialog::Pattern(d)) => Some((d.target, d.name.as_str())),
+                        Some(PendingDialog::Size(d)) => Some((d.target, d.name.as_str())),
+                        _ => None,
+                    };
+                    let label = if let Some((target, name)) = target {
+                        ui.label(format!(
+                            "目標 / Target: {}",
+                            self.ws
+                                .retry_target_name(target)
+                                .unwrap_or_else(|| name.to_owned())
+                        ));
+                        "返回原文件設定 / Return to original settings"
+                    } else {
+                        "返回設定 / Return to settings"
+                    };
                     if ui.button(label).clicked() {
                         retry = true;
                     }
@@ -1880,8 +2037,13 @@ impl App {
                 }
             });
         if retry {
-            if let Some(PendingDialog::Pattern(d)) = self.pending_dialog.as_ref()
-                && let Err(e) = self.ws.retry_target(d.target)
+            let target = match self.pending_dialog.as_ref() {
+                Some(PendingDialog::Pattern(d)) => Some(d.target),
+                Some(PendingDialog::Size(d)) => Some(d.target),
+                _ => None,
+            };
+            if let Some(target) = target
+                && let Err(e) = self.ws.retry_target(target)
             {
                 // Keep the original settings/error available for Dismiss or
                 // another attempt; never redirect this document's edit to B.
@@ -1903,6 +2065,12 @@ impl App {
                 Some(PendingDialog::Pattern(mut d)) => {
                     d.retry(&mut self.ws, error);
                     self.pattern_dialog = Some(*d);
+                    self.grid.reset();
+                    self.focus_grid = true;
+                }
+                Some(PendingDialog::Size(mut d)) => {
+                    d.retry(&mut self.ws, error);
+                    self.size_dialog = Some(*d);
                     self.grid.reset();
                     self.focus_grid = true;
                 }
@@ -1928,6 +2096,9 @@ impl App {
                 self.number = None;
                 self.new_dialog = None;
                 if let Some(mut d) = self.pattern_dialog.take() {
+                    d.cancel(&mut self.ws);
+                }
+                if let Some(mut d) = self.size_dialog.take() {
                     d.cancel(&mut self.ws);
                 }
                 self.pending_open = None;
@@ -2058,6 +2229,7 @@ impl App {
             }
         }
         let interactive = !self.modal();
+        let settings_available = self.pending_dialog.is_none();
         let mut command = None;
         let mut rows = 1;
         egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -2076,7 +2248,7 @@ impl App {
                     &mut self.keyboard_menu,
                     &mut self.keyboard_anchor,
                     interactive && self.grid.context_valid,
-                    interactive && t.editable(),
+                    interactive && t.editable() && settings_available,
                 )
                 .0;
             } else {
@@ -2130,6 +2302,7 @@ impl App {
         // selection change delivered in the same frame. Both grid and status
         // are rendered from the same already-adopted snapshot.
         let active_before = self.ws.active;
+        let version_before = self.ws.active_tab().map(|t| t.content_version());
         let work_before = self.ws.busy() || self.picker.is_some();
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
@@ -2140,6 +2313,11 @@ impl App {
         if active_before != self.ws.active {
             self.focus_grid = true;
             self.grid.reset();
+        } else if version_before != self.ws.active_tab().map(|t| t.content_version()) {
+            // Retire stale hit/drag state without breaking a legitimate
+            // typing group that Workspace just committed asynchronously.
+            self.grid.reset();
+            self.grid.broke_edit = false;
         }
         // A completed worker's repaint may have produced this very frame.
         // Give the newly adopted result a rendering pass without a busy idle loop.
@@ -2327,6 +2505,7 @@ mod tests {
         }
     }
     include!("app/phase3b_tests.rs");
+    include!("app/phase3c_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();
@@ -3138,7 +3317,7 @@ mod tests {
             for label in COMMAND_LABELS.into_iter()
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
-                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定"])
+                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
