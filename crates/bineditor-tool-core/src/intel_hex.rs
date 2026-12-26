@@ -89,6 +89,28 @@ impl Sparse {
         &self.starts
     }
 
+    pub(crate) fn count_defined(
+        &self,
+        range: ByteRange,
+        control: &mut dyn Control,
+    ) -> Result<u64, Error> {
+        let first = self.segments.partition_point(|s| s.end <= range.start());
+        let mut count = 0u64;
+        for (i, s) in self.segments[first..].iter().enumerate() {
+            if s.start >= range.end() {
+                break;
+            }
+            if i % 256 == 0 {
+                check_cancel(control)?;
+            }
+            count = count
+                .checked_add(s.end.min(range.end()) - s.start.max(range.start()))
+                .ok_or(Error::Overflow)?;
+        }
+        check_cancel(control)?;
+        Ok(count)
+    }
+
     pub(crate) fn read(
         &self,
         range: ByteRange,

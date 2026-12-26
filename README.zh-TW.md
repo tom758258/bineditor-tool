@@ -3,9 +3,9 @@
 [English](README.md)
 
 開發中的 Windows 與 Linux 原生二進位／Intel HEX 編輯器。目前版本（0.1.0）
-提供階段 0 的 Desktop 位址換算示範及階段 1 的 Core 文件開啟，尚不能編輯檔案。十個合成 Byte 放在記憶體中；
-切換每位址 1、2、4 Bytes 只改變分組與顯示位址。視窗也示範繁體中文、等寬 HEX
-資料及跟隨系統／淺色／深色主題。結束時不儲存設定。
+可將真實 BIN 與 Intel HEX 開啟至唯讀工作區，具備獨立分頁、稀疏資料顯示、
+精確 Byte 導覽與選取。每位址可顯示 1、2、4 Bytes，本階段不修改或儲存來源。
+參見 [Desktop 使用指南](docs/desktop/USER_GUIDE.zh-TW.md)。
 
 ## 開發
 
@@ -21,7 +21,7 @@
 - Rust stable、Cargo、rustfmt、Clippy（Edition 2024）。eframe 0.38.1
   要求 Rust 1.95 以上，請使用當前 stable 工具鏈。
 - Windows x64 建置：MSVC C++ 建置工具及 Windows SDK。Linux x86_64
-  建置（Ubuntu 24.04）：`build-essential` 及 `pkg-config`。
+  建置（Ubuntu 24.04）：`build-essential`、`pkg-config` 及 `libfontconfig1-dev`。
 - 原生執行需要可用的 Windows 桌面或 Linux X11／Wayland 工作階段及相容
   WGPU 圖形驅動，無頭建置不能證明 GUI 可用。Ubuntu 24.04 須安裝所用顯示
   後端的執行函式庫（與建置工具不同）：
@@ -31,9 +31,13 @@
   - Vulkan：`libvulkan1` 與相容驅動，例如 Mesa／軟體 Vulkan 的
     `mesa-vulkan-drivers`；使用 EGL／OpenGL 驅動則需對應的 `libegl1`、
     `libgl1` 執行函式庫；Wayland 搭配 EGL 時另需安裝 `libwayland-egl1`。
+- Linux 系統字型查詢需要 `libfontconfig1` 執行函式庫。
 - Linux 的跟隨系統主題透過工作階段 D-Bus 讀取桌面的 XDG Settings portal
   （`xdg-desktop-portal` 搭配桌面適用的後端），選擇跟隨系統時會更新；無偏好、
-  不支援值或查詢失敗／逾時則回退深色，手動淺色／深色不依賴 portal。執行時
+  不支援值或查詢失敗／逾時則回退深色，手動淺色／深色不依賴 portal。原生選檔使用 XDG FileChooser portal 及桌面後端，
+  portal 無法使用時可使用 Zenity（需安裝 `zenity`）。部分後端無法辨識取消或
+  服務失敗，會顯示中性提示並允許重試。內嵌介面字型未涵蓋的檔名字元由系統
+  字型回退（Ubuntu 的 CJK 檔名可安裝 `fonts-noto-cjk`）。執行時
   不需要 Node.js、Python 執行環境、瀏覽器、WebView 或本程式專用背景服務。
 
 由專案根目錄執行：
@@ -51,6 +55,7 @@ cargo run --locked -p bineditor-tool-desktop
 
 ```sh
 cargo test --locked -p bineditor-tool-core
+cargo test --locked -p bineditor-tool-desktop
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 cargo test --workspace --locked
@@ -106,10 +111,9 @@ cargo test --release --locked -p bineditor-tool-core --test large_files -- --ign
 
 ## 目前限制
 
-Desktop 開啟檔案、編輯、儲存、復原／重做、比較、設定、說明、封裝及發布驗收
-留後續階段。只有 Core 測試開啟檔案，Desktop 示範仍使用合成 Bytes，不提供
-來源寫入操作。內嵌繁體中文字型僅是示範子集，尚未支援
-未來完整介面及任意檔名的字元覆蓋。
+編輯、儲存、復原／重做、比較、偏好持久化、說明、封裝及發布驗收留後續階段。
+工作區不寫入來源或持久保存分頁與設定。原生選檔依平台而異；內嵌字型涵蓋介面
+標籤，任意路徑字元需相符的系統字型。背景取消無法中斷已進入系統的 I/O。
 
 ## 授權
 

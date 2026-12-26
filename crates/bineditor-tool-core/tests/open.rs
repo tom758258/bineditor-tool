@@ -1374,3 +1374,51 @@ fn appended_bytes_at_final_read_are_rejected_and_reopen_is_clean() {
         vec![data(0, &[0, 0xff, 0x99])]
     );
 }
+
+#[test]
+fn read_only_probe_and_defined_interval_do_not_materialize_gaps() {
+    use bineditor_tool_core::{
+        ByteRange, Control, Document, Error, NoControl, OpenOptions, SourceInfo,
+    };
+    let temp = common::Temp::new();
+    let a = temp.path("query.hex");
+    std::fs::write(
+        &a,
+        b":01000000AA55\n:02000004FFFFFC\n:01FFFF00FF02\n:00000001FF\n",
+    )
+    .unwrap();
+    let alias = temp.path("other.otp");
+    std::fs::hard_link(&a, &alias).unwrap();
+    let source = SourceInfo::probe(&a).unwrap();
+    assert!(source.same_snapshot(&SourceInfo::probe(&alias).unwrap()));
+    let doc = Document::open(&a, OpenOptions::default()).unwrap();
+    assert!(source.same_snapshot(doc.source()));
+    assert_eq!(doc.defined_in(doc.bounds(), &mut NoControl).unwrap(), 2);
+    assert_eq!(
+        doc.defined_in(ByteRange::new(1, 0xffff_ffff).unwrap(), &mut NoControl)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        doc.defined_in(ByteRange::new(1, 0x1_0000_0000).unwrap(), &mut NoControl)
+            .unwrap(),
+        1
+    );
+    assert!(matches!(
+        doc.defined_in(ByteRange::new(0, 0x1_0000_0001).unwrap(), &mut NoControl),
+        Err(Error::OutOfBounds { .. })
+    ));
+    struct Cancel;
+    impl Control for Cancel {
+        fn cancelled(&mut self) -> bool {
+            true
+        }
+    }
+    assert!(matches!(
+        doc.defined_in(doc.bounds(), &mut Cancel),
+        Err(Error::Cancelled)
+    ));
+    std::fs::write(&a, b"changed").unwrap();
+    assert!(!source.same_snapshot(&SourceInfo::probe(&a).unwrap()));
+    assert!(SourceInfo::probe(temp.path("missing.bin")).is_err());
+}

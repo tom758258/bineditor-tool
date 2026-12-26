@@ -1,0 +1,2852 @@
+use crate::{
+    TITLE,
+    grid::{self, GridOptions, GridState},
+    model::{self, AddressMode, Move, Radix, SpanMode},
+    workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
+};
+use bineditor_tool_core::{AddressUnit, ByteRange, Format, FormatChoice, OpenOptions, Stage};
+use eframe::egui::{
+    self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
+};
+use std::{
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+const UNIT_OPTIONS: [(AddressUnit, &str); 3] = [
+    (AddressUnit::Byte, "1 Byte"),
+    (AddressUnit::TwoBytes, "2 Bytes"),
+    (AddressUnit::FourBytes, "4 Bytes"),
+];
+const THEME_OPTIONS: [(ThemePreference, &str); 3] = [
+    (ThemePreference::System, "系統 / System"),
+    (ThemePreference::Light, "淺色 / Light"),
+    (ThemePreference::Dark, "深色 / Dark"),
+];
+const FORMATS: [(FormatChoice, &str); 3] = [
+    (FormatChoice::Auto, "Auto"),
+    (FormatChoice::Explicit(Format::Binary), "Binary"),
+    (FormatChoice::Explicit(Format::IntelHex), "Intel HEX"),
+];
+const GRID_LABELS: [&str; 6] = [
+    "格線 / Grid lines",
+    "ASCII",
+    "懸停提示 / Hover",
+    "目前列 / Current row",
+    "欄標 / Columns",
+    "次欄號 / Byte subcolumns",
+];
+const COMMAND_LABELS: [&str; 8] = [
+    "開啟 / Open (Ctrl+O)",
+    "唯讀開啟 / Open read-only",
+    "關閉頁籤 / Close tab (Ctrl+W)",
+    "全部關閉 / Close all",
+    "跳至 / Go to (Ctrl+G)",
+    "選取範圍 / Select range (Ctrl+Shift+G)",
+    "全選 / Select all (Ctrl+A)",
+    "結束 / Exit",
+];
+
+pub(crate) fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    fonts.font_data.insert(
+        "ui".into(),
+        FontData::from_static(include_bytes!("../assets/BinEditorDemoSansTC-Regular.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        "data".into(),
+        FontData::from_static(include_bytes!("../assets/BinEditorDemoMono-Regular.ttf")).into(),
+    );
+    fonts
+        .families
+        .insert(FontFamily::Proportional, vec!["ui".into()]);
+    fonts
+        .families
+        .insert(FontFamily::Monospace, vec!["data".into(), "ui".into()]);
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        for font in style.text_styles.values_mut() {
+            font.size = 14.0
+        }
+    });
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Command {
+    Open(bool),
+    Close(Close),
+    Cycle(bool),
+    Jump,
+    Range,
+    All,
+    Collapse,
+    Move(Move, bool),
+    Context,
+}
+
+#[derive(Debug)]
+struct NumberDialog {
+    id: DocumentId,
+    unit: AddressUnit,
+    bounds: ByteRange,
+    original: ByteRange,
+    range: bool,
+    radix: Radix,
+    mode: AddressMode,
+    span: SpanMode,
+    start: String,
+    end: String,
+    confirm: Option<ByteRange>,
+    expansion: Option<(ByteRange, ByteRange)>,
+}
+impl NumberDialog {
+    fn new(tab: &crate::workspace::Tab, range: bool) -> Option<Self> {
+        let s = tab.position.selection?;
+        let original = s.range();
+        let unit = tab.position.unit;
+        let mode = if range {
+            AddressMode::Byte
+        } else {
+            AddressMode::Display
+        };
+        let start = if range {
+            original.start()
+        } else {
+            unit.display_address(s.cursor).address
+        };
+        Some(Self {
+            id: tab.id,
+            unit,
+            bounds: tab.position.bounds,
+            original,
+            range,
+            radix: Radix::Hex,
+            mode,
+            span: SpanMode::End,
+            start: format!("{start:X}"),
+            end: format!("{:X}", original.end() - 1),
+            confirm: None,
+            expansion: None,
+        })
+    }
+    fn calculate(&self) -> Result<ByteRange, String> {
+        let start =
+            model::parse(&self.start, self.radix).map_err(|e| format!("起點 / Start: {e}"))?;
+        if self.range {
+            let end = model::parse(&self.end, self.radix)
+                .map_err(|e| format!("終點或長度 / End or length: {e}"))?;
+            model::select(self.bounds, self.unit, self.mode, self.span, start, end)
+                .map_err(|e| format!("範圍無效 / Invalid range: {e}"))
+        } else {
+            let b = model::jump(self.bounds, self.unit, self.mode, start)
+                .map_err(|e| format!("位址無效 / Invalid address: {e}"))?;
+            ByteRange::from_len(b, 1).map_err(|e| e.to_string())
+        }
+    }
+    // Presentation changes preserve a valid Byte range. Only the implicit
+    // conversion to whole groups can enlarge it and require consent.
+    fn convert_fields(&mut self, old: Option<ByteRange>, previous_mode: AddressMode) {
+        if let Some(r) = old {
+            self.set_fields(r);
+            if self.range
+                && previous_mode == AddressMode::Byte
+                && self.mode == AddressMode::Display
+                && let Ok(converted) = self.calculate()
+                && (converted.start() < r.start() || converted.end() > r.end())
+            {
+                self.expansion = Some((r, converted));
+            }
+        }
+        self.reset_confirmation();
+    }
+    fn reset_confirmation(&mut self) {
+        self.confirm = None;
+        if self
+            .expansion
+            .is_some_and(|(_, after)| self.calculate() != Ok(after))
+        {
+            self.expansion = None;
+        }
+    }
+    fn expansion_before(&self, result: ByteRange) -> Option<ByteRange> {
+        self.expansion
+            .filter(|(_, after)| *after == result)
+            .map(|(before, _)| before)
+    }
+    fn set_fields(&mut self, r: ByteRange) {
+        let a = if self.mode == AddressMode::Display {
+            self.unit.display_address(r.start()).address
+        } else {
+            r.start()
+        };
+        let z = if self.mode == AddressMode::Display {
+            self.unit.display_address(r.end() - 1).address
+        } else {
+            r.end() - 1
+        };
+        let format = |v| match self.radix {
+            Radix::Hex => format!("{v:X}"),
+            Radix::Dec => format!("{v}"),
+        };
+        self.start = format(a);
+        self.end = format(if self.span == SpanMode::Length {
+            z - a + 1
+        } else {
+            z
+        });
+    }
+}
+struct Picker {
+    join: JoinHandle<Option<Result<OpenRequest, String>>>,
+    ignored: bool,
+}
+
+pub(crate) struct App {
+    ws: Workspace,
+    grid: GridState,
+    view: GridOptions,
+    theme: ThemePreference,
+    #[cfg(target_os = "linux")]
+    system_theme: crate::linux_theme::SystemTheme,
+    open_options: Option<OpenOptions>,
+    picker: Option<Picker>,
+    pending_open: Option<OpenRequest>,
+    number: Option<NumberDialog>,
+    focus_grid: bool,
+    was_focused: bool,
+    ime: bool,
+    keyboard_menu: bool,
+    keyboard_anchor: Option<egui::Pos2>,
+    context_select_all: Option<DocumentId>,
+}
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        configure_fonts(ctx);
+        for (theme, bg, panel, accent, selected) in [
+            (
+                egui::Theme::Dark,
+                [23, 25, 26],
+                [33, 35, 37],
+                [102, 170, 243],
+                egui::Color32::BLACK,
+            ),
+            (
+                egui::Theme::Light,
+                [242, 243, 247],
+                [255, 255, 255],
+                [28, 112, 188],
+                egui::Color32::WHITE,
+            ),
+        ] {
+            let c = |[r, g, b]: [u8; 3]| egui::Color32::from_rgb(r, g, b);
+            ctx.style_mut_of(theme, |style| {
+                style.visuals.panel_fill = c(bg);
+                style.visuals.widgets.inactive.bg_fill = c(panel);
+                style.visuals.selection.bg_fill = c(accent);
+                style.visuals.selection.stroke.color = selected;
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        ctx.set_theme(ThemePreference::System);
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let info = render_state.adapter.get_info();
+            eprintln!(
+                "{TITLE}: WGPU adapter: {} ({:?}, {:?})",
+                info.name, info.backend, info.device_type
+            )
+        }
+        Self::empty(ctx)
+    }
+    fn empty(_ctx: &egui::Context) -> Self {
+        Self {
+            ws: Workspace::default(),
+            grid: GridState::default(),
+            view: GridOptions::default(),
+            theme: ThemePreference::System,
+            #[cfg(target_os = "linux")]
+            system_theme: crate::linux_theme::SystemTheme::new(_ctx),
+            open_options: None,
+            picker: None,
+            pending_open: None,
+            number: None,
+            focus_grid: false,
+            was_focused: true,
+            ime: false,
+            keyboard_menu: false,
+            keyboard_anchor: None,
+            context_select_all: None,
+        }
+    }
+    fn modal(&self) -> bool {
+        self.open_options.is_some()
+            || self.picker.is_some()
+            || self.pending_open.is_some()
+            || self.number.is_some()
+            || self.ws.format_prompt.is_some()
+            || self.ws.close_prompt.is_some()
+            || self.ws.closing()
+            || self.ws.picker_exit_pending()
+    }
+    fn execute(&mut self, command: Command, ctx: &egui::Context) {
+        if self.modal() {
+            return;
+        }
+        match command {
+            Command::Open(read_only) => {
+                if self.ws.queued.is_some() {
+                    self.ws.record_failure(
+                        "已有等候開啟，請先撤回 / A request is waiting; withdraw it first".into(),
+                    );
+                    return;
+                }
+                self.open_options = Some(OpenOptions {
+                    format: FormatChoice::Auto,
+                    read_only,
+                });
+                self.grid.reset();
+            }
+            Command::Close(c) => {
+                self.grid.reset();
+                self.ws.request_close(c);
+                self.focus_grid = true
+            }
+            Command::Cycle(back) => {
+                self.ws.cycle(back);
+                self.grid.reset();
+                self.focus_grid = true
+            }
+            Command::Jump | Command::Range => {
+                self.number = self
+                    .ws
+                    .active_tab()
+                    .and_then(|t| NumberDialog::new(t, command == Command::Range));
+                self.grid.reset()
+            }
+            Command::All => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.all(t.visible_rows);
+                    t.position.reveal_column = true;
+                }
+            }
+            Command::Collapse => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.collapse()
+                }
+                self.focus_grid = true;
+            }
+            Command::Move(m, shift) => {
+                if let Some(t) = self.ws.active_tab_mut() {
+                    t.position.key(m, shift, t.visible_rows)
+                }
+            }
+            Command::Context => {
+                self.grid.context_valid = self
+                    .ws
+                    .active_tab()
+                    .is_some_and(|t| t.position.selection.is_some());
+                self.keyboard_menu = true
+            }
+        }
+        ctx.request_repaint();
+    }
+    fn keys(&mut self, ctx: &egui::Context) {
+        let events = ctx.input(|i| i.events.clone());
+        for event in &events {
+            if let egui::Event::Ime(e) = event {
+                match e {
+                    egui::ImeEvent::Preedit { text, .. } => self.ime = !text.is_empty(),
+                    egui::ImeEvent::Commit(_) => self.ime = false,
+                    _ => {}
+                }
+            }
+        }
+        if self.keyboard_anchor.is_some()
+            && (self.modal()
+                || (!self.ime && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
+        {
+            egui::Popup::close_all(ctx);
+            self.keyboard_anchor = None;
+            self.focus_grid = true;
+            // This frame belonged to the open menu. Do not replay the
+            // consumed Escape (or other captured menu keys) against the grid.
+            return;
+        }
+        if self.modal() || self.ime || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let (grid, grid_escape) = ctx.memory(|m| {
+            let grid = m.has_focus(grid::grid_id());
+            // egui clears focus for plain Escape before this function runs.
+            // Only recover Escape when the grid owned focus at frame start.
+            (
+                grid,
+                grid || (m.focused().is_none() && m.had_focus_last_frame(grid::grid_id())),
+            )
+        });
+        let has_plain_tab = events.iter().any(|e| {
+            matches!(e,
+            egui::Event::Key { key: Key::Tab, pressed: true, modifiers, .. }
+                if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd)
+        });
+        let mut consumed = Vec::new();
+        for event in events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            {
+                let ctrl = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+                let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
+                let shift = modifiers.shift;
+                // egui also releases focus for repeated plain Escape. Ignore
+                // the repeated action, but restore the owning grid's focus.
+                if repeat && plain && !shift && key == Key::Escape && grid_escape {
+                    self.focus_grid = true;
+                    consumed.push((key, modifiers));
+                    continue;
+                }
+                let cmd = if ctrl && !repeat {
+                    match (key, shift) {
+                        (Key::O, false) => Some(Command::Open(false)),
+                        (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
+                        (Key::Tab, _) => Some(Command::Cycle(shift)),
+                        (Key::G, false) => Some(Command::Jump),
+                        (Key::G, true) => Some(Command::Range),
+                        (Key::A, false) if grid => Some(Command::All),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let movement = if grid && (plain || ctrl) {
+                    match (key, ctrl) {
+                        (Key::ArrowLeft, false) => Some(Move::Left),
+                        (Key::ArrowRight, false) => Some(Move::Right),
+                        (Key::ArrowUp, false) => Some(Move::Up),
+                        (Key::ArrowDown, false) => Some(Move::Down),
+                        (Key::Home, false) => Some(Move::Home),
+                        (Key::End, false) => Some(Move::End),
+                        (Key::Home, true) => Some(Move::First),
+                        (Key::End, true) => Some(Move::Last),
+                        (Key::PageUp, false) => Some(Move::PageUp),
+                        (Key::PageDown, false) => Some(Move::PageDown),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let cmd = cmd.or(movement.map(|m| Command::Move(m, shift))).or({
+                    if plain && !repeat {
+                        match (key, shift) {
+                            (Key::Escape, false) if grid_escape => Some(Command::Collapse),
+                            (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if let Some(c) = cmd {
+                    // First frame after a click can precede egui's focus-lock
+                    // application. Cancel only the cardinal navigation caused
+                    // by a grid-owned arrow; never cancel Tab traversal.
+                    if matches!(c, Command::Move(_, _))
+                        && matches!(
+                            key,
+                            Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown
+                        )
+                        && !has_plain_tab
+                    {
+                        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                    }
+                    consumed.push((key, modifiers));
+                    self.execute(c, ctx);
+                    if self.modal() || self.keyboard_menu {
+                        break;
+                    }
+                } else if grid && !matches!(key, Key::Tab) {
+                    consumed.push((key, modifiers));
+                }
+            }
+        }
+        // Explicitly consume routed keys so a focused egui widget cannot also act.
+        ctx.input_mut(|i| {
+            for (key, mods) in consumed {
+                i.consume_key(mods, key);
+            }
+            if grid {
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Copy
+                            | egui::Event::Cut
+                            | egui::Event::Paste(_)
+                            | egui::Event::PasteImage(_)
+                            | egui::Event::Text(_)
+                    )
+                });
+            }
+        });
+    }
+    fn show_context_menu(
+        response: &egui::Response,
+        keyboard_menu: &mut bool,
+        keyboard_anchor: &mut Option<egui::Pos2>,
+        enabled: bool,
+    ) -> (Option<Command>, bool) {
+        let popup = egui::Popup::context_menu(response);
+        let popup = if std::mem::take(keyboard_menu) {
+            *keyboard_anchor = Some(response.rect.center());
+            popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
+        } else {
+            if response.secondary_clicked() {
+                // Track the grid-owned mouse menu just like the keyboard menu,
+                // so Escape and focus restoration share one route.
+                *keyboard_anchor = response.interact_pointer_pos();
+            }
+            popup
+        };
+        let popup = if let Some(anchor) = *keyboard_anchor {
+            popup.anchor(anchor)
+        } else {
+            popup
+        };
+        let popup_id = popup.get_id();
+        let mut command = None;
+        let shown = popup
+            .show(|ui| {
+                for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                    if ui
+                        .add_enabled(enabled, egui::Button::new(COMMAND_LABELS[i]))
+                        .clicked()
+                    {
+                        command = Some(c);
+                        ui.close()
+                    }
+                }
+            })
+            .is_some();
+        if !egui::Popup::is_id_open(&response.ctx, popup_id)
+            && keyboard_anchor.take().is_some()
+            && response
+                .ctx
+                .memory(|m| m.focused().is_none() || m.has_focus(grid::grid_id()))
+        {
+            response.request_focus();
+        }
+        (command, shown)
+    }
+    fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
+        let repaint = ctx.clone();
+        match thread::Builder::new()
+            .name("native-file-picker".into())
+            .spawn(move || {
+                let selected = rfd::FileDialog::new()
+                    .set_title("Open BIN or Intel HEX / 開啟檔案")
+                    .pick_file()
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        OpenRequest::selected(path, options)
+                            .map_err(|e| format!("{name} · 開啟失敗 / Open failed: {e}"))
+                    });
+                repaint.request_repaint();
+                selected
+            }) {
+            Ok(join) => {
+                self.picker = Some(Picker {
+                    join,
+                    ignored: false,
+                })
+            }
+            Err(e) => self
+                .ws
+                .record_failure(format!("無法啟動選檔 / Cannot start file picker: {e}")),
+        }
+    }
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        if self.picker.as_ref().is_some_and(|p| p.join.is_finished()) {
+            let picker = self.picker.take().unwrap();
+            let result = picker.join.join();
+            self.focus_grid = true;
+            if self.ws.picker_exit_pending() {
+                let failure = match result {
+                    Ok(Some(Err(e))) => Some(e),
+                    Err(_) => Some("選檔工作異常結束 / File picker failed".into()),
+                    _ => None,
+                };
+                if let Some(error) = failure {
+                    self.ws.record_failure(error);
+                }
+            } else if !picker.ignored {
+                match result {
+                    Ok(Some(Ok(r))) => {
+                        if self.ws.queued.is_some()
+                            || self.pending_open.is_some()
+                            || self.ws.closing()
+                        {
+                            self.ws.record_failure(
+                                "已有等候開啟或正在關閉 / A request is waiting or closing".into(),
+                            );
+                        } else if self.ws.open_incumbent() {
+                            self.pending_open = Some(r)
+                        } else {
+                            self.ws.launch_open(r, ctx)
+                        }
+                    }
+                    Ok(Some(Err(e))) => self.ws.record_failure(e),
+                    Ok(None) => self
+                        .ws
+                        .success("未選取檔案；可再試 / No file selected; retry available"),
+                    Err(_) => self
+                        .ws
+                        .record_failure("選檔工作異常結束 / File picker failed".into()),
+                }
+            }
+            if self.ws.picker_exit_pending() {
+                // Picker source verification or worker failure is still a
+                // genuine error during shutdown; ordinary cancel is silent.
+                self.ws.finish_picker_exit();
+            }
+        }
+        if self.picker.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100))
+        }
+    }
+    fn menu(&mut self, ui: &mut egui::Ui) {
+        let mut command = None;
+        let any = self.ws.active.is_some();
+        let selection = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.position.selection.is_some());
+        let enabled = !self.modal();
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("檔案 / File", |ui| {
+                    for (i, c, available) in [
+                        (0, Command::Open(false), true),
+                        (1, Command::Open(true), true),
+                        (
+                            2,
+                            Command::Close(Close::Page(self.ws.active.unwrap_or(0))),
+                            any,
+                        ),
+                        (3, Command::Close(Close::All), any),
+                        (7, Command::Close(Close::Exit), true),
+                    ] {
+                        if ui
+                            .add_enabled(available, egui::Button::new(COMMAND_LABELS[i]))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("導覽 / Navigate", |ui| {
+                    for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                        if ui
+                            .add_enabled(selection, egui::Button::new(COMMAND_LABELS[i]))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
+                });
+                ui.menu_button("檢視 / View", |ui| {
+                    for (value, label) in [
+                        &mut self.view.lines,
+                        &mut self.view.ascii,
+                        &mut self.view.hover,
+                        &mut self.view.current_row,
+                        &mut self.view.columns,
+                        &mut self.view.sub_columns,
+                    ]
+                    .into_iter()
+                    .zip(GRID_LABELS)
+                    {
+                        ui.checkbox(value, label);
+                    }
+                    ui.separator();
+                    for (theme, label) in THEME_OPTIONS {
+                        ui.selectable_value(&mut self.theme, theme, label);
+                    }
+                });
+            })
+        });
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("開啟 / Open")
+                    .on_hover_text(COMMAND_LABELS[0])
+                    .clicked()
+                {
+                    command = Some(Command::Open(false))
+                }
+                if ui
+                    .add_enabled(selection, egui::Button::new("跳至 / Go to"))
+                    .on_hover_text(COMMAND_LABELS[4])
+                    .clicked()
+                {
+                    command = Some(Command::Jump)
+                }
+                if let Some(t) = self.ws.active_tab_mut() {
+                    egui::ComboBox::from_id_salt("address-unit")
+                        .selected_text(
+                            UNIT_OPTIONS
+                                .iter()
+                                .find(|(u, _)| *u == t.position.unit)
+                                .unwrap()
+                                .1,
+                        )
+                        .show_ui(ui, |ui| {
+                            for (unit, label) in UNIT_OPTIONS {
+                                if ui
+                                    .selectable_value(&mut t.position.unit, unit, label)
+                                    .clicked()
+                                {
+                                    self.focus_grid = true
+                                }
+                            }
+                        });
+                }
+            })
+        });
+        if let Some(c) = command {
+            self.execute(c, ui.ctx())
+        }
+    }
+    fn tabs(&mut self, ui: &mut egui::Ui) {
+        let mut select = None;
+        let mut close = None;
+        let enabled = !self.modal();
+        ui.add_enabled_ui(enabled, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("tab-strip")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for t in &self.ws.tabs {
+                            ui.push_id(t.id, |ui| {
+                                let r = ui
+                                    .selectable_label(self.ws.active == Some(t.id), t.name())
+                                    .on_hover_text(format!(
+                                        "{}\n{} · {:?} / {:?}",
+                                        t.path.to_string_lossy(),
+                                        t.state_label(),
+                                        t.format,
+                                        t.storage
+                                    ));
+                                if r.clicked() {
+                                    select = Some(t.id)
+                                }
+                                if r.middle_clicked() {
+                                    close = Some(t.id)
+                                }
+                                r.context_menu(|ui| {
+                                    if ui.button(COMMAND_LABELS[2]).clicked() {
+                                        close = Some(t.id);
+                                        ui.close()
+                                    }
+                                });
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text(COMMAND_LABELS[2])
+                                    .clicked()
+                                {
+                                    close = Some(t.id)
+                                }
+                            });
+                        }
+                    })
+                })
+        });
+        if let Some(id) = select {
+            self.ws.switch(id);
+            self.grid.reset();
+            self.focus_grid = true
+        }
+        if let Some(id) = close {
+            self.execute(Command::Close(Close::Page(id)), ui.ctx())
+        }
+    }
+    fn work_status(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = self.ws.failure.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+                if ui.small_button("清除 / Dismiss").clicked() {
+                    self.ws.failure = None;
+                }
+            });
+        } else if let Some(notice) = &self.ws.notice {
+            ui.label(notice);
+        }
+        if let Some(t) = self.ws.active_tab()
+            && let Some(e) = t.error.clone()
+        {
+            let retry = !t.invalid;
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+                if retry && ui.button("重試讀取 / Retry read").clicked() {
+                    self.ws.retry_read()
+                }
+            });
+        }
+        if let Some(queued) = &self.ws.queued {
+            let name = queued
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("一件等候 / One waiting · {name}"));
+                if ui.button("撤回 / Withdraw").clicked() {
+                    self.ws.queued = None
+                }
+            });
+        }
+    }
+    fn progress_status(&mut self, ui: &mut egui::Ui) {
+        // Stable, non-scrolling row: long filenames and accumulated errors
+        // cannot push the cancel control out of the visible status area.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 24.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(24.0);
+                if let Some(report) = self.ws.progress() {
+                    let opening = report.opening;
+                    let cancelled = report.cancelling;
+                    if ui
+                        .add_enabled(
+                            !cancelled,
+                            egui::Button::new(if cancelled {
+                                "正在取消 / Cancelling"
+                            } else {
+                                "取消 / Cancel"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        if opening {
+                            self.ws.cancel_open()
+                        } else {
+                            self.ws.cancel_read()
+                        }
+                    }
+                    let mut text = format!(
+                        "{} · {:.1}s",
+                        if opening {
+                            "開啟中 / Opening"
+                        } else {
+                            "讀取中 / Reading"
+                        },
+                        report.elapsed.as_secs_f64()
+                    );
+                    if let Some(p) = report.value {
+                        let stage = match p.stage {
+                            Stage::Open => "開啟 / Open",
+                            Stage::ReadSource => "讀取來源 / Read source",
+                            Stage::OrganizeHex => "整理 HEX / Organize HEX",
+                            Stage::VerifySource => "查驗來源 / Verify source",
+                            Stage::ReadRange => "讀取範圍 / Read range",
+                        };
+                        if let Some(total) = p.total.filter(|v| *v > 0) {
+                            ui.add(
+                                egui::ProgressBar::new(
+                                    (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                                )
+                                .desired_width(80.0),
+                            );
+                            text.push_str(&format!(" · {stage} · {} / {total}", p.processed));
+                        } else {
+                            text.push_str(&format!(" · {stage} · {}", p.processed));
+                        }
+                    }
+                    text.push_str(&format!(" · {}", report.source));
+                    ui.add(egui::Label::new(&text).truncate())
+                        .on_hover_text(text);
+                }
+            },
+        );
+    }
+    fn status(&mut self, ui: &mut egui::Ui) {
+        if let Some(t) = self.ws.active_tab() {
+            let unit = t.position.unit;
+            let display = |b| unit.display_address(b);
+            let dual = |n| format!("0x{n:X} ({n})");
+            ui.horizontal_wrapped(|ui| {
+                if let Some(s) = t.position.selection {
+                    let r = s.range();
+                    let a = display(r.start()).address;
+                    let z = display(r.end() - 1).address;
+                    ui.label(format!(
+                        "選取 / Selection {}～{} · {} 位址 / addresses · {} Bytes",
+                        dual(a),
+                        dual(z),
+                        dual(z - a + 1),
+                        dual(r.len())
+                    ));
+                    if t.format == Format::IntelHex {
+                        ui.label(format!(
+                            "已定義 / Defined: {}",
+                            t.selection_defined().map_or_else(
+                                || if t.invalid || t.error.is_some() {
+                                    "無法取得 / Unavailable".into()
+                                } else {
+                                    "計算中 / Calculating".into()
+                                },
+                                dual
+                            )
+                        ));
+                    }
+                } else {
+                    ui.label("空檔 / Empty file · 0 Bytes");
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some(byte) = self.grid.hover.or(t.position.selection.map(|s| s.cursor)) {
+                    let d = display(byte);
+                    let value = match t.status_cell(byte) {
+                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
+                        value => value.label(),
+                    };
+                    ui.label(format!(
+                        "0x{:X} +{} · Byte {} · {value}",
+                        d.address,
+                        d.offset,
+                        dual(byte)
+                    ));
+                }
+                ui.label(t.state_label());
+            });
+        } else {
+            ui.label("無文件 / No document");
+            ui.label("唯讀工作區 / Read-only workspace");
+        }
+    }
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        // consume_key includes auto-repeat. Only a new Escape press may close
+        // a modal; drain repeats too so lower controls cannot see them.
+        let escape = !self.ime
+            && ctx.input_mut(|i| {
+                let fresh = i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::Escape,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: Modifiers::NONE,
+                            ..
+                        }
+                    )
+                });
+                i.consume_key(Modifiers::NONE, Key::Escape);
+                fresh
+            });
+        if let Some(which) = self.ws.close_prompt {
+            let mut answer = None;
+            egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
+                ui.heading("工作進行中 / Work in progress");
+                match which {
+                    Close::Page(id) => {
+                        if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
+                            ui.label(tab.name());
+                        }
+                    }
+                    Close::All => {
+                        ui.label("全部關閉 / Close all");
+                    }
+                    Close::Exit => {
+                        ui.label("結束 / Exit");
+                    }
+                }
+                if ui.button("返回 / Return").clicked() {
+                    answer = Some(None)
+                }
+                if ui.button("等待後關閉 / Wait then close").clicked() {
+                    answer = Some(Some(false))
+                }
+                if ui
+                    .button("取消工作並關閉 / Cancel work then close")
+                    .clicked()
+                {
+                    answer = Some(Some(true))
+                }
+            });
+            if let Some(v) = answer.or(escape.then_some(None)) {
+                self.ws.answer_close(v);
+                self.focus_grid = true
+            }
+            return;
+        }
+        if self.ws.closing() && !self.ws.exit_ready {
+            egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
+                ui.spinner();
+                ui.label("等待工作收尾 / Waiting for work to finish");
+            });
+            return;
+        }
+        if let Some(mut opts) = self.open_options.take() {
+            let mut action = None;
+            egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
+                ui.heading("開啟選項 / Open options");
+                ui.horizontal(|ui| {
+                    for (format, label) in FORMATS {
+                        ui.radio_value(&mut opts.format, format, label);
+                    }
+                });
+                ui.checkbox(&mut opts.read_only, "指定唯讀 / Read-only");
+                ui.horizontal(|ui| {
+                    if ui.button("選擇檔案 / Choose file").clicked() {
+                        action = Some(true)
+                    }
+                    if ui.button("取消 / Cancel").clicked() {
+                        action = Some(false)
+                    }
+                });
+            });
+            match action.or(escape.then_some(false)) {
+                Some(true) => self.open_picker(opts, ctx),
+                Some(false) => self.focus_grid = true,
+                None => self.open_options = Some(opts),
+            }
+            return;
+        }
+        if self.picker.is_some() {
+            egui::Modal::new(Id::unique("file-picker-pending")).show(ctx, |ui| {
+                ui.label("等待原生選檔 / Waiting for native file dialog");
+                if ui.button("撤回結果 / Discard result").clicked() {
+                    self.picker.as_mut().unwrap().ignored = true;
+                }
+                ui.label("請關閉原生視窗 / Close the native dialog to continue");
+            });
+            return;
+        }
+        if let Some(r) = self.pending_open.take() {
+            let mut selected = None;
+            egui::Modal::new(Id::unique("pending-open")).show(ctx, |ui| {
+                ui.heading("另一份正在開啟 / Another file is opening");
+                ui.label(r.path.file_name().unwrap_or_default().to_string_lossy());
+                if ui.button("等待後開啟 / Wait then open").clicked() {
+                    selected = Some(1)
+                }
+                if ui
+                    .button("取消目前，再開啟 / Cancel current then open")
+                    .clicked()
+                {
+                    selected = Some(2)
+                }
+                if ui.button("返回 / Return").clicked() {
+                    selected = Some(0)
+                }
+            });
+            match selected.or(escape.then_some(0)) {
+                Some(1) => self.ws.launch_open(r, ctx),
+                Some(2) => {
+                    self.ws.cancel_open();
+                    self.ws.launch_open(r, ctx)
+                }
+                Some(_) => self.focus_grid = true,
+                None => self.pending_open = Some(r),
+            }
+            return;
+        }
+        if let Some(request) = &self.ws.format_prompt {
+            let mut result = None;
+            egui::Modal::new(Id::unique("unknown-format")).show(ctx, |ui| {
+                ui.heading("請選擇格式 / Choose source format");
+                ui.label(
+                    request
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                );
+                if ui.button("Binary").clicked() {
+                    result = Some(Some(Format::Binary))
+                }
+                if ui.button("Intel HEX").clicked() {
+                    result = Some(Some(Format::IntelHex))
+                }
+                if ui.button("取消 / Cancel").clicked() {
+                    result = Some(None)
+                }
+            });
+            if let Some(f) = result.or(escape.then_some(None)) {
+                self.ws.answer_format(f, ctx);
+                self.focus_grid = true
+            }
+            return;
+        }
+        if let Some(mut d) = self.number.take() {
+            let mut action = None;
+            let original = d.calculate().ok();
+            let mut changed = false;
+            egui::Modal::new(Id::unique("number-dialog")).show(ctx, |ui| {
+                ui.heading(if d.range {
+                    "選取範圍 / Select range"
+                } else {
+                    "跳至 / Go to"
+                });
+                let before = (d.radix, d.mode, d.span);
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
+                    ui.radio_value(&mut d.radix, Radix::Dec, "DEC");
+                });
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut d.mode,
+                        AddressMode::Display,
+                        "顯示位址 / Display address",
+                    );
+                    ui.radio_value(&mut d.mode, AddressMode::Byte, "Byte 位址 / Byte address");
+                });
+                if d.range {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut d.span, SpanMode::End, "含尾終點 / Inclusive end");
+                        ui.radio_value(&mut d.span, SpanMode::Length, "長度 / Length");
+                    });
+                }
+                if before != (d.radix, d.mode, d.span) {
+                    d.convert_fields(original, before.1);
+                    changed = true;
+                }
+                ui.label("起點 / Start");
+                let field = ui.text_edit_singleline(&mut d.start);
+                if !ui.memory(|m| m.focused().is_some()) {
+                    field.request_focus();
+                }
+                changed |= field.changed();
+                if d.range {
+                    ui.label(if d.span == SpanMode::End {
+                        "終點 / End"
+                    } else if d.mode == AddressMode::Byte {
+                        "長度 / Length (Bytes)"
+                    } else {
+                        "長度 / Length (addresses)"
+                    });
+                    changed |= ui.text_edit_singleline(&mut d.end).changed();
+                }
+                if changed {
+                    d.reset_confirmation();
+                }
+                let calculated = d.calculate();
+                if let Ok(r) = calculated {
+                    ui.label(format!(
+                        "Byte 0x{:X}～0x{:X}, {} Bytes",
+                        r.start(),
+                        r.end() - 1,
+                        r.len()
+                    ));
+                    if let Some(before) = d.expansion_before(r) {
+                        ui.label(format!(
+                            "原範圍 / Before conversion: 0x{:X}～0x{:X}, {} Bytes",
+                            before.start(),
+                            before.end() - 1,
+                            before.len()
+                        ));
+                    }
+                } else if let Err(e) = &calculated {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            calculated.is_ok() && !self.ime,
+                            egui::Button::new(if d.confirm.is_some() {
+                                "確認擴大 / Confirm expansion"
+                            } else {
+                                "確定 / Apply"
+                            }),
+                        )
+                        .clicked()
+                        && let Ok(r) = calculated
+                    {
+                        if d.expansion_before(r).is_some() && d.confirm != Some(r) {
+                            d.confirm = Some(r)
+                        } else {
+                            action = Some(Some(r))
+                        }
+                    }
+                    if ui.button("取消 / Cancel").clicked() {
+                        action = Some(None)
+                    }
+                });
+            });
+            if let Some(r) = action.or(escape.then_some(None)) {
+                if let Some(r) = r {
+                    if let Some(t) = self.ws.active_tab_mut().filter(|t| {
+                        t.id == d.id
+                            && t.position.unit == d.unit
+                            && t.position.bounds == d.bounds
+                            && t.position.selection.map(|s| s.range()) == Some(d.original)
+                    }) {
+                        t.position.choose_range(r, t.visible_rows);
+                        t.position.reveal_column = true;
+                    } else {
+                        self.ws.record_failure("目標已變更 / Target changed".into())
+                    }
+                }
+                self.focus_grid = true
+            } else {
+                self.number = Some(d)
+            }
+        }
+    }
+    fn frame(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested())
+            && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if let Some(picker) = &mut self.picker {
+                picker.ignored = true;
+                self.ws.begin_picker_exit();
+            } else if !self.ws.closing() {
+                self.open_options = None;
+                self.number = None;
+                self.pending_open = None;
+                self.ws.request_close(Close::Exit)
+            }
+        }
+        if self.ws.exit_ready {
+            if self.ws.exit_failure.is_some() {
+                egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
+                    ui.heading("工作錯誤 / Work error");
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                self.ws
+                                    .exit_failure
+                                    .as_deref()
+                                    .unwrap_or("工作異常結束 / Work failed"),
+                            );
+                        });
+                    if ui.button("結束 / Exit").clicked() {
+                        self.ws.exit_failure = None;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                });
+                return;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.was_focused {
+            self.ws.refresh_active();
+            ctx.request_repaint();
+        }
+        if !focused {
+            self.grid.reset();
+            self.ime = false;
+            self.keyboard_menu = false;
+            self.keyboard_anchor = None;
+            egui::Popup::close_all(&ctx);
+        }
+        self.was_focused = focused;
+        // The context popup is rendered beside an already-painted grid.
+        // Commit its selection command before drawing the following frame,
+        // keeping the selection highlights and status on the same snapshot.
+        if let Some(id) = self.context_select_all.take()
+            && self.ws.active == Some(id)
+        {
+            self.execute(Command::All, &ctx);
+        }
+        self.keys(&ctx);
+        let previous = self.theme;
+        egui::Panel::top("menu-and-tabs").show(ui, |ui| {
+            self.menu(ui);
+            self.tabs(ui)
+        });
+        #[cfg(target_os = "linux")]
+        self.system_theme
+            .update(&ctx, self.theme, previous != self.theme);
+        #[cfg(not(target_os = "linux"))]
+        if previous != self.theme {
+            ctx.set_theme(self.theme)
+        }
+        let narrow = ui.available_width() < 900.0;
+        // Reserve a stable status region before drawing the grid. Render it
+        // after input so coordinates and values come from the same frame.
+        // Progress visibility cannot alter the range of the read that produced it.
+        let height = if narrow { 168.0 } else { 128.0 };
+        let mut status_ui = egui::Panel::bottom("status")
+            .exact_size(height)
+            .resizable(false)
+            .show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_space(rect.size());
+                let mut status = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("status-content")
+                        .max_rect(rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                status.set_clip_rect(rect);
+                status
+            })
+            .inner;
+        let interactive = !self.modal();
+        let mut command = None;
+        let mut rows = 1;
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if let Some(t) = self.ws.active_tab_mut() {
+                let (response, n) = grid::draw(
+                    ui,
+                    t,
+                    &mut self.grid,
+                    &self.view,
+                    interactive,
+                    interactive && std::mem::take(&mut self.focus_grid),
+                );
+                rows = n;
+                command = Self::show_context_menu(
+                    &response,
+                    &mut self.keyboard_menu,
+                    &mut self.keyboard_anchor,
+                    interactive && self.grid.context_valid,
+                )
+                .0;
+            } else {
+                ui.centered_and_justified(|ui| {
+                    if ui
+                        .add_enabled(
+                            interactive,
+                            egui::Button::new("開啟 BIN 或 Intel HEX / Open BIN or Intel HEX"),
+                        )
+                        .clicked()
+                    {
+                        command = Some(Command::Open(false))
+                    }
+                });
+            }
+        });
+        if let Some(c) = command {
+            if c == Command::All {
+                self.context_select_all = self.ws.active;
+                ctx.request_repaint();
+            } else {
+                self.execute(c, &ctx);
+            }
+        }
+        self.ws.demand_view(rows, &ctx);
+        self.progress_status(&mut status_ui);
+        self.status(&mut status_ui);
+        status_ui.separator();
+        egui::ScrollArea::vertical()
+            .max_height(status_ui.available_height())
+            .auto_shrink([false, false])
+            .show(&mut status_ui, |ui| self.work_status(ui));
+        if self.modal() {
+            self.dialogs(&ctx)
+        }
+        // First route current input and retire stale demands, then collect
+        // workers. This avoids a late count/error taking precedence over a
+        // selection change delivered in the same frame. Both grid and status
+        // are rendered from the same already-adopted snapshot.
+        let active_before = self.ws.active;
+        let work_before = self.ws.busy() || self.picker.is_some();
+        self.ws.poll(&ctx);
+        self.poll_picker(&ctx);
+        if active_before != self.ws.active {
+            self.focus_grid = true;
+            self.grid.reset();
+        }
+        // A completed worker's repaint may have produced this very frame.
+        // Give the newly adopted result a rendering pass without a busy idle loop.
+        if work_before && !self.ws.busy() && self.picker.is_none() {
+            ctx.request_repaint();
+        }
+    }
+}
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame(ui);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{FontId, Pos2};
+    fn find_texts(out: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+        fn collect(shape: &egui::Shape, label: &str, matches: &mut Vec<Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    matches.push(t.pos + t.galley.rect.center().to_vec2());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, label, matches);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut matches = Vec::new();
+        for shape in &out.shapes {
+            collect(&shape.shape, label, &mut matches);
+        }
+        matches
+    }
+    fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
+        find_texts(out, label).first().copied()
+    }
+    #[test]
+    fn font_coverage_and_equal_data_width() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        ctx.fonts_mut(|f| {
+            let ui=FontId::proportional(14.0);
+            for label in COMMAND_LABELS.into_iter()
+                .chain(GRID_LABELS)
+                .chain(UNIT_OPTIONS.map(|(_, text)|text))
+                .chain(THEME_OPTIONS.map(|(_, text)|text))
+                .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                assert!(f.has_glyphs(&ui,label),"{label}");
+            }
+            let mono=FontId::monospace(14.0);
+            let width=f.glyph_width(&mono,'0');
+            for byte in b' '..=b'~' {
+                let ch=char::from(byte);
+                assert!(f.has_glyph(&mono,ch));
+                assert!((f.glyph_width(&mono,ch)-width).abs()<0.001);
+            }
+        });
+    }
+    #[test]
+    fn actual_key_events_respect_modal_and_repeat_routing() {
+        let temp = crate::workspace::tests::Temp::new();
+        let dir = &temp.0;
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        for (name, data) in [("a.bin", vec![1; 18]), ("b.bin", vec![2; 18])] {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            app.ws
+                .launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+            let max = std::time::Instant::now() + Duration::from_secs(5);
+            while app.ws.opening() {
+                app.ws.poll(&ctx);
+                assert!(std::time::Instant::now() < max);
+                thread::yield_now()
+            }
+        }
+        let original = app.ws.active.unwrap();
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let run = |app: &mut App, mut events: Vec<egui::Event>| {
+            let releases: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    } => Some(egui::Event::Key {
+                        key: *key,
+                        physical_key: *physical_key,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: *modifiers,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            events.extend(releases);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    app.keys(ui.ctx())
+                },
+            );
+            output.textures_delta.clear();
+        };
+        run(&mut app, vec![key(Key::G, ctrl, false)]);
+        assert!(app.number.is_some());
+        run(
+            &mut app,
+            vec![
+                key(Key::W, ctrl, false),
+                key(Key::Tab, ctrl, false),
+                key(Key::A, ctrl, false),
+            ],
+        );
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active, Some(original));
+        app.number = None;
+        run(&mut app, vec![key(Key::Tab, ctrl, false)]);
+        assert_ne!(app.ws.active, Some(original));
+        run(
+            &mut app,
+            vec![key(Key::W, ctrl, false), key(Key::W, ctrl, true)],
+        );
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.ws.active, Some(original));
+        let before = app.ws.active_tab().unwrap().position.selection;
+        run(
+            &mut app,
+            vec![
+                egui::Event::Paste("AA".into()),
+                egui::Event::Text("FF".into()),
+                key(Key::Delete, Modifiers::NONE, false),
+            ],
+        );
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, before);
+        assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), vec![2; 18]);
+        app.ws.request_close(Close::All);
+    }
+
+    #[test]
+    fn keyboard_context_survives_frames_and_escape_releases_shortcuts() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("data.bin");
+        std::fs::write(&path, b"abcd").unwrap();
+        app.ws
+            .launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        let key = |key, modifiers, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let frame = |app: &mut App, input: Vec<egui::Event>| {
+            let force_grid_focus = input.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::ArrowLeft,
+                        ..
+                    }
+                )
+            });
+            let mut events = Vec::new();
+            for event in input {
+                let egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    events.push(event);
+                    continue;
+                };
+                events.push(egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat,
+                    pressed: true,
+                    physical_key: Some(key),
+                });
+                events.push(egui::Event::Key {
+                    key,
+                    modifiers,
+                    repeat: false,
+                    pressed: false,
+                    physical_key: Some(key),
+                });
+            }
+            let mut shown = false;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    // Independent focus re-acquisition reproduces the exact
+                    // captured-Escape regression. The ordinary path below
+                    // instead lets egui manage focus naturally.
+                    if force_grid_focus {
+                        ui.memory_mut(|m| m.request_focus(grid::grid_id()));
+                    }
+                    app.keys(ui.ctx());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(600., 350.), egui::Sense::hover());
+                    let response =
+                        ui.interact(rect, grid::grid_id(), egui::Sense::click_and_drag());
+                    if std::mem::take(&mut app.focus_grid) {
+                        response.request_focus();
+                    }
+                    shown = App::show_context_menu(
+                        &response,
+                        &mut app.keyboard_menu,
+                        &mut app.keyboard_anchor,
+                        true,
+                    )
+                    .1;
+                },
+            );
+            output.textures_delta.clear();
+            shown
+        };
+        app.focus_grid = true;
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
+        for (k, mods) in [
+            (
+                Key::F10,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+            (Key::Menu, Modifiers::NONE),
+        ] {
+            app.ws.active_tab_mut().unwrap().position.all(1);
+            let original = app.ws.active_tab().unwrap().position.selection;
+            assert!(frame(&mut app, vec![key(k, mods, false)]));
+            assert!(frame(&mut app, vec![]));
+            assert!(frame(&mut app, vec![]));
+            let mut dismiss = vec![key(Key::Escape, Modifiers::NONE, false)];
+            if k == Key::F10 {
+                dismiss.push(key(Key::ArrowLeft, Modifiers::NONE, false));
+            }
+            assert!(!frame(&mut app, dismiss));
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+            assert!(!frame(
+                &mut app,
+                vec![key(Key::Escape, Modifiers::NONE, false)]
+            ));
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range()
+                    .len(),
+                1
+            );
+        }
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        let before = app.ws.active_tab().unwrap().position.selection;
+        let pos = egui::pos2(30.0, 30.0);
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![egui::Event::PointerMoved(pos), secondary(true)],
+        );
+        assert!(frame(&mut app, vec![secondary(false)]));
+        frame(&mut app, vec![key(Key::Escape, Modifiers::NONE, false)]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, before);
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        frame(&mut app, vec![key(Key::O, ctrl, false)]);
+        assert!(app.open_options.is_some());
+    }
+
+    #[test]
+    fn picker_return_preserves_unanswered_format_and_waiting_request() {
+        let dir = crate::workspace::tests::Temp::new();
+        let a = dir.0.join("A.otp");
+        let b = dir.0.join("B.fpga");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::empty(&ctx);
+        let (send, recv) = std::sync::mpsc::channel();
+        app.ws
+            .launch_open(OpenRequest::new(a.clone(), OpenOptions::default()), &ctx);
+        let chosen = b.clone();
+        app.picker = Some(Picker {
+            join: thread::spawn(move || {
+                recv.recv().unwrap();
+                Some(
+                    OpenRequest::selected(chosen, OpenOptions::default())
+                        .map_err(|e| e.to_string()),
+                )
+            }),
+            ignored: false,
+        });
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        send.send(()).unwrap();
+        while app.picker.is_some() {
+            app.poll_picker(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(app.ws.format_prompt.as_ref().unwrap().path, a);
+        assert_eq!(app.pending_open.as_ref().unwrap().path, b);
+        app.ws.launch_open(app.pending_open.take().unwrap(), &ctx);
+        assert_eq!(app.ws.queued.as_ref().unwrap().path, b);
+        app.ws.answer_format(Some(Format::Binary), &ctx);
+        while app.ws.opening() || app.ws.queued.is_some() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(app.ws.active_tab().unwrap().path, a);
+        assert_eq!(app.ws.format_prompt.as_ref().unwrap().path, b);
+    }
+
+    #[test]
+    fn held_escape_keeps_grid_focus_without_replaying_selection_action() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let d = crate::workspace::tests::Temp::new();
+        let p = d.0.join("data.bin");
+        std::fs::write(&p, b"abcdefgh").unwrap();
+        app.ws
+            .launch_open(OpenRequest::new(p, OpenOptions::default()), &ctx);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            app.ws.poll(&ctx);
+            assert!(std::time::Instant::now() < end)
+        }
+        let event = |key, pressed, repeat, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let frame = |app: &mut App, events, focus_text: bool| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.keys(ui.ctx());
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::vec2(600., 350.), egui::Sense::hover());
+                    let response = ui.interact(r, grid::grid_id(), egui::Sense::click_and_drag());
+                    if std::mem::take(&mut app.focus_grid) {
+                        response.request_focus();
+                    }
+                    App::show_context_menu(
+                        &response,
+                        &mut app.keyboard_menu,
+                        &mut app.keyboard_anchor,
+                        true,
+                    );
+                    if focus_text {
+                        ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+        let plain = Modifiers::NONE;
+        let press = |k, mods| vec![event(k, true, false, mods), event(k, false, false, mods)];
+        let hold = |app: &mut App| {
+            frame(app, vec![event(Key::Escape, true, false, plain)], false);
+            for _ in 0..5 {
+                frame(app, vec![event(Key::Escape, true, true, plain)], false);
+            }
+            frame(app, vec![event(Key::Escape, false, false, plain)], false);
+        };
+        app.focus_grid = true;
+        frame(&mut app, vec![], false);
+        frame(&mut app, vec![], false);
+        for (k, mods) in [
+            (Key::Menu, plain),
+            (
+                Key::F10,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            app.ws.active_tab_mut().unwrap().position.all(1);
+            let original = app.ws.active_tab().unwrap().position.selection;
+            frame(&mut app, press(k, mods), false);
+            frame(&mut app, vec![], false);
+            assert!(egui::Popup::is_any_open(&ctx));
+            hold(&mut app);
+            assert!(!egui::Popup::is_any_open(&ctx));
+            assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+            assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+            frame(&mut app, press(Key::Escape, plain), false);
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range()
+                    .len(),
+                1
+            );
+            frame(&mut app, press(Key::ArrowLeft, plain), false);
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .cursor,
+                6
+            );
+        }
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        hold(&mut app);
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        frame(&mut app, press(Key::ArrowLeft, plain), false);
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .cursor,
+            6
+        );
+        app.ws.active_tab_mut().unwrap().position.all(1);
+        let original = app.ws.active_tab().unwrap().position.selection;
+        // Repeated Escape during an IME composition or a modal remains local.
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "編".into(),
+                active_range_chars: None,
+            })],
+            false,
+        );
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        frame(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            })],
+            false,
+        );
+        app.open_options = Some(OpenOptions::default());
+        app.focus_grid = false;
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        assert!(!app.focus_grid);
+        app.open_options = None;
+        frame(&mut app, vec![], true);
+        hold(&mut app);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, original);
+        assert!(!ctx.memory(|m| m.has_focus(grid::grid_id())));
+    }
+    #[test]
+    fn complete_frame_grid_focus_modal_repeat_and_slow_read_layout() {
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("grid.bin");
+        std::fs::write(&path, (0..=255u8).cycle().take(16384).collect::<Vec<_>>()).unwrap();
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        app.ws.launch_open(
+            OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut tick = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            tick += 0.06;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1000., 650.),
+                    )),
+                    time: Some(tick),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame(ui),
+            );
+            fn collect(shape: &egui::Shape, result: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => result.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect(shape, result)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut text = Vec::new();
+            for shape in &out.shapes {
+                collect(&shape.shape, &mut text);
+            }
+            out.textures_delta.clear();
+            text.join("\n")
+        };
+        while app.ws.opening() || app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(&mut app, vec![]);
+        let rect = ctx.read_response(grid::grid_id()).unwrap().rect;
+        let width = ctx
+            .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.), '0'))
+            .max(7.);
+        let p = egui::pos2(
+            rect.left() + 10. * width + 12. + (2. * width + 6.) / 2.,
+            rect.top() + 23. + 12.,
+        );
+        let click = |button, pressed| egui::Event::PointerButton {
+            pos: p,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(p),
+                click(egui::PointerButton::Primary, true),
+            ],
+        );
+        frame(&mut app, vec![click(egui::PointerButton::Primary, false)]);
+        let event = |key, pressed, repeat, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers,
+        };
+        let press = |key, modifiers| {
+            vec![
+                event(key, true, false, modifiers),
+                event(key, false, false, modifiers),
+            ]
+        };
+        for expected in [1, 2, 3] {
+            frame(&mut app, press(Key::ArrowRight, Modifiers::NONE));
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .cursor,
+                expected
+            );
+            assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+        }
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        frame(&mut app, press(Key::A, ctrl));
+        let selection = app.ws.active_tab().unwrap().position.selection.unwrap();
+        // Reposition view to beginning with the same selection; right-click in it.
+        app.ws.active_tab_mut().unwrap().position.top = 0;
+        frame(&mut app, vec![egui::Event::PointerMoved(p)]);
+        frame(&mut app, vec![click(egui::PointerButton::Secondary, true)]);
+        frame(&mut app, vec![click(egui::PointerButton::Secondary, false)]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        frame(&mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert_eq!(
+            app.ws.active_tab().unwrap().position.selection,
+            Some(selection)
+        );
+        frame(&mut app, press(Key::Escape, Modifiers::NONE));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        frame(&mut app, press(Key::ArrowLeft, Modifiers::NONE));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .cursor,
+            selection.cursor - 1
+        );
+        // A held Escape cannot dismiss lower format prompt.
+        let unknown = temp.0.join("B.otp");
+        std::fs::write(&unknown, b"xyz").unwrap();
+        app.ws.launch_open(
+            OpenRequest::selected(unknown, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.opening() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(app.ws.format_prompt.is_some());
+        app.ws.request_close(Close::Exit);
+        frame(&mut app, vec![]);
+        assert!(app.ws.close_prompt.is_some());
+        frame(
+            &mut app,
+            vec![event(Key::Escape, true, false, Modifiers::NONE)],
+        );
+        assert!(app.ws.close_prompt.is_none());
+        for _ in 0..5 {
+            frame(
+                &mut app,
+                vec![event(Key::Escape, true, true, Modifiers::NONE)],
+            );
+        }
+        assert!(app.ws.format_prompt.is_some());
+        frame(
+            &mut app,
+            vec![event(Key::Escape, false, false, Modifiers::NONE)],
+        );
+        frame(&mut app, press(Key::Escape, Modifiers::NONE));
+        assert!(app.ws.format_prompt.is_none());
+        // Controlled read after the delayed-progress threshold. Grid height
+        // and request remain stable when progress/notice/error rows appear.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let rows = app.ws.active_tab().unwrap().visible_rows;
+        app.ws.notice = None;
+        let (release, cancelled) = app.ws.hold_visible_read_for_test(&ctx);
+        let mut saw_progress = false;
+        for _ in 0..6 {
+            let text = frame(&mut app, vec![]);
+            saw_progress |= text.contains("Reading");
+            assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
+        }
+        let was_cancelled = cancelled();
+        release.send(()).unwrap();
+        assert!(saw_progress);
+        assert!(!was_cancelled);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        frame(&mut app, vec![]);
+        assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
+        assert!(!app.ws.busy());
+    }
+    #[test]
+    fn same_frame_open_failure_is_visible_and_exit_waits_for_acknowledgement() {
+        let temp = crate::workspace::tests::Temp::new();
+        let bad = temp.0.join("bad.hex");
+        let good = temp.0.join("next.bin");
+        std::fs::write(&bad, b":bad\n").unwrap();
+        std::fs::write(&good, b"ABC").unwrap();
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        app.ws.launch_open(
+            OpenRequest::selected(bad, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !app.ws.opening_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        app.picker = Some(Picker {
+            join: thread::spawn(move || {
+                Some(OpenRequest::selected(good, OpenOptions::default()).map_err(|e| e.to_string()))
+            }),
+            ignored: false,
+        });
+        while !app.picker.as_ref().unwrap().join.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        let run = |app: &mut App, close: bool| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000., 650.),
+                )),
+                ..Default::default()
+            };
+            if close {
+                raw.viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(egui::ViewportEvent::Close);
+            }
+            let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+            out.textures_delta.clear();
+            out
+        };
+        run(&mut app, false);
+        assert!(app.picker.is_none());
+        assert!(app.ws.failure.as_ref().unwrap().contains("bad.hex"));
+        while app.ws.opening() {
+            run(&mut app, false);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert_eq!(app.ws.active_tab().unwrap().name(), "next.bin");
+        let out = run(&mut app, false);
+        assert!(out.shapes.iter().any(
+            |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("bad.hex"))
+        ));
+        // Genuine error at the end of shutdown cannot be dismissed by a
+        // repeated OS close event before the acknowledgement is rendered.
+        app.ws.exit_ready = true;
+        app.ws.exit_failure = app.ws.failure.clone();
+        let out = run(&mut app, true);
+        let commands = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+        assert!(!commands.contains(&egui::ViewportCommand::Close));
+        let out = run(&mut app, false);
+        assert!(
+            !out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Close)
+        );
+        fn contains_error(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains("Work error"),
+                egui::Shape::Vec(shapes) => shapes.iter().any(contains_error),
+                _ => false,
+            }
+        }
+        assert!(out.shapes.iter().any(|s| contains_error(&s.shape)));
+        assert!(app.ws.exit_failure.is_some());
+    }
+    #[test]
+    fn numeric_dialog_same_frame_collects_only_current_read_results() {
+        use bineditor_tool_core::Error;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+        // (range mode, Apply vs Cancel, changed selection, response)
+        let cases = [
+            (true, true, true, Err(Error::Allocation { requested: 32 })),
+            (true, true, true, Ok(Some(0xee))),
+            (false, true, true, Err(Error::Allocation { requested: 32 })),
+            (false, true, true, Ok(Some(0xee))),
+            (true, true, true, Err(Error::Cancelled)),
+            (true, true, true, Err(Error::SourceChanged)),
+            (
+                false,
+                true,
+                true,
+                Err(Error::SourceCheck(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+            ),
+            (true, true, false, Err(Error::Allocation { requested: 32 })),
+            (true, false, true, Err(Error::Allocation { requested: 32 })),
+            (true, true, false, Ok(None)),
+            (true, false, true, Ok(None)),
+        ];
+        for (range, apply, changed, result) in cases {
+            let invalid = matches!(result, Err(Error::SourceChanged | Error::SourceCheck(_)));
+            let current_error = (!apply || !changed) && result.is_err();
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut a = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let path = temp.0.join("sparse.hex");
+            std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
+            a.ws.launch_open(
+                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                &ctx,
+            );
+            let mut time = 0.;
+            let mut frame = |a: &mut App, events: Vec<Event>| {
+                time += 0.1;
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                        time: Some(time),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| a.frame(ui),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            frame(&mut a, vec![]);
+            while a.ws.busy()
+                || a.ws
+                    .active_tab()
+                    .is_none_or(|t| t.cell(1) != Cell::Data(0xab))
+            {
+                frame(&mut a, vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let old = ByteRange::inclusive(2, 3).unwrap();
+            let rows = a.ws.active_tab().unwrap().visible_rows;
+            a.ws.active_tab_mut()
+                .unwrap()
+                .position
+                .choose_range(old, rows);
+            let release = a.ws.hold_count_result_for_test(&ctx, result, !apply);
+            a.number = NumberDialog::new(a.ws.active_tab().unwrap(), range);
+            let dialog = a.number.as_mut().unwrap();
+            if changed {
+                dialog.start = "1".into();
+                if range {
+                    dialog.end = "4".into();
+                }
+            }
+            let mut out = frame(&mut a, vec![]);
+            for _ in 0..3 {
+                out = frame(&mut a, vec![]);
+            }
+            let label = if apply {
+                "確定 / Apply"
+            } else {
+                "取消 / Cancel"
+            };
+            let matches = find_texts(&out, label);
+            if !apply {
+                // Force the progress Cancel and modal Cancel to coexist,
+                // independent of scheduler speed. Last-painted is the modal
+                // foreground action, not the blocked progress control.
+                assert_eq!(matches.len(), 2);
+            }
+            let pos = matches.last().copied().expect("numeric dialog action");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(&mut a, vec![Event::PointerMoved(pos), button(true)]);
+            release.send(()).unwrap();
+            while !a.ws.reading_finished_for_test() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            frame(&mut a, vec![button(false)]);
+            assert!(a.number.is_none());
+            let expected = if apply && changed {
+                ByteRange::inclusive(1, if range { 4 } else { 1 }).unwrap()
+            } else {
+                old
+            };
+            let t = a.ws.active_tab().unwrap();
+            assert_eq!(t.position.selection.unwrap().range(), expected);
+            assert_eq!(t.invalid, invalid);
+            assert_eq!(t.error.is_some(), current_error || invalid);
+            if invalid || current_error {
+                assert_eq!(t.cell(1), Cell::Unavailable);
+            } else {
+                assert_eq!(t.cell(1), Cell::Data(0xab));
+                assert_eq!(t.cell(4), Cell::Data(0xcd));
+                let expected_count = if apply && changed {
+                    if range { 2 } else { 1 }
+                } else {
+                    0
+                };
+                while a.ws.busy() || a.ws.active_tab().unwrap().selection_defined().is_none() {
+                    frame(&mut a, vec![]);
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                assert_eq!(
+                    a.ws.active_tab().unwrap().selection_defined(),
+                    Some(expected_count)
+                );
+            }
+        }
+    }
+    #[test]
+    fn range_widening_uses_dialog_input_and_confirms_only_implicit_expansion() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2};
+        let cases = [
+            (0, 9, 3, 6, 2, 7, AddressUnit::TwoBytes, true, false),
+            (0, 0, 2, 5, 2, 5, AddressUnit::TwoBytes, false, false),
+            (3, 6, 3, 6, 2, 7, AddressUnit::TwoBytes, true, true),
+            (0, 9, 9, 9, 8, 9, AddressUnit::FourBytes, true, false),
+            (0, 9, 0, 9, 0, 9, AddressUnit::FourBytes, false, false),
+        ];
+        for (a, z, start, end, want_a, want_z, unit, confirm, cancel) in cases {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut app = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let path = temp.0.join("range.bin");
+            std::fs::write(&path, b"0123456789").unwrap();
+            app.ws.launch_open(
+                OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                &ctx,
+            );
+            let frame = |app: &mut App, events: Vec<Event>| {
+                let mut out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.frame(ui),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            frame(&mut app, vec![]);
+            while app.ws.busy() || app.ws.active_tab().is_none() {
+                frame(&mut app, vec![]);
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let original = ByteRange::inclusive(a, z).unwrap();
+            let expected = ByteRange::inclusive(want_a, want_z).unwrap();
+            let t = app.ws.active_tab_mut().unwrap();
+            t.position.unit = unit;
+            t.position.choose_range(original, t.visible_rows);
+            app.number = NumberDialog::new(t, true);
+            let d = app.number.as_mut().unwrap();
+            d.start = format!("{start:X}");
+            d.end = format!("{end:X}");
+            let click = |app: &mut App, label: &str| {
+                let mut out = frame(app, vec![]);
+                for _ in 0..3 {
+                    out = frame(app, vec![]);
+                }
+                let pos = find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"));
+                let event = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(app, vec![Event::PointerMoved(pos), event(true)]);
+                frame(app, vec![event(false)])
+            };
+            click(&mut app, "顯示位址 / Display address");
+            let d = app.number.as_ref().unwrap();
+            assert_eq!(d.calculate().unwrap(), expected);
+            assert_eq!(
+                d.expansion_before(expected),
+                confirm.then(|| ByteRange::inclusive(start, end).unwrap())
+            );
+            click(&mut app, "確定 / Apply");
+            if confirm {
+                assert_eq!(
+                    app.ws
+                        .active_tab()
+                        .unwrap()
+                        .position
+                        .selection
+                        .unwrap()
+                        .range(),
+                    original
+                );
+                assert_eq!(app.number.as_ref().unwrap().confirm, Some(expected));
+                // Changing numeric formatting must not bypass pending consent.
+                click(&mut app, "DEC");
+                assert!(app.number.as_ref().unwrap().confirm.is_none());
+                assert_eq!(app.number.as_ref().unwrap().calculate().unwrap(), expected);
+                click(&mut app, "確定 / Apply");
+                click(
+                    &mut app,
+                    if cancel {
+                        "取消 / Cancel"
+                    } else {
+                        "確認擴大 / Confirm expansion"
+                    },
+                );
+            }
+            assert!(app.number.is_none());
+            assert_eq!(
+                app.ws
+                    .active_tab()
+                    .unwrap()
+                    .position
+                    .selection
+                    .unwrap()
+                    .range(),
+                if cancel { original } else { expected }
+            );
+        }
+
+        // A meaningful edit of display-group input establishes a new explicit
+        // range; a text-only equivalent edit clears consent but not the preview.
+        let mut d = NumberDialog {
+            id: 1,
+            unit: AddressUnit::TwoBytes,
+            bounds: ByteRange::new(0, 10).unwrap(),
+            original: ByteRange::inclusive(0, 9).unwrap(),
+            range: true,
+            radix: Radix::Hex,
+            mode: AddressMode::Display,
+            span: SpanMode::End,
+            start: "1".into(),
+            end: "3".into(),
+            confirm: Some(ByteRange::inclusive(2, 7).unwrap()),
+            expansion: Some((
+                ByteRange::inclusive(3, 6).unwrap(),
+                ByteRange::inclusive(2, 7).unwrap(),
+            )),
+        };
+        d.start = "01".into();
+        d.reset_confirmation();
+        assert!(d.confirm.is_none());
+        assert_eq!(
+            d.expansion_before(d.calculate().unwrap()),
+            Some(ByteRange::inclusive(3, 6).unwrap())
+        );
+        d.start = "2".into();
+        d.reset_confirmation();
+        assert!(d.expansion.is_none());
+        assert_eq!(d.calculate().unwrap(), ByteRange::inclusive(4, 7).unwrap());
+    }
+
+    #[test]
+    fn close_while_picker_pending_presents_only_new_errors_before_exit() {
+        use bineditor_tool_core::Error;
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Vec2, ViewportCommand};
+        for (read_error, picker_result) in [
+            (None, 0), // bad HEX + picker success
+            (None, 1), // bad HEX + picker cancelled
+            (Some(Error::SourceChanged), 0),
+            (
+                Some(Error::SourceCheck(
+                    std::io::ErrorKind::PermissionDenied.into(),
+                )),
+                1,
+            ),
+            (Some(Error::Allocation { requested: 32 }), 2),
+            (Some(Error::Cancelled), 1),
+        ] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            let mut app = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let good = temp.0.join("next.bin");
+            std::fs::write(&good, b"ABC").unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let frame = |app: &mut App, close, events: Vec<Event>| {
+                let mut raw = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000., 650.))),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                if close {
+                    raw.viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .events
+                        .push(egui::ViewportEvent::Close);
+                }
+                let mut out = ctx.run_ui(raw, |ui| app.frame(ui));
+                out.textures_delta.clear();
+                out
+            };
+            let read = read_error.is_some();
+            let genuine = !matches!(read_error, Some(Error::Cancelled));
+            if let Some(error) = read_error {
+                let path = temp.0.join("sparse.hex");
+                std::fs::write(&path, b":01000100AB53\n:01000400CD2E\n:00000001FF\n").unwrap();
+                app.ws.launch_open(
+                    OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+                    &ctx,
+                );
+                frame(&mut app, false, vec![]);
+                while app.ws.busy()
+                    || app
+                        .ws
+                        .active_tab()
+                        .is_none_or(|t| t.cell(1) != Cell::Data(0xab))
+                {
+                    frame(&mut app, false, vec![]);
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+                let t = app.ws.active_tab_mut().unwrap();
+                t.position
+                    .choose_range(ByteRange::inclusive(2, 3).unwrap(), t.visible_rows);
+                let release = app.ws.hold_count_result_for_test(&ctx, Err(error), false);
+                release.send(()).unwrap();
+                while !app.ws.reading_finished_for_test() {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+            } else {
+                let bad = temp.0.join("bad.hex");
+                std::fs::write(&bad, b":bad\n").unwrap();
+                app.ws.launch_open(
+                    OpenRequest::selected(bad, OpenOptions::default()).unwrap(),
+                    &ctx,
+                );
+                while !app.ws.opening_finished_for_test() {
+                    assert!(std::time::Instant::now() < deadline);
+                    thread::yield_now();
+                }
+            }
+            app.ws.record_failure("historical message".into());
+            app.picker = Some(Picker {
+                join: thread::spawn(move || match picker_result {
+                    0 => Some(
+                        OpenRequest::selected(good, OpenOptions::default())
+                            .map_err(|e| e.to_string()),
+                    ),
+                    1 => None,
+                    _ => Some(Err("picker failure".into())),
+                }),
+                ignored: false,
+            });
+            while !app.picker.as_ref().unwrap().join.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                thread::yield_now();
+            }
+            let first = frame(&mut app, true, vec![]);
+            assert!(
+                first.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::CancelClose)
+            );
+            assert!(app.picker.is_none());
+            assert!(app.ws.exit_ready && app.ws.tabs.is_empty());
+            let second = frame(&mut app, true, vec![]);
+            let should_ack = genuine || picker_result == 2;
+            assert_eq!(
+                !second.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&ViewportCommand::Close),
+                should_ack
+            );
+            if should_ack {
+                let errors = app.ws.exit_failure.as_deref().unwrap();
+                assert!(errors.contains(if read { "Read failed" } else { "bad.hex" }));
+                assert!(!errors.contains("historical message"));
+                assert_eq!(errors.contains("picker failure"), picker_result == 2);
+                let mut out = frame(&mut app, false, vec![]);
+                for _ in 0..3 {
+                    out = frame(&mut app, false, vec![]);
+                }
+                let pos = find_text(&out, "結束 / Exit").unwrap();
+                let event = |pressed| Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                };
+                frame(&mut app, false, vec![Event::PointerMoved(pos), event(true)]);
+                let last = frame(&mut app, false, vec![event(false)]);
+                assert!(
+                    last.viewport_output[&egui::ViewportId::ROOT]
+                        .commands
+                        .contains(&ViewportCommand::Close)
+                );
+                assert!(app.ws.exit_failure.is_none());
+            } else {
+                assert!(app.ws.exit_failure.is_none());
+                assert_eq!(app.ws.failure.as_deref(), Some("historical message"));
+            }
+        }
+    }
+    #[test]
+    fn context_select_all_keeps_grid_and_status_in_the_same_presented_frame() {
+        use egui::{Color32, Event, PointerButton, RawInput, Rect, Vec2};
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        let mut app = App::empty(&ctx);
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("context.bin");
+        std::fs::write(&path, vec![0xAA; 512]).unwrap();
+        app.ws.launch_open(
+            OpenRequest::selected(path, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        let mut tick = 0.;
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            tick += 0.08;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 440.))),
+                    time: Some(tick),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.frame(ui),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        frame(&mut app, vec![]);
+        while app.ws.busy() || app.ws.active_tab().is_none() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(&mut app, vec![]);
+        let rect = ctx.read_response(grid::grid_id()).unwrap().rect;
+        let width = ctx
+            .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.), '0'))
+            .max(7.);
+        let p = egui::pos2(
+            rect.left() + 10. * width + 12. + (2. * width + 6.) / 2.,
+            rect.top() + 35.,
+        );
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Secondary, true),
+            ],
+        );
+        let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        let menu = find_text(&out, COMMAND_LABELS[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+            .unwrap();
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(menu),
+                button(menu, PointerButton::Primary, true),
+            ],
+        );
+        let release = frame(&mut app, vec![button(menu, PointerButton::Primary, false)]);
+        // Count actual painted selection cells and compare the status of every
+        // presented frame, not only the model after clicking.
+        fn highlights(shape: &egui::Shape) -> usize {
+            match shape {
+                egui::Shape::Rect(r)
+                    if [
+                        Color32::from_rgb(24, 105, 105),
+                        Color32::from_rgb(140, 225, 217),
+                    ]
+                    .contains(&r.fill) =>
+                {
+                    1
+                }
+                egui::Shape::Vec(v) => v.iter().map(highlights).sum(),
+                _ => 0,
+            }
+        }
+        fn check(out: &egui::FullOutput) -> bool {
+            let selected: usize = out.shapes.iter().map(|s| highlights(&s.shape)).sum();
+            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("0x200 (512) Bytes")));
+            assert_eq!(all, selected > 2, "grid/status mismatch: {selected}");
+            all
+        }
+        check(&release);
+        let next = frame(&mut app, vec![]);
+        assert!(check(&next));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            512
+        );
+        assert!(ctx.memory(|m| m.has_focus(grid::grid_id())));
+
+        // An already parsed second file can be adopted at the end of the
+        // click-release frame. The delayed context command belongs to the
+        // old active document, and must never select the newly opened tab.
+        let old_id = app.ws.active.unwrap();
+        let t = app.ws.active_tab_mut().unwrap();
+        t.position.choose(0, false, t.visible_rows);
+        frame(&mut app, vec![]);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(p),
+                button(p, PointerButton::Secondary, true),
+            ],
+        );
+        let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
+        let menu = find_text(&out, COMMAND_LABELS[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+            .unwrap();
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(menu),
+                button(menu, PointerButton::Primary, true),
+            ],
+        );
+        let second = temp.0.join("second.bin");
+        std::fs::write(&second, b"new document").unwrap();
+        app.ws.launch_open(
+            OpenRequest::selected(second, OpenOptions::default()).unwrap(),
+            &ctx,
+        );
+        while !app.ws.opening_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        app.ws.poll(&ctx); // authorize actual source acceptance worker
+        while !app.ws.opening_finished_for_test() {
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        frame(&mut app, vec![button(menu, PointerButton::Primary, false)]);
+        frame(&mut app, vec![]);
+        assert_ne!(app.ws.active, Some(old_id));
+        assert_eq!(
+            app.ws
+                .active_tab()
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        assert_eq!(
+            app.ws
+                .tabs
+                .iter()
+                .find(|t| t.id == old_id)
+                .unwrap()
+                .position
+                .selection
+                .unwrap()
+                .range()
+                .len(),
+            1
+        );
+        app.ws.switch(old_id);
+        frame(&mut app, vec![]);
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+
+        // A long failure history must not hide the Cancel button. Its painted
+        // position is above the status row at wide and narrow widths.
+        app.ws.failure = Some("synthetic error history\n".repeat(25));
+        let rows = app.ws.active_tab().unwrap().visible_rows;
+        let (release_read, cancelled) = app.ws.hold_visible_read_for_test(&ctx);
+        // Keep the current layout so no genuine demand change occurs.
+        let mut out = frame(&mut app, vec![]);
+        for _ in 0..3 {
+            out = frame(&mut app, vec![]);
+        }
+        let cancel = find_text(&out, "取消 / Cancel").unwrap();
+        let selection = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("Selection") => Some(t.pos),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cancel.y < selection.y);
+        assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
+        assert!(!cancelled());
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(cancel),
+                button(cancel, PointerButton::Primary, true),
+            ],
+        );
+        frame(
+            &mut app,
+            vec![button(cancel, PointerButton::Primary, false)],
+        );
+        assert!(cancelled());
+        release_read.send(()).unwrap();
+        while app.ws.busy() {
+            frame(&mut app, vec![]);
+            assert!(std::time::Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert_eq!(app.ws.active_tab().unwrap().visible_rows, rows);
+    }
+}
