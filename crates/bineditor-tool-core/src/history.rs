@@ -249,6 +249,8 @@ pub struct HistorySummary {
     pub next_redo: Option<ByteRange>,
     pub next_undo_mode: Option<EditMode>,
     pub next_redo_mode: Option<EditMode>,
+    pub next_undo_defined: Option<(u64, u64)>,
+    pub next_redo_defined: Option<(u64, u64)>,
     pub next_undo_operation: Option<EditOperation>,
     pub next_redo_operation: Option<EditOperation>,
 }
@@ -650,6 +652,21 @@ impl EditSnapshot {
             return hex.validate(start, len, mode);
         }
         bounds_for(self.data.len() as u64, start, len, mode)
+    }
+    /// Revalidate the confirmed sparse preview once on the immutable snapshot
+    /// before preparation, preserving the displayed content/hash contract.
+    pub fn prepare_confirmed_sparse(
+        &self,
+        expected: &EditPreview,
+        pattern: &[u8],
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.validate(expected.id, expected.version)?;
+        let hex = self.hex.as_ref().ok_or(Error::EditUnavailable)?;
+        if expected.operation != EditOperation::Delete && pattern.is_empty() {
+            return Err(Error::InvalidPattern);
+        }
+        hex.prepare_confirmed(expected, pattern, control)
     }
     // Explicit identity, version, span and mode are part of the checked edit contract.
     #[allow(clippy::too_many_arguments)]
@@ -1117,6 +1134,10 @@ impl HistoryMove {
     fn inserts(&self) -> bool {
         self.redo != self.operation.is_removal()
     }
+    /// Estimated actual sparse bytes and exchange metadata, not address span.
+    pub fn sparse_work_estimate(&self) -> Option<u64> {
+        self.sparse.as_ref().map(|e| e.work(self.operation))
+    }
     /// Checked resulting document length for this replay direction.
     pub fn resulting_len(&self, old_len: u64) -> Result<u64, Error> {
         if let Some(e) = &self.sparse {
@@ -1331,11 +1352,19 @@ impl History {
             s.next_undo = Some(e.range());
             s.next_undo_mode = Some(e.mode);
             s.next_undo_operation = Some(e.operation);
+            s.next_undo_defined = e
+                .sparse
+                .as_ref()
+                .map(|x| (x.after.defined, x.before.defined));
         }
         if let Some(e) = self.latest(id, true).and_then(|i| self.slots[i].as_ref()) {
             s.next_redo = Some(e.range());
             s.next_redo_mode = Some(e.mode);
             s.next_redo_operation = Some(e.operation);
+            s.next_redo_defined = e
+                .sparse
+                .as_ref()
+                .map(|x| (x.before.defined, x.after.defined));
         }
         s
     }
@@ -1528,6 +1557,28 @@ impl History {
         }
         Ok((remove, evicted))
     }
+    /// Infallible common publication after format-specific preparation.
+    fn publish_entry(
+        &mut self,
+        entry: Entry,
+        remove: [bool; HISTORY_STEPS],
+        sequence: u64,
+        group: Option<(u64, u64, u64)>,
+    ) {
+        for (i, r) in remove.into_iter().enumerate() {
+            if r {
+                self.slots[i] = None;
+            }
+        }
+        *self
+            .slots
+            .iter_mut()
+            .find(|e| e.is_none())
+            .expect("reserved history slot") = Some(entry);
+        self.sequence = sequence;
+        self.group = group;
+    }
+
     /// Revalidate the document and current history at the commit boundary.
     /// The worker's departed snapshot must not retain mutable live storage.
     pub fn commit_prepared(
@@ -1630,21 +1681,11 @@ impl History {
             doc.defined = state.geom.defined;
             doc.version = version;
             doc.storage = Storage::EditableHex(state);
-            for (i, r) in remove.into_iter().enumerate() {
-                if r {
-                    self.slots[i] = None;
-                }
-            }
-            *self
-                .slots
-                .iter_mut()
-                .find(|e| e.is_none())
-                .expect("reserved history slot") = Some(entry);
-            self.sequence = sequence;
-            self.group = p
+            let group = p
                 .typing
                 .filter(|_| !moving)
                 .map(|ms| (p.id, entry_sequence, ms));
+            self.publish_entry(entry, remove, sequence, group);
             return Ok(EditResult {
                 range: p.range,
                 version,
@@ -1776,21 +1817,11 @@ impl History {
             #[cfg(test)]
             cost_override,
         };
-        for (i, r) in remove.into_iter().enumerate() {
-            if r {
-                self.slots[i] = None;
-            }
-        }
-        *self
-            .slots
-            .iter_mut()
-            .find(|e| e.is_none())
-            .expect("prepared history capacity") = Some(entry);
-        self.sequence = sequence;
-        self.group = p
+        let group = p
             .typing
             .filter(|_| !moving)
             .map(|ms| (p.id, entry_sequence, ms));
+        self.publish_entry(entry, remove, sequence, group);
         doc.version = version;
         doc.defined = p.new_len;
         doc.bounds = ByteRange {

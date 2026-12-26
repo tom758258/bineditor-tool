@@ -37,7 +37,7 @@ enum Amount {
 // distinction between extending an overwrite and using an insertion.
 fn pattern_error(mode: EditMode, error: &Error, sparse: bool) -> String {
     if sparse {
-        return error.to_string();
+        return crate::workspace::localized_edit_error(error);
     }
     if mode == EditMode::Overwrite
         && let Error::OutOfBounds { requested, bounds } = error
@@ -206,6 +206,7 @@ pub(super) fn sparse_sample(
         ui.colored_label(color, format(last));
     }
 }
+pub(super) const HEX_SHIFT_WARNING: &str = "位移不修正指標, 跳址目標或 03/05 起始記錄 / Shift does not update pointers, jump targets or 03/05 start records";
 pub(super) fn sparse_info(ui: &mut egui::Ui, p: &EditPreview) {
     if let Some(s) = &p.sparse {
         ui.label(format!(
@@ -213,11 +214,19 @@ pub(super) fn sparse_info(ui: &mut egui::Ui, p: &EditPreview) {
             dual(s.old_defined),
             dual(s.new_defined)
         ));
-        ui.label(format!(
-            "移動區段 / Moved segments: {} · 位移 / Shift: {} Bytes",
-            s.moved_segments,
-            dual(s.shift_bytes)
-        ));
+        if s.moved_segments > 0 {
+            ui.label(format!(
+                "移動區段 / Moved segments: {} · 位移 / Shift: {} Bytes",
+                s.moved_segments,
+                dual(s.shift_bytes)
+            ));
+            ui.label(HEX_SHIFT_WARNING);
+        } else if p.operation != bineditor_tool_core::EditOperation::Overwrite {
+            ui.label(format!(
+                "處理長度 / Operation length: {} Bytes · 無搬移 / No movement",
+                dual(p.range.len())
+            ));
+        }
         if p.operation == bineditor_tool_core::EditOperation::Delete {
             ui.label(format!(
                 "移除 / Removed: {} Bytes · 未定義 / Gaps: {}",

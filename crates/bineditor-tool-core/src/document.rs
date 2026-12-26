@@ -205,6 +205,10 @@ pub enum Error {
         requested: ByteRange,
         bounds: ByteRange,
     },
+    HexShiftOverflow {
+        last: u64,
+        shift: u64,
+    },
     Io {
         operation: &'static str,
         source: io::Error,
@@ -253,6 +257,10 @@ impl fmt::Display for Error {
             Self::OutOfBounds { requested, bounds } => {
                 write!(f, "range {requested:?} outside {bounds:?}")
             }
+            Self::HexShiftOverflow { last, shift } => write!(
+                f,
+                "Shifted last address 0x{last:X} exceeds 0xFFFFFFFF (shift {shift} Bytes)"
+            ),
             Self::Io { operation, source } => write!(f, "{operation}: {source}"),
             Self::IncompleteRead { expected, actual } => write!(
                 f,

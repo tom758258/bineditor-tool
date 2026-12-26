@@ -537,8 +537,14 @@ impl SizeDialog {
                             },
                         );
                     }
-                    let prefix = ByteRange::new(self.target.bounds.start(), p.range.start())
-                        .expect("validated prefix");
+                    let prefix = if let Some(s) = &p.sparse {
+                        let start = s.new_bounds.start();
+                        let end = p.range.start().min(s.new_bounds.end()).max(start);
+                        ByteRange::new(start, end).expect("clipped prefix")
+                    } else {
+                        ByteRange::new(self.target.bounds.start(), p.range.start())
+                            .expect("validated prefix")
+                    };
                     ui.label(format!(
                         "保留前段 / Retained prefix: {}",
                         range_label(prefix)

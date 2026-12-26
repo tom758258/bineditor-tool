@@ -55,6 +55,10 @@ selected span, including its gaps. This changes firmware addresses without
 rewriting pointers, jump targets or start records. Preview reports the defined
 data count, moved segments and shift distance. An operation crossing byte
 address FFFFFFFF or the defined-data limit is rejected in full.
+The insertion-mode status warns of a one-byte shift of following addresses.
+Batch previews distinguish the preparation width from actual data movement
+and display a warning about unchanged pointers, jump targets and start records.
+A shifted last-address overflow identifies the actual address that would exceed FFFFFFFF.
 After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
 HEX expansion/cropping remain unavailable; BIN size operations are unchanged.

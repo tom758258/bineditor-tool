@@ -4,6 +4,34 @@
 use super::*;
 use std::mem::size_of;
 const END: u64 = 1 << 32;
+
+/// Sparse work mixes bounded data chunks and segment/index visits. Report
+/// actual completed checkpoints, not the potentially 4 GiB address span.
+struct WorkProgress<'a> {
+    inner: &'a mut dyn Control,
+    stage: Stage,
+    checkpoints: u64,
+}
+impl<'a> WorkProgress<'a> {
+    fn new(inner: &'a mut dyn Control, stage: Stage) -> Self {
+        progress(inner, stage, 0, None);
+        Self {
+            inner,
+            stage,
+            checkpoints: 0,
+        }
+    }
+}
+impl Control for WorkProgress<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.checkpoints += 1;
+        progress(self.inner, self.stage, self.checkpoints, None);
+        // Observe cancellations triggered by this callback as well as
+        // previously requested ones, including the final checkpoint.
+        self.inner.cancelled()
+    }
+}
+
 #[derive(Clone)]
 enum Data {
     Original(u64),
@@ -262,9 +290,14 @@ impl HexState {
                     .ok_or(Error::Overflow)?
                     > END
                 {
-                    return Err(Error::OutOfBounds {
-                        requested: range,
-                        bounds: ByteRange::new(0, END)?,
+                    let last = old.bounds.end.max(start) + len - 1;
+                    return Err(if start < old.bounds.end {
+                        Error::HexShiftOverflow { last, shift: len }
+                    } else {
+                        Error::OutOfBounds {
+                            requested: range,
+                            bounds: ByteRange::new(0, END)?,
+                        }
                     });
                 }
                 old.defined.checked_add(len).ok_or(Error::Overflow)?
@@ -342,7 +375,6 @@ impl HexState {
                     .count() as u64;
                 a += n as u64;
             }
-            progress(c, Stage::PreviewEdit, a - r.start, Some(r.len()));
         }
         check_cancel(c)?;
         Ok(changed)
@@ -381,6 +413,7 @@ impl HexState {
         pattern: &[u8],
         c: &mut dyn Control,
     ) -> Result<EditPreview, Error> {
+        let c = &mut WorkProgress::new(c, Stage::PreviewEdit);
         let old = self.geom;
         let (new, changed, removed, move_at) = match operation {
             EditOperation::Overwrite => {
@@ -439,7 +472,11 @@ impl HexState {
             (0, 0, None)
         };
         let (after_cells, after_tail, after_omitted) = if operation == EditOperation::Delete {
-            self.excerpt(ByteRange::new(r.end, old.bounds.end)?)
+            // Surviving suffix has shifted left. Clip it to the *new*
+            // actual bounds before mapping back into the original snapshot.
+            let start = r.start.max(new.bounds.start);
+            let end = new.bounds.end.max(start);
+            self.excerpt(ByteRange::new(start + r.len(), end + r.len())?)
         } else {
             (vec![], vec![], 0)
         };
@@ -540,20 +577,7 @@ impl HexState {
         if count > width {
             return Err(Error::StaleEdit);
         }
-        let requested = width
-            .checked_add(
-                (cap as u64)
-                    .checked_mul(size_of::<Relative>() as u64)
-                    .ok_or(Error::Overflow)?,
-            )
-            .and_then(|v| {
-                v.checked_add(
-                    ENTRY_OVERHEAD
-                        + size_of::<Exchange>() as u64
-                        + (size_of::<Vec<u8>>() + 4 * size_of::<usize>()) as u64,
-                )
-            })
-            .ok_or(Error::Overflow)?;
+        let requested = checked_exchange_cost(width, cap)?;
         if requested > HISTORY_BYTES {
             return Err(Error::ResourceLimit {
                 requested,
@@ -581,6 +605,57 @@ impl HexState {
             bytes: Arc::new(values),
             runs,
         })
+    }
+    fn matches_payload(
+        &self,
+        r: ByteRange,
+        p: &Payload,
+        c: &mut dyn Control,
+    ) -> Result<bool, Error> {
+        if self.count(r) != p.bytes.len() as u64 {
+            return Ok(false);
+        }
+        let mut relative = p.runs.iter();
+        let mut current = relative.next();
+        let mut matched = 0;
+        for run in self
+            .runs
+            .iter()
+            .skip(self.runs.partition_point(|s| s.end <= r.start))
+        {
+            if run.start >= r.end {
+                break;
+            }
+            let mut a = run.start.max(r.start);
+            let end = run.end.min(r.end);
+            while a < end {
+                check_cancel(c)?;
+                let Some(expected) = current else {
+                    return Ok(false);
+                };
+                if a - r.start != expected.offset + matched {
+                    return Ok(false);
+                }
+                let chunk = run.chunk(&self.base, a);
+                let n = chunk
+                    .len()
+                    .min((end - a) as usize)
+                    .min((expected.len - matched) as usize)
+                    .min(CHUNK);
+                let at = expected.at + matched as usize;
+                if chunk[..n] != p.bytes[at..at + n] {
+                    return Ok(false);
+                }
+                a += n as u64;
+                matched += n as u64;
+                if matched == expected.len {
+                    current = relative.next();
+                    matched = 0;
+                }
+            }
+        }
+        check_cancel(c)?;
+        Ok(current.is_none())
     }
     fn splice(
         &self,
@@ -799,13 +874,47 @@ impl HexState {
         c: &mut dyn Control,
     ) -> Result<PreparedEdit, Error> {
         let p = self.preview(id, version, range, operation, pattern, c)?;
+        self.prepare_preview(p, pattern, c)
+    }
+    pub(super) fn prepare_confirmed(
+        &self,
+        expected: &EditPreview,
+        pattern: &[u8],
+        c: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        let p = self.preview(
+            expected.id,
+            expected.version,
+            expected.range,
+            expected.operation,
+            pattern,
+            c,
+        )?;
+        if p != *expected {
+            return Err(Error::StaleEdit);
+        }
+        self.prepare_preview(p, pattern, c)
+    }
+    fn prepare_preview(
+        &self,
+        p: EditPreview,
+        pattern: &[u8],
+        c: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        let EditPreview {
+            id,
+            version,
+            range,
+            operation,
+            ..
+        } = p;
         let old = self.geom;
         if p.changed_bytes == 0 {
             return Ok(prepared(
                 id, version, range, operation, old, old, None, None, None,
             ));
         }
-        progress(c, Stage::PrepareEdit, 0, Some(p.changed_bytes));
+        let c = &mut WorkProgress::new(c, Stage::PrepareEdit);
         let (removed, inserted, entry, write, anchor) = match operation {
             EditOperation::Overwrite => {
                 let before = self.collect(range, range.len(), None, c)?;
@@ -818,8 +927,12 @@ impl HexState {
             }
             EditOperation::Delete => {
                 let before = self.collect(range, self.count(range), None, c)?;
-                let g = self.deleted_geom(range, c)?;
-                (range.len(), 0, before, Payload::empty(), g.anchor)
+                let anchor = if p.sparse.as_ref().expect("sparse preview").new_defined == 0 {
+                    old.bounds.start
+                } else {
+                    old.anchor
+                };
+                (range.len(), 0, before, Payload::empty(), anchor)
             }
             _ => return Err(Error::EditUnavailable),
         };
@@ -855,6 +968,7 @@ impl HexState {
         redo: bool,
         c: &mut dyn Control,
     ) -> Result<PreparedEdit, Error> {
+        let c = &mut WorkProgress::new(c, Stage::PrepareEdit);
         let (from, to) = if redo {
             (e.before, e.after)
         } else {
@@ -878,13 +992,7 @@ impl HexState {
             (0, r.len(), &e.payload, e.payload.clone_exact()?)
         } else {
             // Validate the actual removed values AND their holes, not their span.
-            let actual = self.collect(
-                r,
-                e.payload.bytes.capacity() as u64,
-                Some(e.payload.runs.capacity()),
-                c,
-            )?;
-            if actual.runs != e.payload.runs || actual.bytes != e.payload.bytes {
+            if !self.matches_payload(r, &e.payload, c)? {
                 return Err(Error::StaleEdit);
             }
             (r.len(), 0, &empty, e.payload.clone_exact()?)
@@ -934,6 +1042,22 @@ struct Relative {
     len: u64,
     at: usize,
 }
+fn checked_exchange_cost(bytes: u64, runs: usize) -> Result<u64, Error> {
+    bytes
+        .checked_add(
+            (runs as u64)
+                .checked_mul(size_of::<Relative>() as u64)
+                .ok_or(Error::Overflow)?,
+        )
+        .and_then(|v| {
+            v.checked_add(
+                ENTRY_OVERHEAD
+                    + size_of::<Exchange>() as u64
+                    + (size_of::<Vec<u8>>() + 4 * size_of::<usize>()) as u64,
+            )
+        })
+        .ok_or(Error::Overflow)
+}
 struct Payload {
     bytes: Arc<Vec<u8>>,
     runs: Vec<Relative>,
@@ -967,12 +1091,6 @@ impl Payload {
             runs,
         })
     }
-    fn cost(&self) -> u64 {
-        self.bytes.capacity() as u64
-            + (self.runs.capacity() * size_of::<Relative>()
-                + size_of::<Vec<u8>>()
-                + 2 * size_of::<usize>()) as u64
-    }
 }
 pub(super) struct Exchange {
     pub range: ByteRange,
@@ -981,8 +1099,22 @@ pub(super) struct Exchange {
     payload: Payload,
 }
 impl Exchange {
+    pub fn work(&self, operation: EditOperation) -> u64 {
+        let data = if operation == EditOperation::Overwrite {
+            self.range.len()
+        } else {
+            self.before.defined.max(self.after.defined)
+        };
+        data.saturating_add(self.payload.bytes.len() as u64)
+            .saturating_add((self.payload.runs.len() * size_of::<Relative>()) as u64)
+    }
     pub fn cost(&self) -> u64 {
-        self.payload.cost() + (size_of::<Exchange>() + 2 * size_of::<usize>()) as u64
+        checked_exchange_cost(
+            self.payload.bytes.capacity() as u64,
+            self.payload.runs.capacity(),
+        )
+        .expect("validated history capacity")
+            - ENTRY_OVERHEAD
     }
     pub fn merge(&self, next: &Self) -> Result<Self, Error> {
         if self.range.end != next.range.start || self.after != next.before {
@@ -995,26 +1127,15 @@ impl Exchange {
             .capacity()
             .checked_add(next.payload.bytes.capacity())
             .ok_or(Error::Overflow)?;
-        let run_cap = self
+        let joins = self
             .payload
             .runs
-            .capacity()
-            .checked_add(next.payload.runs.capacity())
-            .ok_or(Error::Overflow)?;
-        let requested = (cap as u64)
-            .checked_add(
-                (run_cap as u64)
-                    .checked_mul(size_of::<Relative>() as u64)
-                    .ok_or(Error::Overflow)?,
-            )
-            .and_then(|n| {
-                n.checked_add(
-                    ENTRY_OVERHEAD
-                        + size_of::<Exchange>() as u64
-                        + (size_of::<Vec<u8>>() + 4 * size_of::<usize>()) as u64,
-                )
-            })
-            .ok_or(Error::Overflow)?;
+            .last()
+            .zip(next.payload.runs.first())
+            .is_some_and(|(a, b)| a.offset + a.len == self.range.len() + b.offset);
+        let run_cap =
+            (self.payload.runs.len() + next.payload.runs.len() - usize::from(joins)).max(1);
+        let requested = checked_exchange_cost(cap as u64, run_cap)?;
         if requested > HISTORY_BYTES {
             return Err(Error::ResourceLimit {
                 requested,
@@ -1124,6 +1245,216 @@ mod tests {
     }
     fn range(a: u64, b: u64) -> ByteRange {
         ByteRange::new(a, b).unwrap()
+    }
+    #[test]
+    fn deletion_preview_excludes_outside_bounds() {
+        let temp = Temp::new();
+        for (source, name, start, end, expected) in [
+            (A, "a.hex", 0x1000, 0x1001, Some(0xbb)),
+            (C, "c.hex", 0, 1, Some(0xff)),
+        ] {
+            let d = open(&temp, name, source);
+            let p = d
+                .preview_resize(d.id(), d.version(), EditRequest::Delete(range(start, end)))
+                .unwrap();
+            let sparse = p.sparse.unwrap();
+            assert_eq!(sparse.after_cells, [expected]);
+            assert_eq!(sparse.after_omitted, 0);
+        }
+    }
+    #[test]
+    fn sparse_review_progress_cancellation_and_replay_match() {
+        #[derive(Default)]
+        struct Events {
+            values: Vec<Progress>,
+            cancel_at: Option<usize>,
+        }
+        impl Control for Events {
+            fn cancelled(&mut self) -> bool {
+                self.cancel_at.is_some_and(|n| self.values.len() >= n)
+            }
+            fn progress(&mut self, p: Progress) {
+                self.values.push(p);
+            }
+        }
+        let t = Temp::new();
+        let mut d = open(&t, "empty.hex", b":00000001FF\n");
+        let id = d.id();
+        let mut h = History::default();
+        let n = 270_017;
+        let snapshot = d.edit_snapshot().unwrap();
+        let mut events = Events::default();
+        let p = snapshot
+            .prepare_pattern(id, 0, 0, &[0xaa], n, EditMode::Insert, &mut events)
+            .unwrap();
+        for stage in [Stage::PreviewEdit, Stage::PrepareEdit] {
+            let values: Vec<_> = events.values.iter().filter(|p| p.stage == stage).collect();
+            assert_eq!(values.first().unwrap().processed, 0);
+            assert!(values.len() > 2);
+            assert!(values.windows(2).all(|w| w[1].processed > w[0].processed));
+            assert!(values.iter().all(|p| p.total.is_none()));
+        }
+        drop(snapshot);
+        h.commit_prepared(&mut d, p).unwrap();
+        let summary = h.summary(id);
+        let v = d.version();
+        let replay = h.prepare_move(id, false).unwrap();
+        let snapshot = d.edit_snapshot().unwrap();
+        let mut events = Events {
+            cancel_at: Some(4),
+            ..Default::default()
+        };
+        assert!(matches!(
+            replay.prepare(&snapshot, v, &mut events),
+            Err(Error::Cancelled)
+        ));
+        assert_eq!(events.values[0].stage, Stage::PrepareEdit);
+        assert_eq!(events.values[0].processed, 0);
+        assert_eq!(d.version(), v);
+        assert_eq!(h.summary(id), summary);
+        assert_eq!(d.defined_bytes(), n);
+        let mut events = Events::default();
+        let p = replay.prepare(&snapshot, v, &mut events).unwrap();
+        assert!(events.values.len() > 5);
+        drop(snapshot);
+        drop(replay);
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(d.defined_bytes(), 0);
+        redo(&mut h, &mut d);
+        assert_eq!(d.defined_bytes(), n);
+        assert_eq!(h.summary(id).bytes, summary.bytes);
+        let Storage::EditableHex(state) = &d.storage else {
+            unreachable!()
+        };
+        let r = range(0, n);
+        let payload = state.collect(r, n, None, &mut NoControl).unwrap();
+        assert!(state.matches_payload(r, &payload, &mut NoControl).unwrap());
+        let mut wrong = payload.clone_exact().unwrap();
+        wrong.runs[0].offset += 1;
+        assert!(!state.matches_payload(r, &wrong, &mut NoControl).unwrap());
+        wrong = payload.clone_exact().unwrap();
+        let mut incorrect = vec![0xaa; n as usize];
+        incorrect[100_000] = 0xbb;
+        wrong.bytes = Arc::new(incorrect);
+        assert!(!state.matches_payload(r, &wrong, &mut NoControl).unwrap());
+        let mut events = Events::default();
+        let p = d
+            .preview_pattern(id, d.version(), 0, &[0x11], n, EditMode::Overwrite)
+            .unwrap();
+        let snap = d.edit_snapshot().unwrap();
+        let mut bad = p.clone();
+        bad.changed_bytes += 1;
+        assert!(matches!(
+            snap.prepare_confirmed_sparse(&bad, &[0x11], &mut events),
+            Err(Error::StaleEdit)
+        ));
+        assert!(events.values.iter().all(|p| p.stage == Stage::PreviewEdit));
+    }
+
+    #[test]
+    fn sparse_review_mixed_typing_groups_and_segment_cost() {
+        let t = Temp::new();
+        let mut a = open(&t, "a.hex", A);
+        let mut b = open(&t, "b.bin", &[0, 1, 2]);
+        let mut h = History::default();
+        let ai = a.id();
+        let bi = b.id();
+        let typ = |h: &mut History, d: &mut Document, at, byte, mode, ms| {
+            h.type_byte(d, d.id(), d.version(), at, byte, mode, ms)
+                .unwrap()
+        };
+        typ(&mut h, &mut a, 0x1001, 0xff, EditMode::Overwrite, 0);
+        typ(&mut h, &mut a, 0x1002, 0x55, EditMode::Overwrite, 1000);
+        assert_eq!(h.summary(ai).undo, 1);
+        let first = h.summary(ai).bytes;
+        h.break_group();
+        typ(&mut h, &mut b, 0, 0xcc, EditMode::Overwrite, 1001);
+        h.break_group();
+        typ(&mut h, &mut a, 0x1003, 0x77, EditMode::Overwrite, 1002);
+        assert_eq!(h.summary(ai).undo, 2);
+        assert_eq!(h.summary(bi).undo, 1);
+        typ(&mut h, &mut a, 0x1003, 0x88, EditMode::Insert, 1003);
+        typ(&mut h, &mut a, 0x1004, 0x99, EditMode::Insert, 1004);
+        assert_eq!(h.summary(ai).undo, 3);
+        assert_eq!(a.editable_byte(0x1005), Some(0x77));
+        undo(&mut h, &mut a);
+        assert_eq!(a.editable_byte(0x1003), Some(0x77));
+        undo(&mut h, &mut a);
+        assert_eq!(a.editable_byte(0x1003), Some(0xbb));
+        undo(&mut h, &mut a);
+        assert_eq!(a.editable_byte(0x1001), None);
+        assert_eq!(a.editable_byte(0x1002), None);
+        assert_eq!(b.editable_byte(0), Some(0xcc));
+        redo(&mut h, &mut a);
+        assert_eq!(a.editable_byte(0x1001), Some(0xff));
+        typ(&mut h, &mut a, 0x1003, 0x12, EditMode::Overwrite, 2000);
+        assert_eq!(h.summary(ai).redo, 0);
+        assert_eq!(h.summary(bi).undo, 1);
+        for i in 0..200 {
+            h.break_group();
+            typ(
+                &mut h,
+                &mut b,
+                1,
+                (i + 20) as u8,
+                EditMode::Overwrite,
+                3000 + i,
+            );
+        }
+        assert_eq!(h.summary(ai).steps, HISTORY_STEPS);
+        assert_eq!(h.summary(ai).undo, 0);
+        assert_eq!(a.editable_byte(0x1001), Some(0xff));
+        assert!(h.summary(ai).bytes > first);
+        // Consecutive defined writes retain one relative run after grouping.
+        let mut d = open(&t, "dense.hex", b":00000001FF\n");
+        let mut history = History::default();
+        write(&mut history, &mut d, 0, &[0], 512, EditMode::Insert).unwrap();
+        history.break_group();
+        let id = d.id();
+        for i in 0..512 {
+            typ(&mut history, &mut d, i, 0x55, EditMode::Overwrite, i);
+        }
+        let replay = history.prepare_move(id, false).unwrap();
+        let exchange = replay.sparse.as_ref().unwrap();
+        assert_eq!(exchange.payload.runs.len(), 1);
+        assert_eq!(exchange.payload.runs.capacity(), 1);
+        let bytes = history.summary(id).bytes;
+        undo(&mut history, &mut d);
+        assert_eq!(d.editable_byte(256), Some(0));
+        redo(&mut history, &mut d);
+        assert_eq!(d.editable_byte(256), Some(0x55));
+        assert_eq!(history.summary(id).bytes, bytes);
+    }
+    #[test]
+    fn sparse_review_shift_overflow_preserves_redo() {
+        let t = Temp::new();
+        let mut d = open(
+            &t,
+            "high.hex",
+            b":02000004FFFFFC\n:01FFFC0012F2\n:01FFFF00FF02\n:00000001FF\n",
+        );
+        let id = d.id();
+        let mut h = History::default();
+        write(&mut h, &mut d, 0xffff_fffc, &[0x33], 1, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut d);
+        let v = d.version();
+        let summary = h.summary(id);
+        assert!(matches!(
+            write(&mut h, &mut d, 0xffff_fffc, &[0xaa], 1, EditMode::Insert),
+            Err(Error::HexShiftOverflow {
+                last: 0x1_0000_0000,
+                shift: 1
+            })
+        ));
+        assert!(matches!(
+            write(&mut h, &mut d, 0x1_0000_0000, &[0xaa], 1, EditMode::Insert),
+            Err(Error::OutOfBounds { .. })
+        ));
+        assert_eq!(d.version(), v);
+        assert_eq!(h.summary(id), summary);
+        assert_eq!(d.editable_byte(0xffff_fffc), Some(0x12));
+        redo(&mut h, &mut d);
+        assert_eq!(d.editable_byte(0xffff_fffc), Some(0x33));
     }
     fn assert_small(d: &mut Document, m: &Map, base: &Map) {
         let bounds = range(

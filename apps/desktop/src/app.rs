@@ -424,7 +424,7 @@ impl App {
         let Some(selection) = tab.position.selection else {
             return;
         };
-        if !tab.editable() || !tab.hex_input {
+        if !tab.editable() || !tab.hex_input || tab.outside_input_blocked {
             let reason = if tab.can_edit() && !tab.editable() {
                 "工作進行中 / Work in progress"
             } else {
@@ -547,6 +547,10 @@ impl App {
                 if let Some(t) = self.ws.active_tab_mut() {
                     let before = t.position.selection;
                     t.position.all(t.visible_rows);
+                    if t.outside_input_blocked && t.position.selection.is_some() {
+                        t.outside_input_blocked = false;
+                        t.hex_input = true;
+                    }
                     if t.position.selection != before {
                         t.tail_stop = false;
                     }
@@ -570,6 +574,10 @@ impl App {
                     let before = t.position.selection;
                     t.position.key(m, shift, t.visible_rows);
                     if t.position.selection != before {
+                        if t.outside_input_blocked {
+                            t.outside_input_blocked = false;
+                            t.hex_input = true;
+                        }
                         t.tail_stop = false;
                     }
                 }
@@ -1012,6 +1020,19 @@ impl App {
                 ),
                 None => (false, "無歷史 / No history".into()),
             },
+        };
+        let details = if available && !draft {
+            if let Some((from, to)) = if redo {
+                s.next_redo_defined
+            } else {
+                s.next_undo_defined
+            } {
+                format!("{details} (Address span) · 有效資料 / Defined: {from} → {to} Bytes")
+            } else {
+                details
+            }
+        } else {
+            details
         };
         let hint = format!(
             "{operation}: {details}\nUndo {} · Redo {} · Total {}/{} · {} / {} Bytes",
@@ -1562,6 +1583,10 @@ impl App {
                 ui.label(t.state_label());
                 if t.editable() {
                     ui.label(MEMORY_NOTICE);
+                    if t.format == Format::IntelHex && t.mode == EditMode::Insert {
+                        ui.label("後段位址 +1 / Following addresses +1");
+                        ui.label(edit_dialog::HEX_SHIFT_WARNING);
+                    }
                 }
             });
         } else {
@@ -1977,6 +2002,10 @@ impl App {
                     }) {
                         t.tail_stop = false;
                         t.position.choose_range(r, t.visible_rows);
+                        if t.outside_input_blocked {
+                            t.outside_input_blocked = false;
+                            t.hex_input = true;
+                        }
                         t.position.reveal_column = true;
                     } else {
                         self.ws.record_failure("目標已變更 / Target changed".into())
@@ -2158,7 +2187,9 @@ impl App {
                 if let Some(mut d) = self.pattern_dialog.take() {
                     d.cancel(&mut self.ws);
                 }
-                self.size_dialog = None;
+                if let Some(mut d) = self.size_dialog.take() {
+                    d.cancel_work(&mut self.ws);
+                }
                 self.pending_open = None;
                 self.ws.request_close(Close::Exit)
             }
@@ -3435,6 +3466,7 @@ mod tests {
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
                 .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
+                .chain([edit_dialog::HEX_SHIFT_WARNING, "後段位址 +1 / Following addresses +1", "處理長度 / Operation length", "無搬移 / No movement", "位移後檔尾超界 / Shifted last address"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
