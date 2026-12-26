@@ -1305,8 +1305,24 @@ impl App {
                     } else {
                         "覆寫 / Overwrite"
                     };
+                    // Both mode labels occupy the same width, including
+                    // fractional scaling near a toolbar wrap boundary.
+                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    let width = ui.fonts_mut(|f| {
+                        ["覆寫 / Overwrite", "插入 / Insert"]
+                            .iter()
+                            .map(|text| {
+                                f.layout_no_wrap((*text).into(), font.clone(), egui::Color32::WHITE)
+                                    .size()
+                                    .x
+                            })
+                            .fold(0.0, f32::max)
+                    }) + 2.0 * ui.spacing().button_padding.x;
+                    let button = egui::Button::new(label)
+                        .wrap_mode(egui::TextWrapMode::Extend)
+                        .min_size(egui::vec2(width, 0.0));
                     if ui
-                        .add_enabled(editable, egui::Button::new(label))
+                        .add_enabled(editable, button)
                         .on_hover_text("Insert")
                         .on_disabled_hover_text(self.edit_disabled_hint(false))
                         .clicked()
@@ -1402,41 +1418,57 @@ impl App {
             self.execute(Command::Close(Close::Page(id)), ui.ctx())
         }
     }
-    fn work_status(&mut self, ui: &mut egui::Ui) {
-        if let Some(error) = self.ws.failure.clone() {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.small_button("清除 / Dismiss").clicked() {
-                    self.ws.failure = None;
-                }
-            });
+    // Keep actions outside the scrollable message text, so even a very
+    // long accumulated failure cannot bury Dismiss, Retry or Withdraw.
+    fn work_status_actions(&mut self, ui: &mut egui::Ui) {
+        if self.ws.failure.is_some()
+            && ui
+                .push_id("status-dismiss", |ui| ui.small_button("清除 / Dismiss"))
+                .inner
+                .clicked()
+        {
+            self.ws.failure = None;
+        }
+        if self
+            .ws
+            .active_tab()
+            .is_some_and(|t| t.error.is_some() && !t.invalid)
+            && ui
+                .push_id("status-retry", |ui| {
+                    ui.small_button("重試讀取 / Retry read")
+                })
+                .inner
+                .clicked()
+        {
+            self.ws.retry_read();
+        }
+        if self.ws.queued.is_some()
+            && ui
+                .push_id("status-withdraw", |ui| ui.small_button("撤回 / Withdraw"))
+                .inner
+                .clicked()
+        {
+            self.ws.queued = None;
+        }
+    }
+    fn work_status(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.ws.failure {
+            ui.colored_label(ui.visuals().error_fg_color, error);
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
         }
         if let Some(t) = self.ws.active_tab()
-            && let Some(e) = t.error.clone()
+            && let Some(e) = &t.error
         {
-            let retry = !t.invalid;
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-                if retry && ui.button("重試讀取 / Retry read").clicked() {
-                    self.ws.retry_read()
-                }
-            });
+            ui.colored_label(ui.visuals().error_fg_color, e);
         }
         if let Some(queued) = &self.ws.queued {
             let name = queued
                 .path
                 .file_name()
                 .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("一件等候 / One waiting · {name}"));
-                if ui.button("撤回 / Withdraw").clicked() {
-                    self.ws.queued = None
-                }
-            });
+                .to_string_lossy();
+            ui.label(format!("一件等候 / One waiting · {name}"));
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
@@ -1447,7 +1479,7 @@ impl App {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.set_min_height(24.0);
-                if let Some(report) = self.ws.progress().filter(|r| {
+                let report = self.ws.progress().filter(|r| {
                     !(r.editing
                         && ((self.pending_dialog.is_some()
                             && self.pending_error.is_none()
@@ -1456,7 +1488,8 @@ impl App {
                                 .pattern_dialog
                                 .as_ref()
                                 .is_some_and(PatternDialog::preview_pending)))
-                }) {
+                });
+                if let Some(report) = &report {
                     let opening = report.opening;
                     let editing = report.editing;
                     let cancelled = report.cancelling;
@@ -1485,6 +1518,11 @@ impl App {
                             self.ws.cancel_read()
                         }
                     }
+                }
+                self.work_status_actions(ui);
+                if let Some(report) = report {
+                    let opening = report.opening;
+                    let editing = report.editing;
                     let mut text = format!(
                         "{} · {:.1}s",
                         if editing {
@@ -1499,12 +1537,14 @@ impl App {
                     if let Some(p) = report.value {
                         let stage = stage_label(p.stage);
                         if let Some(total) = p.total.filter(|v| *v > 0) {
-                            ui.add(
-                                egui::ProgressBar::new(
-                                    (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
-                                )
-                                .desired_width(80.0),
-                            );
+                            if ui.available_width() >= 200.0 {
+                                ui.add(
+                                    egui::ProgressBar::new(
+                                        (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
+                                    )
+                                    .desired_width(80.0),
+                                );
+                            }
                             text.push_str(&format!(" · {stage} · {} / {total}", p.processed));
                         } else {
                             text.push_str(&format!(" · {stage} · {}", p.processed));
@@ -1527,6 +1567,26 @@ impl App {
                     "長度 / Length: {} Bytes",
                     dual(t.position.bounds.len())
                 ));
+                if let Some(byte) = self
+                    .grid
+                    .hover
+                    .or(t.position.selection.map(|s| s.cursor))
+                    .filter(|&b| t.position.contains(b))
+                {
+                    let d = display(byte);
+                    let value = match t.status_cell(byte) {
+                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
+                        value => value.label(),
+                    };
+                    ui.label(format!(
+                        "0x{:X} +{} · Byte {} · {value}",
+                        d.address,
+                        d.offset,
+                        dual(byte)
+                    ));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
                 if t.format == Format::IntelHex {
                     ui.label(format!(
                         "全檔已定義 / Document defined: {} Bytes",
@@ -1537,10 +1597,13 @@ impl App {
                     let r = s.range();
                     let a = display(r.start()).address;
                     let z = display(r.end() - 1).address;
+                    let span = if a == z {
+                        dual(a)
+                    } else {
+                        format!("{}～{}", dual(a), dual(z))
+                    };
                     ui.label(format!(
-                        "選取 / Selection {}～{} · {} 位址 / addresses · {} Bytes",
-                        dual(a),
-                        dual(z),
+                        "選取 / Selection {span} · {} 位址 / addresses · {} Bytes",
                         dual(z - a + 1),
                         dual(r.len())
                     ));
@@ -1562,31 +1625,10 @@ impl App {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if let Some(byte) = self
-                    .grid
-                    .hover
-                    .or(t.position.selection.map(|s| s.cursor))
-                    .filter(|&b| t.position.contains(b))
-                {
-                    let d = display(byte);
-                    let value = match t.status_cell(byte) {
-                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
-                        value => value.label(),
-                    };
-                    ui.label(format!(
-                        "0x{:X} +{} · Byte {} · {value}",
-                        d.address,
-                        d.offset,
-                        dual(byte)
-                    ));
-                }
                 ui.label(t.state_label());
                 if t.editable() {
-                    ui.label(MEMORY_NOTICE);
-                    if t.format == Format::IntelHex && t.mode == EditMode::Insert {
-                        ui.label("後段位址 +1 / Following addresses +1");
-                        ui.label(edit_dialog::HEX_SHIFT_WARNING);
-                    }
+                    ui.label("尚無法儲存 / Save unavailable")
+                        .on_hover_text(MEMORY_NOTICE);
                 }
             });
         } else {
@@ -2377,12 +2419,31 @@ impl App {
         }
         self.ws.demand_view(rows, &ctx);
         self.progress_status(&mut status_ui);
-        self.status(&mut status_ui);
+        if self.ws.active_tab().is_some_and(|t| {
+            t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
+        }) {
+            status_ui.label(format!(
+                "後段位址 +1 / Following addresses +1 · {}",
+                edit_dialog::HEX_SHIFT_WARNING
+            ));
+        }
+        // Independent, bounded viewports: document details can wrap/scroll
+        // without consuming the message space, and errors cannot bury the
+        // byte position, warning or fixed action row above them.
         status_ui.separator();
-        egui::ScrollArea::vertical()
-            .max_height(status_ui.available_height())
-            .auto_shrink([false, false])
-            .show(&mut status_ui, |ui| self.work_status(ui));
+        let body_height = status_ui.available_height().max(1.0);
+        status_ui.columns(2, |cols| {
+            egui::ScrollArea::vertical()
+                .id_salt("status-details")
+                .max_height(body_height)
+                .auto_shrink([false, false])
+                .show(&mut cols[0], |ui| self.status(ui));
+            egui::ScrollArea::vertical()
+                .id_salt("status-messages")
+                .max_height(body_height)
+                .auto_shrink([false, false])
+                .show(&mut cols[1], |ui| self.work_status(ui));
+        });
         if self.modal() {
             self.dialogs(&ctx)
         }
@@ -2650,6 +2711,7 @@ mod tests {
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
     include!("app/sparse_edit_tests.rs");
+    include!("app/status_review_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();

@@ -59,6 +59,7 @@ The insertion-mode status warns of a one-byte shift of following addresses.
 Batch previews distinguish the preparation width from actual data movement
 and display a warning about unchanged pointers, jump targets and start records.
 A shifted last-address overflow identifies the actual address that would exceed FFFFFFFF.
+Document details and work messages have separate scrolling regions in the fixed status area. Dismiss, Retry read and Withdraw remain available in the action row; a long message can be scrolled without hiding its control or changing the visible data grid.
 After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
 HEX expansion/cropping remain unavailable; BIN size operations are unchanged.
