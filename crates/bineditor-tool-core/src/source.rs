@@ -154,6 +154,12 @@ impl SourceInfo {
         Ok(())
     }
 
+    /// Recheck the original file identity and change metadata without reading its contents.
+    pub fn verify_snapshot(&self) -> Result<(), Error> {
+        let file = open_regular(self.path()).map_err(Error::SourceCheck)?;
+        self.verify(&file)
+    }
+
     pub(crate) fn verify_content(&self, c: &mut dyn crate::Control) -> Result<(), Error> {
         use crate::document::{Stage, check_cancel, progress};
         use sha2::{Digest, Sha256};

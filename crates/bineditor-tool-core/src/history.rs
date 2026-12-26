@@ -279,6 +279,14 @@ fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, E
         if decode {
             bytes = allocate_bytes(count)?;
         }
+        let stage = if decode {
+            Stage::DecodeHexText
+        } else {
+            Stage::ValidateHexText
+        };
+        let total = Some(text.len() as u64);
+        let mut processed = 0;
+        progress(c, stage, processed, total);
         for chunk in text.as_bytes().chunks(CHUNK) {
             check_cancel(c)?;
             for &b in chunk {
@@ -302,7 +310,10 @@ fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, E
                     high = Some(n << 4);
                 }
             }
+            processed += chunk.len() as u64;
+            progress(c, stage, processed, total);
         }
+        check_cancel(c)?;
         if count == 0 || high.is_some() {
             return Err(Error::InvalidPattern);
         }

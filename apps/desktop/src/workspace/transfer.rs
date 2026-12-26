@@ -4,6 +4,7 @@ use bineditor_tool_core::CLIPBOARD_LIMIT;
 pub(crate) enum TransferInput {
     File(PathBuf, FormatChoice, Option<SourceInfo>),
     Text(String),
+    Clipboard,
     Preview(Arc<TransferSource>, u64, EditMode, Option<u8>),
 }
 pub(crate) enum TransferReady {
@@ -83,16 +84,116 @@ pub(crate) fn message(e: &Error) -> String {
     }
 }
 
+pub(super) const READ_FAILED: &str = "剪貼簿沒有文字或讀取失敗 / No text or clipboard read failed";
+pub(super) const WRITE_FAILED: &str =
+    "剪貼簿寫入結果不明 / Clipboard write failed or outcome unknown";
+
+pub(super) enum FieldRequest {
+    Read(egui::Id),
+    Write(String),
+}
+pub(super) type FieldResult = Result<Option<(egui::Id, String)>, &'static str>;
+
 impl Workspace {
-    pub fn clipboard_text(&mut self) -> Option<String> {
-        match self.clipboard.get() {
-            Ok(text) => Some(text),
-            Err(()) => {
-                self.record_failure(
-                    "剪貼簿沒有文字或讀取失敗 / No text or clipboard read failed".into(),
-                );
-                None
+    pub fn supersede_copy(&mut self) {
+        self.pending_copy = None;
+        if let Some(w) = &self.edit_work
+            && matches!(
+                w.kind,
+                EditWorkKind::Copy { .. } | EditWorkKind::Publish { .. }
+            )
+        {
+            w.job.cancel();
+        }
+    }
+
+    pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) {
+        // Never discard a queued Cut to make room for a Paste.
+        if matches!(self.field_pending, Some(FieldRequest::Write(_))) {
+            self.record_failure(Self::busy_error().to_string());
+            return;
+        }
+        self.field_pending = Some(FieldRequest::Read(id));
+        self.poll_field(ctx);
+    }
+
+    pub fn write_field(&mut self, text: String, ctx: &egui::Context) {
+        self.supersede_copy();
+        self.field_pending = Some(FieldRequest::Write(text));
+        self.poll_field(ctx);
+    }
+
+    pub fn check_field_focus(&mut self, ctx: &egui::Context) {
+        let interrupted = ctx.input(|i| {
+            !i.focused
+                || i.pointer.any_pressed()
+                || i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { pressed: true, .. }
+                            | egui::Event::Ime(_)
+                            | egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Copy
+                    )
+                })
+        });
+        if interrupted || !ctx.egui_wants_keyboard_input() {
+            self.field_paste = None;
+            if matches!(self.field_pending, Some(FieldRequest::Read(_))) {
+                self.field_pending = None;
             }
+            if let Some(w) = &self.field_work {
+                w.cancel();
+            }
+        }
+    }
+
+    pub fn take_field_paste(&mut self, id: egui::Id) -> Option<String> {
+        self.field_paste
+            .take()
+            .filter(|(owner, _)| *owner == id)
+            .map(|(_, text)| text)
+    }
+
+    pub(super) fn poll_field(&mut self, ctx: &egui::Context) {
+        if let Some(w) = &self.field_work
+            && !w.finished()
+        {
+            return;
+        }
+        if let Some(w) = self.field_work.take() {
+            match w.join.join() {
+                Ok(Ok(Some(paste))) if !w.signal.cancelled() => {
+                    self.field_paste = Some(paste);
+                    ctx.request_repaint();
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => self.record_failure(e.into()),
+                Err(_) => self.record_failure("剪貼簿工作失敗 / Clipboard worker failed".into()),
+            }
+        }
+        let Some(request) = self.field_pending.take() else {
+            return;
+        };
+        let clipboard = self.clipboard.clone();
+        match task(ctx, "text-clipboard", move |c| {
+            let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+            match request {
+                FieldRequest::Read(_) if c.cancelled() => Ok(None),
+                FieldRequest::Read(id) => {
+                    let text = clipboard.get().map_err(|_| READ_FAILED)?;
+                    drop(clipboard);
+                    Ok(Some((id, text.replace("\r\n", "\n"))))
+                }
+                FieldRequest::Write(text) => {
+                    clipboard.set(text).map(|_| None).map_err(|_| WRITE_FAILED)
+                }
+            }
+        }) {
+            Ok(w) => self.field_work = Some(w),
+            Err(e) => self.record_failure(format!("剪貼簿工作失敗 / Clipboard worker failed: {e}")),
         }
     }
 
@@ -112,7 +213,7 @@ impl Workspace {
             self.record_failure("無法複製，請確認選區 / Check selection before copying".into());
             return;
         };
-        if !self.large_available() {
+        if !self.large_available() || self.field_work.is_some() {
             self.record_failure(Self::busy_error().to_string());
             return;
         }
@@ -158,32 +259,74 @@ impl Workspace {
         target: EditTarget,
         slot: Arc<Mutex<Option<Document>>>,
         result: Result<String, Error>,
-        cancelled: bool,
+        signal: Arc<Signal>,
+        ctx: &egui::Context,
     ) {
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id) {
-            if t.doc.is_none() {
-                t.doc = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-            }
-            if let Err(e @ (Error::SourceChanged | Error::SourceCheck(_))) = &result {
-                t.invalid = true;
-                t.view = None;
-                t.error = Some(message(e));
-            }
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id)
+            && t.doc.is_none()
+        {
+            t.doc = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         drop(slot);
-        match result {
-            Err(Error::Cancelled) => self.success("已取消 / Cancelled"),
-            Err(e) => self.record_failure(message(&e)),
-            Ok(_) if cancelled || self.copy_target() != Some(target) => {
-                self.success("已取消 / Cancelled")
+        let text = match result {
+            Err(Error::Cancelled) => return self.success("已取消 / Cancelled"),
+            Err(e) => return self.copy_failure(target, e),
+            Ok(_) if signal.cancelled() || self.copy_target() != Some(target) => {
+                return self.success("已取消 / Cancelled");
             }
-            Ok(text) => match self.clipboard.set(text) {
-                Ok(()) => self.success("已複製 HEX / Copied HEX"),
-                Err(()) => self.record_failure(
-                    "剪貼簿寫入結果不明 / Clipboard write failed or outcome unknown".into(),
-                ),
-            },
+            Ok(text) => text,
+        };
+        // The encoded result may have waited for a frame. Recheck paged
+        // sources after acceptance, immediately before the OS handoff.
+        let tab = self.active_tab().unwrap();
+        let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
+        let clipboard = self.clipboard.clone();
+        let job = task_with_signal(ctx, "publish-hex", signal, move |c| {
+            let result = (|| {
+                let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if let Some(source) = source {
+                    c.progress(Progress {
+                        stage: bineditor_tool_core::Stage::VerifySource,
+                        processed: 0,
+                        total: None,
+                    });
+                    source.verify_snapshot()?;
+                }
+                if c.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                clipboard.set(text).map_err(|_| Error::Io {
+                    operation: WRITE_FAILED,
+                    source: std::io::Error::other("clipboard unavailable"),
+                })
+            })();
+            EditWorkResult::Published(result)
+        });
+        match job {
+            Ok(job) => {
+                self.active_tab_mut().unwrap().edit_busy = true;
+                self.edit_work = Some(EditWork {
+                    serial: self.next_id(),
+                    kind: EditWorkKind::Publish { target },
+                    job,
+                });
+            }
+            Err(e) => self.record_failure(format!("無法複製 / Cannot start copy: {e}")),
         }
+    }
+
+    pub(super) fn copy_failure(&mut self, target: EditTarget, e: Error) {
+        if matches!(e, Error::SourceChanged | Error::SourceCheck(_))
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id)
+        {
+            t.invalid = true;
+            t.refresh();
+            t.error = Some(message(&e));
+        }
+        self.record_failure(message(&e));
     }
     pub fn request_transfer(
         &mut self,
@@ -191,7 +334,9 @@ impl Workspace {
         input: TransferInput,
         ctx: &egui::Context,
     ) -> Result<u64, Error> {
-        if !self.large_available() {
+        if !self.large_available()
+            || (matches!(input, TransferInput::Clipboard) && self.field_work.is_some())
+        {
             return Err(Self::busy_error());
         }
         let snapshot = self
@@ -201,7 +346,10 @@ impl Workspace {
             .unwrap()
             .edit_snapshot()?;
         let serial = self.next_id();
-        self.transfer_result = None;
+        if let Some((_, _, result)) = self.transfer_result.take() {
+            self.report_discarded_transfer(result);
+        }
+        let clipboard = self.clipboard.clone();
         let job = task(ctx, "transfer-preview", move |c| {
             EditWorkResult::Transfer(match input {
                 TransferInput::File(path, format, expected) => {
@@ -212,7 +360,19 @@ impl Workspace {
                         Ok(TransferReady::Source(Arc::new(s)))
                     })
                 }
-                TransferInput::Text(text) => {
+                TransferInput::Clipboard | TransferInput::Text(_) => {
+                    let text = if let TransferInput::Text(text) = input {
+                        text
+                    } else {
+                        let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
+                        if c.cancelled() {
+                            return EditWorkResult::Transfer(Err(Error::Cancelled));
+                        }
+                        let Ok(text) = clipboard.get() else {
+                            return EditWorkResult::ClipboardReadFailed;
+                        };
+                        text
+                    };
                     TransferSource::paste(&text, c).map(|s| TransferReady::Source(Arc::new(s)))
                 }
                 TransferInput::Preview(src, start, mode, fill) => snapshot
@@ -253,8 +413,26 @@ impl Workspace {
     pub fn cancel_transfer(&mut self, serial: u64) {
         self.cancel_edit_serial(serial);
         if self.transfer_result.as_ref().is_some_and(|r| r.0 == serial) {
-            self.transfer_result = None;
+            let (_, _, result) = self.transfer_result.take().unwrap();
+            self.report_discarded_transfer(result);
         }
+    }
+    pub(super) fn report_discarded_transfer(&mut self, result: Result<TransferReady, Error>) {
+        if let Err(e) = result
+            && !matches!(e, Error::Cancelled)
+        {
+            self.unseen_transfer_failure(message(&e));
+        }
+    }
+    pub fn unseen_transfer_failure(&mut self, error: String) {
+        // A close request can arrive before the status row paints this error.
+        if !self.exit_pending() {
+            Self::append_failure(&mut self.unseen_transfer_error, &error);
+        }
+        self.record_failure(error);
+    }
+    pub fn status_presented(&mut self) {
+        self.unseen_transfer_error = None;
     }
     pub fn same_file(&self, file: Option<&SourceInfo>) -> bool {
         self.active_tab()
@@ -294,10 +472,14 @@ impl Workspace {
 
 #[cfg(test)]
 impl Workspace {
+    pub(crate) fn clipboard_text(&self) -> Option<String> {
+        self.clipboard.lock().unwrap().text.clone()
+    }
     pub(crate) fn test_clipboard(&mut self, text: Option<&str>, fail: bool) {
+        let mut clipboard = self.clipboard.lock().unwrap();
         if let Some(text) = text {
-            self.clipboard.text = Some(text.into());
+            clipboard.text = Some(text.into());
         }
-        self.clipboard.fail = fail;
+        clipboard.fail = fail;
     }
 }

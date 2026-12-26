@@ -579,6 +579,9 @@ enum EditWorkKind {
     Transfer {
         target: EditTarget,
     },
+    Publish {
+        target: EditTarget,
+    },
     Copy {
         target: EditTarget,
         slot: Arc<Mutex<Option<Document>>>,
@@ -599,6 +602,8 @@ enum EditWorkKind {
 enum EditWorkResult {
     Transfer(Result<TransferReady, Error>),
     Copy(Result<String, Error>),
+    Published(Result<(), Error>),
+    ClipboardReadFailed,
     Created(Result<Document, Error>),
     Preview(Result<EditPreview, Error>),
     Prepared(Result<PreparedEdit, Error>),
@@ -612,7 +617,8 @@ impl EditWork {
     fn target(&self) -> Option<DocumentId> {
         match self.kind {
             EditWorkKind::Create { .. } => None,
-            EditWorkKind::Copy { target, .. }
+            EditWorkKind::Publish { target }
+            | EditWorkKind::Copy { target, .. }
             | EditWorkKind::Transfer { target }
             | EditWorkKind::Preview { target }
             | EditWorkKind::Commit { target, .. } => Some(target.id),
@@ -639,8 +645,12 @@ pub(crate) struct Workspace {
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
     transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
+    unseen_transfer_error: Option<String>,
     pending_copy: Option<EditTarget>,
-    clipboard: transfer::Clipboard,
+    clipboard: Arc<Mutex<transfer::Clipboard>>,
+    field_work: Option<Task<transfer::FieldResult>>,
+    field_pending: Option<transfer::FieldRequest>,
+    field_paste: Option<(egui::Id, String)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), String>>,
     pub queued: Option<OpenRequest>,
@@ -684,12 +694,9 @@ impl Workspace {
         if self.active == Some(id) || !self.tabs.iter().any(|t| t.id == id) {
             return;
         }
-        self.pending_copy = None;
+        self.supersede_copy();
         if let Some(w) = &self.edit_work
-            && matches!(
-                w.kind,
-                EditWorkKind::Copy { .. } | EditWorkKind::Transfer { .. }
-            )
+            && matches!(w.kind, EditWorkKind::Transfer { .. })
         {
             w.job.cancel();
         }
@@ -746,7 +753,10 @@ impl Workspace {
         self.opening() || self.format_prompt.is_some() || self.editing()
     }
     pub fn busy(&self) -> bool {
-        self.opening.is_some() || self.reading.is_some() || self.editing()
+        self.opening.is_some()
+            || self.reading.is_some()
+            || self.editing()
+            || self.field_work.is_some()
     }
     pub fn editing(&self) -> bool {
         self.edit_work.is_some()
@@ -904,20 +914,20 @@ impl Workspace {
             || self.closing == Some(Close::Exit)
             || self.discard_prompt == Some(Close::Exit)
     }
-    pub(crate) fn record_failure(&mut self, error: String) {
-        fn append(slot: &mut Option<String>, error: &str) {
-            match slot {
-                Some(primary) => {
-                    primary.push('\n');
-                    primary.push_str(error);
-                }
-                None => *slot = Some(error.into()),
+    fn append_failure(slot: &mut Option<String>, error: &str) {
+        match slot {
+            Some(primary) => {
+                primary.push('\n');
+                primary.push_str(error);
             }
+            None => *slot = Some(error.into()),
         }
+    }
+    pub(crate) fn record_failure(&mut self, error: String) {
         if self.exit_pending() {
-            append(&mut self.exit_failure, &error);
+            Self::append_failure(&mut self.exit_failure, &error);
         }
-        append(&mut self.failure, &error);
+        Self::append_failure(&mut self.failure, &error);
     }
     // The UI observes a completed parse/probe and authorizes a fresh lightweight
     // path identity check. No content read or filesystem wait on the UI thread.
@@ -1710,7 +1720,18 @@ impl Workspace {
             self.record_failure(format!("歷史失敗 / History failed: {e}"));
         }
     }
-    fn poll_edit(&mut self) {
+    fn poll_edit(&mut self, ctx: &egui::Context) {
+        if let Some(EditWork {
+            kind: EditWorkKind::Publish { target },
+            job,
+            ..
+        }) = &self.edit_work
+            && self
+                .active_tab()
+                .is_none_or(|t| t.invalid || t.error.is_some() || Self::target_of(t) != *target)
+        {
+            job.cancel();
+        }
         if !self.edit_work.as_ref().is_some_and(|w| w.job.finished()) {
             return;
         }
@@ -1735,21 +1756,33 @@ impl Workspace {
                     Ok(EditWorkResult::Copy(r)) => r,
                     _ => Err(panic_error()),
                 };
-                self.finish_copy(target, slot, result, cancelled);
+                self.finish_copy(target, slot, result, work.job.signal, ctx);
+                return;
+            }
+            EditWorkKind::Publish { target } => {
+                match joined {
+                    Ok(EditWorkResult::Published(Ok(()))) => {
+                        self.success("已複製 HEX / Copied HEX")
+                    }
+                    Ok(EditWorkResult::Published(Err(Error::Cancelled))) => {
+                        self.success("已取消 / Cancelled")
+                    }
+                    Ok(EditWorkResult::Published(Err(e))) => self.copy_failure(target, e),
+                    _ => self.record_failure(transfer::WRITE_FAILED.into()),
+                }
                 return;
             }
             EditWorkKind::Transfer { target } => {
                 let result = match joined {
+                    Ok(EditWorkResult::ClipboardReadFailed) => {
+                        self.unseen_transfer_failure(transfer::READ_FAILED.into());
+                        return;
+                    }
                     Ok(EditWorkResult::Transfer(r)) => r,
                     _ => Err(panic_error()),
                 };
                 if cancelled || !self.target_valid(target) {
-                    if let Err(e) = result
-                        && !matches!(e, Error::Cancelled)
-                        && self.edit_blocked()
-                    {
-                        self.record_failure(transfer::message(&e));
-                    }
+                    self.report_discarded_transfer(result);
                 } else {
                     self.transfer_result = Some((work.serial, target, result));
                 }
@@ -1891,6 +1924,16 @@ impl Workspace {
             return;
         }
         self.break_group();
+        if let Some((serial, target, _)) = &self.transfer_result
+            && !matches!(which, Close::Page(id) if id != target.id)
+        {
+            self.cancel_transfer(*serial);
+        }
+        if which == Close::Exit
+            && let Some(error) = self.unseen_transfer_error.take()
+        {
+            Self::append_failure(&mut self.exit_failure, &error);
+        }
         self.pending_copy = None;
         let blocked = match which {
             Close::Page(id) => {
@@ -2141,7 +2184,8 @@ impl Workspace {
                 self.record_failure(error);
             }
         }
-        self.poll_edit();
+        self.poll_edit(ctx);
+        self.poll_field(ctx);
         if let Some(target) = self.pending_copy
             && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
         {
@@ -2460,6 +2504,10 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
+        if let Some(w) = self.field_work.take() {
+            w.cancel();
+            let _ = w.join.join();
+        }
         if let Some(w) = self.edit_work.take() {
             w.job.cancel();
             let _ = w.job.join.join();
@@ -4841,6 +4889,71 @@ pub(crate) mod tests {
         assert_eq!(fs::read(path).unwrap(), source);
         assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
     }
+    #[test]
+    fn transfer_cancel_preserves_unseen_error_once_on_exit() {
+        let ctx = egui::Context::default();
+        for collected in [false, true] {
+            let t = Temp::new();
+            let mut w = Workspace::default();
+            open(
+                &mut w,
+                t.file("dst.bin", &[0; 4]),
+                OpenOptions::default(),
+                &ctx,
+            );
+            let target = w.edit_target().unwrap();
+            let path = t.file("bad.hex", b":01100000AA45\n:01100300BB30\n:00000001FF\n");
+            let serial = w
+                .request_transfer(
+                    target,
+                    TransferInput::File(path, FormatChoice::Auto, None),
+                    &ctx,
+                )
+                .unwrap();
+            wait_for_edit_finished(&w);
+            if collected {
+                w.poll(&ctx);
+            }
+            w.cancel_transfer(serial);
+            w.poll(&ctx);
+            w.cancel_transfer(serial);
+            assert_eq!(w.edit_target(), Some(target));
+            assert_eq!(w.history_summary().steps, 0);
+            assert_eq!(data(w.active_tab().unwrap()), [0; 4]);
+            let failure = w.failure.clone().unwrap();
+            assert_eq!(failure.lines().count(), 1);
+            w.request_close(Close::Exit);
+            assert_eq!(w.exit_failure, Some(failure));
+        }
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn transfer_paged_copy_rechecks_before_publication() {
+        let t = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let path = t.file("paged.bin", &[0xaa]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        open(&mut w, path.clone(), OpenOptions::default(), &ctx);
+        view(&mut w, &ctx, 8);
+        w.test_clipboard(Some("sentinel"), false);
+        w.copy(&ctx);
+        wait_for_edit_finished(&w);
+        fs::write(&path, [0xbb]).unwrap();
+        pump(&mut w, &ctx, |w| !w.busy());
+        let tab = w.active_tab().unwrap();
+        assert!(tab.invalid && tab.doc.is_some() && tab.view.is_none());
+        assert!(w.failure.is_some());
+        assert_eq!(w.clipboard_text().as_deref(), Some("sentinel"));
+        assert_eq!(fs::read(&path).unwrap(), [0xbb]);
+    }
+
     #[test]
     fn sparse_review_reporter_resets_completed_previous_stage() {
         use bineditor_tool_core::Stage;

@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace::{TransferInput, TransferReady, transfer_error};
-use bineditor_tool_core::{SourceInfo, TransferPlan, TransferSource};
+use bineditor_tool_core::{Error, SourceInfo, TransferPlan, TransferSource};
 use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
 use std::{path::PathBuf, sync::Arc};
 
@@ -17,9 +17,18 @@ impl App {
         }
         self.ws.edit_target()
     }
-    pub(super) fn open_paste(&mut self, target: EditTarget, text: String, ctx: &egui::Context) {
+    pub(super) fn open_paste(
+        &mut self,
+        target: EditTarget,
+        text: Option<String>,
+        ctx: &egui::Context,
+    ) {
         let mut dialog = TransferDialog::new(target);
-        dialog.request(&mut self.ws, TransferInput::Text(text), ctx);
+        dialog.request(
+            &mut self.ws,
+            text.map_or(TransferInput::Clipboard, TransferInput::Text),
+            ctx,
+        );
         self.transfer = Some(dialog);
         ctx.request_repaint();
     }
@@ -32,7 +41,12 @@ impl App {
         {
             return;
         }
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            return;
+        };
+        let mut paste = false;
         ctx.input_mut(|i| {
+            let supplied = i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)));
             for event in &mut i.events {
                 let egui::Event::Key {
                     key,
@@ -55,12 +69,35 @@ impl App {
                 } else if (*key == Key::Paste
                     || ctrl && *key == Key::V
                     || win && modifiers.shift && *key == Key::Insert)
-                    && let Some(text) = self.ws.clipboard_text()
+                    && !supplied
                 {
-                    *event = egui::Event::Paste(text.replace("\r\n", "\n"));
+                    paste = true;
                 }
             }
         });
+        if paste {
+            self.ws.read_field(id, ctx);
+        } else if let Some(text) = self.ws.take_field_paste(id) {
+            ctx.input_mut(|i| i.events.push(egui::Event::Paste(text)));
+        }
+    }
+
+    // Intercept eframe's synchronous native write at the platform boundary.
+    pub(super) fn send_text_output(&mut self, ctx: &egui::Context) {
+        let mut last = None;
+        ctx.output_mut(|o| {
+            o.commands.retain_mut(|cmd| {
+                if let egui::OutputCommand::CopyText(text) = cmd {
+                    last = Some(std::mem::take(text));
+                    false
+                } else {
+                    true
+                }
+            })
+        });
+        if let Some(text) = last {
+            self.ws.write_field(text, ctx);
+        }
     }
 }
 
@@ -175,6 +212,7 @@ impl TransferDialog {
                     }
                     Err(e) => self.error = Some(transfer_error(&e)),
                 },
+                Err(Error::Cancelled) => return,
                 Err(e) => self.error = Some(transfer_error(&e)),
             }
         }
@@ -393,6 +431,7 @@ impl TransferDialog {
         allow: bool,
     ) -> DialogAction {
         let ctx = ui.ctx().clone();
+        let was_pending = self.pending.is_some();
         let mut focus = false;
         let enter = fresh_key(&ctx, Key::Enter);
         let wide = ui.available_width() >= 760.;
@@ -412,11 +451,19 @@ impl TransferDialog {
                     self.preview(ui, ws);
                 }
             });
+        if self.path.is_none()
+            && self.source.is_none()
+            && self.pending.is_none()
+            && self.error.is_none()
+        {
+            return DialogAction::Close;
+        }
         if self.pending.is_some()
             && let Some(progress) = ws.progress()
         {
-            let stage = progress.value.map_or_else(String::new, |p| {
-                format!("{} · {}", stage_label(p.stage), p.processed)
+            let stage = progress.value.map_or_else(String::new, |p| match p.total {
+                Some(total) => format!("{} · {} / {total}", stage_label(p.stage), p.processed),
+                None => format!("{} · {}", stage_label(p.stage), p.processed),
             });
             ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
         }
@@ -487,6 +534,12 @@ impl TransferDialog {
                 ctx.request_repaint();
             }
         });
+        if was_pending
+            && (!allow || matches!(action, DialogAction::Close))
+            && let Some(error) = self.error.take()
+        {
+            ws.unseen_transfer_failure(error);
+        }
         action
     }
 }

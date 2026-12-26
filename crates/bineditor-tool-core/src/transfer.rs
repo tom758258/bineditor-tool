@@ -69,10 +69,7 @@ impl Document {
         }
         check_cancel(c)?;
         if matches!(self.storage, Storage::Paged(_)) {
-            let src = self.source_opt().unwrap();
-            if !src.same_snapshot(&SourceInfo::probe(src.path())?) {
-                return Err(Error::SourceChanged);
-            }
+            self.source_opt().unwrap().verify_snapshot()?;
         }
         Ok(String::from_utf8(out).expect("ASCII HEX"))
     }

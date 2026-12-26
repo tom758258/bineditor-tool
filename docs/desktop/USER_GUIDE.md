@@ -115,14 +115,19 @@ Use **Edit → Copy HEX** (Ctrl+C) or the grid context menu. Copy includes
 unsaved changes and reads from low to high address, even for reversed
 selections. Read-only tabs can copy. The result looks like `00 35 46 F7`. A gap
 or an oversized selection stops the operation before a clipboard write.
-If the system rejects a write, check the clipboard before retrying.
+Copying or cutting text in a field supersedes a pending grid copy. A paged
+file is checked again before delivery. If the system rejects a write, check
+the clipboard before retrying.
 
 Choose **Edit → Paste HEX** (Ctrl+V) or use the grid context menu. Paste
 accepts complete hexadecimal bytes in either case, joined or separated by
 spaces, tabs or newlines. `aaBB` and `AA BB` are equivalent. `A A`, `0xAA`
 and half bytes are rejected. Copy and paste each accept up to 4 MiB of
 raw data (4,194,304 bytes). For larger inputs use file import.
-The preview keeps the original clipboard sample. Paste again to refresh it.
+Clipboard access runs in the background. Keep a text field focused while
+pasting into it. During validation and decoding, progress counts input text
+bytes including whitespace. The preview keeps the original clipboard sample.
+Paste again to refresh it.
 
 Import and paste default to overwrite regardless of typing mode. BIN and paste
 start at the lower selection endpoint or cursor. Intel HEX starts at its lowest

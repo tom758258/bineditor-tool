@@ -522,3 +522,54 @@ fn transfer_fragmented_model_and_block_boundaries() {
         }
     }
 }
+
+#[test]
+fn transfer_reports_text_bytes_and_cancels_in_either_pass() {
+    #[derive(Default)]
+    struct Observe {
+        reports: Vec<Progress>,
+        stop: Option<Stage>,
+    }
+    impl Control for Observe {
+        fn progress(&mut self, p: Progress) {
+            self.reports.push(p);
+        }
+        fn cancelled(&mut self) -> bool {
+            self.reports
+                .last()
+                .is_some_and(|p| Some(p.stage) == self.stop && p.processed > 0)
+        }
+    }
+    let text = " ".repeat(256 * 1024) + "AA";
+    let mut observer = Observe::default();
+    assert_eq!(
+        TransferSource::paste(&text, &mut observer)
+            .unwrap()
+            .defined(),
+        1
+    );
+    let len = text.len() as u64;
+    for stage in [Stage::ValidateHexText, Stage::DecodeHexText] {
+        let counts: Vec<_> = observer
+            .reports
+            .iter()
+            .filter(|p| p.stage == stage)
+            .map(|p| {
+                assert_eq!(p.total, Some(len));
+                p.processed
+            })
+            .collect();
+        assert_eq!(counts.first(), Some(&0));
+        assert_eq!(counts.last(), Some(&len));
+        assert!(counts.len() > 2 && counts.windows(2).all(|w| w[0] < w[1]));
+        let mut stop = Observe {
+            stop: Some(stage),
+            ..Default::default()
+        };
+        assert!(matches!(
+            TransferSource::paste(&text, &mut stop),
+            Err(Error::Cancelled)
+        ));
+        assert!(stop.reports.last().unwrap().processed < len);
+    }
+}

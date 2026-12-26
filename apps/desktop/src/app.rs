@@ -36,6 +36,8 @@ fn stage_label(stage: Stage) -> &'static str {
         Stage::PrepareEdit => "準備修改 / Preparing edit",
         Stage::CreateDocument => "建立文件 / Creating document",
         Stage::PreviewEdit => "準備預覽 / Preparing preview",
+        Stage::ValidateHexText => "查驗 HEX 文字 / Validate text bytes",
+        Stage::DecodeHexText => "讀取 HEX 文字 / Decode text bytes",
     }
 }
 
@@ -543,8 +545,8 @@ impl App {
                             },
                             ctx,
                         );
-                    } else if let Some(text) = self.ws.clipboard_text() {
-                        self.open_paste(target, text, ctx);
+                    } else {
+                        self.open_paste(target, None, ctx);
                     }
                 }
             }
@@ -746,7 +748,7 @@ impl App {
                     egui::Event::Copy => self.execute(Command::Copy, ctx),
                     egui::Event::Paste(text) => {
                         if let Some(target) = self.transfer_target() {
-                            self.open_paste(target, text, ctx);
+                            self.open_paste(target, Some(text), ctx);
                         }
                     }
                     _ => self
@@ -2527,6 +2529,7 @@ impl App {
         } else {
             None
         };
+        self.ws.check_field_focus(&ctx);
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
@@ -2669,6 +2672,7 @@ impl App {
             .max_height(body_height)
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui));
+        self.ws.status_presented();
         if self.modal() {
             self.dialogs(&ctx)
         }
@@ -2682,6 +2686,13 @@ impl App {
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
         self.pending_edit_window(&ctx);
+        if ctx.output(|o| {
+            o.commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+        }) {
+            self.ws.supersede_copy();
+        }
         self.ws.poll(&ctx);
         self.poll_picker(&ctx);
         self.collect_edit_completion();
@@ -2704,6 +2715,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+        self.send_text_output(ui.ctx());
     }
 }
 
@@ -3751,6 +3763,7 @@ mod tests {
         ctx.fonts_mut(|f| {
             let ui=FontId::proportional(14.0);
             for label in COMMAND_LABELS.into_iter()
+                .chain([stage_label(Stage::ValidateHexText), stage_label(Stage::DecodeHexText)])
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
                 .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])

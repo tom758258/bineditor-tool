@@ -88,7 +88,7 @@ fn transfer_copy_readonly_gaps_busy_and_retry() {
     hex_select(&mut h, 0x1000, 0x1000);
     h.app.ws.test_clipboard(None, true);
     h.key(Key::V, EditUi::ctrl(), None);
-    assert!(h.app.transfer.is_none());
+    phase3b_wait(&mut h, |h| h.app.transfer.is_none());
     assert!(h.app.ws.failure.take().is_some());
     h.key(Key::C, EditUi::ctrl(), None);
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
@@ -201,6 +201,8 @@ fn transfer_grouped_addresses_text_focus_and_switch_cancel() {
     h.key(Key::A, EditUi::ctrl(), None);
     h.app.ws.test_clipboard(Some("9"), false);
     h.key(Key::V, EditUi::ctrl(), None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
     transfer_ready(&mut h);
     let out = h.frame(vec![]);
     assert!(status_readable(&out, "Byte 0x9–0x9").is_some());
@@ -236,4 +238,52 @@ fn transfer_unknown_extension_and_changed_source_during_confirmation() {
     h.click("覆寫 / Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0x11, 0x22, 0, 0]);
+}
+
+#[test]
+fn transfer_newer_text_copy_and_cut_supersede_waiting_grid_copy() {
+    for key in [Key::C, Key::X] {
+        let mut h = EditUi::new();
+        h.open("read.bin", &[0xaa, 0xbb], true);
+        let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+        h.key(Key::C, EditUi::ctrl(), None);
+        h.key(Key::G, EditUi::ctrl(), None);
+        for _ in 0..6 {
+            h.frame(vec![]);
+        }
+        let field = *find_texts(&h.frame(vec![]), "0").last().unwrap();
+        status_click(&mut h, field);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("12".into())]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        let events = [true, false].map(|pressed| egui::Event::Key {
+            key,
+            pressed,
+            physical_key: Some(key),
+            repeat: false,
+            modifiers: EditUi::ctrl(),
+        });
+        let mut out = h.ctx.run_ui(
+            egui::RawInput {
+                events: events.into(),
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+                focused: true,
+                ..Default::default()
+            },
+            |ui| {
+                h.app.frame(ui);
+                h.app.send_text_output(ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+        release.send(()).unwrap();
+        assert!(
+            !out.platform_output
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+        );
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("12"));
+    }
 }

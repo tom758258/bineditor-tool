@@ -315,6 +315,8 @@ pub enum Stage {
     PrepareEdit,
     CreateDocument,
     PreviewEdit,
+    ValidateHexText,
+    DecodeHexText,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
