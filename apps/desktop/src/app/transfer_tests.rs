@@ -372,6 +372,64 @@ fn transfer_field_paste_waits_for_copy_or_cut_and_stops_on_write_failure() {
 }
 
 #[test]
+fn transfer_paste_keeps_the_order_of_text_and_selection_changes() {
+    for before in [true, false] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.app.ws.test_clipboard(Some("9"), false);
+        let paste = egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: true,
+            repeat: false,
+            modifiers: EditUi::ctrl(),
+        };
+        let digit = egui::Event::Text("1".into());
+        h.frame(if before {
+            vec![paste, digit]
+        } else {
+            vec![digit, paste]
+        });
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.app.number.as_ref().unwrap().start,
+            if before { "1" } else { "19" }
+        );
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+    for key in [Key::C, Key::X] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        h.key(Key::End, Modifiers::NONE, None);
+        h.app.ws.test_clipboard(Some("3"), false);
+        transfer_field_keys(
+            &mut h,
+            [(key, true), (key, false), (Key::V, true), (Key::V, false)],
+        );
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(h.app.number.as_ref().unwrap().start, "03");
+        transfer_field_keys(
+            &mut h,
+            [
+                (Key::V, true),
+                (Key::V, false),
+                (Key::A, true),
+                (Key::A, false),
+            ],
+        );
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(h.app.number.as_ref().unwrap().start, "03");
+        assert!(h.app.ws.failure.is_none());
+    }
+}
+
+#[test]
 fn transfer_two_quick_pastes_reject_an_out_of_range_address() {
     for together in [true, false] {
         let mut h = EditUi::new();
@@ -438,6 +496,59 @@ fn transfer_exit_before_picker_or_confirmation_error_is_drawn() {
         h.app.ws.request_close(Close::Exit);
         assert_eq!(h.app.ws.exit_failure, Some(error));
     }
+}
+
+#[test]
+fn transfer_exit_reports_only_unseen_preview_failures() {
+    for reveal in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 320.);
+        h.open("target.bin", &[0x33], false);
+        std::fs::write(h.temp.0.join("bad.hex"), b":01000000AA54\n:00000001FF\n").unwrap();
+        transfer_picker(&mut h, "bad.hex");
+        phase3b_wait(&mut h, |h| {
+            h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
+        });
+        assert!(status_readable_line(&h.frame(vec![]), "checksum").is_none());
+        if reveal {
+            h.screen = egui::vec2(1060., 720.);
+            phase3b_wait(&mut h, |h| !h.app.ws.busy());
+            assert!(status_readable_line(&h.frame(vec![]), "checksum").is_some());
+        }
+        phase3b_data(&h, &[0x33]);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(h.app.ws.exit_failure.is_some(), !reveal);
+    }
+}
+
+#[test]
+fn transfer_picker_failure_survives_cancelled_exit_until_shown() {
+    let mut h = EditUi::new();
+    h.open("target.bin", &[0x33], false);
+    assert!(h.app.ws.overwrite(0, 0xaa, 0));
+    h.app.ws.record_failure("older message\n".repeat(12));
+    h.app.import_target = Some(h.app.ws.edit_target().unwrap());
+    h.app.picker = Some(Picker {
+        join: thread::spawn(|| Some(Err("picker error".into()))),
+        ignored: false,
+    });
+    h.app.ws.begin_picker_exit();
+    phase3b_wait(&mut h, |h| h.app.ws.discard_prompt.is_some());
+    assert_eq!(h.app.ws.exit_failure.as_deref(), Some("picker error"));
+    h.app.ws.answer_discard(false);
+    h.app.ws.request_close(Close::Exit);
+    assert_eq!(h.app.ws.exit_failure.as_deref(), Some("picker error"));
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    assert!(status_readable_line(&h.frame(vec![]), "picker error").is_some());
+    h.click("取消 / Cancel");
+    phase3b_data(&h, &[0xaa]);
+    h.app.ws.request_close(Close::Exit);
+    assert!(h.app.ws.exit_failure.is_none());
+    assert_eq!(std::fs::read(h.temp.0.join("target.bin")).unwrap(), [0x33]);
 }
 
 #[test]

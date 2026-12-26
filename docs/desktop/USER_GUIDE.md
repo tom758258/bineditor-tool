@@ -133,12 +133,16 @@ raw data (4,194,304 bytes). For larger inputs use file import.
 Clipboard access runs in the background. Keep a text field focused while
 pasting into it. Wait for the new value and preview before applying. Pasting
 clears prior confirmations. A click that interrupts the read cannot apply
-the old value. If the read fails, check the field before trying again.
+the old value. Typing, moving the caret or changing the selection before
+the read finishes cancels the pending paste. If the read fails, check the
+field before trying again.
 
 In a text field, release the copy, cut or paste shortcut before using it
 again. Two quick paste presses count separately. A paste immediately after
-a copy or cut waits for the write to succeed. If the clipboard is busy and
-the editor cannot queue your action, check the field and retry.
+a copy or cut waits for the write to succeed. With no text selected, copy
+and cut leave the clipboard unchanged and you can still paste.
+If the clipboard is busy and the editor cannot queue your action, check
+the field and retry.
 If a cut is queued behind another clipboard operation, the editor
 rejects further copies or cuts and keeps your selection. Retry after the cut
 finishes.
@@ -147,7 +151,9 @@ When closing, cancelling work drops queued copies. A system write already
 in progress can finish. If a cut is pending, choose **Wait then close** or
 **Return** so the removed text can reach the clipboard. The editor warns you
 before exit about unseen clipboard, file selection and import errors, including
-messages covered by a dialog. Viewing or dismissing an error clears that warning.
+messages covered by a dialog or below the visible preview. Cancelling
+exit keeps unseen errors for the next attempt. Viewing or dismissing an
+error clears that warning.
 
 During validation and decoding, progress counts input text
 bytes including whitespace. The preview keeps the original clipboard sample.

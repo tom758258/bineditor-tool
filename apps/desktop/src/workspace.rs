@@ -1884,9 +1884,7 @@ impl Workspace {
                 let error = format!("修改失敗 / Edit failed: {}", localized_edit_error(e));
                 if transfer {
                     self.unseen_transfer_failure(error);
-                    if !self.picker_exit_pending {
-                        self.pending_transfer_error = self.unseen_transfer_errors.last().cloned();
-                    }
+                    self.pending_transfer_error = self.unseen_transfer_errors.last().cloned();
                 } else {
                     self.record_failure(error);
                 }

@@ -179,6 +179,27 @@ impl Workspace {
         self.field_paste = None;
     }
 
+    pub fn interrupts_field_paste(e: &egui::Event) -> bool {
+        match e {
+            egui::Event::Key {
+                key, pressed: true, ..
+            } => !matches!(
+                key,
+                egui::Key::Paste
+                    | egui::Key::ControlLeft
+                    | egui::Key::ControlRight
+                    | egui::Key::ShiftLeft
+                    | egui::Key::ShiftRight
+            ),
+            egui::Event::PointerButton { pressed: true, .. }
+            | egui::Event::Ime(_)
+            | egui::Event::Text(_)
+            | egui::Event::Cut
+            | egui::Event::Copy => true,
+            _ => false,
+        }
+    }
+
     pub fn check_field_focus(&mut self, ctx: &egui::Context) {
         // A press that interrupts a paste must not submit the old value on release.
         self.field_submit_blocked = self.field_work.as_ref().is_some_and(|w| w.reading)
@@ -193,23 +214,7 @@ impl Workspace {
         let interrupted = ctx.input(|i| {
             !i.focused
                 || i.pointer.any_pressed()
-                || i.events.iter().any(|e| match e {
-                    egui::Event::Key {
-                        key, pressed: true, ..
-                    } => !matches!(
-                        key,
-                        egui::Key::Paste
-                            | egui::Key::ControlLeft
-                            | egui::Key::ControlRight
-                            | egui::Key::ShiftLeft
-                            | egui::Key::ShiftRight
-                    ),
-                    egui::Event::Ime(_)
-                    | egui::Event::Text(_)
-                    | egui::Event::Cut
-                    | egui::Event::Copy => true,
-                    _ => false,
-                })
+                || i.events.iter().any(Self::interrupts_field_paste)
         });
         if interrupted || !ctx.egui_wants_keyboard_input() {
             self.field_paste = None;
@@ -511,16 +516,23 @@ impl Workspace {
     pub fn unseen_transfer_failure(&mut self, error: String) {
         // Track each occurrence separately, including identical service failures.
         let len = error.len();
-        self.record_failure(error);
-        // Picker errors already go to exit_failure before request_close runs.
-        if !self.picker_exit_pending {
-            let end = self.failure.as_ref().unwrap().len();
-            self.unseen_transfer_errors.push(end - len..end);
+        // A pending picker starts request_close only after collection. Let
+        // that call build the exit list once, including any later retry.
+        if self.picker_exit_pending {
+            Self::append_failure(&mut self.failure, &error);
+        } else {
+            self.record_failure(error);
         }
+        let end = self.failure.as_ref().unwrap().len();
+        self.unseen_transfer_errors.push(end - len..end);
     }
     pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
         self.unseen_transfer_errors
             .retain(|error| error.start < visible.start || error.end > visible.end);
+    }
+    pub fn exit_errors_presented(&mut self) {
+        // Keep the current exit report for final acknowledgement after Discard.
+        self.unseen_transfer_errors.clear();
     }
     pub fn transfer_error_presented(&mut self) {
         if let Some(range) = self.pending_transfer_error.take() {

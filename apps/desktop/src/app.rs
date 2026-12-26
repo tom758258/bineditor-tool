@@ -266,7 +266,7 @@ pub(crate) struct App {
     size_dialog: Option<SizeDialog>,
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
-    paste_after_write: Option<Id>,
+    paste_after_write: Option<(Id, usize)>,
     focus_grid: bool,
     was_focused: bool,
     ime: bool,
@@ -1082,7 +1082,7 @@ impl App {
                     _ => None,
                 };
                 if let Some(error) = failure {
-                    self.ws.record_failure(error);
+                    self.ws.unseen_transfer_failure(error);
                 }
             } else if !picker.ignored {
                 match result {
@@ -1923,7 +1923,14 @@ impl App {
                             ui.label(name);
                         }
                         if let Some(error) = &self.ws.exit_failure {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            let row = ui.colored_label(ui.visuals().error_fg_color, error);
+                            if which == Close::Exit
+                                && ui.is_visible()
+                                && ui.clip_rect().contains_rect(row.rect)
+                                && !ctx.will_discard()
+                            {
+                                self.ws.exit_errors_presented();
+                            }
                         }
                     });
                 if ui.button("取消 / Cancel").clicked() {
@@ -2476,7 +2483,7 @@ impl App {
                     self.focus_grid = true;
                 }
                 Some(PendingDialog::Transfer(mut d)) => {
-                    d.retry();
+                    d.retry(&mut self.ws);
                     self.transfer = Some(*d);
                 }
                 Some(PendingDialog::Size(mut d)) => {

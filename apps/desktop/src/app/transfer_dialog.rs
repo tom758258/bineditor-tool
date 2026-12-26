@@ -141,6 +141,11 @@ impl App {
                     }
                     writes = true;
                     cut_queued |= matches!(event, egui::Event::Cut);
+                } else if pastes > 0 && Workspace::interrupts_field_paste(event) {
+                    // Match the next-frame rule. Never deliver an earlier
+                    // read into a newer selection or after newly typed text.
+                    pastes = 0;
+                    self.ws.field_submit_blocked = true;
                 }
                 true
             });
@@ -151,18 +156,22 @@ impl App {
         if rejected {
             self.ws.report_queued_cut();
         }
-        if conflict || writes && pastes > 1 {
+        if conflict {
             self.ws.report_field_busy();
         }
         if writes && pastes > 0 {
             // egui only produces the selected text while drawing the widget.
             self.ws.field_submit_blocked = true;
-            self.paste_after_write = Some(id);
+            self.paste_after_write = Some((id, pastes));
         } else {
-            for _ in 0..pastes {
-                if !self.ws.read_field(id, ctx) {
-                    break;
-                }
+            self.read_field_pastes(id, pastes, ctx);
+        }
+    }
+
+    fn read_field_pastes(&mut self, id: Id, count: usize, ctx: &egui::Context) {
+        for _ in 0..count {
+            if !self.ws.read_field(id, ctx) {
+                break;
             }
         }
     }
@@ -183,13 +192,14 @@ impl App {
         let paste = self.paste_after_write.take();
         if let Some(text) = last {
             self.ws.write_field(text, ctx);
-            if let Some(id) = paste
-                && self.ws.field_clipboard_busy()
-            {
-                self.ws.read_field(id, ctx);
+            if !self.ws.field_clipboard_busy() {
+                return;
             }
-        } else if paste.is_some() {
-            self.ws.report_field_busy();
+        }
+        // With no selection the widget has nothing to write. The following
+        // pastes can start immediately, subject to the normal queue limit.
+        if let Some((id, count)) = paste {
+            self.read_field_pastes(id, count, ctx);
         }
     }
 }
@@ -210,6 +220,7 @@ pub(super) struct TransferDialog {
     outside: bool,
     same: bool,
     error: Option<String>,
+    unseen_preview_error: bool,
 }
 impl TransferDialog {
     #[cfg(test)]
@@ -237,6 +248,7 @@ impl TransferDialog {
             outside: false,
             same: false,
             error: None,
+            unseen_preview_error: false,
         }
     }
     pub fn file(target: EditTarget, r: OpenRequest) -> Self {
@@ -254,12 +266,15 @@ impl TransferDialog {
         self.plan = None;
         self.outside = false;
         self.same = false;
-        self.error = None;
+        if let Some(error) = self.error.take()
+            && self.unseen_preview_error
+        {
+            ws.unseen_transfer_failure(error);
+        }
+        self.unseen_preview_error = false;
     }
-    pub fn retry(&mut self) {
-        self.error = None;
-        self.outside = false;
-        self.same = false;
+    pub fn retry(&mut self, ws: &mut Workspace) {
+        self.cancel(ws);
         if self.path.is_some() {
             self.source = None;
             self.expected = None;
@@ -308,6 +323,7 @@ impl TransferDialog {
                 Err(Error::Cancelled) => return,
                 Err(e) => self.error = Some(transfer_error(&e)),
             }
+            self.unseen_preview_error = self.error.is_some();
         }
         if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
             return;
@@ -426,7 +442,7 @@ impl TransferDialog {
         }
         focus
     }
-    fn preview(&self, ui: &mut egui::Ui, ws: &Workspace) {
+    fn preview(&mut self, ui: &mut egui::Ui, ws: &Workspace) {
         if let Some(t) = ws.active_tab() {
             ui.label(format!(
                 "目標 / Target · {} · {}",
@@ -439,7 +455,11 @@ impl TransferDialog {
             ));
         }
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            let row = ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.is_visible() && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(row.rect)
+            {
+                self.unseen_preview_error = false;
+            }
             if self.target.bounds.is_empty() {
                 ui.label("空檔請明確追加 / Choose Append for an empty file");
             }
@@ -634,15 +654,13 @@ impl TransferDialog {
                 && (self.path.is_some() || self.source.is_some())
                 && ui.button("重新預覽 / Retry").clicked()
             {
-                self.retry();
+                self.retry(ws);
                 ctx.request_repaint();
             }
         });
-        if was_pending
-            && (!allow || matches!(action, DialogAction::Close))
-            && let Some(error) = self.error.take()
-        {
-            ws.unseen_transfer_failure(error);
+        if was_pending && (!allow || matches!(action, DialogAction::Close)) {
+            // A result collected on the closing frame was not presented.
+            self.unseen_preview_error = self.error.is_some();
         }
         action
     }
