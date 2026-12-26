@@ -115,12 +115,83 @@ pub enum EditMode {
     Overwrite,
     Insert,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditOperation {
+    Overwrite,
+    Insert,
+    Delete,
+    Expand,
+    Crop,
+}
+impl EditOperation {
+    fn mode(self) -> EditMode {
+        if self == Self::Overwrite {
+            EditMode::Overwrite
+        } else {
+            EditMode::Insert
+        }
+    }
+    fn is_removal(self) -> bool {
+        matches!(self, Self::Delete | Self::Crop)
+    }
+}
+impl From<EditMode> for EditOperation {
+    fn from(mode: EditMode) -> Self {
+        match mode {
+            EditMode::Overwrite => Self::Overwrite,
+            EditMode::Insert => Self::Insert,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditRequest {
+    Delete(ByteRange),
+    Expand { target: u64, fill: u8 },
+    Crop { target: u64 },
+}
+impl EditRequest {
+    fn validate(self, old_len: u64) -> Result<(EditOperation, ByteRange, u64), Error> {
+        let (op, range, new_len) = match self {
+            Self::Delete(range) => {
+                if range.is_empty() {
+                    return Err(Error::InvalidRange);
+                }
+                range.within(ByteRange::from_len(0, old_len)?)?;
+                (EditOperation::Delete, range, old_len - range.len())
+            }
+            Self::Expand { target, .. } => {
+                let len = target.checked_sub(old_len).ok_or(Error::InvalidRange)?;
+                (
+                    EditOperation::Expand,
+                    ByteRange::from_len(old_len, len)?,
+                    target,
+                )
+            }
+            Self::Crop { target } => {
+                let len = old_len.checked_sub(target).ok_or(Error::InvalidRange)?;
+                (
+                    EditOperation::Crop,
+                    ByteRange::from_len(target, len)?,
+                    target,
+                )
+            }
+        };
+        if new_len > EDIT_LIMIT {
+            return Err(Error::ResourceLimit {
+                requested: new_len,
+                limit: EDIT_LIMIT,
+            });
+        }
+        Ok((op, range, new_len))
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditPreview {
     pub id: u64,
     pub version: u64,
     pub range: ByteRange,
     pub mode: EditMode,
+    pub operation: EditOperation,
     pub old_len: u64,
     pub new_len: u64,
     pub changed_bytes: u64,
@@ -154,6 +225,7 @@ pub struct EditResult {
     pub changed: bool,
     pub evicted: usize,
     pub mode: EditMode,
+    pub operation: EditOperation,
     pub old_len: u64,
     pub new_len: u64,
 }
@@ -167,6 +239,8 @@ pub struct HistorySummary {
     pub next_redo: Option<ByteRange>,
     pub next_undo_mode: Option<EditMode>,
     pub next_redo_mode: Option<EditMode>,
+    pub next_undo_operation: Option<EditOperation>,
+    pub next_redo_operation: Option<EditOperation>,
 }
 pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
     fn digit(b: u8) -> Result<u8, Error> {
@@ -308,6 +382,15 @@ impl Document {
         self.edit_snapshot()?
             .validate_pattern(id, version, start, pattern_len, len, mode)
     }
+    pub fn preview_resize(
+        &self,
+        id: u64,
+        version: u64,
+        request: EditRequest,
+    ) -> Result<EditPreview, Error> {
+        self.edit_snapshot()?
+            .preview_resize(id, version, request, &mut NoControl)
+    }
     pub fn preview_pattern(
         &self,
         id: u64,
@@ -359,6 +442,141 @@ impl EditSnapshot {
             return Err(Error::StaleEdit);
         }
         Ok(())
+    }
+    pub fn preview_resize(
+        &self,
+        id: u64,
+        version: u64,
+        request: EditRequest,
+        control: &mut dyn Control,
+    ) -> Result<EditPreview, Error> {
+        self.validate(id, version)?;
+        check_cancel(control)?;
+        let old_len = self.data.len() as u64;
+        let (operation, range, new_len) = request.validate(old_len)?;
+        if let EditRequest::Expand { fill, .. } = request
+            && !range.is_empty()
+        {
+            let mut result = self.preview_pattern(
+                id,
+                version,
+                range.start,
+                &[fill],
+                range.len(),
+                EditMode::Insert,
+                control,
+            )?;
+            result.operation = operation;
+            return Ok(result);
+        }
+        let excerpt = |data: &[u8]| -> Result<(Vec<u8>, Vec<u8>, u64), Error> {
+            let head = data.len().min(16);
+            let tail = (data.len() - head).min(16);
+            let mut first = allocate_bytes(head)?;
+            first.extend_from_slice(&data[..head]);
+            let mut last = allocate_bytes(tail)?;
+            last.extend_from_slice(&data[data.len() - tail..]);
+            Ok((first, last, (data.len() - head - tail) as u64))
+        };
+        let (before_first, before_last, before_omitted) =
+            excerpt(&self.data[range.start as usize..range.end as usize])?;
+        let after = if range.is_empty() {
+            &[][..]
+        } else {
+            &self.data[range.end as usize..]
+        };
+        let (first, last, omitted) = excerpt(after)?;
+        let moved_bytes = after.len() as u64;
+        let moved_range = if moved_bytes > 0 {
+            Some(ByteRange::from_len(range.end, moved_bytes)?)
+        } else {
+            None
+        };
+        check_cancel(control)?;
+        Ok(EditPreview {
+            id,
+            version,
+            range,
+            mode: operation.mode(),
+            operation,
+            old_len,
+            new_len,
+            changed_bytes: range.len(),
+            moved_bytes,
+            moved_range,
+            before_first,
+            before_last,
+            before_omitted,
+            history_payload_bytes: range.len(),
+            first,
+            last,
+            omitted,
+            pattern_sha256: [0; 32],
+        })
+    }
+    pub fn prepare_resize(
+        &self,
+        id: u64,
+        version: u64,
+        request: EditRequest,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.prepare_resize_internal(id, version, request, true, control)
+    }
+    fn prepare_resize_internal(
+        &self,
+        id: u64,
+        version: u64,
+        request: EditRequest,
+        replacement: bool,
+        control: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.validate(id, version)?;
+        check_cancel(control)?;
+        let old_len = self.data.len() as u64;
+        let (operation, range, new_len) = request.validate(old_len)?;
+        if range.is_empty() {
+            return Ok(PreparedEdit {
+                id,
+                version,
+                mode: operation.mode(),
+                operation,
+                range,
+                old_len,
+                new_len,
+                changed: false,
+                splice: None,
+                replacement: None,
+                blocks: Vec::new(),
+                entry: None,
+                move_token: None,
+                typing: None,
+            });
+        }
+        if let EditRequest::Expand { fill, .. } = request {
+            let mut result = self.prepare_pattern_internal(
+                id,
+                version,
+                range.start,
+                &[fill],
+                range.len(),
+                EditMode::Insert,
+                replacement,
+                control,
+            )?;
+            result.operation = operation;
+            return Ok(result);
+        }
+        let start = range.start as usize;
+        let end = range.end as usize;
+        let entry = Arc::new(copy_bytes(&self.data[start..end], end - start, control)?);
+        let splice = Splice {
+            start,
+            removed: end - start,
+            write: Arc::new(Vec::new()),
+            write_len: 0,
+        };
+        self.prepare_splice(operation, range, splice, entry, replacement, None, control)
     }
     pub fn validate_pattern(
         &self,
@@ -448,6 +666,7 @@ impl EditSnapshot {
             version,
             range,
             mode,
+            operation: mode.into(),
             old_len,
             new_len,
             changed_bytes,
@@ -517,6 +736,7 @@ impl EditSnapshot {
                     id,
                     version,
                     mode,
+                    operation: mode.into(),
                     range,
                     old_len,
                     new_len,
@@ -557,13 +777,21 @@ impl EditSnapshot {
             write,
             write_len: n,
         };
-        self.prepare_splice(mode, range, splice, entry, replacement, None, control)
+        self.prepare_splice(
+            mode.into(),
+            range,
+            splice,
+            entry,
+            replacement,
+            None,
+            control,
+        )
     }
     // Explicit identity, version, span and mode are part of the checked edit contract.
     #[allow(clippy::too_many_arguments)]
     fn prepare_splice(
         &self,
-        mode: EditMode,
+        operation: EditOperation,
         range: ByteRange,
         splice: Splice,
         entry: Arc<Vec<u8>>,
@@ -583,10 +811,19 @@ impl EditSnapshot {
             });
         }
         self.version.checked_add(1).ok_or(Error::Overflow)?;
+        // A pure tail removal needs no survivor copy when its existing
+        // allocation remains within the established background spare limit.
+        // Full clear and larger trims still release excess capacity via
+        // replacement; commit verifies the old Vec is uniquely owned.
+        let replacement = replacement
+            && !(new_len > 0
+                && splice.write_len == 0
+                && splice.start + splice.removed == old_len as usize
+                && self.data.capacity() <= (new_len as usize).saturating_add(1024 * 1024));
         let affected_end = if splice.removed == splice.write_len {
             splice.start + splice.write_len
         } else {
-            self.original.base as usize
+            old_len.max(new_len) as usize
         };
         let affected_end = affected_end.min(self.original.base as usize);
         let affected_start = splice.start.min(affected_end);
@@ -607,10 +844,13 @@ impl EditSnapshot {
             let existing = self.original.slots[index].as_ref();
             let mut different = existing.map_or(0, |b| b.different);
             for a in lo..hi {
-                let old = self.data[a];
-                let baseline = existing.map_or(old, |b| b.bytes[a - base]);
-                let after = splice.byte_after(&self.data, a);
-                match (old != baseline, after != baseline) {
+                let old = self.data.get(a).copied();
+                let baseline = existing.map_or_else(
+                    || old.expect("missing baseline must be retained"),
+                    |b| b.bytes[a - base],
+                );
+                let after = (a < new_len as usize).then(|| splice.byte_after(&self.data, a));
+                match (old != Some(baseline), after != Some(baseline)) {
                     (true, false) => different -= 1,
                     (false, true) => different += 1,
                     _ => {}
@@ -694,7 +934,8 @@ impl EditSnapshot {
         Ok(PreparedEdit {
             id: self.id,
             version: self.version,
-            mode,
+            mode: operation.mode(),
+            operation,
             range,
             old_len,
             new_len,
@@ -754,6 +995,7 @@ pub struct PreparedEdit {
     id: u64,
     version: u64,
     mode: EditMode,
+    operation: EditOperation,
     range: ByteRange,
     old_len: u64,
     new_len: u64,
@@ -767,7 +1009,13 @@ pub struct PreparedEdit {
 }
 impl PreparedEdit {
     pub fn with_typing_time(mut self, ms: u64) -> Self {
-        if self.range.len() == 1 && self.move_token.is_none() {
+        if self.range.len() == 1
+            && self.move_token.is_none()
+            && matches!(
+                self.operation,
+                EditOperation::Overwrite | EditOperation::Insert
+            )
+        {
             self.typing = Some(ms);
         }
         self
@@ -778,6 +1026,7 @@ pub struct HistoryMove {
     sequence: u64,
     redo: bool,
     mode: EditMode,
+    operation: EditOperation,
     range: ByteRange,
     payload: Arc<Vec<u8>>,
 }
@@ -788,8 +1037,41 @@ impl HistoryMove {
     pub fn mode(&self) -> EditMode {
         self.mode
     }
+    pub fn operation(&self) -> EditOperation {
+        self.operation
+    }
     pub fn range(&self) -> ByteRange {
         self.range
+    }
+    fn inserts(&self) -> bool {
+        self.redo != self.operation.is_removal()
+    }
+    /// Checked resulting document length for this replay direction.
+    pub fn resulting_len(&self, old_len: u64) -> Result<u64, Error> {
+        match (self.mode, self.inserts()) {
+            (EditMode::Overwrite, _) => {
+                bounds_for(
+                    old_len,
+                    self.range.start,
+                    self.range.len(),
+                    EditMode::Overwrite,
+                )?;
+                Ok(old_len)
+            }
+            (EditMode::Insert, true) => bounds_for(
+                old_len,
+                self.range.start,
+                self.range.len(),
+                EditMode::Insert,
+            )
+            .map(|(_, len)| len),
+            (EditMode::Insert, false) => {
+                self.range.within(ByteRange::from_len(0, old_len)?)?;
+                old_len
+                    .checked_sub(self.range.len())
+                    .ok_or(Error::StaleEdit)
+            }
+        }
     }
     pub fn prepare(
         &self,
@@ -811,14 +1093,9 @@ impl HistoryMove {
         let n = self.payload.len();
         let start = self.range.start as usize;
         let old_len = snapshot.data.len() as u64;
-        let (splice, entry) = match (self.mode, self.redo) {
+        self.resulting_len(old_len)?;
+        let (splice, entry) = match (self.mode, self.inserts()) {
             (EditMode::Overwrite, _) => {
-                bounds_for(
-                    old_len,
-                    self.range.start,
-                    self.range.len(),
-                    EditMode::Overwrite,
-                )?;
                 let before = copy_bytes(
                     &snapshot.data[start..start + n],
                     self.payload.capacity(),
@@ -834,34 +1111,25 @@ impl HistoryMove {
                     Arc::new(before),
                 )
             }
-            (EditMode::Insert, true) => {
-                bounds_for(
-                    old_len,
-                    self.range.start,
-                    self.range.len(),
-                    EditMode::Insert,
-                )?;
-                (
-                    Splice {
-                        start,
-                        removed: 0,
-                        write: self.payload.clone(),
-                        write_len: n,
-                    },
-                    self.payload.clone(),
-                )
-            }
+            (EditMode::Insert, true) => (
+                Splice {
+                    start,
+                    removed: 0,
+                    write: self.payload.clone(),
+                    write_len: n,
+                },
+                self.payload.clone(),
+            ),
             (EditMode::Insert, false) => {
-                self.range.within(ByteRange::from_len(0, old_len)?)?;
-                let new_len = old_len
-                    .checked_sub(self.range.len())
-                    .ok_or(Error::Overflow)?;
-                if new_len < snapshot.original.base {
-                    return Err(Error::InvalidRange);
-                }
-                // Check actual bytes before deleting, not a mutable slot index.
-                if snapshot.data[start..start + n] != self.payload[..] {
-                    return Err(Error::StaleEdit);
+                // Check actual bytes in cancellable chunks before removing.
+                for (actual, expected) in snapshot.data[start..start + n]
+                    .chunks(CHUNK)
+                    .zip(self.payload.chunks(CHUNK))
+                {
+                    check_cancel(control)?;
+                    if actual != expected {
+                        return Err(Error::StaleEdit);
+                    }
                 }
                 (
                     Splice {
@@ -875,7 +1143,7 @@ impl HistoryMove {
             }
         };
         snapshot.prepare_splice(
-            self.mode,
+            self.operation,
             self.range,
             splice,
             entry,
@@ -890,6 +1158,7 @@ struct Entry {
     id: u64,
     start: u64,
     mode: EditMode,
+    operation: EditOperation,
     exchange: Arc<Vec<u8>>,
     redo: bool,
     sequence: u64,
@@ -959,10 +1228,12 @@ impl History {
         if let Some(e) = self.latest(id, false).and_then(|i| self.slots[i].as_ref()) {
             s.next_undo = Some(e.range());
             s.next_undo_mode = Some(e.mode);
+            s.next_undo_operation = Some(e.operation);
         }
         if let Some(e) = self.latest(id, true).and_then(|i| self.slots[i].as_ref()) {
             s.next_redo = Some(e.range());
             s.next_redo_mode = Some(e.mode);
+            s.next_redo_operation = Some(e.operation);
         }
         s
     }
@@ -984,6 +1255,22 @@ impl History {
             return Err(Error::EditUnavailable);
         }
         Ok(())
+    }
+    pub fn apply_resize(
+        &mut self,
+        doc: &mut Document,
+        id: u64,
+        version: u64,
+        request: EditRequest,
+    ) -> Result<EditResult, Error> {
+        let prepared = doc.edit_snapshot()?.prepare_resize_internal(
+            id,
+            version,
+            request,
+            false,
+            &mut NoControl,
+        )?;
+        self.commit_prepared(doc, prepared)
     }
     pub fn overwrite(
         &mut self,
@@ -1065,6 +1352,7 @@ impl History {
             sequence: item.sequence,
             redo,
             mode: item.mode,
+            operation: item.operation,
             range: item.range(),
             payload: item.exchange.clone(),
         })
@@ -1156,6 +1444,7 @@ impl History {
                 changed: false,
                 evicted: 0,
                 mode: p.mode,
+                operation: p.operation,
                 old_len: p.old_len,
                 new_len: p.new_len,
             });
@@ -1166,17 +1455,16 @@ impl History {
         let mut replace = None;
         if let Some((token, redo)) = p.move_token {
             let i = self.latest(p.id, redo).ok_or(Error::StaleEdit)?;
-            if self.slots[i]
-                .as_ref()
-                .is_none_or(|e| e.sequence != token || e.mode != p.mode || e.range() != p.range)
-            {
+            if self.slots[i].as_ref().is_none_or(|e| {
+                e.sequence != token || e.operation != p.operation || e.range() != p.range
+            }) {
                 return Err(Error::StaleEdit);
             }
             replace = Some(i);
         } else if let Some(time) = p.typing {
             replace = self.latest(p.id, false).filter(|&i| {
                 let e = self.slots[i].as_ref().unwrap();
-                e.mode == p.mode
+                e.operation == p.operation
                     && e.range().end() == p.range.start
                     && self.group.is_some_and(|(id, seq, t)| {
                         id == p.id
@@ -1232,7 +1520,7 @@ impl History {
         let cost = ENTRY_OVERHEAD + capacity as u64;
         #[cfg(test)]
         let cost = if moving {
-            old.unwrap().cost()
+            old.and_then(|e| e.cost_override).unwrap_or(cost)
         } else {
             self.next_cost.unwrap_or(cost)
         };
@@ -1298,6 +1586,7 @@ impl History {
             id: p.id,
             start,
             mode: p.mode,
+            operation: p.operation,
             exchange: payload,
             redo,
             sequence: entry_sequence,
@@ -1331,6 +1620,7 @@ impl History {
             changed: true,
             evicted,
             mode: p.mode,
+            operation: p.operation,
             old_len: p.old_len,
             new_len: p.new_len,
         })
@@ -1799,6 +2089,699 @@ mod stage3b_tests {
             .filter(|c| c.iter().any(|&m| m))
             .count();
         assert_eq!(doc.memory_usage().original_blocks, expected_blocks);
+    }
+    fn resize(
+        h: &mut History,
+        d: &mut Document,
+        request: EditRequest,
+    ) -> Result<EditResult, Error> {
+        h.apply_resize(d, d.id(), d.version(), request)
+    }
+    fn assert_shortened(d: &Document, expected: &[u8], base: &[u8]) {
+        assert_eq!(bytes(d), expected);
+        assert_eq!(d.bounds.len(), expected.len() as u64);
+        for (i, &b) in expected.iter().enumerate() {
+            assert_eq!(d.modified_at(i as u64), base.get(i) != Some(&b));
+        }
+        assert!(!d.modified_at(expected.len() as u64));
+        let blocks = base
+            .chunks(BLOCK)
+            .enumerate()
+            .filter(|(index, chunk)| {
+                chunk
+                    .iter()
+                    .enumerate()
+                    .any(|(offset, b)| expected.get(index * BLOCK + offset) != Some(b))
+            })
+            .count();
+        assert_eq!(d.memory_usage().original_blocks, blocks);
+        assert_eq!(d.modified(), d.source_opt().is_none() || expected != base);
+    }
+    #[test]
+    fn resize_exact_delete_crop_expand_and_source_baseline() {
+        let temp = Temp::new();
+        let base = [0, 1, 2, 3, 4];
+        let mut d = file(&temp, "resize.bin", &base);
+        let mut h = History::default();
+        let delete = EditRequest::Delete(ByteRange::from_len(1, 3).unwrap());
+        let preview = d.preview_resize(d.id(), d.version(), delete).unwrap();
+        assert_eq!(
+            (
+                preview.operation,
+                preview.changed_bytes,
+                preview.moved_bytes,
+                preview.history_payload_bytes
+            ),
+            (EditOperation::Delete, 3, 1, 3)
+        );
+        assert_eq!(preview.before_first, [1, 2, 3]);
+        assert_eq!(preview.first, [4]);
+        assert_eq!(
+            resize(&mut h, &mut d, delete).unwrap().operation,
+            EditOperation::Delete
+        );
+        assert_shortened(&d, &[0, 4], &base);
+        undo(&mut h, &mut d).unwrap();
+        assert_shortened(&d, &base, &base);
+        redo(&mut h, &mut d).unwrap();
+        assert_shortened(&d, &[0, 4], &base);
+        undo(&mut h, &mut d).unwrap();
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: 7,
+                fill: 0xff,
+            },
+        )
+        .unwrap();
+        assert_shortened(&d, &[0, 1, 2, 3, 4, 255, 255], &base);
+        resize(&mut h, &mut d, EditRequest::Crop { target: 3 }).unwrap();
+        assert_shortened(&d, &[0, 1, 2], &base);
+        resize(&mut h, &mut d, EditRequest::Crop { target: 0 }).unwrap();
+        assert_shortened(&d, &[], &base);
+        batch(&mut h, &mut d, 0, &[0xaa, 0xbb], 2, EditMode::Insert).unwrap();
+        assert_shortened(&d, &[0xaa, 0xbb], &base);
+        undo(&mut h, &mut d).unwrap();
+        assert_shortened(&d, &[], &base);
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: 2,
+                fill: 0xff,
+            },
+        )
+        .unwrap();
+        assert_shortened(&d, &[255, 255], &base);
+        let before = h.summary(d.id());
+        let version = d.version();
+        for request in [
+            EditRequest::Crop { target: 3 },
+            EditRequest::Expand { target: 1, fill: 0 },
+            EditRequest::Delete(ByteRange::from_len(2, 1).unwrap()),
+            EditRequest::Delete(ByteRange::from_len(0, 0).unwrap()),
+            EditRequest::Expand {
+                target: u64::MAX,
+                fill: 0,
+            },
+        ] {
+            assert!(resize(&mut h, &mut d, request).is_err());
+        }
+        for request in [
+            EditRequest::Crop { target: 2 },
+            EditRequest::Expand { target: 2, fill: 0 },
+        ] {
+            let p = d.preview_resize(d.id(), version, request).unwrap();
+            assert!(p.range.is_empty());
+            assert_eq!(p.history_payload_bytes, 0);
+            assert!(!resize(&mut h, &mut d, request).unwrap().changed);
+        }
+        assert_eq!(h.summary(d.id()), before);
+        assert_eq!(d.version(), version);
+        assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
+    }
+    #[test]
+    fn missing_baseline_blocks_restore_exact_current_and_release() {
+        let temp = Temp::new();
+        let base = vec![255; 8193];
+        let mut d = file(&temp, "blocks-resize.bin", &base);
+        let mut h = History::default();
+        resize(&mut h, &mut d, EditRequest::Crop { target: 4095 }).unwrap();
+        assert_eq!(d.memory_usage().original_blocks, 3);
+        for (target, count) in [(4096, 2), (8192, 1), (8193, 0)] {
+            resize(&mut h, &mut d, EditRequest::Expand { target, fill: 255 }).unwrap();
+            assert_eq!(d.memory_usage().original_blocks, count);
+            assert_shortened(&d, &base[..target as usize], &base);
+        }
+        assert!(!d.modified());
+        batch(&mut h, &mut d, 8192, &[0xaa], 1, EditMode::Overwrite).unwrap();
+        resize(&mut h, &mut d, EditRequest::Crop { target: 8192 }).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        assert_eq!(d.editable_byte(8192), Some(0xaa));
+        assert!(d.modified_at(8192));
+        redo(&mut h, &mut d).unwrap();
+        h.forget(d.id());
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: 8193,
+                fill: 255,
+            },
+        )
+        .unwrap();
+        assert_shortened(&d, &base, &base);
+    }
+    #[test]
+    fn resize_eviction_and_failed_replay() {
+        const M: u64 = 1024 * 1024;
+        let t = Temp::new();
+        for moved_to_redo in [false, true] {
+            let mut a = file(&t, "evict-a.bin", &[0, 1, 2, 3]);
+            let mut b = file(&t, "evict-b.bin", &[4, 5, 6]);
+            let mut h = History {
+                next_cost: Some(100 * M),
+                ..History::default()
+            };
+            resize(&mut h, &mut a, EditRequest::Crop { target: 3 }).unwrap();
+            h.next_cost = Some(180 * M);
+            resize(
+                &mut h,
+                &mut a,
+                EditRequest::Expand {
+                    target: 5,
+                    fill: 255,
+                },
+            )
+            .unwrap();
+            if moved_to_redo {
+                undo(&mut h, &mut a).unwrap();
+                undo(&mut h, &mut a).unwrap();
+            }
+            h.next_cost = Some(240 * M);
+            resize(
+                &mut h,
+                &mut b,
+                EditRequest::Delete(ByteRange::from_len(0, 1).unwrap()),
+            )
+            .unwrap();
+            assert_eq!(
+                h.summary(a.id()).bytes,
+                if moved_to_redo { 340 * M } else { 420 * M }
+            );
+            if moved_to_redo {
+                redo(&mut h, &mut a).unwrap();
+            } else {
+                undo(&mut h, &mut a).unwrap();
+            }
+            assert_eq!(bytes(&a), [0, 1, 2]);
+            assert_eq!(bytes(&b), [5, 6]);
+            undo(&mut h, &mut b).unwrap();
+            assert_eq!(bytes(&b), [4, 5, 6]);
+        }
+        let base: Vec<u8> = (0..8195).map(|i| (i % 251) as u8).collect();
+        let mut a = file(&t, "replay.bin", &base);
+        let mut h = History::default();
+        let request = EditRequest::Delete(ByteRange::from_len(4095, 3).unwrap());
+        resize(&mut h, &mut a, request).unwrap();
+        let changed = bytes(&a);
+        let version = a.version();
+        let summary = h.summary(a.id());
+        let pending = h.prepare_move(a.id(), false).unwrap();
+        let mut hit = 0;
+        for ordinal in 0..8 {
+            FAIL_ALLOC.with(|f| f.set(Some(ordinal)));
+            let p = pending.prepare(&a.edit_snapshot().unwrap(), version, &mut NoControl);
+            FAIL_ALLOC.with(|f| f.set(None));
+            if matches!(p, Err(Error::Allocation { .. })) {
+                hit += 1;
+            }
+            assert_shortened(&a, &changed, &base);
+            assert_eq!(a.version(), version);
+            assert_eq!(h.summary(a.id()), summary);
+        }
+        assert!(hit >= 2);
+        let p = pending
+            .prepare(&a.edit_snapshot().unwrap(), version, &mut NoControl)
+            .unwrap();
+        drop(pending);
+        h.fail_prepare = true;
+        assert!(h.commit_prepared(&mut a, p).is_err());
+        h.fail_prepare = false;
+        assert_eq!(h.summary(a.id()), summary);
+        assert_shortened(&a, &changed, &base);
+        undo(&mut h, &mut a).unwrap();
+        assert_shortened(&a, &base, &base);
+        let old = h.summary(a.id());
+        let version = a.version();
+        h.next_cost = Some(HISTORY_BYTES + 1);
+        assert!(resize(&mut h, &mut a, EditRequest::Crop { target: 0 }).is_err());
+        assert_eq!(h.summary(a.id()), old);
+        assert_eq!(a.version(), version);
+        assert_shortened(&a, &base, &base);
+        redo(&mut h, &mut a).unwrap();
+        assert_shortened(&a, &changed, &base);
+    }
+    #[test]
+    fn resize_precise_ranges_and_cancellable_preparation_replay() {
+        let t = Temp::new();
+        for (start, len, expected, moved) in [
+            (0, 1, vec![1, 2, 3, 4, 5], 5),
+            (2, 2, vec![0, 1, 4, 5], 2),
+            (4, 2, vec![0, 1, 2, 3], 0),
+            (5, 1, vec![0, 1, 2, 3, 4], 0),
+        ] {
+            let mut d = file(&t, "six.bin", &[0, 1, 2, 3, 4, 5]);
+            let mut h = History::default();
+            let request = EditRequest::Delete(ByteRange::from_len(start, len).unwrap());
+            assert_eq!(
+                d.preview_resize(d.id(), d.version(), request)
+                    .unwrap()
+                    .moved_bytes,
+                moved
+            );
+            resize(&mut h, &mut d, request).unwrap();
+            assert_shortened(&d, &expected, &[0, 1, 2, 3, 4, 5]);
+            undo(&mut h, &mut d).unwrap();
+            assert_eq!(bytes(&d), [0, 1, 2, 3, 4, 5]);
+        }
+        for (n, start, len) in [(20, 15, 3), (10, 8, 1), (10, 4, 6)] {
+            let base: Vec<u8> = (0..n).collect();
+            let mut expected = base.clone();
+            expected.drain(start..start + len);
+            let mut d = file(&t, "groups.bin", &base);
+            let mut h = History::default();
+            resize(
+                &mut h,
+                &mut d,
+                EditRequest::Delete(ByteRange::from_len(start as u64, len as u64).unwrap()),
+            )
+            .unwrap();
+            assert_shortened(&d, &expected, &base);
+            undo(&mut h, &mut d).unwrap();
+            assert_shortened(&d, &base, &base);
+        }
+        struct CancelAfter(usize);
+        impl Control for CancelAfter {
+            fn cancelled(&mut self) -> bool {
+                if self.0 == 0 {
+                    true
+                } else {
+                    self.0 -= 1;
+                    false
+                }
+            }
+        }
+        let base: Vec<u8> = (0..140000).map(|i| (i % 251) as u8).collect();
+        let mut d = file(&t, "cancel-resize.bin", &base);
+        let mut h = History::default();
+        let crop = EditRequest::Crop { target: 1 };
+        let expand = EditRequest::Expand {
+            target: 280000,
+            fill: 0x33,
+        };
+        for request in [crop, expand] {
+            for n in [0, 1, 2, 10] {
+                let r = d.edit_snapshot().unwrap().prepare_resize(
+                    d.id(),
+                    d.version(),
+                    request,
+                    &mut CancelAfter(n),
+                );
+                assert!(matches!(r, Err(Error::Cancelled)));
+                assert_shortened(&d, &base, &base);
+                assert_eq!(d.version(), 0);
+                assert_eq!(h.summary(d.id()).steps, 0);
+            }
+        }
+        resize(&mut h, &mut d, crop).unwrap();
+        let cropped = bytes(&d);
+        for direction in [false, true] {
+            let version = d.version();
+            let summary = h.summary(d.id());
+            let before = bytes(&d);
+            for n in [0, 1, 2, 10] {
+                let p = h.prepare_move(d.id(), direction).unwrap();
+                let r = p.prepare(&d.edit_snapshot().unwrap(), version, &mut CancelAfter(n));
+                assert!(matches!(r, Err(Error::Cancelled)));
+                assert_shortened(&d, &before, &base);
+                assert_eq!(d.version(), version);
+                assert_eq!(h.summary(d.id()), summary);
+            }
+            if direction {
+                redo(&mut h, &mut d).unwrap();
+            } else {
+                undo(&mut h, &mut d).unwrap();
+            }
+        }
+        assert_shortened(&d, &cropped, &base);
+        // Growing and shrinking established data must also leave valid empty
+        // state and correct dirty semantics for an originally empty file.
+        let mut d = file(&t, "empty-resize.bin", &[]);
+        let mut h = History::default();
+        resize(&mut h, &mut d, EditRequest::Expand { target: 3, fill: 0 }).unwrap();
+        resize(&mut h, &mut d, EditRequest::Crop { target: 0 }).unwrap();
+        assert_shortened(&d, &[], &[]);
+    }
+    #[test]
+    fn resize_batch_does_not_merge_typed_groups_and_count_eviction() {
+        let t = Temp::new();
+        for (ms, expected_steps) in [(999, 1), (1000, 1), (1001, 2)] {
+            let mut d = file(&t, "typed-gap.bin", &[0, 1, 2, 3, 4]);
+            let mut h = History::default();
+            {
+                let id = d.id();
+                let version = d.version();
+                h.type_byte(&mut d, id, version, 0, 0xaa, EditMode::Overwrite, 0)
+                    .unwrap();
+            }
+            {
+                let id = d.id();
+                let version = d.version();
+                h.type_byte(&mut d, id, version, 1, 0xbb, EditMode::Overwrite, ms)
+                    .unwrap();
+            }
+            assert_eq!(h.summary(d.id()).undo, expected_steps);
+        }
+        for request in [
+            EditRequest::Delete(ByteRange::from_len(3, 1).unwrap()),
+            EditRequest::Crop { target: 4 },
+            EditRequest::Expand {
+                target: 6,
+                fill: 0xff,
+            },
+        ] {
+            for ms in [999, 1000, 1001] {
+                let base = [0, 1, 2, 3, 4];
+                let mut d = file(&t, "typed-batch.bin", &base);
+                let mut h = History::default();
+                {
+                    let id = d.id();
+                    let version = d.version();
+                    h.type_byte(&mut d, id, version, 0, 0xaa, EditMode::Overwrite, 0)
+                        .unwrap();
+                }
+                let r = resize(&mut h, &mut d, request).unwrap();
+                let middle = bytes(&d);
+                assert_ne!(r.operation, EditOperation::Overwrite);
+                assert_eq!(h.summary(d.id()).next_undo_operation, Some(r.operation));
+                {
+                    let id = d.id();
+                    let version = d.version();
+                    h.type_byte(&mut d, id, version, 1, 0xbb, EditMode::Overwrite, ms)
+                        .unwrap();
+                }
+                let final_bytes = bytes(&d);
+                assert_eq!(h.summary(d.id()).undo, 3);
+                undo(&mut h, &mut d).unwrap();
+                assert_shortened(&d, &middle, &base);
+                undo(&mut h, &mut d).unwrap();
+                assert_shortened(&d, &[0xaa, 1, 2, 3, 4], &base);
+                undo(&mut h, &mut d).unwrap();
+                assert_shortened(&d, &base, &base);
+                for _ in 0..3 {
+                    redo(&mut h, &mut d).unwrap();
+                }
+                assert_shortened(&d, &final_bytes, &base);
+            }
+        }
+        // The global ceiling evicts only A1, preserving B's 10 reachable redo entries.
+        let mut docs = [file(&t, "count-a.bin", &[0]), file(&t, "count-b.bin", &[1])];
+        let mut oracle = [vec![vec![0]], vec![vec![1]]];
+        let mut h = History::default();
+        for j in 0..2 {
+            for i in 0..100u8 {
+                let request = if i % 2 == 0 {
+                    EditRequest::Expand { target: 2, fill: i }
+                } else {
+                    EditRequest::Delete(ByteRange::from_len(1, 1).unwrap())
+                };
+                let mut after = oracle[j].last().unwrap().clone();
+                if i % 2 == 0 {
+                    after.push(i);
+                } else {
+                    after.pop();
+                }
+                resize(&mut h, &mut docs[j], request).unwrap();
+                assert_eq!(bytes(&docs[j]), after);
+                oracle[j].push(after);
+            }
+        }
+        assert_eq!(h.summary(docs[0].id()).steps, 200);
+        for i in (90..100).rev() {
+            undo(&mut h, &mut docs[1]).unwrap();
+            assert_eq!(bytes(&docs[1]), oracle[1][i]);
+        }
+        assert_eq!(h.summary(docs[1].id()).redo, 10);
+        let r = resize(
+            &mut h,
+            &mut docs[0],
+            EditRequest::Expand {
+                target: 2,
+                fill: 0xee,
+            },
+        )
+        .unwrap();
+        assert_eq!(r.evicted, 1);
+        oracle[0].push(vec![0, 0xee]);
+        assert_eq!(h.summary(docs[0].id()).steps, 200);
+        assert_eq!(h.summary(docs[0].id()).undo, 100);
+        assert_eq!(h.summary(docs[1].id()).redo, 10);
+        for expected in &oracle[1][91..=100] {
+            redo(&mut h, &mut docs[1]).unwrap();
+            assert_eq!(&bytes(&docs[1]), expected);
+        }
+        for i in (1..101).rev() {
+            undo(&mut h, &mut docs[0]).unwrap();
+            assert_eq!(bytes(&docs[0]), oracle[0][i]);
+        }
+        assert_eq!(h.summary(docs[0].id()).undo, 0);
+        assert_eq!(bytes(&docs[0]), oracle[0][1]);
+        for expected in &oracle[0][2..=101] {
+            redo(&mut h, &mut docs[0]).unwrap();
+            assert_eq!(&bytes(&docs[0]), expected);
+        }
+        assert_eq!(bytes(&docs[1]), oracle[1][100]);
+    }
+    #[test]
+    fn resize_fixed_address_and_mixed_history_vectors() {
+        let t = Temp::new();
+        let mut h = History::default();
+        let base = [0x11, 0x22, 0x22, 0x33];
+        let mut d = file(&t, "same.bin", &base);
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Delete(ByteRange::from_len(1, 1).unwrap()),
+        )
+        .unwrap();
+        assert_shortened(&d, &[0x11, 0x22, 0x33], &base);
+        batch(&mut h, &mut d, 1, &[0x22], 1, EditMode::Insert).unwrap();
+        assert_shortened(&d, &base, &base);
+        h.forget(d.id());
+        for fill in [0x40, 0xaa] {
+            let base = [0x10, 0x20, 0x30, 0x40];
+            let mut d = file(&t, "tail.bin", &base);
+            batch(&mut h, &mut d, 3, &[0xaa], 1, EditMode::Overwrite).unwrap();
+            resize(&mut h, &mut d, EditRequest::Crop { target: 3 }).unwrap();
+            assert_shortened(&d, &base[..3], &base);
+            undo(&mut h, &mut d).unwrap();
+            assert_shortened(&d, &[0x10, 0x20, 0x30, 0xaa], &base);
+            redo(&mut h, &mut d).unwrap();
+            resize(&mut h, &mut d, EditRequest::Expand { target: 4, fill }).unwrap();
+            assert_shortened(&d, &[0x10, 0x20, 0x30, fill], &base);
+            h.forget(d.id());
+        }
+        let base: Vec<u8> = (0..8195).map(|i| (i % 251) as u8).collect();
+        let mut d = file(&t, "cross-resize.bin", &base);
+        let mut expected = base.clone();
+        for i in [4094, 4096, 8194] {
+            expected[i] ^= 0xff;
+            batch(
+                &mut h,
+                &mut d,
+                i as u64,
+                &[expected[i]],
+                1,
+                EditMode::Overwrite,
+            )
+            .unwrap();
+        }
+        let modified = expected.clone();
+        expected.drain(4095..4098);
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Delete(ByteRange::from_len(4095, 3).unwrap()),
+        )
+        .unwrap();
+        assert_shortened(&d, &expected, &base);
+        undo(&mut h, &mut d).unwrap();
+        assert_shortened(&d, &modified, &base);
+        for _ in 0..3 {
+            undo(&mut h, &mut d).unwrap();
+        }
+        assert_shortened(&d, &base, &base);
+        for _ in 0..4 {
+            redo(&mut h, &mut d).unwrap();
+        }
+        assert_shortened(&d, &expected, &base);
+        h.forget(d.id());
+        let base = [0, 0x11, 0x22, 0x33];
+        let mut d = file(&t, "sequence.bin", &base);
+        batch(&mut h, &mut d, 2, &[0xaa], 1, EditMode::Overwrite).unwrap();
+        resize(&mut h, &mut d, EditRequest::Crop { target: 2 }).unwrap();
+        batch(&mut h, &mut d, 2, &[0xff], 1, EditMode::Insert).unwrap();
+        for expected in [&[0, 0x11][..], &[0, 0x11, 0xaa, 0x33], &base] {
+            undo(&mut h, &mut d).unwrap();
+            assert_shortened(&d, expected, &base);
+        }
+        for expected in [&[0, 0x11, 0xaa, 0x33][..], &[0, 0x11], &[0, 0x11, 0xff]] {
+            redo(&mut h, &mut d).unwrap();
+            assert_shortened(&d, expected, &base);
+        }
+        h.forget(d.id());
+        // Clear both existing and unnamed, restore original, no-op after empty.
+        for mut d in [
+            file(&t, "one.bin", &[0x20]),
+            Document::new_bin(3, &[0x20]).unwrap(),
+        ] {
+            let base = bytes(&d);
+            resize(
+                &mut h,
+                &mut d,
+                EditRequest::Delete(ByteRange::from_len(0, base.len() as u64).unwrap()),
+            )
+            .unwrap();
+            assert_shortened(&d, &[], &base);
+            undo(&mut h, &mut d).unwrap();
+            assert_shortened(&d, &base, &base);
+            redo(&mut h, &mut d).unwrap();
+            resize(
+                &mut h,
+                &mut d,
+                EditRequest::Expand {
+                    target: base.len() as u64,
+                    fill: 0x20,
+                },
+            )
+            .unwrap();
+            assert_shortened(&d, &base, &base);
+            h.forget(d.id());
+        }
+    }
+    #[test]
+    fn resize_independent_mixed_model_and_transactional_failures() {
+        let temp = Temp::new();
+        let bases = [
+            (0..4097).map(|x| (x % 251) as u8).collect::<Vec<_>>(),
+            vec![0; 12],
+        ];
+        let mut docs = [
+            file(&temp, "resize-model-a.bin", &bases[0]),
+            file(&temp, "resize-model-b.bin", &bases[1]),
+        ];
+        let mut values = bases.clone();
+        let mut undo_stack: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        let mut redo_stack: [Vec<Vec<u8>>; 2] = [Vec::new(), Vec::new()];
+        let mut h = History::default();
+        let mut rng = 0x3c12_4567u64;
+        for step in 0..180 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let j = ((rng >> 32) & 1) as usize;
+            let old = values[j].clone();
+            let len = old.len();
+            let n = ((rng >> 24) % 9 + 1) as usize;
+            let op = (rng >> 16) % 7;
+            let mut next = old.clone();
+            let mut changed = false;
+            if op == 0 && !undo_stack[j].is_empty() {
+                next = undo_stack[j].pop().unwrap();
+                redo_stack[j].push(old.clone());
+                undo(&mut h, &mut docs[j]).unwrap();
+            } else if op == 1 && !redo_stack[j].is_empty() {
+                next = redo_stack[j].pop().unwrap();
+                undo_stack[j].push(old.clone());
+                redo(&mut h, &mut docs[j]).unwrap();
+            } else if op == 2 && len > 0 {
+                let start = ((rng >> 40) as usize) % len;
+                let end = (start + n).min(len);
+                next.drain(start..end);
+                resize(
+                    &mut h,
+                    &mut docs[j],
+                    EditRequest::Delete(
+                        ByteRange::from_len(start as u64, (end - start) as u64).unwrap(),
+                    ),
+                )
+                .unwrap();
+                changed = true;
+            } else if op == 3 {
+                let target = len.saturating_sub(n);
+                next.truncate(target);
+                resize(
+                    &mut h,
+                    &mut docs[j],
+                    EditRequest::Crop {
+                        target: target as u64,
+                    },
+                )
+                .unwrap();
+                changed = next != old;
+            } else if op == 4 {
+                next.resize(len + n, 0xff);
+                resize(
+                    &mut h,
+                    &mut docs[j],
+                    EditRequest::Expand {
+                        target: (len + n) as u64,
+                        fill: 255,
+                    },
+                )
+                .unwrap();
+                changed = true;
+            } else if op == 5 && len > 0 {
+                let i = ((rng >> 40) as usize) % len;
+                next[i] ^= 1;
+                batch(
+                    &mut h,
+                    &mut docs[j],
+                    i as u64,
+                    &[next[i]],
+                    1,
+                    EditMode::Overwrite,
+                )
+                .unwrap();
+                changed = true;
+            } else {
+                let i = ((rng >> 40) as usize) % (len + 1);
+                next.insert(i, 0xaa);
+                batch(&mut h, &mut docs[j], i as u64, &[0xaa], 1, EditMode::Insert).unwrap();
+                changed = true;
+            }
+            if changed {
+                undo_stack[j].push(old);
+                redo_stack[j].clear();
+            }
+            values[j] = next;
+            for k in 0..2 {
+                assert_shortened(&docs[k], &values[k], &bases[k]);
+                assert_eq!(
+                    h.summary(docs[k].id()).undo,
+                    undo_stack[k].len(),
+                    "step {step}"
+                );
+                assert_eq!(h.summary(docs[k].id()).redo, redo_stack[k].len());
+            }
+        }
+        let d = &mut docs[0];
+        let before = bytes(d);
+        let version = d.version();
+        let history = h.summary(d.id());
+        let request = EditRequest::Crop { target: 0 };
+        let mut failures = 0;
+        for ordinal in 0..10 {
+            FAIL_ALLOC.with(|f| f.set(Some(ordinal)));
+            let r = d.edit_snapshot().unwrap().prepare_resize(
+                d.id(),
+                d.version(),
+                request,
+                &mut NoControl,
+            );
+            FAIL_ALLOC.with(|f| f.set(None));
+            if matches!(r, Err(Error::Allocation { .. })) {
+                failures += 1;
+            }
+            assert_eq!(bytes(d), before);
+            assert_eq!(d.version(), version);
+            assert_eq!(h.summary(d.id()), history);
+        }
+        assert!(failures >= 3);
+        resize(&mut h, d, request).unwrap();
+        assert_shortened(d, &[], &bases[0]);
+        undo(&mut h, d).unwrap();
+        assert_shortened(d, &before, &bases[0]);
     }
     #[test]
     fn prepared_growth_retains_bounded_spare_without_charging_history() {
@@ -2847,6 +3830,244 @@ mod stage3b_tests {
         }
         hash.finalize().into()
     }
+    fn large_resize(h: &mut History, d: &mut Document, request: EditRequest) {
+        let at = std::time::Instant::now();
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_resize(d.id(), d.version(), request, &mut NoControl)
+            .unwrap();
+        report_prepared("prepare resize", &p, at.elapsed());
+        let at = std::time::Instant::now();
+        h.commit_prepared(d, p).unwrap();
+        report_large("commit resize", d, h, at.elapsed());
+    }
+    #[test]
+    #[ignore = "manual 3C 256 MiB capacity; run alone"]
+    fn actual_3c_38_capacity_resize() {
+        use crate::test_support::{extend_sparse, preflight};
+        let t = Temp::new();
+        let path = t.path("near.bin");
+        preflight(path.parent().unwrap(), 2 * EDIT_LIMIT, 8 * EDIT_LIMIT);
+        let f = std::fs::File::create(&path).unwrap();
+        extend_sparse(&f, &path, EDIT_LIMIT - 1).unwrap();
+        drop(f);
+        let sha = source_sha(&path);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        large_resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: EDIT_LIMIT,
+                fill: 255,
+            },
+        );
+        assert_eq!(current(&d).len(), EDIT_LIMIT as usize);
+        assert_eq!(d.data_capacity(), EDIT_LIMIT);
+        assert_eq!(d.editable_byte(EDIT_LIMIT - 1), Some(255));
+        assert!(
+            resize(
+                &mut h,
+                &mut d,
+                EditRequest::Expand {
+                    target: EDIT_LIMIT + 1,
+                    fill: 255
+                }
+            )
+            .is_err()
+        );
+        assert!(batch(&mut h, &mut d, EDIT_LIMIT, &[1], 1, EditMode::Insert).is_err());
+        batch(
+            &mut h,
+            &mut d,
+            EDIT_LIMIT - 1,
+            &[0xaa],
+            1,
+            EditMode::Overwrite,
+        )
+        .unwrap();
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Crop {
+                target: EDIT_LIMIT - 1,
+            },
+        )
+        .unwrap();
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: EDIT_LIMIT,
+                fill: 255,
+            },
+        )
+        .unwrap();
+        assert_eq!(d.editable_byte(EDIT_LIMIT - 1), Some(255));
+        assert!(
+            current(&d)[..EDIT_LIMIT as usize - 1]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        assert_eq!(source_sha(&path), sha);
+        h.forget(d.id());
+        drop(d);
+        let big = t.path("big.bin");
+        let f = std::fs::File::create(&big).unwrap();
+        extend_sparse(&f, &big, EDIT_LIMIT + 1).unwrap();
+        drop(f);
+        let mut d = Document::open(big, OpenOptions::default()).unwrap();
+        assert_eq!(d.permission(), Permission::CapacityReadOnly);
+        assert!(resize(&mut h, &mut d, EditRequest::Crop { target: 1 }).is_err());
+    }
+    #[test]
+    #[ignore = "manual 3C 240 MiB delete; run alone"]
+    fn actual_3c_39_delete_first_and_tail() {
+        use crate::test_support::preflight;
+        use std::io::Write;
+        const N: u64 = 240 * 1024 * 1024;
+        let t = Temp::new();
+        let path = t.path("alternating.bin");
+        preflight(path.parent().unwrap(), 2 * N, 8 * EDIT_LIMIT);
+        let mut f = std::fs::File::create(&path).unwrap();
+        let chunk = (0..1024 * 1024)
+            .map(|i| if i % 2 == 0 { 0 } else { 255 })
+            .collect::<Vec<_>>();
+        for _ in 0..240 {
+            f.write_all(&chunk).unwrap();
+        }
+        drop(f);
+        let sha = source_sha(&path);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        large_resize(
+            &mut h,
+            &mut d,
+            EditRequest::Delete(ByteRange::from_len(0, 1).unwrap()),
+        );
+        assert_eq!(d.bounds.len(), N - 1);
+        assert_eq!(d.memory_usage().original_blocks, 61440);
+        assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        assert!(
+            current(&d)
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 255 } else { 0 })
+        );
+        large_move(&mut h, &mut d, false);
+        assert!(!d.modified());
+        assert!(
+            current(&d)
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 255 })
+        );
+        large_move(&mut h, &mut d, true);
+        assert!(
+            current(&d)
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 255 } else { 0 })
+        );
+        large_move(&mut h, &mut d, false);
+        h.forget(d.id());
+        resize(
+            &mut h,
+            &mut d,
+            EditRequest::Delete(ByteRange::from_len(N - 1, 1).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(d.memory_usage().original_blocks, 1);
+        assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        assert!(
+            current(&d)
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == if i % 2 == 0 { 0 } else { 255 })
+        );
+        undo(&mut h, &mut d).unwrap();
+        assert!(!d.modified());
+        assert_eq!(source_sha(&path), sha);
+    }
+    #[test]
+    #[ignore = "manual 3C full clear and history ceiling; run alone"]
+    fn actual_3c_40_41_clear_and_history_ceiling() {
+        use crate::test_support::{extend_sparse, preflight};
+        use std::io::Write;
+        const M: u64 = 1024 * 1024;
+        let t = Temp::new();
+        let path = t.path("ff.bin");
+        preflight(path.parent().unwrap(), 3 * EDIT_LIMIT, 8 * EDIT_LIMIT);
+        let mut f = std::fs::File::create(&path).unwrap();
+        let chunk = vec![255; M as usize];
+        for _ in 0..256 {
+            f.write_all(&chunk).unwrap();
+        }
+        drop(f);
+        let sha = source_sha(&path);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        large_resize(&mut h, &mut d, EditRequest::Crop { target: 0 });
+        assert!(current(&d).is_empty());
+        assert_eq!(d.memory_usage().original_blocks, 65536);
+        assert!(d.modified());
+        assert_eq!(h.summary(d.id()).bytes, EDIT_LIMIT + ENTRY_OVERHEAD);
+        large_move(&mut h, &mut d, false);
+        assert!(!d.modified());
+        assert_eq!(d.memory_usage().original_blocks, 0);
+        assert!(current(&d).iter().all(|&b| b == 255));
+        large_move(&mut h, &mut d, true);
+        assert!(current(&d).is_empty());
+        let at = std::time::Instant::now();
+        for _ in 0..8 {
+            let start = d.bounds.len();
+            batch(&mut h, &mut d, start, &[255], 1, EditMode::Insert).unwrap();
+            assert_eq!(d.memory_usage().original_blocks, 65536);
+        }
+        println!(
+            "eight tiny post-clear inserts ms={}",
+            at.elapsed().as_millis()
+        );
+        // Undo each tiny insertion to empty without scanning the absent baseline.
+        for _ in 0..8 {
+            undo(&mut h, &mut d).unwrap();
+        }
+        assert!(current(&d).is_empty());
+        h.forget(d.id());
+        drop(d);
+        assert_eq!(source_sha(&path), sha);
+        let path = t.path("zero.bin");
+        let f = std::fs::File::create(&path).unwrap();
+        extend_sparse(&f, &path, EDIT_LIMIT).unwrap();
+        drop(f);
+        let sha = source_sha(&path);
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        large_batch(&mut h, &mut d, 0, &[0xaa], 255 * M, EditMode::Overwrite);
+        large_resize(&mut h, &mut d, EditRequest::Crop { target: 0 });
+        assert_eq!(h.summary(d.id()).bytes, 511 * M + 2 * ENTRY_OVERHEAD);
+        large_resize(
+            &mut h,
+            &mut d,
+            EditRequest::Expand {
+                target: 2 * M,
+                fill: 0xbb,
+            },
+        );
+        assert_eq!(h.summary(d.id()).bytes, 258 * M + 2 * ENTRY_OVERHEAD);
+        assert_eq!(h.summary(d.id()).undo, 2);
+        large_move(&mut h, &mut d, false);
+        assert!(current(&d).is_empty());
+        large_move(&mut h, &mut d, false);
+        assert!(current(&d)[..(255 * M) as usize].iter().all(|&b| b == 0xaa));
+        assert!(current(&d)[(255 * M) as usize..].iter().all(|&b| b == 0));
+        assert!(d.modified());
+        large_move(&mut h, &mut d, true);
+        assert!(current(&d).is_empty());
+        large_move(&mut h, &mut d, true);
+        assert!(current(&d).iter().all(|&b| b == 0xbb));
+        assert_eq!(source_sha(&path), sha);
+    }
     #[test]
     #[ignore = "manual real 256 MiB, run alone after memory preflight"]
     fn actual_3b_256m_full_overwrite_and_capacity() {
@@ -3051,5 +4272,118 @@ mod stage3b_tests {
         drop(d);
         println!("closed {}", rss());
         assert_eq!(source_sha(&path), sha);
+    }
+}
+
+#[cfg(test)]
+mod review_3c_followup {
+    use super::*;
+
+    #[test]
+    fn review_3c_replay_real_cost_mismatch_is_atomic() {
+        let mut d = Document::new_bin(3, &[0]).unwrap();
+        let mut h = History::default();
+        let id = d.id();
+        h.type_byte(&mut d, id, 0, 0, 0xaa, EditMode::Overwrite, 0)
+            .unwrap();
+        let old = h.summary(id);
+        let replay = h.prepare_move(id, false).unwrap();
+        let mut prepared = replay
+            .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+            .unwrap();
+        let original_payload = prepared.entry.take().unwrap();
+        let mut larger = Vec::with_capacity(original_payload.capacity() + 64);
+        larger.extend_from_slice(&original_payload);
+        let real_cost = ENTRY_OVERHEAD + larger.capacity() as u64;
+        assert_ne!(real_cost, old.bytes);
+        prepared.entry = Some(Arc::new(larger));
+        drop(replay);
+        assert!(
+            matches!(h.commit_prepared(&mut d, prepared), Err(Error::Allocation { requested }) if requested == real_cost)
+        );
+        assert_eq!(h.summary(id), old);
+        assert_eq!(d.version(), 1);
+        assert_eq!(d.editable_byte(0), Some(0xaa));
+        h.undo(&mut d, id, 1).unwrap();
+        assert_eq!(d.editable_byte(0), Some(0));
+        assert_eq!(h.summary(id).bytes, old.bytes);
+    }
+
+    #[test]
+    fn tail_trim_preparation_is_atomic_and_preserves_replay() {
+        let len = 600_000;
+        let target = len - 262_144;
+        let mut d = Document::new_bin(len, &[0xff]).unwrap();
+        let id = d.id();
+        let mut h = History::default();
+        let req = EditRequest::Crop { target };
+        let orig = d.memory_usage();
+        let old = h.summary(id);
+        let snapshot = d.edit_snapshot().unwrap();
+        let p = snapshot.prepare_resize(id, 0, req, &mut NoControl).unwrap();
+        assert!(p.replacement.is_none());
+        drop(p); // A prepared result can be cancelled without any change.
+        let p = snapshot.prepare_resize(id, 0, req, &mut NoControl).unwrap();
+        assert!(matches!(
+            h.commit_prepared(&mut d, p),
+            Err(Error::StaleEdit)
+        ));
+        assert_eq!(d.memory_usage(), orig);
+        assert_eq!(d.version(), 0);
+        assert_eq!(h.summary(id), old);
+        drop(snapshot);
+        let mut failures = 0;
+        for ordinal in 0..80 {
+            FAIL_ALLOC.with(|f| f.set(Some(ordinal)));
+            let p = d
+                .edit_snapshot()
+                .unwrap()
+                .prepare_resize(id, 0, req, &mut NoControl);
+            FAIL_ALLOC.with(|f| f.set(None));
+            if matches!(p, Err(Error::Allocation { .. })) {
+                failures += 1;
+            }
+            assert_eq!(d.version(), 0);
+            assert_eq!(d.memory_usage(), orig);
+            assert_eq!(h.summary(id), old);
+        }
+        assert!(failures >= 3);
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_resize(id, 0, req, &mut NoControl)
+            .unwrap();
+        assert!(p.replacement.is_none());
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(d.bounds().len(), target);
+        assert_eq!(d.data_capacity(), orig.data_capacity);
+        let undo = h.prepare_move(id, false).unwrap();
+        assert_eq!(undo.resulting_len(target).unwrap(), len);
+        assert!(undo.resulting_len(EDIT_LIMIT).is_err());
+        drop(undo);
+        h.undo(&mut d, id, 1).unwrap();
+        assert_eq!(d.bounds().len(), len);
+        assert_eq!(d.editable_byte(len - 1), Some(0xff));
+        let redo = h.prepare_move(id, true).unwrap();
+        assert_eq!(redo.resulting_len(len).unwrap(), target);
+        assert!(redo.resulting_len(0).is_err());
+        let p = redo
+            .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+            .unwrap();
+        assert!(p.replacement.is_none());
+        drop(redo);
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(d.bounds().len(), target);
+        let clear = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_resize(
+                id,
+                d.version(),
+                EditRequest::Crop { target: 0 },
+                &mut NoControl,
+            )
+            .unwrap();
+        assert!(clear.replacement.is_some());
     }
 }

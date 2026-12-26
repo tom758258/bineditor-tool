@@ -1,0 +1,681 @@
+//! Exact Byte deletion and file-size operations. Core owns every edit plan;
+//! this dialog owns only input representation, preview and confirmation.
+use super::{
+    Radix,
+    edit_dialog::{DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample},
+    model,
+};
+use crate::workspace::{EditTarget, Workspace};
+use bineditor_tool_core::{
+    AddressUnit, ByteRange, EDIT_LIMIT, EditOperation, EditPreview, EditRequest, Error,
+};
+use eframe::egui::{self, Key};
+
+enum Form {
+    Delete {
+        start: String,
+        second: String,
+        by_length: bool,
+    },
+    Resize {
+        value: String,
+        end_address: bool,
+        expand: bool,
+        fill: String,
+        alternate: String,
+    },
+}
+// Preview snippets are bounded; keep metadata inline to avoid another allocation.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded preview metadata; no extra heap allocation"
+)]
+enum Preview {
+    Idle,
+    Ready(EditPreview, EditRequest),
+    Error(String),
+}
+pub(super) struct SizeDialog {
+    pub target: EditTarget,
+    pub name: String,
+    form: Form,
+    radix: Radix,
+    state: Preview,
+    outside_confirmed: bool,
+    clear_confirmed: bool,
+    fresh: bool,
+    conversion_hint: Option<&'static str>,
+    error: Option<String>,
+}
+fn number(n: u64, radix: Radix) -> String {
+    if radix == Radix::Hex {
+        format!("{n:X}")
+    } else {
+        n.to_string()
+    }
+}
+fn convert(text: &mut String, before: Radix, after: Radix) {
+    if let Ok(n) = model::parse(text, before) {
+        *text = number(n, after);
+    }
+}
+fn operation_label(op: EditOperation) -> &'static str {
+    match op {
+        EditOperation::Delete => "刪除 / Delete",
+        EditOperation::Expand => "擴充 / Expand",
+        EditOperation::Crop => "裁切 / Crop",
+        _ => unreachable!("size dialog only handles removal and resize"),
+    }
+}
+fn delete_range(
+    start: &str,
+    second: &str,
+    by_length: bool,
+    radix: Radix,
+) -> Result<ByteRange, String> {
+    let start = model::parse(start, radix).map_err(str::to_owned)?;
+    let second = model::parse(second, radix).map_err(str::to_owned)?;
+    let r = if by_length {
+        ByteRange::from_len(start, second)
+    } else {
+        ByteRange::inclusive(start, second)
+    }
+    .map_err(|e| byte_range_error(&e))?;
+    if r.is_empty() {
+        return Err("刪除長度必須大於零 / Delete length must be positive".into());
+    }
+    Ok(r)
+}
+fn target_size(
+    value: &str,
+    end_address: bool,
+    unit: AddressUnit,
+    radix: Radix,
+) -> Result<u64, String> {
+    let n = model::parse(value, radix).map_err(str::to_owned)?;
+    if end_address {
+        unit.inclusive_end_length(n)
+            .map_err(|_| "數值溢位 / Number overflow".into())
+    } else {
+        Ok(n)
+    }
+}
+fn exact_fill(text: &str) -> Result<u8, String> {
+    let text = text.trim();
+    if text.len() != 2 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("填值須為一個完整 HEX Byte / Fill requires exactly one HEX Byte".into());
+    }
+    u8::from_str_radix(text, 16).map_err(|_| "填值無效 / Invalid fill".into())
+}
+fn range_label(range: ByteRange) -> String {
+    if range.is_empty() {
+        return "無 / None".into();
+    }
+    format!("0x{:X}～0x{:X}", range.start(), range.end() - 1)
+}
+fn byte_range_error(error: &Error) -> String {
+    if let Error::OutOfBounds { requested, bounds } = error {
+        format!(
+            "範圍超界 / Range outside document: {} · 可用 / Available {}",
+            range_label(*requested),
+            range_label(*bounds)
+        )
+    } else {
+        match error {
+            Error::Overflow => "數值溢位 / Number overflow".into(),
+            Error::InvalidRange => "起訖無效 / Invalid range".into(),
+            Error::StaleEdit => "目標已變更 / Target changed".into(),
+            Error::Allocation { requested } => format!(
+                "無法配置記憶體 / Cannot allocate {} Bytes",
+                dual(*requested)
+            ),
+            _ => error.to_string(),
+        }
+    }
+}
+impl SizeDialog {
+    pub(super) fn delete(target: EditTarget, name: String) -> Self {
+        let range = target.selection.map(|s| s.range());
+        Self::new(
+            target,
+            name,
+            Radix::Hex,
+            Form::Delete {
+                start: range.map_or_else(String::new, |r| number(r.start(), Radix::Hex)),
+                second: range.map_or_else(String::new, |r| number(r.end() - 1, Radix::Hex)),
+                by_length: false,
+            },
+        )
+    }
+    pub(super) fn resize(target: EditTarget, name: String) -> Self {
+        Self::new(
+            target,
+            name,
+            Radix::Dec,
+            Form::Resize {
+                value: target.len.to_string(),
+                end_address: false,
+                expand: true,
+                fill: "FF".into(),
+                alternate: String::new(),
+            },
+        )
+    }
+    fn new(target: EditTarget, name: String, radix: Radix, form: Form) -> Self {
+        Self {
+            target,
+            name,
+            form,
+            radix,
+            state: Preview::Idle,
+            outside_confirmed: false,
+            clear_confirmed: false,
+            fresh: true,
+            conversion_hint: None,
+            error: None,
+        }
+    }
+    pub(super) fn is_delete(&self) -> bool {
+        matches!(self.form, Form::Delete { .. })
+    }
+    pub(super) fn cancel(&mut self) {
+        self.state = Preview::Idle;
+        self.outside_confirmed = false;
+        self.clear_confirmed = false;
+    }
+    pub(super) fn retry(&mut self, error: String) {
+        self.cancel();
+        self.error = Some(error);
+    }
+    fn request(&self) -> Result<EditRequest, String> {
+        match &self.form {
+            Form::Delete {
+                start,
+                second,
+                by_length,
+            } => {
+                let r = delete_range(start, second, *by_length, self.radix)?;
+                if r.end() > self.target.len {
+                    return Err(byte_range_error(&Error::OutOfBounds {
+                        requested: r,
+                        bounds: ByteRange::new(0, self.target.len).unwrap(),
+                    }));
+                }
+                Ok(EditRequest::Delete(r))
+            }
+            Form::Resize {
+                value,
+                end_address,
+                expand,
+                fill,
+                ..
+            } => {
+                let n = target_size(value, *end_address, self.target.unit, self.radix)?;
+                if n > EDIT_LIMIT {
+                    return Err(format!("大小無效 / Invalid size: 0 … {EDIT_LIMIT} Bytes"));
+                }
+                if *expand {
+                    if n < self.target.len {
+                        return Err(format!(
+                            "擴充不可縮小 / Expand cannot reduce size: {} Bytes",
+                            dual(self.target.len)
+                        ));
+                    }
+                    // Same size is a no-op; a valid single-Byte value is still
+                    // required for the selected Expand mode.
+                    Ok(EditRequest::Expand {
+                        target: n,
+                        fill: exact_fill(fill)?,
+                    })
+                } else {
+                    if n > self.target.len {
+                        return Err(format!(
+                            "裁切不可增大 / Crop cannot increase size: {} Bytes",
+                            dual(self.target.len)
+                        ));
+                    }
+                    Ok(EditRequest::Crop { target: n })
+                }
+            }
+        }
+    }
+    fn controls(&mut self, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
+        let before_radix = self.radix;
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.radix, Radix::Hex, "HEX");
+            ui.radio_value(&mut self.radix, Radix::Dec, "DEC");
+        });
+        let mut move_focus = false;
+        let mut field_changed = false;
+        let mut mode_changed = before_radix != self.radix;
+        let mut field = |ui: &mut egui::Ui, value: &mut String, fresh: bool| {
+            let r = ui.text_edit_singleline(value);
+            if fresh {
+                r.request_focus();
+            }
+            field_changed |= r.changed();
+            move_focus |= enter && (r.has_focus() || r.lost_focus());
+            r.changed()
+        };
+        match &mut self.form {
+            Form::Delete {
+                start,
+                second,
+                by_length,
+            } => {
+                if before_radix != self.radix {
+                    convert(start, before_radix, self.radix);
+                    convert(second, before_radix, self.radix);
+                }
+                let old = *by_length;
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(by_length, false, "含尾終點 / Inclusive end");
+                    ui.radio_value(by_length, true, "起點＋長度 / Start + length");
+                });
+                if old != *by_length {
+                    mode_changed = true;
+                    if let Ok(r) = delete_range(start, second, old, self.radix) {
+                        *second =
+                            number(if *by_length { r.len() } else { r.end() - 1 }, self.radix);
+                        self.conversion_hint = None;
+                    } else {
+                        *by_length = old;
+                        self.conversion_hint =
+                            Some("先修正範圍，再切換 / Correct the range before switching");
+                    }
+                }
+                ui.label("起點 (Byte) / Start");
+                field(ui, start, std::mem::take(&mut self.fresh));
+                ui.label(if *by_length {
+                    "長度 (Bytes) / Length"
+                } else {
+                    "含尾終點 (Byte) / Inclusive end"
+                });
+                field(ui, second, false);
+            }
+            Form::Resize {
+                value,
+                end_address,
+                expand,
+                fill,
+                alternate,
+            } => {
+                if before_radix != self.radix {
+                    convert(value, before_radix, self.radix);
+                    convert(alternate, before_radix, self.radix);
+                }
+                let was_expand = *expand;
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(expand, true, "擴充 / Expand");
+                    ui.radio_value(expand, false, "裁切 / Crop");
+                });
+                mode_changed |= was_expand != *expand;
+                let old = *end_address;
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(end_address, false, "目標大小 (Bytes) / Target size");
+                    ui.radio_value(end_address, true, "含尾最終位址 / Inclusive final address");
+                });
+                if old != *end_address {
+                    mode_changed = true;
+                    // Representation switches leave the numeric field ready for
+                    // explicit input, including when no exact conversion exists.
+                    self.fresh = true;
+                    let n = target_size(value, old, self.target.unit, self.radix);
+                    let converted = n.as_ref().ok().copied().and_then(|n| {
+                        if !*end_address {
+                            Some(n)
+                        } else if n > 0 && n.is_multiple_of(self.target.unit.bytes()) {
+                            Some(n / self.target.unit.bytes() - 1)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(n) = converted {
+                        *value = number(n, self.radix);
+                        alternate.clear();
+                        self.conversion_hint = None;
+                    } else if n.is_ok() {
+                        // A partial group (or size zero) has no exact final
+                        // display address. Do not resurrect another draft
+                        // or silently round it: require explicit input.
+                        *alternate = std::mem::take(value);
+                        self.conversion_hint = Some(
+                            "無法精確換算，請輸入數字 / Cannot convert exactly; enter a number",
+                        );
+                    } else if value.is_empty() {
+                        // Returning from the still-blank unrepresentable
+                        // target preserves the user's previous exact amount.
+                        *value = std::mem::take(alternate);
+                        self.conversion_hint = None;
+                    } else {
+                        *end_address = old;
+                        self.conversion_hint =
+                            Some("先修正數字，再切換 / Correct the number before switching");
+                    }
+                }
+                if *end_address {
+                    ui.label(format!(
+                        "每位址 / Bytes per address: {}",
+                        self.target.unit.bytes()
+                    ));
+                } else {
+                    ui.label("精確 Bytes / Exact Bytes");
+                }
+                if field(ui, value, std::mem::take(&mut self.fresh)) {
+                    alternate.clear();
+                }
+                if *expand {
+                    ui.label("填值 (HEX Byte) / Fill value");
+                    field(ui, fill, false);
+                }
+            }
+        }
+        if field_changed {
+            self.conversion_hint = None;
+        }
+        if let Some(hint) = self.conversion_hint {
+            ui.label(hint);
+        }
+        (move_focus, field_changed || mode_changed)
+    }
+    fn observe(&mut self, ws: &mut Workspace, changed: bool, allow_submit: bool) {
+        if changed {
+            self.cancel();
+            self.error = None;
+        }
+        if !ws.target_valid(self.target) {
+            self.cancel();
+            self.state = Preview::Error("目標已變更 / Target changed".into());
+        }
+        if allow_submit && matches!(self.state, Preview::Idle) && !ws.editing() {
+            self.state = match self.request() {
+                Err(e) => Preview::Error(e),
+                Ok(request) => match ws.resize_preview(self.target, request) {
+                    Ok(p) => Preview::Ready(p, request),
+                    Err(e) => Preview::Error(byte_range_error(&e)),
+                },
+            };
+        }
+    }
+    fn risks(&self, p: &EditPreview) -> (u64, bool) {
+        let outside = if p.operation == EditOperation::Delete {
+            self.target.selection.map_or(p.range.len(), |s| {
+                let old = s.range();
+                let inside = p
+                    .range
+                    .end()
+                    .min(old.end())
+                    .saturating_sub(p.range.start().max(old.start()));
+                p.range.len() - inside
+            })
+        } else {
+            0
+        };
+        (outside, p.old_len > 0 && p.new_len == 0)
+    }
+    fn preview_ui(&self, ui: &mut egui::Ui) {
+        ui.label(format!("目標 / Target: {}", self.name));
+        ui.label(format!(
+            "目前大小 / Current size: {} Bytes",
+            dual(self.target.len)
+        ));
+        match &self.state {
+            Preview::Idle => {
+                ui.label("等待預覽 / Waiting for preview");
+            }
+            Preview::Error(e) => {
+                ui.colored_label(ui.visuals().error_fg_color, e);
+            }
+            Preview::Ready(p, _) => {
+                ui.label(format!(
+                    "長度 / Length: {} → {} Bytes",
+                    dual(p.old_len),
+                    dual(p.new_len)
+                ));
+                if p.range.is_empty() {
+                    ui.label("無變更 / No change");
+                } else {
+                    let removing =
+                        matches!(p.operation, EditOperation::Delete | EditOperation::Crop);
+                    let color = if removing {
+                        if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(255, 135, 135)
+                        } else {
+                            egui::Color32::from_rgb(155, 21, 21)
+                        }
+                    } else {
+                        edit_color(ui, true)
+                    };
+                    ui.colored_label(
+                        color,
+                        format!(
+                            "{}: {} · {} Bytes",
+                            operation_label(p.operation),
+                            range_label(p.range),
+                            dual(p.range.len())
+                        ),
+                    );
+                    if let Some(r) = p.moved_range {
+                        let dest =
+                            ByteRange::new(r.start() - p.range.len(), r.end() - p.range.len())
+                                .expect("validated move");
+                        let color = if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(118, 176, 255)
+                        } else {
+                            egui::Color32::from_rgb(25, 80, 164)
+                        };
+                        ui.colored_label(
+                            color,
+                            format!(
+                                "前移 / Move toward start: {} → {}, {} Bytes; 位移 / Shift: {} Bytes",
+                                range_label(r),
+                                range_label(dest),
+                                dual(p.moved_bytes),
+                                dual(p.range.len())
+                            ),
+                        );
+                    } else {
+                        ui.label("搬移 / Move: 0 Bytes");
+                    }
+                    ui.label("修改前 / Before");
+                    if p.before_first.is_empty() {
+                        ui.label("無原值 / No previous Bytes");
+                    } else {
+                        sample(ui, &p.before_first, &p.before_last, p.before_omitted, color);
+                    }
+                    ui.label("修改後 / After");
+                    if p.first.is_empty() {
+                        ui.label("檔尾 / EOF");
+                    } else {
+                        sample(
+                            ui,
+                            &p.first,
+                            &p.last,
+                            p.omitted,
+                            if removing {
+                                ui.visuals().text_color()
+                            } else {
+                                color
+                            },
+                        );
+                    }
+                    let prefix = ByteRange::new(0, p.range.start()).expect("validated prefix");
+                    ui.label(format!(
+                        "保留前段 / Retained prefix: {}",
+                        range_label(prefix)
+                    ));
+                }
+                ui.label(format!("歷史資料 / History payload: {} Bytes; 完整計費於提交檢查 / Full charge checked at commit",dual(p.history_payload_bytes)));
+            }
+        }
+    }
+    pub(super) fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        ws: &mut Workspace,
+        ime: bool,
+        allow_submit: bool,
+    ) -> DialogAction {
+        let ctx = ui.ctx().clone();
+        let enter = fresh_key(&ctx, Key::Enter);
+        let mut move_focus = false;
+        ui.heading(if self.is_delete() {
+            "範圍刪除 / Delete range"
+        } else {
+            "調整檔案大小 / Resize file"
+        });
+        let wide = ui.available_width() >= 780.;
+        let footer = 110. + if self.error.is_some() { 52. } else { 0. };
+        let height = (ctx.content_rect().height() * 0.51)
+            .min((ui.available_height() - footer).max(64.))
+            .clamp(64., 360.);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .show(ui, |ui| {
+                let mut body = |controls: &mut egui::Ui, preview: &mut egui::Ui| {
+                    let changed;
+                    (move_focus, changed) = self.controls(controls, enter);
+                    self.observe(ws, changed, allow_submit);
+                    self.preview_ui(preview);
+                };
+                if wide {
+                    ui.columns(2, |cols| {
+                        let (left, right) = cols.split_at_mut(1);
+                        body(&mut left[0], &mut right[0]);
+                    });
+                } else {
+                    let changed;
+                    (move_focus, changed) = self.controls(ui, enter);
+                    self.observe(ws, changed, allow_submit);
+                    ui.separator();
+                    self.preview_ui(ui);
+                }
+            });
+        let (outside, clear) = match &self.state {
+            Preview::Ready(p, _) => self.risks(p),
+            _ => (0, false),
+        };
+        if outside > 0 {
+            ui.checkbox(
+                &mut self.outside_confirmed,
+                format!("確認額外刪除 / Confirm outside selection: {outside} Bytes"),
+            );
+        }
+        if clear {
+            ui.checkbox(
+                &mut self.clear_confirmed,
+                "確認清空整份文件 / Confirm clearing the entire document",
+            );
+        }
+        if let Some(e) = &self.error {
+            egui::ScrollArea::vertical()
+                .id_salt("size-error")
+                .max_height(42.)
+                .show(ui, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                });
+        }
+        let mut action = DialogAction::Keep;
+        ui.horizontal_wrapped(|ui| {
+            let enabled = allow_submit
+                && !ime
+                && !ws.editing()
+                && matches!(self.state, Preview::Ready(..))
+                && (outside == 0 || self.outside_confirmed)
+                && (!clear || self.clear_confirmed);
+            let label = match &self.state {
+                Preview::Ready(p, _) => {
+                    format!("{} {} Bytes", operation_label(p.operation), p.range.len())
+                }
+                _ => "套用 / Apply".into(),
+            };
+            let response = ui.add_enabled(enabled, egui::Button::new(label));
+            if move_focus && enabled {
+                response.request_focus();
+            }
+            if response.clicked()
+                && enabled
+                && !move_focus
+                && !repeated_confirmation(&ctx)
+                && let Preview::Ready(p, r) = &self.state
+            {
+                match ws.submit_resize(self.target, p, *r, &ctx) {
+                    Ok(()) => {
+                        action = if ws.completion_pending() {
+                            DialogAction::Pending
+                        } else {
+                            DialogAction::Close
+                        }
+                    }
+                    Err(e) => {
+                        self.cancel();
+                        self.error = Some(byte_range_error(&e));
+                    }
+                }
+            }
+            if matches!(self.state, Preview::Error(_))
+                && ui.button("重試預覽 / Retry preview").clicked()
+            {
+                self.cancel();
+                self.error = None;
+                ctx.request_repaint();
+            }
+            if ui.button("取消 / Cancel").clicked() {
+                self.cancel();
+                action = DialogAction::Close;
+            }
+        });
+        action
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn phase3c_delete_and_size_parse_checked() {
+        assert_eq!(
+            delete_range("1", "3", false, Radix::Dec).unwrap(),
+            ByteRange::new(1, 4).unwrap()
+        );
+        assert_eq!(
+            delete_range("1", "3", true, Radix::Dec).unwrap(),
+            ByteRange::new(1, 4).unwrap()
+        );
+        for (a, b, len) in [
+            ("5", "1", false),
+            ("0", "0", true),
+            ("-1", "3", false),
+            ("0", "", false),
+            ("0", "GG", false),
+            ("FFFFFFFFFFFFFFFF", "1", true),
+            ("0", "FFFFFFFFFFFFFFFF", false),
+        ] {
+            assert!(delete_range(a, b, len, Radix::Hex).is_err());
+        }
+        assert_eq!(
+            target_size("5", false, AddressUnit::FourBytes, Radix::Dec).unwrap(),
+            5
+        );
+        assert_eq!(
+            target_size("0", true, AddressUnit::FourBytes, Radix::Dec).unwrap(),
+            4
+        );
+        assert_eq!(
+            target_size("2", true, AddressUnit::FourBytes, Radix::Dec).unwrap(),
+            12
+        );
+        assert_eq!(
+            target_size("FF", true, AddressUnit::TwoBytes, Radix::Hex).unwrap(),
+            512
+        );
+        assert!(target_size("FFFFFFFFFFFFFFFF", true, AddressUnit::Byte, Radix::Hex).is_err());
+        assert!(target_size("4000000000000000", true, AddressUnit::FourBytes, Radix::Hex).is_err());
+        for (s, b) in [("FF", 0xff), (" 00 ", 0), ("a5", 0xa5)] {
+            assert_eq!(exact_fill(s).unwrap(), b);
+        }
+        for s in ["", "A", "GG", "FF 03", "+1", "0xFF", "F F"] {
+            assert!(exact_fill(s).is_err());
+        }
+    }
+}

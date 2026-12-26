@@ -1086,17 +1086,29 @@ fn r3_retry_explicit_original_target_and_reject_stale() {
             h.app.modal(),
             h.app.ws.active
         );
-        h.click("返回原文件設定 / Return to original settings");
+        if fail {
+            // Reopening the same path produces a different document ID.
+            // A removed owner no longer blocks unrelated settings.
+            assert!(h.app.pending_dialog.is_none());
+            assert!(h.app.pending_error.is_none());
+            assert!(h.app.settings_available());
+            let reopened = h.app.ws.tabs.iter().find(|t| t.name() == "a.bin").unwrap();
+            assert_ne!(reopened.id, a);
+            assert_eq!(reopened.content_version(), 0);
+            assert_eq!(reopened.cell(0), Cell::Data(0));
+        } else {
+            h.click("返回原文件設定 / Return to original settings");
+            assert!(h.app.pending_dialog.is_some());
+            assert!(
+                h.app
+                    .pending_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("original controlled failure")
+                        && e.contains("Cannot return to settings"))
+            );
+        }
         assert_eq!(h.tab().id, b);
         assert!(h.app.pattern_dialog.is_none());
-        assert!(h.app.pending_dialog.is_some());
-        assert!(
-            h.app
-                .pending_error
-                .as_deref()
-                .is_some_and(|e| e.contains("original controlled failure")
-                    && e.contains("Cannot return to settings"))
-        );
         phase3b_data(&h, &[0xff, 1]);
         assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), [0, 1]);
     }

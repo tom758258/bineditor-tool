@@ -11,8 +11,9 @@ use std::{
 #[path = "history.rs"]
 mod history;
 pub use history::{
-    EditMode, EditPreview, EditResult, EditSnapshot, HISTORY_BYTES, HISTORY_STEPS, History,
-    HistoryMove, HistorySummary, MemoryUsage, PreparedEdit, parse_hex_pattern,
+    EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot, HISTORY_BYTES,
+    HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit,
+    parse_hex_pattern,
 };
 use history::{Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);
