@@ -1,6 +1,8 @@
 use super::{Radix, UNIT_OPTIONS, model};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
-use bineditor_tool_core::{AddressUnit, EDIT_LIMIT, EditMode, EditPreview, parse_hex_pattern};
+use bineditor_tool_core::{
+    AddressUnit, EDIT_LIMIT, EditMode, EditPreview, Error, parse_hex_pattern,
+};
 use eframe::egui::{self, Key, Modifiers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +31,18 @@ enum Amount {
     Once,
     Groups,
     Bytes,
+}
+
+// Keep the Core's structured range context, and explain the actionable
+// distinction between extending an overwrite and using an insertion.
+fn pattern_error(mode: EditMode, error: &Error) -> String {
+    if mode == EditMode::Overwrite
+        && matches!(error, Error::OutOfBounds { requested, bounds } if requested.end() > bounds.end())
+    {
+        format!("請先擴大檔案，再覆寫 / Expand file first before overwriting: {error}")
+    } else {
+        error.to_string()
+    }
 }
 
 fn dual(n: u64) -> String {
@@ -432,7 +446,7 @@ impl PatternDialog {
         {
             self.state = match r {
                 Ok(p) => State::Ready(p),
-                Err(e) => State::Error(e.to_string()),
+                Err(e) => State::Error(pattern_error(self.params.kind.mode(), &e)),
             };
         }
         if !ws.target_valid(self.target) {
@@ -456,7 +470,7 @@ impl PatternDialog {
             ) {
                 Ok(PreviewResult::Ready(p)) => State::Ready(p),
                 Ok(PreviewResult::Pending(serial)) => State::Pending(serial),
-                Err(e) => State::Error(e.to_string()),
+                Err(e) => State::Error(pattern_error(self.params.kind.mode(), &e)),
             },
         };
     }
@@ -741,7 +755,7 @@ impl PatternDialog {
                             DialogAction::Close
                         }
                     }
-                    Err(e) => self.error = Some(e.to_string()),
+                    Err(e) => self.error = Some(pattern_error(self.params.kind.mode(), &e)),
                 }
             }
             if matches!(self.state, State::Error(_))
@@ -764,6 +778,31 @@ impl PatternDialog {
 mod tests {
     use super::*;
 
+    #[test]
+    fn phase3b_overwrite_error_guidance_is_specific() {
+        let error = Error::OutOfBounds {
+            requested: bineditor_tool_core::ByteRange::new(3, 5).unwrap(),
+            bounds: bineditor_tool_core::ByteRange::new(0, 4).unwrap(),
+        };
+        assert!(pattern_error(EditMode::Overwrite, &error).contains("Expand file first"));
+        assert_eq!(pattern_error(EditMode::Insert, &error), error.to_string());
+        for error in [
+            Error::StaleEdit,
+            Error::Cancelled,
+            Error::Overflow,
+            Error::InvalidPattern,
+            Error::EditUnavailable,
+            Error::ResourceLimit {
+                requested: EDIT_LIMIT + 1,
+                limit: EDIT_LIMIT,
+            },
+        ] {
+            assert_eq!(
+                pattern_error(EditMode::Overwrite, &error),
+                error.to_string()
+            );
+        }
+    }
     #[test]
     fn phase3b_new_size_preview_checks_inclusive_end_overflow_and_partial_unit() {
         let mut d = NewDialog {

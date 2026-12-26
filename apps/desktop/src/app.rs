@@ -1587,7 +1587,13 @@ impl App {
         if let Some(r) = self.pending_open.take() {
             let mut selected = None;
             egui::Modal::new(Id::unique("pending-open")).show(ctx, |ui| {
-                ui.heading("另一份正在開啟 / Another file is opening");
+                ui.heading(if self.ws.editing() {
+                    "目前工作進行中 / Current edit in progress"
+                } else if self.ws.open_incumbent() {
+                    "另一份正在開啟 / Another file is opening"
+                } else {
+                    "目前工作已完成 / Current work finished"
+                });
                 ui.label(r.path.file_name().unwrap_or_default().to_string_lossy());
                 if ui.button("等待後開啟 / Wait then open").clicked() {
                     selected = Some(1)
@@ -1605,7 +1611,7 @@ impl App {
             match selected.or(escape.then_some(0)) {
                 Some(1) => self.ws.launch_open(r, ctx),
                 Some(2) => {
-                    self.ws.cancel_open();
+                    self.ws.cancel_open_incumbent();
                     self.ws.launch_open(r, ctx)
                 }
                 Some(_) => self.focus_grid = true,
@@ -3056,7 +3062,7 @@ mod tests {
             for label in COMMAND_LABELS.into_iter()
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
-                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改"])
+                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成"])
                 .chain(UNIT_OPTIONS.map(|(_, text)|text))
                 .chain(THEME_OPTIONS.map(|(_, text)|text))
                 .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {

@@ -494,3 +494,176 @@ fn phase3b_outside_selection_confirmation_is_bound_to_the_exact_pattern() {
         source
     );
 }
+
+#[test]
+fn phase3b_pending_open_cancel_current_edit() {
+    let mut h = EditUi::new();
+    let source = vec![0; 270000];
+    let a = h.open("a.bin", &source, false);
+    let path = h.temp.0.join("b.bin");
+    std::fs::write(&path, [7]).unwrap();
+    let before_selection = h.tab().position.selection;
+    let (release, cancelled) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+    h.app.pending_open = Some(OpenRequest::selected(path, OpenOptions::default()).unwrap());
+    for _ in 0..4 { h.frame(vec![]); }
+    h.click("取消目前，再開啟 / Cancel current then open");
+    let signal = cancelled();
+    let queued = h.app.ws.queued.is_some();
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy() && h.app.ws.queued.is_none());
+    let t = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
+    eprintln!("Cancel current then open: cancel signal={signal}, A version={}, byte0={:?}, tabs={}", t.content_version(), t.cell(0), h.app.ws.tabs.len());
+    assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), source);
+    assert!(queued && signal && t.content_version() == 0 && t.cell(0) == Cell::Data(0));
+    assert_eq!(h.app.ws.tabs.len(), 2);
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert!(!t.modified());
+    assert_eq!(t.position.selection, before_selection);
+    assert!((0..270000).all(|i| t.cell(i) == Cell::Data(0) && !t.modified_at(i)));
+}
+
+#[test]
+fn phase3b_pending_open_wait_return_and_committed_edit() {
+    for choice in ["等待後開啟 / Wait then open", "返回 / Return", "取消目前，再開啟 / Cancel current then open"] {
+        let mut h = EditUi::new();
+        let source = vec![0; 270000];
+        let a = h.open("a.bin", &source, false);
+        let path = h.temp.0.join("b.bin");
+        std::fs::write(&path, [7]).unwrap();
+        let (release, cancelled) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+        h.app.pending_open = Some(OpenRequest::selected(path.clone(), OpenOptions::default()).unwrap());
+        for _ in 0..3 { h.frame(vec![]); }
+        // When the current operation has committed before the action, the
+        // dialog must not retroactively cancel it or report cancellation.
+        let late = choice.starts_with("取消目前");
+        if late {
+            release.send(()).unwrap();
+            phase3b_wait(&mut h, |h| !h.app.ws.editing());
+            assert!(find_text(&h.frame(vec![]), "目前工作已完成 / Current work finished").is_some());
+            h.click(choice);
+        } else {
+            h.click(choice);
+            release.send(()).unwrap();
+        }
+        phase3b_wait(&mut h, |h| !h.app.ws.busy() && h.app.ws.queued.is_none());
+        assert!(!cancelled());
+        assert!(h.app.pending_open.is_none());
+        let t = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
+        assert_eq!(t.content_version(), 1);
+        assert!(t.modified());
+        assert!((0..270000).all(|i| t.cell(i) == Cell::Data(0xaa) && t.modified_at(i)));
+        assert_eq!(h.app.ws.history_summary().steps, 1);
+        assert_eq!(h.app.ws.tabs.len(), if choice.starts_with("返回") { 1 } else { 2 });
+        assert!(h.app.ws.notice.as_deref() != Some("已取消 / Cancelled"));
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), source);
+        assert_eq!(std::fs::read(path).unwrap(), [7]);
+        eprintln!("{choice}: late={late}, committed exactly once, no cancellation");
+    }
+}
+
+#[test]
+fn phase3b_pending_open_cancels_existing_open_or_format_prompt() {
+    for format in [false, true] {
+        let mut h = EditUi::new();
+        let a = h.temp.0.join("a.bin");
+        let b = h.temp.0.join("b.bin");
+        std::fs::write(&a, [0xaa]).unwrap();
+        std::fs::write(&b, [0xbb]).unwrap();
+        let gate = if format {
+            h.app.ws.format_prompt = Some(OpenRequest::selected(a.clone(), OpenOptions::default()).unwrap());
+            None
+        } else {
+            Some(crate::workspace::tests::hold_actual_open(&mut h.app.ws, a.clone(), &h.ctx))
+        };
+        h.app.pending_open = Some(OpenRequest::selected(b.clone(), OpenOptions::default()).unwrap());
+        for _ in 0..3 { h.frame(vec![]); }
+        h.click("取消目前，再開啟 / Cancel current then open");
+        if let Some((release, cancelled)) = gate {
+            let signal = cancelled();
+            release.send(()).unwrap();
+            assert!(signal);
+        }
+        phase3b_wait(&mut h, |h| !h.app.ws.busy() && h.app.ws.queued.is_none());
+        assert!(h.app.ws.format_prompt.is_none());
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        assert_eq!(h.tab().path.as_ref(), Some(&b));
+        phase3b_data(&h, &[0xbb]);
+        assert_eq!(std::fs::read(a).unwrap(), [0xaa]);
+        assert_eq!(std::fs::read(b).unwrap(), [0xbb]);
+    }
+}
+
+#[test]
+fn phase3b_overwrite_past_tail_guidance() {
+    let mut h = EditUi::new();
+    h.open("four.bin", &[0,1,2,3], false);
+    h.click("03");
+    h.key(Key::R, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA BB".into())]);
+    let out = h.frame(vec![]);
+    fn texts(s: &egui::Shape, out: &mut Vec<String>) { match s { egui::Shape::Text(t) => out.push(t.galley.text().into()), egui::Shape::Vec(v) => for s in v { texts(s, out) }, _ => () } }
+    let mut painted = vec![];
+    for s in &out.shapes { texts(&s.shape, &mut painted); }
+    eprintln!("actual overwrite past tail dialog: {}", painted.join(" | "));
+    assert!(painted.iter().any(|s| s.contains("outside")));
+    assert!(!painted.iter().any(|s| s.contains("覆寫 / Overwrite 2 Bytes")));
+    h.click("套用 / Apply");
+    assert!(h.app.pattern_dialog.is_some());
+    phase3b_data(&h, &[0,1,2,3]);
+    assert_eq!(h.tab().content_version(), 0);
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    h.click("取消 / Cancel");
+    assert_eq!(std::fs::read(h.temp.0.join("four.bin")).unwrap(), [0,1,2,3]);
+    assert!(painted.iter().any(|s| s.to_lowercase().contains("expand")), "plan requires explicit expand-first hint");
+}
+
+#[test]
+fn phase3b_overwrite_guidance_not_for_valid_or_other_edits() {
+    let mut h = EditUi::new();
+    h.open("five.bin", &[0,1,2,3,4], false);
+    h.click("03");
+    h.key(Key::R, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA BB".into())]);
+    h.click("覆寫 / Overwrite 2 Bytes");
+    phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    phase3b_data(&h, &[0,1,2,0xaa,0xbb]);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    phase3b_data(&h, &[0,1,2,3,4]);
+    h.click("04");
+    h.key(Key::R, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA BB".into())]);
+    // Same pattern would exceed EOF for overwrite, but is valid in Insert.
+    h.click("插入 / Insert");
+    h.click("插入 / Insert 2 Bytes");
+    phase3b_wait(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    phase3b_data(&h, &[0,1,2,3,0xaa,0xbb,4]);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    phase3b_data(&h, &[0,1,2,3,4]);
+    assert_eq!(std::fs::read(h.temp.0.join("five.bin")).unwrap(), [0,1,2,3,4]);
+}
+
+#[test]
+fn phase3b_inline_overwrite_past_eof_uses_same_guidance() {
+    let mut h = EditUi::new();
+    let source = [0,1,2,3];
+    h.open("inline-tail.bin", &source, false);
+    h.click("02");
+    h.key(Key::ArrowRight, Modifiers { shift: true, ..Default::default() }, None);
+    let selection = h.tab().position.selection;
+    h.typing(Key::A, "a");
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("A BB CC".into())]);
+    let out = h.frame(vec![]);
+    let message = "請先擴大檔案，再覆寫 / Expand file first before overwriting: range ByteRange { start: 2, end: 5 } outside ByteRange { start: 0, end: 4 }";
+    assert!(find_text(&out, message).is_some(), "inline preview must display the same expand-first guidance");
+    h.click("套用 / Apply");
+    assert!(h.app.pattern_dialog.is_some());
+    phase3b_data(&h, &source);
+    assert_eq!(h.tab().position.selection, selection);
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    h.click("取消 / Cancel");
+    assert_eq!(std::fs::read(h.temp.0.join("inline-tail.bin")).unwrap(), source);
+}

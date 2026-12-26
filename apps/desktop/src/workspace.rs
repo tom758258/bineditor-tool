@@ -717,6 +717,15 @@ impl Workspace {
             self.start_open(r, self.epoch, ctx)
         }
     }
+    /// Cancel the work which prevents a new open, not an unrelated visible read.
+    /// If it already committed, there is nothing left to cancel.
+    pub fn cancel_open_incumbent(&mut self) {
+        if self.editing() {
+            self.cancel_edit_work();
+        } else {
+            self.cancel_open();
+        }
+    }
     pub fn cancel_open(&mut self) {
         if let Some(o) = &self.opening {
             o.job.cancel()
@@ -2390,6 +2399,61 @@ pub(crate) mod tests {
         assert!(w.submit(target, &p, vec![0xaa, 3], &c).is_err());
         assert!(w.active_tab().unwrap().position.bounds.is_empty());
         assert_eq!(fs::read(path).unwrap(), []);
+    }
+
+    // Gate a genuine preparation worker to make the picker/commit race exact.
+    pub(crate) fn hold_actual_edit(
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+    ) -> (mpsc::Sender<()>, impl Fn() -> bool + use<>) {
+        let target = ws.edit_target().unwrap();
+        let t = ws.active_tab().unwrap();
+        let snapshot = t.doc.as_ref().unwrap().edit_snapshot().unwrap();
+        let id = t.core_id;
+        let (release, wait) = mpsc::channel();
+        ws.start_preparation(
+            target,
+            Placement::Batch(target.selection),
+            false,
+            ctx,
+            move |c| {
+                wait.recv().unwrap();
+                snapshot.prepare_pattern(
+                    id,
+                    target.version,
+                    0,
+                    &[0xaa],
+                    target.len,
+                    EditMode::Overwrite,
+                    c,
+                )
+            },
+        )
+        .unwrap();
+        let signal = ws.edit_work.as_ref().unwrap().job.signal.clone();
+        (release, move || signal.cancelled())
+    }
+
+    pub(crate) fn hold_actual_open(
+        ws: &mut Workspace,
+        path: PathBuf,
+        ctx: &egui::Context,
+    ) -> (mpsc::Sender<()>, impl Fn() -> bool + use<>) {
+        let request = OpenRequest::new(path.clone(), OpenOptions::default());
+        let doc = Document::open(&path, OpenOptions::default()).unwrap();
+        let (release, wait) = mpsc::channel();
+        let job = task(ctx, "controlled-open", move |_| {
+            wait.recv().unwrap();
+            (request, OpenOutcome::Loaded(Box::new(doc)))
+        })
+        .unwrap();
+        let signal = job.signal.clone();
+        ws.opening = Some(Opening {
+            job,
+            epoch: ws.epoch,
+            path,
+        });
+        (release, move || signal.cancelled())
     }
 
     #[test]
