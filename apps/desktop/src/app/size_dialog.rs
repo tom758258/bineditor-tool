@@ -5,7 +5,7 @@ use super::{
     edit_dialog::{DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample},
     model,
 };
-use crate::workspace::{EditTarget, PreviewResult, Workspace};
+use crate::workspace::{EditTarget, Workspace};
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EDIT_LIMIT, EditOperation, EditPreview, EditRequest, Error,
 };
@@ -32,7 +32,6 @@ enum Form {
 )]
 enum Preview {
     Idle,
-    Pending(u64, EditRequest),
     Ready(EditPreview, EditRequest),
     Error(String),
 }
@@ -179,20 +178,14 @@ impl SizeDialog {
     pub(super) fn is_delete(&self) -> bool {
         matches!(self.form, Form::Delete { .. })
     }
-    pub(super) fn cancel(&mut self, ws: &mut Workspace) {
-        if let Preview::Pending(serial, _) = self.state {
-            ws.cancel_preview(serial);
-        }
+    pub(super) fn cancel(&mut self) {
         self.state = Preview::Idle;
         self.outside_confirmed = false;
         self.clear_confirmed = false;
     }
-    pub(super) fn retry(&mut self, ws: &mut Workspace, error: String) {
-        self.cancel(ws);
+    pub(super) fn retry(&mut self, error: String) {
+        self.cancel();
         self.error = Some(error);
-    }
-    pub(super) fn preview_pending(&self) -> bool {
-        matches!(self.state, Preview::Pending(..))
     }
     fn request(&self) -> Result<EditRequest, String> {
         match &self.form {
@@ -262,6 +255,7 @@ impl SizeDialog {
             }
             field_changed |= r.changed();
             move_focus |= enter && (r.has_focus() || r.lost_focus());
+            r.changed()
         };
         match &mut self.form {
             Form::Delete {
@@ -337,7 +331,8 @@ impl SizeDialog {
                         }
                     });
                     if let Some(n) = converted {
-                        *alternate = std::mem::replace(value, number(n, self.radix));
+                        *value = number(n, self.radix);
+                        alternate.clear();
                         self.conversion_hint = None;
                     } else if n.is_ok() {
                         // A partial group (or size zero) has no exact final
@@ -347,10 +342,10 @@ impl SizeDialog {
                         self.conversion_hint = Some(
                             "無法精確換算，請輸入數字 / Cannot convert exactly; enter a number",
                         );
-                    } else if value.is_empty() && !alternate.is_empty() {
+                    } else if value.is_empty() {
                         // Returning from the still-blank unrepresentable
                         // target preserves the user's previous exact amount.
-                        std::mem::swap(value, alternate);
+                        *value = std::mem::take(alternate);
                         self.conversion_hint = None;
                     } else {
                         *end_address = old;
@@ -366,7 +361,9 @@ impl SizeDialog {
                 } else {
                     ui.label("精確 Bytes / Exact Bytes");
                 }
-                field(ui, value, std::mem::take(&mut self.fresh));
+                if field(ui, value, std::mem::take(&mut self.fresh)) {
+                    alternate.clear();
+                }
                 if *expand {
                     ui.label("填值 (HEX Byte) / Fill value");
                     field(ui, fill, false);
@@ -381,35 +378,20 @@ impl SizeDialog {
         }
         (move_focus, field_changed || mode_changed)
     }
-    fn observe(
-        &mut self,
-        ws: &mut Workspace,
-        changed: bool,
-        ctx: &egui::Context,
-        allow_submit: bool,
-    ) {
+    fn observe(&mut self, ws: &mut Workspace, changed: bool, allow_submit: bool) {
         if changed {
-            self.cancel(ws);
+            self.cancel();
             self.error = None;
         }
-        if let Preview::Pending(serial, request) = self.state
-            && let Some(result) = ws.take_preview(serial)
-        {
-            self.state = match result {
-                Ok(p) => Preview::Ready(p, request),
-                Err(e) => Preview::Error(byte_range_error(&e)),
-            }
-        }
         if !ws.target_valid(self.target) {
-            self.cancel(ws);
+            self.cancel();
             self.state = Preview::Error("目標已變更 / Target changed".into());
         }
         if allow_submit && matches!(self.state, Preview::Idle) && !ws.editing() {
             self.state = match self.request() {
                 Err(e) => Preview::Error(e),
-                Ok(request) => match ws.request_resize_preview(self.target, request, ctx) {
-                    Ok(PreviewResult::Ready(p)) => Preview::Ready(p, request),
-                    Ok(PreviewResult::Pending(serial)) => Preview::Pending(serial, request),
+                Ok(request) => match ws.resize_preview(self.target, request) {
+                    Ok(p) => Preview::Ready(p, request),
                     Err(e) => Preview::Error(byte_range_error(&e)),
                 },
             };
@@ -438,7 +420,7 @@ impl SizeDialog {
             dual(self.target.len)
         ));
         match &self.state {
-            Preview::Idle | Preview::Pending(..) => {
+            Preview::Idle => {
                 ui.label("等待預覽 / Waiting for preview");
             }
             Preview::Error(e) => {
@@ -553,7 +535,7 @@ impl SizeDialog {
                 let mut body = |controls: &mut egui::Ui, preview: &mut egui::Ui| {
                     let changed;
                     (move_focus, changed) = self.controls(controls, enter);
-                    self.observe(ws, changed, &ctx, allow_submit);
+                    self.observe(ws, changed, allow_submit);
                     self.preview_ui(preview);
                 };
                 if wide {
@@ -564,7 +546,7 @@ impl SizeDialog {
                 } else {
                     let changed;
                     (move_focus, changed) = self.controls(ui, enter);
-                    self.observe(ws, changed, &ctx, allow_submit);
+                    self.observe(ws, changed, allow_submit);
                     ui.separator();
                     self.preview_ui(ui);
                 }
@@ -626,7 +608,7 @@ impl SizeDialog {
                         }
                     }
                     Err(e) => {
-                        self.cancel(ws);
+                        self.cancel();
                         self.error = Some(byte_range_error(&e));
                     }
                 }
@@ -634,12 +616,12 @@ impl SizeDialog {
             if matches!(self.state, Preview::Error(_))
                 && ui.button("重試預覽 / Retry preview").clicked()
             {
-                self.cancel(ws);
+                self.cancel();
                 self.error = None;
                 ctx.request_repaint();
             }
             if ui.button("取消 / Cancel").clicked() {
-                self.cancel(ws);
+                self.cancel();
                 action = DialogAction::Close;
             }
         });

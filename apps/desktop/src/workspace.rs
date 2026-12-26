@@ -1353,18 +1353,16 @@ impl Workspace {
             Ok(())
         }
     }
-    pub fn request_resize_preview(
-        &mut self,
+    pub fn resize_preview(
+        &self,
         target: EditTarget,
         request: EditRequest,
-        _ctx: &egui::Context,
-    ) -> Result<PreviewResult, Error> {
+    ) -> Result<EditPreview, Error> {
         let t = self.target_tab(target)?;
         t.doc
             .as_ref()
             .unwrap()
             .preview_resize(t.core_id, target.version, request)
-            .map(PreviewResult::Ready)
     }
     pub fn submit_resize(
         &mut self,
@@ -1475,22 +1473,7 @@ impl Workspace {
                 | EditOperation::Expand
                 | EditOperation::Delete
                 | EditOperation::Crop => {
-                    let inserts = match replay.operation() {
-                        EditOperation::Insert | EditOperation::Expand => redo,
-                        EditOperation::Delete | EditOperation::Crop => !redo,
-                        EditOperation::Overwrite => unreachable!(),
-                    };
-                    let new_len = if inserts {
-                        target
-                            .len
-                            .checked_add(replay.range().len())
-                            .ok_or(Error::Overflow)?
-                    } else {
-                        target
-                            .len
-                            .checked_sub(replay.range().len())
-                            .ok_or(Error::StaleEdit)?
-                    };
+                    let new_len = replay.resulting_len(target.len)?;
                     Self::variable_work(t, replay.range().start(), new_len)
                 }
             };
@@ -2361,12 +2344,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn resize_preview(w: &mut Workspace, c: &egui::Context, request: EditRequest) -> EditPreview {
+    fn resize_preview(w: &mut Workspace, _c: &egui::Context, request: EditRequest) -> EditPreview {
         let target = w.edit_target().unwrap();
-        match w.request_resize_preview(target, request, c).unwrap() {
-            PreviewResult::Ready(preview) => preview,
-            PreviewResult::Pending(_) => panic!("bounded resize preview should be ready"),
-        }
+        w.resize_preview(target, request).unwrap()
     }
     fn resize(w: &mut Workspace, c: &egui::Context, request: EditRequest) {
         let target = w.edit_target().unwrap();
@@ -2833,13 +2813,12 @@ pub(crate) mod tests {
         w.switch(a);
         let target = w.edit_target().unwrap();
         assert!(
-            w.request_resize_preview(
+            w.resize_preview(
                 target,
                 EditRequest::Expand {
                     target: n + 1,
                     fill: 0xff
-                },
-                &c
+                }
             )
             .is_err()
         );

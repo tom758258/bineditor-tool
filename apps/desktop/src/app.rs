@@ -1399,11 +1399,7 @@ impl App {
                             || self
                                 .pattern_dialog
                                 .as_ref()
-                                .is_some_and(PatternDialog::preview_pending)
-                            || self
-                                .size_dialog
-                                .as_ref()
-                                .is_some_and(SizeDialog::preview_pending)))
+                                .is_some_and(PatternDialog::preview_pending)))
                 }) {
                     let opening = report.opening;
                     let editing = report.editing;
@@ -1535,25 +1531,27 @@ impl App {
     fn fresh_escape(&self, ctx: &egui::Context) -> bool {
         !self.ime
             && ctx.input(|i| {
-                i.events.iter().any(|event| {
-                    matches!(
-                        event,
-                        egui::Event::Key {
-                            key: Key::Escape,
-                            pressed: true,
-                            repeat: false,
-                            modifiers: Modifiers::NONE,
-                            ..
-                        }
-                    )
-                })
+                // An IME ending in this frame still owns Escape.
+                !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                    && i.events.iter().any(|event| {
+                        matches!(
+                            event,
+                            egui::Event::Key {
+                                key: Key::Escape,
+                                pressed: true,
+                                repeat: false,
+                                modifiers: Modifiers::NONE,
+                                ..
+                            }
+                        )
+                    })
             })
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         // consume_key includes auto-repeat. Only a new Escape press may close
         // a modal; drain repeats too so lower controls cannot see them.
         let escape_pressed = self.fresh_escape(ctx);
-        if !self.ime {
+        if !self.ime && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))) {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
         // Esc belongs first to the uppermost dropdown, not its owning dialog.
@@ -1684,7 +1682,7 @@ impl App {
                     action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
                 });
             if escape && !matches!(action, DialogAction::Pending) {
-                d.cancel(&mut self.ws);
+                d.cancel();
                 action = DialogAction::Close;
             }
             match action {
@@ -1964,6 +1962,20 @@ impl App {
                 Err(e) => self.pending_error = Some(e),
             }
         }
+        // A retry is owned by the exact document ID, not its path or the
+        // active tab. Retire only after closure actually removes that owner.
+        // Genuine failures remain in Workspace's visible failure report.
+        if self.pending_error.is_some()
+            && (match self.pending_dialog.as_ref() {
+                Some(PendingDialog::Pattern(d)) => Some(d.target.id),
+                Some(PendingDialog::Size(d)) => Some(d.target.id),
+                _ => None,
+            })
+            .is_some_and(|id| self.ws.tabs.iter().all(|t| t.id != id))
+        {
+            self.pending_dialog = None;
+            self.pending_error = None;
+        }
     }
     fn pending_edit_window(&mut self, ctx: &egui::Context) {
         if self.pending_dialog.is_none() {
@@ -1985,19 +1997,26 @@ impl App {
             .default_width(360.)
             .show(ctx, |ui| {
                 if let Some(e) = &self.pending_error {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
                     let target = match self.pending_dialog.as_ref() {
                         Some(PendingDialog::Pattern(d)) => Some((d.target, d.name.as_str())),
                         Some(PendingDialog::Size(d)) => Some((d.target, d.name.as_str())),
                         _ => None,
                     };
-                    let label = if let Some((target, name)) = target {
-                        ui.label(format!(
-                            "目標 / Target: {}",
-                            self.ws
-                                .retry_target_name(target)
-                                .unwrap_or_else(|| name.to_owned())
-                        ));
+                    ui.set_width((ctx.content_rect().width() - 48.).clamp(1., 560.));
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() * 0.45).clamp(1., 220.))
+                        .show(ui, |ui| {
+                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            if let Some((target, name)) = target {
+                                ui.label(format!(
+                                    "目標 / Target: {}",
+                                    self.ws
+                                        .retry_target_name(target)
+                                        .unwrap_or_else(|| name.to_owned())
+                                ));
+                            }
+                        });
+                    let label = if target.is_some() {
                         "返回原文件設定 / Return to original settings"
                     } else {
                         "返回設定 / Return to settings"
@@ -2069,7 +2088,7 @@ impl App {
                     self.focus_grid = true;
                 }
                 Some(PendingDialog::Size(mut d)) => {
-                    d.retry(&mut self.ws, error);
+                    d.retry(error);
                     self.size_dialog = Some(*d);
                     self.grid.reset();
                     self.focus_grid = true;
@@ -2098,9 +2117,7 @@ impl App {
                 if let Some(mut d) = self.pattern_dialog.take() {
                     d.cancel(&mut self.ws);
                 }
-                if let Some(mut d) = self.size_dialog.take() {
-                    d.cancel(&mut self.ws);
-                }
+                self.size_dialog = None;
                 self.pending_open = None;
                 self.ws.request_close(Close::Exit)
             }

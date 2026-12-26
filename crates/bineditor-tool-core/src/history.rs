@@ -811,6 +811,15 @@ impl EditSnapshot {
             });
         }
         self.version.checked_add(1).ok_or(Error::Overflow)?;
+        // A pure tail removal needs no survivor copy when its existing
+        // allocation remains within the established background spare limit.
+        // Full clear and larger trims still release excess capacity via
+        // replacement; commit verifies the old Vec is uniquely owned.
+        let replacement = replacement
+            && !(new_len > 0
+                && splice.write_len == 0
+                && splice.start + splice.removed == old_len as usize
+                && self.data.capacity() <= (new_len as usize).saturating_add(1024 * 1024));
         let affected_end = if splice.removed == splice.write_len {
             splice.start + splice.write_len
         } else {
@@ -1034,6 +1043,36 @@ impl HistoryMove {
     pub fn range(&self) -> ByteRange {
         self.range
     }
+    fn inserts(&self) -> bool {
+        self.redo != self.operation.is_removal()
+    }
+    /// Checked resulting document length for this replay direction.
+    pub fn resulting_len(&self, old_len: u64) -> Result<u64, Error> {
+        match (self.mode, self.inserts()) {
+            (EditMode::Overwrite, _) => {
+                bounds_for(
+                    old_len,
+                    self.range.start,
+                    self.range.len(),
+                    EditMode::Overwrite,
+                )?;
+                Ok(old_len)
+            }
+            (EditMode::Insert, true) => bounds_for(
+                old_len,
+                self.range.start,
+                self.range.len(),
+                EditMode::Insert,
+            )
+            .map(|(_, len)| len),
+            (EditMode::Insert, false) => {
+                self.range.within(ByteRange::from_len(0, old_len)?)?;
+                old_len
+                    .checked_sub(self.range.len())
+                    .ok_or(Error::StaleEdit)
+            }
+        }
+    }
     pub fn prepare(
         &self,
         snapshot: &EditSnapshot,
@@ -1054,14 +1093,9 @@ impl HistoryMove {
         let n = self.payload.len();
         let start = self.range.start as usize;
         let old_len = snapshot.data.len() as u64;
-        let (splice, entry) = match (self.mode, self.redo != self.operation.is_removal()) {
+        self.resulting_len(old_len)?;
+        let (splice, entry) = match (self.mode, self.inserts()) {
             (EditMode::Overwrite, _) => {
-                bounds_for(
-                    old_len,
-                    self.range.start,
-                    self.range.len(),
-                    EditMode::Overwrite,
-                )?;
                 let before = copy_bytes(
                     &snapshot.data[start..start + n],
                     self.payload.capacity(),
@@ -1077,25 +1111,16 @@ impl HistoryMove {
                     Arc::new(before),
                 )
             }
-            (EditMode::Insert, true) => {
-                bounds_for(
-                    old_len,
-                    self.range.start,
-                    self.range.len(),
-                    EditMode::Insert,
-                )?;
-                (
-                    Splice {
-                        start,
-                        removed: 0,
-                        write: self.payload.clone(),
-                        write_len: n,
-                    },
-                    self.payload.clone(),
-                )
-            }
+            (EditMode::Insert, true) => (
+                Splice {
+                    start,
+                    removed: 0,
+                    write: self.payload.clone(),
+                    write_len: n,
+                },
+                self.payload.clone(),
+            ),
             (EditMode::Insert, false) => {
-                self.range.within(ByteRange::from_len(0, old_len)?)?;
                 // Check actual bytes in cancellable chunks before removing.
                 for (actual, expected) in snapshot.data[start..start + n]
                     .chunks(CHUNK)
@@ -1495,7 +1520,7 @@ impl History {
         let cost = ENTRY_OVERHEAD + capacity as u64;
         #[cfg(test)]
         let cost = if moving {
-            old.unwrap().cost()
+            old.and_then(|e| e.cost_override).unwrap_or(cost)
         } else {
             self.next_cost.unwrap_or(cost)
         };
@@ -4247,5 +4272,118 @@ mod stage3b_tests {
         drop(d);
         println!("closed {}", rss());
         assert_eq!(source_sha(&path), sha);
+    }
+}
+
+#[cfg(test)]
+mod review_3c_followup {
+    use super::*;
+
+    #[test]
+    fn review_3c_replay_real_cost_mismatch_is_atomic() {
+        let mut d = Document::new_bin(3, &[0]).unwrap();
+        let mut h = History::default();
+        let id = d.id();
+        h.type_byte(&mut d, id, 0, 0, 0xaa, EditMode::Overwrite, 0)
+            .unwrap();
+        let old = h.summary(id);
+        let replay = h.prepare_move(id, false).unwrap();
+        let mut prepared = replay
+            .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+            .unwrap();
+        let original_payload = prepared.entry.take().unwrap();
+        let mut larger = Vec::with_capacity(original_payload.capacity() + 64);
+        larger.extend_from_slice(&original_payload);
+        let real_cost = ENTRY_OVERHEAD + larger.capacity() as u64;
+        assert_ne!(real_cost, old.bytes);
+        prepared.entry = Some(Arc::new(larger));
+        drop(replay);
+        assert!(
+            matches!(h.commit_prepared(&mut d, prepared), Err(Error::Allocation { requested }) if requested == real_cost)
+        );
+        assert_eq!(h.summary(id), old);
+        assert_eq!(d.version(), 1);
+        assert_eq!(d.editable_byte(0), Some(0xaa));
+        h.undo(&mut d, id, 1).unwrap();
+        assert_eq!(d.editable_byte(0), Some(0));
+        assert_eq!(h.summary(id).bytes, old.bytes);
+    }
+
+    #[test]
+    fn tail_trim_preparation_is_atomic_and_preserves_replay() {
+        let len = 600_000;
+        let target = len - 262_144;
+        let mut d = Document::new_bin(len, &[0xff]).unwrap();
+        let id = d.id();
+        let mut h = History::default();
+        let req = EditRequest::Crop { target };
+        let orig = d.memory_usage();
+        let old = h.summary(id);
+        let snapshot = d.edit_snapshot().unwrap();
+        let p = snapshot.prepare_resize(id, 0, req, &mut NoControl).unwrap();
+        assert!(p.replacement.is_none());
+        drop(p); // A prepared result can be cancelled without any change.
+        let p = snapshot.prepare_resize(id, 0, req, &mut NoControl).unwrap();
+        assert!(matches!(
+            h.commit_prepared(&mut d, p),
+            Err(Error::StaleEdit)
+        ));
+        assert_eq!(d.memory_usage(), orig);
+        assert_eq!(d.version(), 0);
+        assert_eq!(h.summary(id), old);
+        drop(snapshot);
+        let mut failures = 0;
+        for ordinal in 0..80 {
+            FAIL_ALLOC.with(|f| f.set(Some(ordinal)));
+            let p = d
+                .edit_snapshot()
+                .unwrap()
+                .prepare_resize(id, 0, req, &mut NoControl);
+            FAIL_ALLOC.with(|f| f.set(None));
+            if matches!(p, Err(Error::Allocation { .. })) {
+                failures += 1;
+            }
+            assert_eq!(d.version(), 0);
+            assert_eq!(d.memory_usage(), orig);
+            assert_eq!(h.summary(id), old);
+        }
+        assert!(failures >= 3);
+        let p = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_resize(id, 0, req, &mut NoControl)
+            .unwrap();
+        assert!(p.replacement.is_none());
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(d.bounds().len(), target);
+        assert_eq!(d.data_capacity(), orig.data_capacity);
+        let undo = h.prepare_move(id, false).unwrap();
+        assert_eq!(undo.resulting_len(target).unwrap(), len);
+        assert!(undo.resulting_len(EDIT_LIMIT).is_err());
+        drop(undo);
+        h.undo(&mut d, id, 1).unwrap();
+        assert_eq!(d.bounds().len(), len);
+        assert_eq!(d.editable_byte(len - 1), Some(0xff));
+        let redo = h.prepare_move(id, true).unwrap();
+        assert_eq!(redo.resulting_len(len).unwrap(), target);
+        assert!(redo.resulting_len(0).is_err());
+        let p = redo
+            .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+            .unwrap();
+        assert!(p.replacement.is_none());
+        drop(redo);
+        h.commit_prepared(&mut d, p).unwrap();
+        assert_eq!(d.bounds().len(), target);
+        let clear = d
+            .edit_snapshot()
+            .unwrap()
+            .prepare_resize(
+                id,
+                d.version(),
+                EditRequest::Crop { target: 0 },
+                &mut NoControl,
+            )
+            .unwrap();
+        assert!(clear.replacement.is_some());
     }
 }

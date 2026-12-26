@@ -718,3 +718,196 @@ fn phase3c_background_delete_keeps_other_tab_and_retries_only_exact_target() {
         assert_eq!(std::fs::read(h.temp.0.join("cross-b.bin")).unwrap(), [0, 1]);
     }
 }
+
+#[test]
+fn phase3c_review_resize_cleared_target_never_resurrects() {
+    let mut h = EditUi::new();
+    let src = (0..10u8).collect::<Vec<_>>();
+    h.open("review-resize.bin", &src, false);
+    h.click("1 Byte");
+    h.click("4 Bytes");
+    c_resize(&mut h);
+    h.click("裁切 / Crop");
+    c_field(&mut h, "10", "4");
+    h.click("含尾最終位址 / Inclusive final address");
+    // Focus is already in target numeric field, avoid selecting grid labels.
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("1".into())]);
+    h.frame(vec![]);
+    assert!(find_text(&h.frame(vec![]), "裁切 / Crop 2 Bytes").is_some());
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::Delete, Modifiers::NONE, None);
+    h.frame(vec![]);
+    h.click("目標大小 (Bytes) / Target size");
+    let out = h.frame(vec![]);
+    assert!(find_text(&out, "套用 / Apply").is_some(), "cleared target must not resurrect");
+    h.click("套用 / Apply");
+    phase3b_data(&h, &src);
+    assert_eq!(h.tab().content_version(), 0);
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    h.click("取消 / Cancel");
+    phase3b_data(&h, &src);
+}
+
+#[test]
+fn phase3c_review_closed_target_retires_retry() {
+    for close_first in [true, false] {
+        let mut h = EditUi::new();
+        let src = vec![0; 270000];
+        let a = h.open("review-a.bin", &src, false);
+        let b = h.open("review-b.bin", &[0, 1], false);
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.tab().id, a);
+        c_resize(&mut h);
+        h.click("裁切 / Crop");
+        c_field(&mut h, "270000", "1");
+        let settings = h.app.size_dialog.take().unwrap();
+        let release = crate::workspace::tests::hold_resize_edit(
+            &mut h.app.ws, &h.ctx, EditRequest::Crop { target: 1 }, false,
+        );
+        h.app.pending_dialog = Some(PendingDialog::Size(Box::new(settings)));
+        if close_first {
+            h.key(Key::W, EditUi::ctrl(), None);
+            h.click("取消工作並關閉 / Cancel work then close");
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(320));
+            h.frame(vec![]);
+            h.click("取消 / Cancel");
+        }
+        release.send(()).unwrap();
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        if !close_first {
+            assert!(h.app.pending_error.is_some());
+            h.key(Key::W, EditUi::ctrl(), None);
+        }
+        h.frame(vec![]);
+        assert!(h.app.ws.tabs.iter().all(|t| t.id != a));
+        assert_eq!(h.tab().id, b);
+        assert!(h.app.pending_dialog.is_none(), "closed target retains obsolete retry");
+        assert!(h.app.pending_error.is_none());
+        phase3b_data(&h, &[0, 1]);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        c_resize(&mut h);
+        h.click("取消 / Cancel");
+        assert_eq!(std::fs::read(h.temp.0.join("review-a.bin")).unwrap(), src);
+    }
+}
+
+#[test]
+fn phase3c_review_ime_end_escape_owns_only_composition() {
+    for deletion in [false, true] {
+        let mut h = EditUi::new();
+        h.open("review-ime.bin", &[0, 1, 2], false);
+        if deletion { c_delete(&mut h); } else { c_resize(&mut h); }
+        h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+            text: "編".into(), active_range_chars: None,
+        })]);
+        assert!(h.app.ime);
+        h.frame(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(), active_range_chars: None,
+            }),
+            egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+        ]);
+        assert!(h.app.size_dialog.is_some(), "IME end + Esc closed the dialog");
+        h.frame(vec![egui::Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.size_dialog.is_none());
+        phase3b_data(&h, &[0, 1, 2]);
+    }
+}
+
+#[test]
+fn phase3c_review_narrow_retry_error_actions_reachable() {
+    let mut h = EditUi::new();
+    let long_dir = (0..12).map(|i| format!("{i}-{}", "longpath".repeat(16))).collect::<Vec<_>>().join("/");
+    std::fs::create_dir_all(h.temp.0.join(&long_dir)).unwrap();
+    let a = h.open(&format!("{long_dir}/long.bin"), &[0, 1, 2], false);
+    c_resize(&mut h);
+    let settings = h.app.size_dialog.take().unwrap();
+    h.app.pending_dialog = Some(PendingDialog::Size(Box::new(settings)));
+    h.app.pending_error = Some(format!("{}\nERROR-END-SENTINEL", "allocation failure at very long path\n".repeat(90)));
+    h.screen = egui::vec2(680., 440.);
+    for _ in 0..4 { h.frame(vec![]); }
+    h.click("返回原文件設定 / Return to original settings");
+    assert_eq!(h.tab().id, a);
+    assert!(h.app.size_dialog.is_some(), "retry not reachable in narrow window");
+    for _ in 0..4 { h.frame(vec![]); }
+    h.click("取消 / Cancel");
+    assert!(h.app.size_dialog.is_none());
+    phase3b_data(&h, &[0, 1, 2]);
+}
+
+#[test]
+fn phase3c_review_retry_owner_survives_discard_cancel_but_not_close() {
+    let mut h = EditUi::new();
+    let src = vec![0; 270000];
+    let a = h.open("review-keep-a.bin", &src, false);
+    let b = h.open("review-keep-b.bin", &[0, 1], false);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    h.click("00");
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    assert!(h.tab().modified());
+    c_resize(&mut h);
+    h.click("裁切 / Crop");
+    c_field(&mut h, "270000", "1");
+    let settings = h.app.size_dialog.take().unwrap();
+    let release = crate::workspace::tests::hold_resize_edit(
+        &mut h.app.ws, &h.ctx, EditRequest::Crop { target: 1 }, false,
+    );
+    h.app.pending_dialog = Some(PendingDialog::Size(Box::new(settings)));
+    h.key(Key::W, EditUi::ctrl(), None);
+    h.click("取消工作並關閉 / Cancel work then close");
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(a)));
+    for _ in 0..4 { h.frame(vec![]); }
+    assert!(find_text(&h.frame(vec![]), "取消 / Cancel").is_some(), "discard cancel missing");
+    h.click("取消 / Cancel");
+    h.frame(vec![]);
+    assert_eq!(h.tab().id, a);
+    assert!(h.app.pending_error.is_some());
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    assert_eq!(h.tab().id, b);
+    assert!(h.app.pending_dialog.is_some());
+    h.click("返回原文件設定 / Return to original settings");
+    assert_eq!(h.tab().id, a);
+    assert!(h.app.size_dialog.is_some());
+    for _ in 0..4 { h.frame(vec![]); }
+    assert!(find_text(&h.frame(vec![]), "取消 / Cancel").is_some(), "retried size dialog cancel missing");
+    h.click("取消 / Cancel");
+    assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
+    assert_eq!(h.app.ws.history_summary().steps, 1);
+    assert_eq!(std::fs::read(h.temp.0.join("review-keep-a.bin")).unwrap(), src);
+}
+
+#[test]
+fn phase3c_review_close_failed_owner_keeps_real_error_and_new_retry() {
+    let mut h = EditUi::new();
+    let src = vec![0; 270000];
+    let a = h.open("review-fail-a.bin", &src, false);
+    c_resize(&mut h);
+    h.click("裁切 / Crop");
+    c_field(&mut h, "270000", "1");
+    let settings = h.app.size_dialog.take().unwrap();
+    let release = crate::workspace::tests::hold_resize_edit(
+        &mut h.app.ws, &h.ctx, EditRequest::Crop { target: 1 }, true,
+    );
+    h.app.pending_dialog = Some(PendingDialog::Size(Box::new(settings)));
+    h.key(Key::W, EditUi::ctrl(), None);
+    h.click("等待後關閉 / Wait then close");
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(!h.app.ws.tabs.iter().any(|t| t.id == a));
+    assert!(h.app.pending_dialog.is_none());
+    assert!(h.app.ws.failure.is_some());
+    assert_eq!(std::fs::read(h.temp.0.join("review-fail-a.bin")).unwrap(), src);
+    // A new-file failure has no document owner and must remain retryable.
+    h.app.execute(Command::New, &h.ctx);
+    let d = h.app.new_dialog.take().unwrap();
+    h.app.pending_dialog = Some(PendingDialog::New(d));
+    h.app.pending_error = Some("synthetic new-file failure".into());
+    h.frame(vec![]);
+    assert!(matches!(h.app.pending_dialog, Some(PendingDialog::New(_))));
+}
