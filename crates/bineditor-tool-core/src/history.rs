@@ -126,6 +126,12 @@ pub struct EditPreview {
     pub changed_bytes: u64,
     pub moved_bytes: u64,
     pub moved_range: Option<ByteRange>,
+    /// Current values in the overwritten range; insertion replaces no bytes.
+    pub before_first: Vec<u8>,
+    pub before_last: Vec<u8>,
+    pub before_omitted: u64,
+    /// Payload bytes of the prospective history entry, excluding metadata.
+    pub history_payload_bytes: u64,
     pub first: Vec<u8>,
     pub last: Vec<u8>,
     pub omitted: u64,
@@ -409,6 +415,17 @@ impl EditSnapshot {
         first.extend((0..head).map(|i| pattern[i % pattern.len()]));
         let mut last = allocate_bytes(tail)?;
         last.extend((len as usize - tail..len as usize).map(|i| pattern[i % pattern.len()]));
+        let (before_first, before_last, before_omitted) = if mode == EditMode::Overwrite {
+            let start = start as usize;
+            let end = start + len as usize;
+            let mut before_first = allocate_bytes(head)?;
+            before_first.extend_from_slice(&self.data[start..start + head]);
+            let mut before_last = allocate_bytes(tail)?;
+            before_last.extend_from_slice(&self.data[end - tail..end]);
+            (before_first, before_last, len - head as u64 - tail as u64)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
         let moved_bytes = if mode == EditMode::Insert {
             old_len - start
         } else {
@@ -436,6 +453,10 @@ impl EditSnapshot {
             changed_bytes,
             moved_bytes,
             moved_range,
+            before_first,
+            before_last,
+            before_omitted,
+            history_payload_bytes: if changed_bytes == 0 { 0 } else { len },
             first,
             last,
             omitted: len - head as u64 - tail as u64,
@@ -619,7 +640,17 @@ impl EditSnapshot {
             );
         }
         let replacement = if replacement {
-            let mut data = allocate_bytes(new_len as usize)?;
+            // Small future appends should not require another full-length
+            // background replacement. Retain at most 1 MiB of spare space,
+            // including across long replay/overwrite, never beyond EDIT_LIMIT.
+            let len = new_len as usize;
+            let ceiling = len.saturating_add(1024 * 1024).min(EDIT_LIMIT as usize);
+            let capacity = if len > self.data.capacity() {
+                ceiling
+            } else {
+                self.data.capacity().min(ceiling)
+            };
+            let mut data = allocate_bytes(capacity)?;
             for chunk in self.data[..splice.start].chunks(CHUNK) {
                 check_cancel(control)?;
                 data.extend_from_slice(chunk);
@@ -745,12 +776,21 @@ impl PreparedEdit {
 pub struct HistoryMove {
     id: u64,
     sequence: u64,
-    pub redo: bool,
-    pub mode: EditMode,
-    pub range: ByteRange,
+    redo: bool,
+    mode: EditMode,
+    range: ByteRange,
     payload: Arc<Vec<u8>>,
 }
 impl HistoryMove {
+    pub fn redo(&self) -> bool {
+        self.redo
+    }
+    pub fn mode(&self) -> EditMode {
+        self.mode
+    }
+    pub fn range(&self) -> ByteRange {
+        self.range
+    }
     pub fn prepare(
         &self,
         snapshot: &EditSnapshot,
@@ -1395,7 +1435,10 @@ mod tests {
         assert_eq!(byte(&d, 0), 2);
         redo(&mut h, &mut d);
         assert!(!d.modified_at(0));
-        assert_eq!(std::fs::read(d.source().path()).unwrap(), [0; 32]);
+        assert_eq!(
+            std::fs::read(d.source_opt().unwrap().path()).unwrap(),
+            [0; 32]
+        );
     }
 
     #[test]
@@ -1403,7 +1446,7 @@ mod tests {
         let temp = Temp::new();
         let path = temp.write("ten.bin", (0..10u8).collect::<Vec<_>>());
         let mut d = Document::open(&path, OpenOptions::default()).unwrap();
-        let source = d.source().clone();
+        let source = d.source_opt().unwrap().clone();
         let mut h = History::default();
         for a in [10, u64::MAX] {
             assert!(put(&mut h, &mut d, a, 0xaa, 0).is_err());
@@ -1454,7 +1497,7 @@ mod tests {
             (0..10).map(|a| byte(&d, a)).collect::<Vec<_>>(),
             vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa]
         );
-        assert!(d.source().same_snapshot(&source));
+        assert!(d.source_opt().unwrap().same_snapshot(&source));
         assert_eq!(std::fs::read(path).unwrap(), (0..10u8).collect::<Vec<_>>());
         for (name, content, format, read_only) in [
             ("a.otp", vec![0; 4], Format::Binary, false),
@@ -1758,6 +1801,134 @@ mod stage3b_tests {
         assert_eq!(doc.memory_usage().original_blocks, expected_blocks);
     }
     #[test]
+    fn prepared_growth_retains_bounded_spare_without_charging_history() {
+        let mut d = Document::new_bin(8, &[0x11]).unwrap();
+        let mut h = History::default();
+        let prepare = |d: &Document, start, byte, mode| {
+            d.edit_snapshot()
+                .unwrap()
+                .prepare_pattern(d.id(), d.version(), start, &[byte], 1, mode, &mut NoControl)
+                .unwrap()
+        };
+        let p = prepare(&d, 8, 0xaa, EditMode::Insert);
+        assert_eq!(p.replacement.as_ref().unwrap().capacity(), 9 + 1024 * 1024);
+        h.commit_prepared(&mut d, p).unwrap();
+        let capacity = d.data_capacity();
+        assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        // Replay must not remove the spare capacity required for future
+        // small appends; all allocations stay outside the commit boundary.
+        for redo in [false, true] {
+            let replay = h.prepare_move(d.id(), redo).unwrap();
+            let p = replay
+                .prepare(&d.edit_snapshot().unwrap(), d.version(), &mut NoControl)
+                .unwrap();
+            drop(replay);
+            h.commit_prepared(&mut d, p).unwrap();
+            assert_eq!(d.bounds().len(), if redo { 9 } else { 8 });
+            assert!(d.data_capacity() >= d.bounds().len());
+            assert!(d.data_capacity() <= d.bounds().len() + 1024 * 1024);
+            assert_eq!(h.summary(d.id()).bytes, ENTRY_OVERHEAD + 1);
+        }
+        assert_eq!(d.data_capacity(), capacity - 1);
+        assert_eq!(d.editable_byte(8), Some(0xaa));
+        let version = d.version();
+        let history = h.summary(d.id());
+        let p = prepare(&d, 8, 0xbb, EditMode::Overwrite);
+        assert_eq!(
+            p.replacement.as_ref().unwrap().capacity() as u64,
+            d.data_capacity()
+        );
+        drop(p); // Cancel after preparation, before commit.
+        assert_eq!(d.version(), version);
+        assert_eq!(h.summary(d.id()), history);
+        assert_eq!(d.editable_byte(8), Some(0xaa));
+        // Small subsequent inserts keep the same data capacity.
+        for _ in 0..4 {
+            let start = d.bounds().len();
+            batch(&mut h, &mut d, start, &[0xcc], 1, EditMode::Insert).unwrap();
+            assert_eq!(d.data_capacity(), capacity - 1);
+        }
+    }
+    #[test]
+    fn preview_before_after_and_history_cost_are_exact_and_read_only() {
+        let temp = Temp::new();
+        let mut d = file(&temp, "preview.bin", &[0, 0x11, 0x22, 0x33]);
+        let mut h = History::default();
+        let preview = |d: &Document, start, pattern: &[u8], len, mode| {
+            d.preview_pattern(d.id(), d.version(), start, pattern, len, mode)
+                .unwrap()
+        };
+        let p = preview(&d, 1, &[0x11, 0xff], 2, EditMode::Overwrite);
+        assert_eq!(p.before_first, [0x11, 0x22]);
+        assert_eq!(p.first, [0x11, 0xff]);
+        assert_eq!(
+            (
+                p.before_omitted,
+                p.omitted,
+                p.changed_bytes,
+                p.history_payload_bytes
+            ),
+            (0, 0, 1, 2)
+        );
+        assert!(p.before_last.is_empty() && p.last.is_empty());
+        batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite).unwrap();
+        batch(&mut h, &mut d, 0, &[0xee], 1, EditMode::Overwrite).unwrap();
+        undo(&mut h, &mut d).unwrap();
+        let version = d.version();
+        let history = h.summary(d.id());
+        let p = preview(&d, 1, &[0x11, 0xff], 2, EditMode::Overwrite);
+        assert_eq!(p.before_first, [0x11, 0xff]); // Current, not opening baseline.
+        assert_eq!(p.first, p.before_first);
+        assert_eq!((p.changed_bytes, p.history_payload_bytes), (0, 0));
+        assert!(
+            !batch(&mut h, &mut d, 1, &[0x11, 0xff], 2, EditMode::Overwrite)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(d.version(), version);
+        assert_eq!(h.summary(d.id()), history);
+        assert_eq!(h.summary(d.id()).redo, 1);
+
+        let base: Vec<u8> = (0..100).collect();
+        let d = file(&temp, "long-preview.bin", &base);
+        let p = preview(&d, 2, &[0xaa, 0xbb, 0xcc], 80, EditMode::Overwrite);
+        assert_eq!(p.before_first, base[2..18]);
+        assert_eq!(p.before_last, base[66..82]);
+        assert_eq!(
+            (p.before_omitted, p.omitted, p.history_payload_bytes),
+            (48, 48, 80)
+        );
+        let after: Vec<u8> = [0xaa, 0xbb, 0xcc].into_iter().cycle().take(80).collect();
+        assert_eq!(p.first, after[..16]);
+        assert_eq!(p.last, after[64..]);
+        for (d, start) in [
+            (&d, 100),
+            (&d, 8),
+            (&file(&temp, "empty-preview.bin", &[]), 0),
+        ] {
+            let p = preview(d, start, &[0xaa], 80, EditMode::Insert);
+            assert!(p.before_first.is_empty() && p.before_last.is_empty());
+            assert_eq!(
+                (p.before_omitted, p.omitted, p.history_payload_bytes),
+                (0, 48, 80)
+            );
+            assert_eq!(p.moved_bytes, d.bounds().len() - start);
+        }
+        let p = preview(&d, 0, &[0x11], 17, EditMode::Overwrite);
+        assert_eq!(
+            (p.before_first.len(), p.before_last.len(), p.before_omitted),
+            (16, 1, 0)
+        );
+        FAIL_ALLOC.with(|f| f.set(Some(2))); // after excerpts succeed, before allocation fails
+        let r = d.preview_pattern(d.id(), d.version(), 0, &[0x11], 80, EditMode::Overwrite);
+        FAIL_ALLOC.with(|f| f.set(None));
+        assert!(matches!(r, Err(Error::Allocation { .. })));
+        assert_eq!(bytes(&d), base);
+        assert_eq!(d.version(), 0);
+        assert!(!d.modified());
+    }
+
+    #[test]
     fn creation_parse_and_checked_preview_vectors() {
         let mut a = Document::new_bin(5, &[0x20]).unwrap();
         let b = Document::new_bin(5, &[0xff, 3]).unwrap();
@@ -1922,7 +2093,7 @@ mod stage3b_tests {
                 verify(&d, &base, &base);
                 redo(&mut h, &mut d).unwrap();
                 verify(&d, &expected, &base);
-                assert_eq!(std::fs::read(d.source().path()).unwrap(), base);
+                assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
             }
         }
         for length in [4, 5] {
@@ -1939,7 +2110,7 @@ mod stage3b_tests {
                 result.unwrap();
                 verify(&d, &[0, 0, 0, 0xaa, 0xbb], &base);
             }
-            assert_eq!(std::fs::read(d.source().path()).unwrap(), base);
+            assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
         }
         let base = [0, 0x11, 0x22, 0x33];
         let mut d = file(&temp, "same.bin", &base);
@@ -1966,7 +2137,7 @@ mod stage3b_tests {
         assert_eq!(h.summary(d.id()), summary);
         assert_eq!(d.version(), version);
         verify(&d, &[0, 0x11, 0xff, 0x33], &base);
-        assert_eq!(std::fs::read(d.source().path()).unwrap(), base);
+        assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
     }
     #[test]
     fn fixed_address_insert_marking_and_empty_source_replay() {
@@ -2012,7 +2183,7 @@ mod stage3b_tests {
             redo(&mut h, &mut d).unwrap();
             verify(&d, &expected, &base);
             assert_eq!(h.summary(d.id()).bytes, cost);
-            assert_eq!(std::fs::read(d.source().path()).unwrap(), base);
+            assert_eq!(std::fs::read(d.source_opt().unwrap().path()).unwrap(), base);
         }
         let mut base = vec![0; 4095];
         base.extend_from_slice(&[0x10, 0x20, 0x30]);
@@ -2562,8 +2733,14 @@ mod stage3b_tests {
                 assert!(s.bytes <= HISTORY_BYTES);
             }
         }
-        assert_eq!(std::fs::read(docs[0].source().path()).unwrap(), bases[0]);
-        assert_eq!(std::fs::read(docs[1].source().path()).unwrap(), bases[1]);
+        assert_eq!(
+            std::fs::read(docs[0].source_opt().unwrap().path()).unwrap(),
+            bases[0]
+        );
+        assert_eq!(
+            std::fs::read(docs[1].source_opt().unwrap().path()).unwrap(),
+            bases[1]
+        );
     }
     fn report_large(label: &str, d: &Document, h: &History, elapsed: std::time::Duration) {
         println!(
@@ -2735,9 +2912,18 @@ mod stage3b_tests {
         drop(read);
         let mut near = Document::new_bin(EDIT_LIMIT - 1, &[0]).unwrap();
         let n = near.bounds.len();
-        batch(&mut h, &mut near, n, &[1], 1, EditMode::Insert).unwrap();
+        large_batch(&mut h, &mut near, n, &[1], 1, EditMode::Insert);
         assert_eq!(near.bounds.len(), EDIT_LIMIT);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        assert_eq!(h.summary(near.id()).bytes, ENTRY_OVERHEAD + 1);
         assert!(batch(&mut h, &mut near, EDIT_LIMIT, &[1], 1, EditMode::Insert).is_err());
+        large_move(&mut h, &mut near, false);
+        assert_eq!(near.bounds.len(), n);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        large_move(&mut h, &mut near, true);
+        assert_eq!(near.bounds.len(), EDIT_LIMIT);
+        assert_eq!(near.data_capacity(), EDIT_LIMIT);
+        assert_eq!(near.editable_byte(n), Some(1));
         h.forget(near.id());
         drop(near);
         assert!(Document::new_bin(EDIT_LIMIT + 1, &[0]).is_err());

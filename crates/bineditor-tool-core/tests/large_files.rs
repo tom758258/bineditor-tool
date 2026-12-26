@@ -61,7 +61,10 @@ fn actual_bin_threshold_31() {
                 Permission::CapacityReadOnly
             }
         );
-        assert_eq!(doc.source().fingerprint().is_some(), n <= EDIT_LIMIT);
+        assert_eq!(
+            doc.source_opt().unwrap().fingerprint().is_some(),
+            n <= EDIT_LIMIT
+        );
         check_data(&mut doc, 0, &[0x92, 0]);
         check_data(&mut doc, PAGE_SIZE - 1, &[0x34, 0x56]);
         check_data(&mut doc, n - 2, &[0, 0x47]);
@@ -91,7 +94,7 @@ fn actual_sparse_bin_32() {
     let mut doc = Document::open(&path, OpenOptions::default()).unwrap();
     assert_eq!(doc.storage_kind(), StorageKind::Paged);
     assert_eq!(doc.permission(), Permission::CapacityReadOnly);
-    assert!(doc.source().fingerprint().is_none());
+    assert!(doc.source_opt().unwrap().fingerprint().is_none());
     check_data(&mut doc, g - 2, &[0, 0xaa, 0x55, 0]);
     for _ in 0..3 {
         check_data(&mut doc, g - 2, &[0, 0xaa, 0x55, 0]);
@@ -330,7 +333,10 @@ fn actual_short_record_capacity_34() {
         println!("34 initial {}", rss());
         let started = Instant::now();
         let mut doc = Document::open(&path, OpenOptions::default()).unwrap();
-        assert_eq!(doc.source().fingerprint(), Some(hash.finalize().into()));
+        assert_eq!(
+            doc.source_opt().unwrap().fingerprint(),
+            Some(hash.finalize().into())
+        );
         assert_eq!(doc.storage_kind(), StorageKind::Sparse);
         assert_eq!(doc.permission(), Permission::Editable);
         assert_eq!(doc.defined_bytes(), n);
@@ -402,7 +408,7 @@ fn actual_bin_overwrite_threshold_3a() {
         f.write_all(&[0x47]).unwrap();
         drop(f);
         let mut d = Document::open(&p, OpenOptions::default()).unwrap();
-        let orig = d.source().clone();
+        let orig = d.source_opt().unwrap().clone();
         let id = d.id();
         let mut h = History::default();
         let result = h.overwrite(&mut d, id, 0, n - 1, 0xaa, 0);
@@ -418,8 +424,8 @@ fn actual_bin_overwrite_threshold_3a() {
             assert_eq!(d.version(), 0);
             assert_eq!(h.summary(id).steps, 0);
         }
-        assert!(d.source().same_snapshot(&orig));
-        assert_eq!(d.source().fingerprint(), orig.fingerprint());
+        assert!(d.source_opt().unwrap().same_snapshot(&orig));
+        assert_eq!(d.source_opt().unwrap().fingerprint(), orig.fingerprint());
         let mut file = File::open(&p).unwrap();
         file.seek(SeekFrom::Start(n - 1)).unwrap();
         let mut b = [0];

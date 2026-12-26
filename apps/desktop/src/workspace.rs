@@ -481,9 +481,8 @@ fn open_request(
             return Ok(OpenOutcome::Format(probe));
         }
         let doc = Document::open_with_control(&request.path, request.options, control)?;
-        if !probe.same_snapshot(doc.source())
-            || probe.canonical_path() != doc.source().canonical_path()
-        {
+        let source = doc.source_opt().ok_or(Error::SourceChanged)?;
+        if !probe.same_snapshot(source) || probe.canonical_path() != source.canonical_path() {
             return Err(Error::SourceChanged);
         }
         Ok(OpenOutcome::Loaded(Box::new(doc)))
@@ -510,6 +509,12 @@ pub(crate) struct EditTarget {
     pub selection: Option<Selection>,
     pub len: u64,
 }
+// Preview metadata is bounded; keep it inline rather than add an infallible
+// heap allocation on the allocation-failure-sensitive preview path.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded preview metadata; no extra heap allocation"
+)]
 pub(crate) enum PreviewResult {
     Ready(EditPreview),
     Pending(u64),
@@ -787,7 +792,7 @@ impl Workspace {
                     "來源變更，請關閉舊頁再開 / Source changed; close old tab and reopen: {e}"
                 )),
             },
-            OpenOutcome::Loaded(doc) => match matching(doc.source(), &self.existing()) {
+            OpenOutcome::Loaded(doc) => match doc.source_opt().ok_or(Error::SourceChanged).and_then(|source| matching(source, &self.existing())) {
                 Ok(Some(id)) => {
                     if focus {
                         self.switch(id);
@@ -861,17 +866,18 @@ impl Workspace {
                 total: None,
             });
             let expected = match &outcome {
-                OpenOutcome::Loaded(doc) => doc.source(),
-                OpenOutcome::Repeat(source) | OpenOutcome::Format(source) => source,
+                OpenOutcome::Loaded(doc) => doc.source_opt(),
+                OpenOutcome::Repeat(source) | OpenOutcome::Format(source) => Some(source),
                 _ => unreachable!("only successful opens require acceptance checks"),
             };
             let result = if control.cancelled() {
                 Err(Error::Cancelled)
             } else {
                 SourceInfo::probe(&request.path).and_then(|current| {
-                    if expected.same_snapshot(&current)
-                        && expected.canonical_path() == current.canonical_path()
-                    {
+                    if expected.is_some_and(|source| {
+                        source.same_snapshot(&current)
+                            && source.canonical_path() == current.canonical_path()
+                    }) {
                         Ok(())
                     } else {
                         Err(Error::SourceChanged)
@@ -943,6 +949,29 @@ impl Workspace {
             && self
                 .active_tab()
                 .is_some_and(|t| t.can_edit() && Self::target_of(t) == target)
+    }
+    pub fn retry_target(&mut self, target: EditTarget) -> Result<(), Error> {
+        if self.edit_blocked() {
+            return Err(Self::busy_error());
+        }
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == target.id)
+            .filter(|t| t.can_edit() && Self::target_of(t) == target)
+            .ok_or(Error::StaleEdit)?;
+        if !tab.editable() {
+            return Err(Self::busy_error());
+        }
+        self.switch(target.id);
+        self.retain_edit_focus();
+        Ok(())
+    }
+    pub fn retry_target_name(&self, target: EditTarget) -> Option<String> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == target.id)
+            .map(Tab::source_label)
     }
     fn target_tab(&self, target: EditTarget) -> Result<&Tab, Error> {
         if !self.target_valid(target) {
@@ -1086,6 +1115,17 @@ impl Workspace {
             self.switch(id);
         }
         self.success("新增成功 / Created");
+    }
+    pub fn dialog_work_serial(&self) -> Option<u64> {
+        self.edit_work
+            .as_ref()
+            .filter(|_| self.completion_pending())
+            .map(|w| w.serial)
+    }
+    pub fn cancel_dialog_work(&mut self, serial: u64) {
+        if self.dialog_work_serial() == Some(serial) {
+            self.cancel_edit_work();
+        }
     }
     pub fn completion_pending(&self) -> bool {
         self.edit_work.as_ref().is_some_and(|w| {
@@ -1362,21 +1402,21 @@ impl Workspace {
                 return Ok(());
             }
             let replay = self.history.prepare_move(core_id, redo)?;
-            let work_len = match replay.mode {
-                EditMode::Overwrite => replay.range.len(),
+            let work_len = match replay.mode() {
+                EditMode::Overwrite => replay.range().len(),
                 EditMode::Insert => {
                     let new_len = if redo {
                         target
                             .len
-                            .checked_add(replay.range.len())
+                            .checked_add(replay.range().len())
                             .ok_or(Error::Overflow)?
                     } else {
                         target
                             .len
-                            .checked_sub(replay.range.len())
+                            .checked_sub(replay.range().len())
                             .ok_or(Error::StaleEdit)?
                     };
-                    Self::insertion_work(t, replay.range.start(), new_len)
+                    Self::insertion_work(t, replay.range().start(), new_len)
                 }
             };
             if work_len > SYNC_EDIT_BYTES {
@@ -2180,7 +2220,7 @@ pub(crate) mod tests {
             job: task(ctx, "controlled-checked-open", move |_| {
                 let outcome = if wait.recv().is_ok() {
                     let checked = if repeat {
-                        OpenOutcome::Repeat(doc.source().clone())
+                        OpenOutcome::Repeat(doc.source_opt().unwrap().clone())
                     } else {
                         OpenOutcome::Loaded(Box::new(doc))
                     };
@@ -2244,6 +2284,168 @@ pub(crate) mod tests {
                 w.take_preview(serial).unwrap().unwrap()
             }
         }
+    }
+
+    #[test]
+    #[ignore = "manual real 240 MiB Workspace timing"]
+    fn phase3b_tail_work_benchmark() {
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let n = 240 * 1024 * 1024;
+        let started = Instant::now();
+        w.new_bin(n, vec![0x44], AddressUnit::Byte, &ctx).unwrap();
+        while w.editing() {
+            w.poll(&ctx);
+            assert!(started.elapsed() < Duration::from_secs(90));
+            thread::sleep(Duration::from_millis(1));
+        }
+        w.take_edit_completion().unwrap().unwrap();
+        let a = w.active.unwrap();
+        w.new_bin(8, vec![0x22], AddressUnit::Byte, &ctx).unwrap();
+        let b = w.active.unwrap();
+        w.switch(a);
+        w.toggle_mode();
+        for i in 0..4 {
+            for step in ["insert", "undo", "redo"] {
+                let old_len = w.active_tab().unwrap().position.bounds.len();
+                let old_cap = w
+                    .active_tab()
+                    .unwrap()
+                    .doc
+                    .as_ref()
+                    .unwrap()
+                    .data_capacity();
+                let start = if i % 2 == 0 { old_len } else { old_len - 3 };
+                let begin = Instant::now();
+                match step {
+                    "insert" if i % 2 == 0 => {
+                        let target = w.edit_target().unwrap();
+                        let p = w
+                            .preview(target, start, &[0xab], 1, EditMode::Insert)
+                            .unwrap();
+                        w.submit(target, &p, vec![0xab], &ctx).unwrap();
+                    }
+                    "insert" => {
+                        w.active_tab_mut().unwrap().position.choose(start, false, 1);
+                        assert!(w.type_byte(start, 0xab, i * 1000, &ctx));
+                    }
+                    "undo" => w.history_move_with_context(false, &ctx),
+                    "redo" => w.history_move_with_context(true, &ctx),
+                    _ => unreachable!(),
+                }
+                let dispatch_ms = begin.elapsed().as_secs_f64() * 1000.;
+                let background = w.editing();
+                let other_ms = if background {
+                    let other = Instant::now();
+                    w.switch(b);
+                    assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0x22));
+                    w.active_tab_mut().unwrap().position.choose(1, false, 1);
+                    assert!(w.type_byte(1, 0x77 + i as u8, i * 1000, &ctx));
+                    assert_eq!(w.active_tab().unwrap().cell(1), Cell::Data(0x77 + i as u8));
+                    w.switch(a);
+                    other.elapsed().as_secs_f64() * 1000.
+                } else {
+                    0.
+                };
+                while w.editing() {
+                    w.poll(&ctx);
+                    assert!(begin.elapsed() < Duration::from_secs(90));
+                    thread::sleep(Duration::from_millis(1));
+                }
+                if let Some(result) = w.take_edit_completion() {
+                    result.unwrap();
+                }
+                assert!(w.failure.is_none(), "{:?}", w.failure);
+                let t = w.active_tab().unwrap();
+                let len = t.position.bounds.len();
+                let cap = t.doc.as_ref().unwrap().data_capacity();
+                assert_eq!(
+                    len,
+                    if step == "undo" {
+                        old_len - 1
+                    } else {
+                        old_len + 1
+                    }
+                );
+                println!(
+                    "i={i} {step}: len {old_len}->{len}; cap {old_cap}->{cap}; bg={background}; dispatch_ms={dispatch_ms:.3}; other_tab_ms={other_ms:.3}; total_ms={:.3}; rebuilt_data_bytes={}",
+                    begin.elapsed().as_secs_f64() * 1000.,
+                    if background { len } else { 0 }
+                );
+            }
+        }
+        assert_eq!(w.active_tab().unwrap().position.bounds.len(), n + 4);
+    }
+
+    #[test]
+    fn phase3b_dialog_cancel_serial_does_not_cancel_next_work() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![0x20], AddressUnit::Byte, &c).unwrap();
+        let first = hold_dialog_edit(&mut w, &c, false);
+        let first_id = w.dialog_work_serial().unwrap();
+        first.send(()).unwrap();
+        wait_for_edit_finished(&w);
+        w.cancel_dialog_work(first_id);
+        w.poll(&c);
+        assert!(matches!(w.take_edit_completion(), Some(Err(_))));
+        assert_eq!(w.dialog_work_serial(), None);
+        assert_eq!(data(w.active_tab().unwrap()), [0x20; 4]);
+
+        let second = hold_dialog_edit(&mut w, &c, false);
+        let second_id = w.dialog_work_serial().unwrap();
+        assert_ne!(first_id, second_id);
+        w.cancel_dialog_work(first_id);
+        second.send(()).unwrap();
+        wait_for_edit_finished(&w);
+        w.poll(&c);
+        assert!(matches!(w.take_edit_completion(), Some(Ok(()))));
+        assert_eq!(data(w.active_tab().unwrap()), [0xaa; 4]);
+    }
+
+    #[test]
+    fn phase3b_retry_target_switches_only_exact_original() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let a_path = tmp.file("retry.bin", &[0, 1, 2, 3]);
+        let mut w = Workspace::default();
+        open(&mut w, a_path.clone(), OpenOptions::default(), &c);
+        let a = w.active.unwrap();
+        w.active_tab_mut().unwrap().position.choose(1, false, 1);
+        let target = w.edit_target().unwrap();
+        w.new_bin(4, vec![0x20], AddressUnit::Byte, &c).unwrap();
+        let b = w.active.unwrap();
+        assert!(w.type_byte(0, 0x99, 0, &c));
+        let b_version = w.active_tab().unwrap().version;
+        assert!(w.retry_target(target).is_ok());
+        assert_eq!(w.active, Some(a));
+        assert_eq!(w.edit_target(), Some(target));
+        w.switch(b);
+        assert_eq!(w.active_tab().unwrap().version, b_version);
+        assert_eq!(data(w.active_tab().unwrap()), [0x99, 0x20, 0x20, 0x20]);
+
+        // Same document, changed selection/version: never redirect or submit.
+        w.switch(a);
+        w.active_tab_mut().unwrap().position.choose(2, false, 1);
+        w.switch(b);
+        assert!(matches!(w.retry_target(target), Err(Error::StaleEdit)));
+        assert_eq!(w.active, Some(b));
+        w.switch(a);
+        w.active_tab_mut().unwrap().position.choose(1, false, 1);
+        assert!(w.type_byte(1, 0x44, 0, &c));
+        w.active_tab_mut().unwrap().position.choose(1, false, 1);
+        w.switch(b);
+        assert!(matches!(w.retry_target(target), Err(Error::StaleEdit)));
+        assert_eq!(w.active, Some(b));
+
+        w.request_close(Close::Page(a));
+        w.answer_discard(true);
+        open(&mut w, a_path, OpenOptions::default(), &c);
+        assert_ne!(w.active, Some(a));
+        w.switch(b);
+        assert!(matches!(w.retry_target(target), Err(Error::StaleEdit)));
+        assert_eq!(w.active, Some(b));
+        assert_eq!(data(w.active_tab().unwrap()), [0x99, 0x20, 0x20, 0x20]);
     }
 
     #[test]
@@ -2432,6 +2634,51 @@ pub(crate) mod tests {
         .unwrap();
         let signal = ws.edit_work.as_ref().unwrap().job.signal.clone();
         (release, move || signal.cancelled())
+    }
+
+    pub(crate) fn hold_dialog_edit(
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        fail: bool,
+    ) -> mpsc::Sender<()> {
+        let target = ws.edit_target().unwrap();
+        let t = ws.active_tab().unwrap();
+        let snapshot = t.doc.as_ref().unwrap().edit_snapshot().unwrap();
+        let id = t.core_id;
+        let (release, wait) = mpsc::channel();
+        ws.start_preparation(
+            target,
+            Placement::Batch(target.selection),
+            true,
+            ctx,
+            move |c| {
+                wait.recv().map_err(|_| Error::Cancelled)?;
+                let prepared = snapshot.prepare_pattern(
+                    id,
+                    target.version,
+                    0,
+                    &[0xaa],
+                    target.len,
+                    EditMode::Overwrite,
+                    c,
+                )?;
+                if fail {
+                    return Err(Error::Allocation {
+                        requested: target.len,
+                    });
+                }
+                Ok(prepared)
+            },
+        )
+        .unwrap();
+        release
+    }
+    pub(crate) fn wait_for_edit_finished(ws: &Workspace) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ws.edit_work.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < end, "edit worker not finished");
+            std::thread::yield_now();
+        }
     }
 
     pub(crate) fn hold_actual_open(

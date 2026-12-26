@@ -12,7 +12,7 @@ as the original fonts. No system-font installation or runtime file access is req
 
 The Noto Sans TC variable font is instantiated at weight 400 and subset with
 FontTools 4.61.1 to printable ASCII, phase-2 and 3A/3B UI labels, punctuation (including
-the gap/pending markers), and representative Traditional Chinese filenames.
+the gap/pending markers, preview and range/error labels), and representative Traditional Chinese filenames.
 The family is renamed `BinEditor UI Sans TC`. JetBrains Mono Regular retains
 its original renamed printable ASCII subset, `BinEditor Demo Mono`. Fixed-width
 ASCII data uses this font first; symbols and additional path characters use the
@@ -20,6 +20,6 @@ UI subset and eframe's native system-font fallback. Arbitrary characters need
 an appropriate system font; there is no guarantee every Unicode glyph is installed.
 
 上述兩份內嵌字型為依 SIL OFL 1.1 授權修改、重新命名的子集，固定來源及授權見表。
-Noto Sans TC 採 400 字重，涵蓋可列印 ASCII、階段 2 及 3A／3B 標籤、空缺與等待標記及
+Noto Sans TC 採 400 字重，涵蓋可列印 ASCII、階段 2 及 3A／3B 標籤、空缺與等待標記、預覽及範圍／錯誤提示與
 代表性繁中檔名。JetBrains Mono 保留 ASCII 等寬子集。其他路徑字元由 eframe
 原生系統字型回退，須在系統安裝適當字型，不保證所有 Unicode 字元皆可呈現。

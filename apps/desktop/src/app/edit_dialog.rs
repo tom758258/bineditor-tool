@@ -1,7 +1,7 @@
 use super::{Radix, UNIT_OPTIONS, model};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
-    AddressUnit, EDIT_LIMIT, EditMode, EditPreview, Error, parse_hex_pattern,
+    AddressUnit, EDIT_LIMIT, EditMode, EditPreview, Error, checked_group_length, parse_hex_pattern,
 };
 use eframe::egui::{self, Key, Modifiers};
 
@@ -37,12 +37,74 @@ enum Amount {
 // distinction between extending an overwrite and using an insertion.
 fn pattern_error(mode: EditMode, error: &Error) -> String {
     if mode == EditMode::Overwrite
-        && matches!(error, Error::OutOfBounds { requested, bounds } if requested.end() > bounds.end())
+        && let Error::OutOfBounds { requested, bounds } = error
+        && requested.end() > bounds.end()
     {
-        format!("請先擴大檔案，再覆寫 / Expand file first before overwriting: {error}")
+        let eof = if bounds.is_empty() {
+            "空檔 / Empty file".to_owned()
+        } else {
+            format!("0x{:X}", bounds.end() - 1)
+        };
+        format!(
+            "請先擴大檔案，再覆寫 / Expand file first before overwriting: 要求 / Requested 0x{:X}～0x{:X}, 檔尾 / EOF {eof}, 還差 / Missing {} Bytes",
+            requested.start(),
+            requested.end() - 1,
+            dual(requested.end() - bounds.end())
+        )
     } else {
         error.to_string()
     }
+}
+
+#[derive(Default)]
+struct ParsedPattern(Option<Result<Vec<u8>, Error>>);
+impl ParsedPattern {
+    fn invalidate(&mut self) {
+        self.0 = None;
+    }
+    fn ensure(&mut self, text: &str) {
+        self.0.get_or_insert_with(|| parse_hex_pattern(text));
+    }
+    fn allocation_failed(&self) -> bool {
+        matches!(self.0, Some(Err(Error::Allocation { .. })))
+    }
+    fn bytes(&self) -> Result<&[u8], String> {
+        self.0
+            .as_ref()
+            .expect("pattern refreshed after input")
+            .as_deref()
+            .map_err(ToString::to_string)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_PATTERN_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(super) fn fail_next_pattern_copy() {
+    FAIL_NEXT_PATTERN_COPY.set(true);
+}
+
+// Work owns its input after launch; retain the cached parse in the dialog
+// for retry. Allocate only on preview launch or explicit submission.
+fn copy_pattern(pattern: &[u8]) -> Result<Vec<u8>, String> {
+    let error = || {
+        format!(
+            "無法配置記憶體 / Cannot allocate pattern: {} Bytes",
+            pattern.len()
+        )
+    };
+    #[cfg(test)]
+    if FAIL_NEXT_PATTERN_COPY.replace(false) {
+        return Err(error());
+    }
+    let mut owned = Vec::new();
+    owned
+        .try_reserve_exact(pattern.len())
+        .map_err(|_| error())?;
+    owned.extend_from_slice(pattern);
+    Ok(owned)
 }
 
 fn dual(n: u64) -> String {
@@ -73,11 +135,11 @@ fn repeated_confirmation(ctx: &egui::Context) -> bool {
         })
     })
 }
-fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> bool {
+fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool, bool) {
     let r = ui.text_edit_singleline(value);
-    enter && (r.has_focus() || r.lost_focus())
+    (enter && (r.has_focus() || r.lost_focus()), r.changed())
 }
-fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: &mut bool) {
+fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: &mut bool) -> bool {
     let mut output = egui::TextEdit::multiline(text)
         .desired_rows(2)
         .desired_width(f32::INFINITY)
@@ -94,6 +156,7 @@ fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: &mut bool) {
             )));
         output.state.store(ui.ctx(), output.response.id);
     }
+    output.response.changed()
 }
 fn edit_color(ui: &egui::Ui, insert: bool) -> egui::Color32 {
     match (ui.visuals().dark_mode, insert) {
@@ -131,7 +194,8 @@ pub(super) enum DialogAction {
 }
 pub(super) struct NewDialog {
     pub size: String,
-    pub pattern: String,
+    pattern: String,
+    parsed: ParsedPattern,
     pub unit: AddressUnit,
     pub inclusive_end: bool,
     radix: Radix,
@@ -143,6 +207,7 @@ impl Default for NewDialog {
         Self {
             size: "1".into(),
             pattern: "20".into(),
+            parsed: ParsedPattern::default(),
             unit: AddressUnit::Byte,
             inclusive_end: false,
             radix: Radix::Dec,
@@ -152,22 +217,28 @@ impl Default for NewDialog {
     }
 }
 impl NewDialog {
+    #[cfg(test)]
+    pub(super) fn set_pattern(&mut self, text: &str) {
+        self.pattern = text.to_owned();
+        self.parsed.invalidate();
+        self.error = None;
+    }
     pub(super) fn retry(&mut self, error: String) {
         self.error = Some(error);
     }
-    pub(super) fn calculate(&self) -> Result<(u64, Vec<u8>), String> {
+    fn calculate(&self) -> Result<(u64, &[u8]), String> {
         let v = model::parse(&self.size, self.radix).map_err(str::to_owned)?;
         let n = if self.inclusive_end {
-            v.checked_add(1)
-                .and_then(|v| v.checked_mul(self.unit.bytes()))
-                .ok_or("數值溢位 / Number overflow")?
+            self.unit
+                .inclusive_end_length(v)
+                .map_err(|_| "數值溢位 / Number overflow")?
         } else {
             v
         };
         if n == 0 || n > EDIT_LIMIT {
             return Err(format!("大小無效 / Invalid size: 1 … {EDIT_LIMIT} Bytes"));
         }
-        let pattern = parse_hex_pattern(&self.pattern).map_err(|e| e.to_string())?;
+        let pattern = self.parsed.bytes()?;
         Ok((n, pattern))
     }
     pub(super) fn draw(
@@ -175,6 +246,7 @@ impl NewDialog {
         ui: &mut egui::Ui,
         ws: &mut Workspace,
         ime: bool,
+        allow_submit: bool,
     ) -> DialogAction {
         let enter = fresh_key(ui.ctx(), Key::Enter);
         let mut move_focus = false;
@@ -182,17 +254,12 @@ impl NewDialog {
         let old_value = model::parse(&self.size, old_radix).ok();
         ui.heading("新增 BIN / New BIN");
         ui.label(super::MEMORY_NOTICE);
-        let before = (
-            self.size.clone(),
-            self.pattern.clone(),
-            self.inclusive_end,
-            self.unit,
-            self.radix,
-        );
+        let before = (self.inclusive_end, self.unit, self.radix);
+        let mut input_changed = false;
         egui::ScrollArea::vertical()
             .max_height((ui.ctx().content_rect().height() * 0.62).clamp(100., 400.))
             .show(ui, |ui| {
-                let fields = |ui: &mut egui::Ui, d: &mut Self| {
+                let mut fields = |ui: &mut egui::Ui, d: &mut Self| {
                     ui.horizontal_wrapped(|ui| {
                         ui.radio_value(&mut d.inclusive_end, false, "大小 (Bytes) / Size");
                         ui.radio_value(
@@ -229,11 +296,18 @@ impl NewDialog {
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
                     ui.label("初始填值 (HEX) / Initial pattern");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut d.pattern)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let pattern_changed = ui
+                        .add(
+                            egui::TextEdit::multiline(&mut d.pattern)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                    if pattern_changed {
+                        d.parsed.invalidate();
+                    }
+                    input_changed |= r.changed() || pattern_changed;
+                    d.parsed.ensure(&d.pattern);
 
                     field_enter
                 };
@@ -241,7 +315,7 @@ impl NewDialog {
                     Ok((n, pattern)) => {
                         ui.label(format!("結果大小 / Result size: {} Bytes", dual(n)));
                         ui.label(format!("新增 / Added: Byte 0x0～0x{:X}", n - 1));
-                        let (first, last, omitted) = pattern_sample(n, &pattern);
+                        let (first, last, omitted) = pattern_sample(n, pattern);
                         sample(ui, &first, &last, omitted, edit_color(ui, true));
                     }
                     Err(e) => {
@@ -259,34 +333,28 @@ impl NewDialog {
                     preview(ui, self);
                 }
             });
-        if before
-            != (
-                self.size.clone(),
-                self.pattern.clone(),
-                self.inclusive_end,
-                self.unit,
-                self.radix,
-            )
-        {
+        if input_changed || before != (self.inclusive_end, self.unit, self.radix) {
             self.error = None;
         }
         if let Some(e) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }
-        let valid = self.calculate();
+        let valid = self.calculate().is_ok();
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
-            let able = valid.is_ok() && !ime && !ws.editing();
+            let able = valid && !ime && !ws.editing() && allow_submit;
             let submit = ui.add_enabled(able, egui::Button::new("建立 / Create"));
             if move_focus && able {
                 submit.request_focus();
             }
-            if submit.clicked()
-                && !move_focus
-                && !repeated_confirmation(ui.ctx())
-                && let Ok((n, pattern)) = valid
-            {
-                match ws.new_bin(n, pattern, self.unit, ui.ctx()) {
+            if submit.clicked() && !move_focus && !repeated_confirmation(ui.ctx()) && allow_submit {
+                let result = self
+                    .calculate()
+                    .and_then(|(n, p)| Ok((n, copy_pattern(p)?)));
+                match result.and_then(|(n, p)| {
+                    ws.new_bin(n, p, self.unit, ui.ctx())
+                        .map_err(|e| e.to_string())
+                }) {
                     Ok(()) => {
                         action = if ws.completion_pending() {
                             DialogAction::Pending
@@ -294,8 +362,14 @@ impl NewDialog {
                             DialogAction::Close
                         }
                     }
-                    Err(e) => self.error = Some(e.to_string()),
+                    Err(e) => self.error = Some(e),
                 }
+            }
+            if self.parsed.allocation_failed() && ui.button("重試預覽 / Retry preview").clicked()
+            {
+                self.parsed.invalidate();
+                self.error = None;
+                ui.ctx().request_repaint();
             }
             if ui.button("取消 / Cancel").clicked() {
                 action = DialogAction::Close;
@@ -305,7 +379,6 @@ impl NewDialog {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Params {
     pattern: String,
     quantity: String,
@@ -314,11 +387,17 @@ struct Params {
     kind: EditKind,
     append: bool,
 }
-struct Request {
+struct Request<'a> {
     start: u64,
     length: u64,
-    pattern: Vec<u8>,
+    pattern: &'a [u8],
 }
+// Preview metadata is bounded; keep it inline rather than add an infallible
+// heap allocation on the allocation-failure-sensitive preview path.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "bounded preview metadata; no extra heap allocation"
+)]
 enum State {
     Idle,
     Pending(u64),
@@ -330,7 +409,7 @@ pub(super) struct PatternDialog {
     pub name: String,
     pub inline: bool,
     params: Params,
-    observed: Option<Params>,
+    parsed: ParsedPattern,
     state: State,
     confirmed: bool,
     fresh: bool,
@@ -358,7 +437,7 @@ impl PatternDialog {
                 kind,
                 append,
             },
-            observed: None,
+            parsed: ParsedPattern::default(),
             state: State::Idle,
             confirmed: false,
             fresh: true,
@@ -371,6 +450,7 @@ impl PatternDialog {
             self.params
                 .pattern
                 .push(char::from_digit(n as u32, 16).unwrap().to_ascii_uppercase());
+            self.parsed.invalidate();
         }
     }
     pub(super) fn cancel(&mut self, ws: &mut Workspace) {
@@ -382,10 +462,11 @@ impl PatternDialog {
     }
     pub(super) fn retry(&mut self, ws: &mut Workspace, error: String) {
         self.cancel(ws);
+        self.fresh = true;
         self.error = Some(error);
     }
-    fn request(&self) -> Result<Request, String> {
-        let pattern = parse_hex_pattern(&self.params.pattern).map_err(|e| e.to_string())?;
+    fn request(&self) -> Result<Request<'_>, String> {
+        let pattern = self.parsed.bytes()?;
         let start = if self.params.append && self.params.kind == EditKind::Insert {
             self.target.len
         } else if let Some(s) = self.target.selection {
@@ -403,10 +484,12 @@ impl PatternDialog {
         } else {
             match self.params.amount {
                 Amount::Once => pattern.len() as u64,
-                Amount::Groups => model::parse(&self.params.quantity, self.params.radix)
-                    .map_err(str::to_owned)?
-                    .checked_mul(pattern.len() as u64)
-                    .ok_or("數值溢位 / Number overflow")?,
+                Amount::Groups => checked_group_length(
+                    model::parse(&self.params.quantity, self.params.radix)
+                        .map_err(str::to_owned)?,
+                    pattern.len() as u64,
+                )
+                .map_err(|_| "數值溢位 / Number overflow")?,
                 Amount::Bytes => {
                     model::parse(&self.params.quantity, self.params.radix).map_err(str::to_owned)?
                 }
@@ -435,10 +518,9 @@ impl PatternDialog {
                 preview.range.len() - overlap
             })
     }
-    fn observe(&mut self, ws: &mut Workspace) {
-        if self.observed.as_ref() != Some(&self.params) {
+    fn observe(&mut self, ws: &mut Workspace, changed: bool) {
+        if changed {
             self.cancel(ws);
-            self.observed = Some(self.params.clone());
             self.error = None;
         }
         if let State::Pending(serial) = self.state
@@ -458,13 +540,16 @@ impl PatternDialog {
         if !matches!(self.state, State::Idle) || ws.editing() || self.rounding.is_some() {
             return;
         }
-        self.state = match self.request() {
+        self.state = match self
+            .request()
+            .and_then(|r| Ok((r.start, r.length, copy_pattern(r.pattern)?)))
+        {
             Err(e) => State::Error(e),
-            Ok(r) => match ws.request_preview(
+            Ok((start, length, pattern)) => match ws.request_preview(
                 self.target,
-                r.start,
-                r.pattern,
-                r.length,
+                start,
+                pattern,
+                length,
                 self.params.kind.mode(),
                 ctx,
             ) {
@@ -474,7 +559,15 @@ impl PatternDialog {
             },
         };
     }
-    fn controls(&mut self, ui: &mut egui::Ui, enter: bool) -> bool {
+    fn controls(&mut self, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
+        let before = (
+            self.params.kind,
+            self.params.append,
+            self.params.amount,
+            self.params.radix,
+            self.rounding,
+        );
+        let mut quantity_changed = false;
         let before_amount = self.params.amount;
         let old_radix = self.params.radix;
         let old_value = model::parse(&self.params.quantity, old_radix).ok();
@@ -489,11 +582,12 @@ impl PatternDialog {
             self.params.append = false;
         }
         ui.label("HEX 序列 / HEX pattern");
-        let before_pattern = self.params.pattern.clone();
-        pattern_field(ui, &mut self.params.pattern, &mut self.fresh);
-        if self.params.pattern != before_pattern {
+        let pattern_changed = pattern_field(ui, &mut self.params.pattern, &mut self.fresh);
+        if pattern_changed {
             self.rounding = None;
+            self.parsed.invalidate();
         }
+        self.parsed.ensure(&self.params.pattern);
         let mut move_focus = false;
         if self.params.kind != EditKind::Fill {
             ui.horizontal_wrapped(|ui| {
@@ -507,10 +601,10 @@ impl PatternDialog {
             });
             if before_amount != self.params.amount {
                 self.rounding = None;
-                if let (Ok(p), Some(v)) = (parse_hex_pattern(&self.params.pattern), old_value) {
+                if let (Ok(p), Some(v)) = (self.parsed.bytes(), old_value) {
                     let n = p.len() as u64;
                     let converted = match (before_amount, self.params.amount) {
-                        (Amount::Groups, Amount::Bytes) => v.checked_mul(n),
+                        (Amount::Groups, Amount::Bytes) => checked_group_length(v, n).ok(),
                         (Amount::Bytes, Amount::Groups) if v % n == 0 => Some(v / n),
                         (Amount::Bytes, Amount::Groups) => {
                             self.params.amount = Amount::Bytes;
@@ -548,9 +642,8 @@ impl PatternDialog {
                         v.to_string()
                     };
                 }
-                let before = self.params.quantity.clone();
-                move_focus = input(ui, &mut self.params.quantity, enter);
-                if before != self.params.quantity {
+                (move_focus, quantity_changed) = input(ui, &mut self.params.quantity, enter);
+                if quantity_changed {
                     self.rounding = None;
                 }
             }
@@ -582,7 +675,19 @@ impl PatternDialog {
         } else {
             self.rounding = None;
         }
-        move_focus
+        (
+            move_focus,
+            quantity_changed
+                || pattern_changed
+                || before
+                    != (
+                        self.params.kind,
+                        self.params.append,
+                        self.params.amount,
+                        self.params.radix,
+                        self.rounding,
+                    ),
+        )
     }
     pub(super) fn preview_pending(&self) -> bool {
         matches!(self.state, State::Pending(_))
@@ -651,19 +756,40 @@ impl PatternDialog {
                         ),
                     );
                 }
-                ui.label(format!(
-                    "選區外 / Outside selection: {} Bytes",
-                    dual(self.outside(p))
-                ));
+                if self.target.selection.is_some_and(|s| s.range().len() > 1) {
+                    ui.label(format!(
+                        "選區外 / Outside selection: {} Bytes",
+                        dual(self.outside(p))
+                    ));
+                } else {
+                    ui.label(if self.params.append {
+                        "檔尾起點 / Starting at EOF"
+                    } else {
+                        "游標起點 / Starting at cursor"
+                    });
+                }
                 if p.changed_bytes == 0 && p.mode == EditMode::Overwrite {
                     ui.label("無變更 / No change");
                 }
+                ui.label("修改前 / Before");
+                if p.before_first.is_empty() {
+                    ui.label("無原值 / No previous Bytes");
+                } else {
+                    sample(
+                        ui,
+                        &p.before_first,
+                        &p.before_last,
+                        p.before_omitted,
+                        ui.visuals().text_color(),
+                    );
+                }
+                ui.label("修改後 / After");
                 let color = edit_color(ui, p.mode == EditMode::Insert);
                 sample(ui, &p.first, &p.last, p.omitted, color);
                 ui.label("保留 / Retained: unchanged outside write or moved range");
                 ui.label(format!(
                     "歷史資料 / History payload: {} Bytes; allocation checked at commit",
-                    dual(p.range.len())
+                    dual(p.history_payload_bytes)
                 ));
                 if let Some(sel) = self.target.selection {
                     ui.label(format!(
@@ -680,6 +806,7 @@ impl PatternDialog {
         ui: &mut egui::Ui,
         ws: &mut Workspace,
         ime: bool,
+        allow_submit: bool,
     ) -> DialogAction {
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
@@ -690,25 +817,43 @@ impl PatternDialog {
             "重複寫入 / Repeat write"
         });
         let available = ui.available_width();
+        // Keep the bottom confirmation and actions visible even when the
+        // two excerpts fill the scroll area, a retry adds an error, or the
+        // original multi-Byte selection needs an outside-range confirmation.
+        let footer = 46.
+            + if self.error.is_some() { 52. } else { 0. }
+            + if self.target.selection.is_some_and(|s| s.range().len() > 1) {
+                30.
+            } else {
+                0.
+            };
         let height = if self.inline {
-            (ui.available_height() - 45.).max(40.)
+            (ui.available_height() - footer).max(36.)
         } else {
-            (ctx.content_rect().height() * 0.57).clamp(110., 440.)
+            (ctx.content_rect().height() * 0.51)
+                .min((ui.available_height() - footer).max(64.))
+                .clamp(64., 360.)
         };
         egui::ScrollArea::vertical()
             .max_height(height)
             .show(ui, |ui| {
                 if available >= 780. {
                     ui.columns(2, |cols| {
-                        move_focus = self.controls(&mut cols[0], enter);
-                        self.observe(ws);
-                        self.update_preview(ws, &ctx);
+                        let changed;
+                        (move_focus, changed) = self.controls(&mut cols[0], enter);
+                        self.observe(ws, changed);
+                        if allow_submit {
+                            self.update_preview(ws, &ctx);
+                        }
                         self.preview_ui(&mut cols[1], ws);
                     });
                 } else {
-                    move_focus = self.controls(ui, enter);
-                    self.observe(ws);
-                    self.update_preview(ws, &ctx);
+                    let changed;
+                    (move_focus, changed) = self.controls(ui, enter);
+                    self.observe(ws, changed);
+                    if allow_submit {
+                        self.update_preview(ws, &ctx);
+                    }
                     ui.separator();
                     self.preview_ui(ui, ws);
                 }
@@ -724,7 +869,12 @@ impl PatternDialog {
             );
         }
         if let Some(e) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            egui::ScrollArea::vertical()
+                .id_salt("pattern-error")
+                .max_height(42.)
+                .show(ui, |ui| {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                });
         }
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
@@ -732,7 +882,8 @@ impl PatternDialog {
                 && self.rounding.is_none()
                 && (outside == 0 || self.confirmed)
                 && !ime
-                && !ws.editing();
+                && !ws.editing()
+                && allow_submit;
             let label = match &self.state {
                 State::Ready(p) => format!("{} {} Bytes", self.params.kind.label(), p.range.len()),
                 _ => "套用 / Apply".into(),
@@ -744,10 +895,14 @@ impl PatternDialog {
             if response.clicked()
                 && !move_focus
                 && !repeated_confirmation(&ctx)
+                && allow_submit
                 && let State::Ready(p) = &self.state
-                && let Ok(r) = self.request()
             {
-                match ws.submit(self.target, p, r.pattern, &ctx) {
+                let result = self.request().and_then(|r| copy_pattern(r.pattern));
+                match result.and_then(|pattern| {
+                    ws.submit(self.target, p, pattern, &ctx)
+                        .map_err(|e| pattern_error(self.params.kind.mode(), &e))
+                }) {
                     Ok(()) => {
                         action = if ws.completion_pending() {
                             DialogAction::Pending
@@ -755,13 +910,16 @@ impl PatternDialog {
                             DialogAction::Close
                         }
                     }
-                    Err(e) => self.error = Some(pattern_error(self.params.kind.mode(), &e)),
+                    Err(e) => self.error = Some(e),
                 }
             }
             if matches!(self.state, State::Error(_))
                 && ui.button("重試預覽 / Retry preview").clicked()
             {
                 self.cancel(ws);
+                if self.parsed.bytes().is_err() {
+                    self.parsed.invalidate();
+                }
                 self.error = None;
                 ctx.request_repaint();
             }
@@ -784,7 +942,12 @@ mod tests {
             requested: bineditor_tool_core::ByteRange::new(3, 5).unwrap(),
             bounds: bineditor_tool_core::ByteRange::new(0, 4).unwrap(),
         };
-        assert!(pattern_error(EditMode::Overwrite, &error).contains("Expand file first"));
+        let hint = pattern_error(EditMode::Overwrite, &error);
+        assert!(hint.contains("Expand file first"));
+        assert!(hint.contains("0x3～0x4"));
+        assert!(hint.contains("EOF 0x3"));
+        assert!(hint.contains("Missing 0x1 (1) Bytes"));
+        assert!(!hint.contains("ByteRange"));
         assert_eq!(pattern_error(EditMode::Insert, &error), error.to_string());
         for error in [
             Error::StaleEdit,
@@ -812,6 +975,7 @@ mod tests {
             size: "FF".into(),
             ..NewDialog::default()
         };
+        d.parsed.ensure(&d.pattern);
         assert_eq!(d.calculate().unwrap().0, 512);
         d.unit = AddressUnit::FourBytes;
         d.size = "0".into();
@@ -819,10 +983,12 @@ mod tests {
         d.inclusive_end = false;
         d.size = "5".into();
         d.pattern = "FF 03".into();
+        d.parsed.invalidate();
+        d.parsed.ensure(&d.pattern);
         let (len, p) = d.calculate().unwrap();
         assert_eq!(len, 5);
         assert_eq!(
-            pattern_sample(len, &p),
+            pattern_sample(len, p),
             (vec![0xff, 3, 0xff, 3, 0xff], vec![], 0)
         );
         d.size = "0".into();
@@ -839,7 +1005,39 @@ mod tests {
         assert!(d.calculate().is_err());
         d.size = "1".into();
         d.pattern = "A B".into();
+        d.parsed.invalidate();
+        d.parsed.ensure(&d.pattern);
         assert!(d.calculate().is_err());
+    }
+    #[test]
+    fn phase3b_pattern_cache_reuses_parse_and_preserves_input_after_copy_failure() {
+        let text = "AA 55 ".repeat(65_536);
+        let mut cache = ParsedPattern::default();
+        cache.ensure(&text);
+        let ptr = cache.bytes().unwrap().as_ptr();
+        assert_eq!(cache.bytes().unwrap().len(), 131_072);
+        // Idle frames must neither reparse nor copy the parsed input.
+        for _ in 0..10 {
+            cache.ensure(&text);
+            assert_eq!(cache.bytes().unwrap().as_ptr(), ptr);
+        }
+        fail_next_pattern_copy();
+        assert!(
+            copy_pattern(cache.bytes().unwrap())
+                .unwrap_err()
+                .contains("Cannot allocate pattern")
+        );
+        assert_eq!(cache.bytes().unwrap().as_ptr(), ptr);
+        assert_eq!(
+            copy_pattern(cache.bytes().unwrap()).unwrap(),
+            cache.bytes().unwrap()
+        );
+        cache.invalidate();
+        cache.ensure("AA 5");
+        assert!(cache.bytes().is_err());
+        cache.invalidate();
+        cache.ensure("55 AA");
+        assert_eq!(cache.bytes().unwrap(), [0x55, 0xaa]);
     }
     #[test]
     fn phase3b_bounded_preview_sample_has_no_overlap() {

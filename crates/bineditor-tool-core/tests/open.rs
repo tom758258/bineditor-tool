@@ -145,7 +145,7 @@ fn byte_ranges_and_permissions_preserve_actual_bytes() {
                 }
             );
             assert_eq!(
-                d.source().fingerprint(),
+                d.source_opt().unwrap().fingerprint(),
                 Some(Sha256::digest(&bytes).into())
             );
         }
@@ -441,29 +441,42 @@ fn identity_fingerprint_and_released_memory_handles() {
     let a = open(&p);
     let same = t.path("hard.bin");
     fs::hard_link(&p, &same).unwrap();
-    assert_eq!(a.source().identity(), open(&same).source().identity());
+    assert_eq!(
+        a.source_opt().unwrap().identity(),
+        open(&same).source_opt().unwrap().identity()
+    );
     #[cfg(unix)]
     {
         let link = t.path("link.bin");
         std::os::unix::fs::symlink(&p, &link).unwrap();
-        assert_eq!(a.source().identity(), open(&link).source().identity());
+        assert_eq!(
+            a.source_opt().unwrap().identity(),
+            open(&link).source_opt().unwrap().identity()
+        );
     }
     fs::create_dir(t.path("other")).unwrap();
     assert_ne!(
-        a.source().identity(),
+        a.source_opt().unwrap().identity(),
         open(&t.write("other/資料 a.bin", [1, 2, 3]))
-            .source()
+            .source_opt()
+            .unwrap()
             .identity()
     );
     assert_eq!(
-        a.source().identity(),
-        open(&t.path("./資料 a.bin")).source().identity()
+        a.source_opt().unwrap().identity(),
+        open(&t.path("./資料 a.bin"))
+            .source_opt()
+            .unwrap()
+            .identity()
     );
     let mut a = a;
     fs::rename(&p, t.path("old.bin")).unwrap();
     t.write("資料 a.bin", [9, 8, 7]);
     assert_eq!(a.read_range(a.bounds()).unwrap(), vec![data(0, &[1, 2, 3])]);
-    assert_ne!(a.source().identity(), open(&p).source().identity());
+    assert_ne!(
+        a.source_opt().unwrap().identity(),
+        open(&p).source_opt().unwrap().identity()
+    );
     let mut hashes = Vec::new();
     for raw in [
         A.to_owned(),
@@ -473,7 +486,7 @@ fn identity_fingerprint_and_released_memory_handles() {
         let p = t.write("sample.hex", &raw);
         let mut d = open(&p);
         let hash: [u8; 32] = Sha256::digest(raw.as_bytes()).into();
-        assert_eq!(d.source().fingerprint(), Some(hash));
+        assert_eq!(d.source_opt().unwrap().fingerprint(), Some(hash));
         assert_eq!(
             d.read_range(d.bounds()).unwrap(),
             vec![data(0x1000, &[0xaa]), gap(0x1001, 2), data(0x1003, &[0xbb])]
@@ -496,8 +509,8 @@ fn identity_fingerprint_and_released_memory_handles() {
     assert_ne!(hashes[1], hashes[2]);
     let p = t.path("資料 a.bin");
     let d = open(&p);
-    let baseline = d.source().fingerprint();
-    let modified = d.source().modified();
+    let baseline = d.source_opt().unwrap().fingerprint();
+    let modified = d.source_opt().unwrap().modified();
     fs::write(&p, [4, 5, 6]).unwrap();
     fs::OpenOptions::new()
         .write(true)
@@ -505,8 +518,11 @@ fn identity_fingerprint_and_released_memory_handles() {
         .unwrap()
         .set_modified(modified)
         .unwrap();
-    assert_eq!(d.source().fingerprint(), baseline);
-    assert_ne!(d.source().fingerprint(), open(&p).source().fingerprint());
+    assert_eq!(d.source_opt().unwrap().fingerprint(), baseline);
+    assert_ne!(
+        d.source_opt().unwrap().fingerprint(),
+        open(&p).source_opt().unwrap().fingerprint()
+    );
     #[cfg(target_os = "linux")]
     {
         let paged = t.path("handles.bin");
@@ -557,7 +573,7 @@ fn progress_cancellation_source_change_and_recovery() {
     let t = Temp::new();
     let a = t.write("a.bin", [1, 2, 3]);
     let mut a = open(&a);
-    let a_hash = a.source().fingerprint();
+    let a_hash = a.source_opt().unwrap().fingerprint();
     let b = t.write("b.bin", vec![0x55; PAGE_SIZE as usize + 1]);
     let h = t.write("h.hex", A);
     for (path, stage, processed) in [
@@ -581,7 +597,7 @@ fn progress_cancellation_source_change_and_recovery() {
         assert!(Document::open(path, OpenOptions::default()).is_ok());
         assert_eq!(a.read_range(a.bounds()).unwrap(), vec![data(0, &[1, 2, 3])]);
         assert_eq!(a.version(), 0);
-        assert_eq!(a.source().fingerprint(), a_hash);
+        assert_eq!(a.source_opt().unwrap().fingerprint(), a_hash);
         assert_eq!(a.permission(), Permission::Editable);
     }
     for (p, stage) in [(&b, Stage::ReadSource), (&h, Stage::OrganizeHex)] {
@@ -705,7 +721,7 @@ fn progress_cancellation_source_change_and_recovery() {
         assert_eq!(fd_count(&p), 0);
         fs::write(&p, A).unwrap();
         assert_eq!(open(&p).defined_bytes(), 2);
-        assert_eq!(a.source().fingerprint(), a_hash);
+        assert_eq!(a.source_opt().unwrap().fingerprint(), a_hash);
     }
     // A corrupt B must not change retained A; successful retry of B is independent.
     assert!(
@@ -730,7 +746,7 @@ fn paged_source_changes_never_return_cached_old_data() {
         drop(f);
         let mut d = open(&p);
         assert_eq!(d.storage_kind(), StorageKind::Paged);
-        assert_eq!(d.source().fingerprint(), None);
+        assert_eq!(d.source_opt().unwrap().fingerprint(), None);
         assert_eq!(
             d.read_range(range(PAGE_SIZE - 1, PAGE_SIZE + 1)).unwrap(),
             vec![data(PAGE_SIZE - 1, &[0xaa, 0xbb])]
@@ -1057,7 +1073,7 @@ fn segment_wrap_and_linear_addresses_match_independent_byte_oracle() {
         let mut d = open(&path);
         assert_eq!(d.defined_bytes(), expected.len() as u64);
         assert_eq!(
-            d.source().fingerprint(),
+            d.source_opt().unwrap().fingerprint(),
             Some(Sha256::digest(text.as_bytes()).into())
         );
         let bounds = range(
@@ -1392,7 +1408,7 @@ fn read_only_probe_and_defined_interval_do_not_materialize_gaps() {
     let source = SourceInfo::probe(&a).unwrap();
     assert!(source.same_snapshot(&SourceInfo::probe(&alias).unwrap()));
     let doc = Document::open(&a, OpenOptions::default()).unwrap();
-    assert!(source.same_snapshot(doc.source()));
+    assert!(source.same_snapshot(doc.source_opt().unwrap()));
     assert_eq!(doc.defined_in(doc.bounds(), &mut NoControl).unwrap(), 2);
     assert_eq!(
         doc.defined_in(ByteRange::new(1, 0xffff_ffff).unwrap(), &mut NoControl)

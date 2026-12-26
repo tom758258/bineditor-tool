@@ -552,10 +552,7 @@ impl Document {
     pub fn format(&self) -> Format {
         self.format
     }
-    /// Legacy file-backed accessor. Use source_opt for documents that may be unnamed.
-    pub fn source(&self) -> &SourceInfo {
-        self.source.as_ref().expect("file-backed document")
-    }
+    /// Source metadata for file-backed documents; unnamed documents have none.
     pub fn source_opt(&self) -> Option<&SourceInfo> {
         self.source.as_ref()
     }

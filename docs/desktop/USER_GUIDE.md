@@ -71,7 +71,7 @@ editable grid context menu to prepare a confirmed operation:
   to exactly cover the existing selection, not the rest of the document.
 
 Review the preview (mode, inclusive Byte range, written length, differences,
-shifted bytes, old/new size and any bytes outside the selection). Confirm any
+shifted bytes, old/new size, bounded before/after excerpts and any bytes outside a multiselection). Inserted bytes have no previous values; a no-change overwrite adds no history. Confirm any
 additional write beyond a multiselection explicitly; it never authorizes
 overwrite beyond EOF. Changing the input or target invalidates the old
 confirmation. Cancel does not change data, selection or history.
@@ -149,13 +149,13 @@ the cursor when the pointer leaves.
 
 Opens, read-only/sparse visible reads, and sufficiently large editing work use
 background jobs. Editable BIN stays in memory. A second open can wait or cancel
-the current open then wait; only one waiting request is retained. Conflicting
+the current blocking open or editing work then wait; only one waiting request is retained. Conflicting
 edits cannot be queued to run automatically. Retain/review the input and
 submit again when available.
 The selected source is checked before waiting and at handoff; a changed or
 missing source is rejected and must be selected again.
 The progress area above the two status rows appears after a short delay and offers cancellation, which
-cannot interrupt pending OS I/O. To close a busy tab or window choose Return,
+cannot interrupt pending OS I/O or undo an already committed edit. After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows

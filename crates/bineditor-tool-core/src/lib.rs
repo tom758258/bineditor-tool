@@ -62,6 +62,14 @@ impl AddressUnit {
         }
     }
 
+    /// Length of a new document ending at the inclusive displayed address.
+    pub fn inclusive_end_length(self, address: u64) -> Result<u64, AddressError> {
+        address
+            .checked_add(1)
+            .ok_or(AddressError::Overflow)
+            .and_then(|groups| self.group_start(groups))
+    }
+
     /// Byte address of the first byte in a displayed group.
     ///
     /// Does not imply that the byte is defined or within a document.
@@ -72,9 +80,40 @@ impl AddressUnit {
     }
 }
 
+/// Checked byte length of repeated groups; the operation validates its own
+/// zero-length and document-size limits.
+pub fn checked_group_length(groups: u64, bytes_per_group: u64) -> Result<u64, Error> {
+    groups.checked_mul(bytes_per_group).ok_or(Error::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_length_helpers_hold_inclusive_and_overflow_contracts() {
+        for unit in [
+            AddressUnit::Byte,
+            AddressUnit::TwoBytes,
+            AddressUnit::FourBytes,
+        ] {
+            assert_eq!(unit.inclusive_end_length(0), Ok(unit.bytes()));
+            assert_eq!(unit.inclusive_end_length(2), Ok(3 * unit.bytes()));
+            assert_eq!(
+                unit.inclusive_end_length(u64::MAX),
+                Err(AddressError::Overflow)
+            );
+            assert_eq!(
+                unit.inclusive_end_length(u64::MAX / unit.bytes()),
+                Err(AddressError::Overflow)
+            );
+        }
+        assert_eq!(checked_group_length(100, 3).unwrap(), 300);
+        assert!(matches!(
+            checked_group_length(u64::MAX, 3),
+            Err(Error::Overflow)
+        ));
+    }
 
     #[test]
     fn display_units_have_exact_quotients_and_remainders() {
