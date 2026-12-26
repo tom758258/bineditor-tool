@@ -1919,9 +1919,10 @@ impl App {
                 if ui.button("等待後關閉 / Wait then close").clicked() {
                     answer = Some(Some(false))
                 }
-                if ui
-                    .button("取消工作並關閉 / Cancel work then close")
-                    .clicked()
+                if !(matches!(which, Close::All | Close::Exit) && self.ws.cut_pending())
+                    && ui
+                        .button("取消工作並關閉 / Cancel work then close")
+                        .clicked()
                 {
                     answer = Some(Some(true))
                 }
@@ -2209,7 +2210,7 @@ impl App {
                     });
                     changed |= ui.text_edit_singleline(&mut d.end).changed();
                 }
-                if changed {
+                if changed || self.ws.field_submit_blocked {
                     d.reset_confirmation();
                 }
                 let calculated = d.calculate();
@@ -2234,7 +2235,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            calculated.is_ok() && !self.ime,
+                            calculated.is_ok() && !self.ime && !self.ws.field_submit_blocked,
                             egui::Button::new(if d.confirm.is_some() {
                                 "確認擴大 / Confirm expansion"
                             } else {

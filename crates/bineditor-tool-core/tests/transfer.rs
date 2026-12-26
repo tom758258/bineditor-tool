@@ -324,6 +324,46 @@ fn transfer_empty_anchor_and_copy_gaps() {
     }
 }
 #[test]
+fn transfer_copy_verification_reads_only_the_selected_bytes_and_can_cancel() {
+    #[derive(Default)]
+    struct StopAfterRead(u64);
+    impl Control for StopAfterRead {
+        fn progress(&mut self, p: Progress) {
+            self.0 = p.processed;
+        }
+        fn cancelled(&mut self) -> bool {
+            self.0 != 0
+        }
+    }
+
+    let tmp = Temp::new();
+    let n = CLIPBOARD_LIMIT as usize;
+    let mut bytes = vec![0xaa; n + 2];
+    bytes[0] = 0;
+    bytes[n + 1] = 0xff;
+    let path = tmp.write("selection.bin", &bytes);
+    let source = SourceInfo::probe(&path).unwrap();
+    let range = ByteRange::new(1, n as u64 + 1).unwrap();
+    let mut text = "AA ".repeat(n);
+    text.pop();
+    let mut stop = StopAfterRead::default();
+    assert!(matches!(
+        source.verify_hex_copy(range, &text, &mut stop),
+        Err(Error::Cancelled)
+    ));
+    assert!(stop.0 > 0 && stop.0 < range.len());
+    source
+        .verify_hex_copy(range, &text, &mut NoControl)
+        .unwrap();
+    text.pop();
+    text.push('B');
+    assert!(matches!(
+        source.verify_hex_copy(range, &text, &mut NoControl),
+        Err(Error::SourceChanged)
+    ));
+}
+
+#[test]
 fn transfer_clipboard_exact_limit_and_rejection() {
     for text in [
         "", " ", "A", "FF A", "A A", "0xAA", "00 GG", "00,AA", "ＡＡ",

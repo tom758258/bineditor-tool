@@ -156,16 +156,20 @@ impl SourceInfo {
 
     /// Recheck the original file identity and change metadata without reading its contents.
     pub fn verify_snapshot(&self) -> Result<(), Error> {
+        self.open_verified().map(drop)
+    }
+
+    pub(crate) fn open_verified(&self) -> Result<File, Error> {
         let file = open_regular(self.path()).map_err(Error::SourceCheck)?;
-        self.verify(&file)
+        self.verify(&file)?;
+        Ok(file)
     }
 
     pub(crate) fn verify_content(&self, c: &mut dyn crate::Control) -> Result<(), Error> {
         use crate::document::{Stage, check_cancel, progress};
         use sha2::{Digest, Sha256};
         use std::io::Read;
-        let mut file = open_regular(self.path()).map_err(Error::SourceCheck)?;
-        self.verify(&file)?;
+        let mut file = self.open_verified()?;
         let mut hash = Sha256::new();
         let mut buf = [0u8; 65536];
         let mut done = 0;

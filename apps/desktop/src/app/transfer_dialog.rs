@@ -468,22 +468,33 @@ impl TransferDialog {
             ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
         }
         let same = self.plan.as_ref().is_some_and(|p| ws.same_file(p.file()));
+        if ws.field_submit_blocked {
+            self.same = false;
+            self.outside = false;
+        }
         if same {
-            ui.checkbox(
-                &mut self.same,
-                "確認由目前文件的磁碟原檔匯入 / Import from this document's disk file",
+            ui.add_enabled(
+                !ws.field_submit_blocked,
+                egui::Checkbox::new(
+                    &mut self.same,
+                    "確認由目前文件的磁碟原檔匯入 / Import from this document's disk file",
+                ),
             );
         }
         let outside = self.plan.as_ref().map_or(0, |p| p.preview().outside);
         if outside > 0 {
-            ui.checkbox(
-                &mut self.outside,
-                format!("確認選區外寫入 / Confirm outside selection · {outside} Bytes"),
+            ui.add_enabled(
+                !ws.field_submit_blocked,
+                egui::Checkbox::new(
+                    &mut self.outside,
+                    format!("確認選區外寫入 / Confirm outside selection · {outside} Bytes"),
+                ),
             );
         }
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
             let enabled = allow
+                && !ws.field_submit_blocked
                 && !ime
                 && self.plan.is_some()
                 && !ws.editing()

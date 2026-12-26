@@ -12,6 +12,53 @@ pub(super) fn mask_cost(mask: &Option<WriteMask>) -> u64 {
     })
 }
 
+const HEX: &[u8] = b"0123456789ABCDEF";
+
+impl SourceInfo {
+    /// Check a paged BIN selection against the exact HEX text awaiting delivery.
+    pub fn verify_hex_copy(
+        &self,
+        range: ByteRange,
+        text: &str,
+        c: &mut dyn Control,
+    ) -> Result<(), Error> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        if range.is_empty()
+            || range.len() > CLIPBOARD_LIMIT
+            || range.end() > self.original_len()
+            || text.len() as u64 != range.len() * 3 - 1
+        {
+            return Err(Error::InvalidRange);
+        }
+        check_cancel(c)?;
+        let mut file = self.open_verified()?;
+        file.seek(SeekFrom::Start(range.start()))
+            .map_err(Error::SourceCheck)?;
+        let mut buf = [0; CHUNK];
+        let mut done = 0;
+        let total = range.len() as usize;
+        while done < total {
+            progress(c, Stage::VerifySource, done as u64, Some(range.len()));
+            check_cancel(c)?;
+            let len = (total - done).min(buf.len());
+            file.read_exact(&mut buf[..len])
+                .map_err(Error::SourceCheck)?;
+            for &b in &buf[..len] {
+                let i = done * 3;
+                let pair = [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]];
+                if text.as_bytes()[i..i + 2] != pair || (i > 0 && text.as_bytes()[i - 1] != b' ') {
+                    return Err(Error::SourceChanged);
+                }
+                done += 1;
+            }
+        }
+        progress(c, Stage::VerifySource, range.len(), Some(range.len()));
+        check_cancel(c)?;
+        self.verify(&file)
+    }
+}
+
 impl Document {
     /// Share resident data for a bounded sequential read without moving an
     /// editable document or exposing a second editable handle.
@@ -51,7 +98,6 @@ impl Document {
         }
         let parts = self.read_with_control(range, ReadMode::Sequential, c)?;
         let mut out = allocate_bytes((range.len() * 3 - 1) as usize)?;
-        const HEX: &[u8] = b"0123456789ABCDEF";
         for part in parts {
             let Fragment::Data { bytes, .. } = part else {
                 return Err(Error::UndefinedBytes);

@@ -15,7 +15,7 @@ pub(crate) enum TransferReady {
 // Keep ownership of the selection on Linux. Never substitute a private
 // clipboard when the system service rejects a request.
 #[derive(Default)]
-pub(super) struct Clipboard {
+pub(crate) struct Clipboard {
     #[cfg(not(test))]
     native: Option<arboard::Clipboard>,
     #[cfg(test)]
@@ -91,8 +91,14 @@ pub(super) const WRITE_FAILED: &str =
 pub(super) enum FieldRequest {
     Read(egui::Id),
     Write(String),
+    Cut(String),
 }
-pub(super) type FieldResult = Result<Option<(egui::Id, String)>, &'static str>;
+type FieldResult = Result<Option<(egui::Id, String)>, &'static str>;
+pub(super) struct FieldWork {
+    pub(super) job: Task<FieldResult>,
+    reading: bool,
+    cut: bool,
+}
 
 impl Workspace {
     pub fn supersede_copy(&mut self) {
@@ -108,9 +114,12 @@ impl Workspace {
     }
 
     pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) {
-        // Never discard a queued Cut to make room for a Paste.
-        if matches!(self.field_pending, Some(FieldRequest::Write(_))) {
-            self.record_failure(Self::busy_error().to_string());
+        self.field_submit_blocked = true;
+        if matches!(
+            self.field_pending,
+            Some(FieldRequest::Write(_) | FieldRequest::Cut(_))
+        ) {
+            self.unseen_transfer_failure(Self::busy_error().to_string());
             return;
         }
         self.field_pending = Some(FieldRequest::Read(id));
@@ -119,11 +128,41 @@ impl Workspace {
 
     pub fn write_field(&mut self, text: String, ctx: &egui::Context) {
         self.supersede_copy();
-        self.field_pending = Some(FieldRequest::Write(text));
+        let cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
+        self.field_pending = Some(if cut {
+            FieldRequest::Cut(text)
+        } else {
+            FieldRequest::Write(text)
+        });
         self.poll_field(ctx);
     }
 
+    pub fn cut_pending(&self) -> bool {
+        self.field_work.as_ref().is_some_and(|w| w.cut)
+            || matches!(self.field_pending, Some(FieldRequest::Cut(_)))
+    }
+
+    pub(super) fn cancel_field_work(&mut self) {
+        // A Cut has already removed the selected text from the field.
+        if !matches!(self.field_pending, Some(FieldRequest::Cut(_))) {
+            self.field_pending = None;
+        }
+        if let Some(w) = &self.field_work {
+            w.job.cancel();
+        }
+        self.field_paste = None;
+    }
+
     pub fn check_field_focus(&mut self, ctx: &egui::Context) {
+        // A press that interrupts a paste must not submit the old value on release.
+        self.field_submit_blocked = self.field_work.as_ref().is_some_and(|w| w.reading)
+            || matches!(self.field_pending, Some(FieldRequest::Read(_)))
+            || self.field_paste.is_some()
+            || self.field_submit_blocked
+                && (self.unseen_transfer_error.is_some()
+                    || ctx.input(|i| {
+                        i.pointer.any_released() || i.pointer.any_down() && !i.pointer.any_pressed()
+                    }));
         let interrupted = ctx.input(|i| {
             !i.focused
                 || i.pointer.any_pressed()
@@ -144,8 +183,10 @@ impl Workspace {
             if matches!(self.field_pending, Some(FieldRequest::Read(_))) {
                 self.field_pending = None;
             }
-            if let Some(w) = &self.field_work {
-                w.cancel();
+            if let Some(w) = &self.field_work
+                && w.reading
+            {
+                w.job.cancel();
             }
         }
     }
@@ -159,41 +200,46 @@ impl Workspace {
 
     pub(super) fn poll_field(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.field_work
-            && !w.finished()
+            && !w.job.finished()
         {
             return;
         }
         if let Some(w) = self.field_work.take() {
-            match w.join.join() {
-                Ok(Ok(Some(paste))) if !w.signal.cancelled() => {
+            match w.job.join.join() {
+                Ok(Ok(Some(paste))) if !w.job.signal.cancelled() => {
                     self.field_paste = Some(paste);
                     ctx.request_repaint();
                 }
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => self.record_failure(e.into()),
-                Err(_) => self.record_failure("剪貼簿工作失敗 / Clipboard worker failed".into()),
+                Ok(Err(e)) => self.unseen_transfer_failure(e.into()),
+                Err(_) => {
+                    self.unseen_transfer_failure("剪貼簿工作失敗 / Clipboard worker failed".into())
+                }
             }
         }
         let Some(request) = self.field_pending.take() else {
             return;
         };
         let clipboard = self.clipboard.clone();
+        let reading = matches!(request, FieldRequest::Read(_));
+        let cut = matches!(request, FieldRequest::Cut(_));
         match task(ctx, "text-clipboard", move |c| {
             let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
             match request {
-                FieldRequest::Read(_) if c.cancelled() => Ok(None),
+                FieldRequest::Read(_) | FieldRequest::Write(_) if c.cancelled() => Ok(None),
                 FieldRequest::Read(id) => {
                     let text = clipboard.get().map_err(|_| READ_FAILED)?;
                     drop(clipboard);
                     Ok(Some((id, text.replace("\r\n", "\n"))))
                 }
-                FieldRequest::Write(text) => {
+                FieldRequest::Write(text) | FieldRequest::Cut(text) => {
                     clipboard.set(text).map(|_| None).map_err(|_| WRITE_FAILED)
                 }
             }
         }) {
-            Ok(w) => self.field_work = Some(w),
-            Err(e) => self.record_failure(format!("剪貼簿工作失敗 / Clipboard worker failed: {e}")),
+            Ok(job) => self.field_work = Some(FieldWork { job, reading, cut }),
+            Err(e) => self
+                .unseen_transfer_failure(format!("剪貼簿工作失敗 / Clipboard worker failed: {e}")),
         }
     }
 
@@ -210,16 +256,18 @@ impl Workspace {
     }
     pub fn copy(&mut self, ctx: &egui::Context) {
         let Some(target) = self.copy_target() else {
-            self.record_failure("無法複製，請確認選區 / Check selection before copying".into());
+            self.unseen_transfer_failure(
+                "無法複製，請確認選區 / Check selection before copying".into(),
+            );
             return;
         };
         if !self.large_available() || self.field_work.is_some() {
-            self.record_failure(Self::busy_error().to_string());
+            self.unseen_transfer_failure(Self::busy_error().to_string());
             return;
         }
         let range = target.selection.unwrap().range();
         if range.len() > CLIPBOARD_LIMIT {
-            self.record_failure(message(&Error::ResourceLimit {
+            self.unseen_transfer_failure(message(&Error::ResourceLimit {
                 requested: range.len(),
                 limit: CLIPBOARD_LIMIT,
             }));
@@ -250,7 +298,7 @@ impl Workspace {
                 if tab.doc.is_none() {
                     tab.doc = slot.lock().unwrap().take();
                 }
-                self.record_failure(format!("無法複製 / Cannot start copy: {e}"));
+                self.unseen_transfer_failure(format!("無法複製 / Cannot start copy: {e}"));
             }
         }
     }
@@ -288,12 +336,7 @@ impl Workspace {
                     return Err(Error::Cancelled);
                 }
                 if let Some(source) = source {
-                    c.progress(Progress {
-                        stage: bineditor_tool_core::Stage::VerifySource,
-                        processed: 0,
-                        total: None,
-                    });
-                    source.verify_snapshot()?;
+                    source.verify_hex_copy(target.selection.unwrap().range(), &text, c)?;
                 }
                 if c.cancelled() {
                     return Err(Error::Cancelled);
@@ -314,7 +357,7 @@ impl Workspace {
                     job,
                 });
             }
-            Err(e) => self.record_failure(format!("無法複製 / Cannot start copy: {e}")),
+            Err(e) => self.unseen_transfer_failure(format!("無法複製 / Cannot start copy: {e}")),
         }
     }
 
@@ -326,7 +369,7 @@ impl Workspace {
             t.refresh();
             t.error = Some(message(&e));
         }
-        self.record_failure(message(&e));
+        self.unseen_transfer_failure(message(&e));
     }
     pub fn request_transfer(
         &mut self,
@@ -472,6 +515,9 @@ impl Workspace {
 
 #[cfg(test)]
 impl Workspace {
+    pub(crate) fn clipboard_for_test(&self) -> Arc<Mutex<Clipboard>> {
+        self.clipboard.clone()
+    }
     pub(crate) fn clipboard_text(&self) -> Option<String> {
         self.clipboard.lock().unwrap().text.clone()
     }

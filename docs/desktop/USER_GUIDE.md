@@ -115,9 +115,10 @@ Use **Edit → Copy HEX** (Ctrl+C) or the grid context menu. Copy includes
 unsaved changes and reads from low to high address, even for reversed
 selections. Read-only tabs can copy. The result looks like `00 35 46 F7`. A gap
 or an oversized selection stops the operation before a clipboard write.
-Copying or cutting text in a field supersedes a pending grid copy. A paged
-file is checked again before delivery. If the system rejects a write, check
-the clipboard before retrying.
+Copying or cutting text in a field supersedes a pending grid copy. For a paged
+BIN, the editor rereads the selected bytes before delivery. If they differ,
+it leaves the clipboard unchanged and marks the source as changed. If the
+system rejects a write, check the clipboard before retrying.
 
 Choose **Edit → Paste HEX** (Ctrl+V) or use the grid context menu. Paste
 accepts complete hexadecimal bytes in either case, joined or separated by
@@ -125,7 +126,16 @@ spaces, tabs or newlines. `aaBB` and `AA BB` are equivalent. `A A`, `0xAA`
 and half bytes are rejected. Copy and paste each accept up to 4 MiB of
 raw data (4,194,304 bytes). For larger inputs use file import.
 Clipboard access runs in the background. Keep a text field focused while
-pasting into it. During validation and decoding, progress counts input text
+pasting into it. Wait for the new value and preview before applying. Pasting
+clears prior confirmations. A click that interrupts the read cannot apply
+the old value. If the read fails, check the field before trying again.
+
+When closing, cancelling work drops queued copies. A system write already
+in progress can finish. If a cut is pending, choose **Wait then close** or
+**Return** so the removed text can reach the clipboard. Unseen clipboard
+errors are shown before exit.
+
+During validation and decoding, progress counts input text
 bytes including whitespace. The preview keeps the original clipboard sample.
 Paste again to refresh it.
 

@@ -415,12 +415,12 @@ impl NewDialog {
         let valid = self.calculate().is_ok();
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
-            let able = valid && !ime && !ws.editing() && allow_submit;
+            let able = valid && !ime && !ws.editing() && allow_submit && !ws.field_submit_blocked;
             let submit = ui.add_enabled(able, egui::Button::new("建立 / Create"));
             if move_focus && able {
                 submit.request_focus();
             }
-            if submit.clicked() && !move_focus && !repeated_confirmation(ui.ctx()) && allow_submit {
+            if submit.clicked() && able && !move_focus && !repeated_confirmation(ui.ctx()) {
                 let result = self
                     .calculate()
                     .and_then(|(n, p)| Ok((n, copy_pattern(p)?)));
@@ -963,10 +963,16 @@ impl PatternDialog {
             State::Ready(p) => self.outside(p),
             _ => 0,
         };
+        if ws.field_submit_blocked {
+            self.confirmed = false;
+        }
         if outside > 0 {
-            ui.checkbox(
-                &mut self.confirmed,
-                format!("確認額外寫入 / Confirm outside selection: {outside} Bytes"),
+            ui.add_enabled(
+                !ws.field_submit_blocked,
+                egui::Checkbox::new(
+                    &mut self.confirmed,
+                    format!("確認額外寫入 / Confirm outside selection: {outside} Bytes"),
+                ),
             );
         }
         if let Some(e) = &self.error {
@@ -979,7 +985,8 @@ impl PatternDialog {
         }
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
-            let enabled = matches!(self.state, State::Ready(_))
+            let enabled = !ws.field_submit_blocked
+                && matches!(self.state, State::Ready(_))
                 && self.rounding.is_none()
                 && (outside == 0 || self.confirmed)
                 && !ime
@@ -996,7 +1003,7 @@ impl PatternDialog {
             if response.clicked()
                 && !move_focus
                 && !repeated_confirmation(&ctx)
-                && allow_submit
+                && enabled
                 && let State::Ready(p) = &self.state
             {
                 let result = self.request().and_then(|r| copy_pattern(r.pattern));

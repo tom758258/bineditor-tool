@@ -241,6 +241,38 @@ fn transfer_unknown_extension_and_changed_source_during_confirmation() {
 }
 
 #[test]
+fn transfer_pasting_into_start_cannot_apply_the_previous_address() {
+    let mut h = EditUi::new();
+    let data = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    h.open("target.bin", &data, false);
+    hex_select(&mut h, 9, 4);
+    h.frame(vec![egui::Event::Paste("AA".into())]);
+    transfer_ready(&mut h);
+    let field = *find_texts(&h.frame(vec![]), "4").last().unwrap();
+    status_click(&mut h, field);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.app.ws.test_clipboard(Some("9"), false);
+    let clipboard = h.app.ws.clipboard_for_test();
+    let hold = clipboard.lock().unwrap();
+    h.key(Key::V, EditUi::ctrl(), None);
+    let pos = find_text(&h.frame(vec![]), "覆寫 / Overwrite 1 Bytes").unwrap();
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+    drop(hold);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![button(false)]);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(h.app.transfer.is_some());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    phase3b_data(&h, &data);
+}
+
+#[test]
 fn transfer_newer_text_copy_and_cut_supersede_waiting_grid_copy() {
     for key in [Key::C, Key::X] {
         let mut h = EditUi::new();
@@ -276,6 +308,7 @@ fn transfer_newer_text_copy_and_cut_supersede_waiting_grid_copy() {
             },
         );
         out.textures_delta.clear();
+        assert_eq!(h.app.ws.cut_pending(), key == Key::X);
         release.send(()).unwrap();
         assert!(
             !out.platform_output

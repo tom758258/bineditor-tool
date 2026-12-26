@@ -648,7 +648,8 @@ pub(crate) struct Workspace {
     unseen_transfer_error: Option<String>,
     pending_copy: Option<EditTarget>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
-    field_work: Option<Task<transfer::FieldResult>>,
+    field_work: Option<transfer::FieldWork>,
+    pub(crate) field_submit_blocked: bool,
     field_pending: Option<transfer::FieldRequest>,
     field_paste: Option<(egui::Id, String)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
@@ -1768,7 +1769,7 @@ impl Workspace {
                         self.success("已取消 / Cancelled")
                     }
                     Ok(EditWorkResult::Published(Err(e))) => self.copy_failure(target, e),
-                    _ => self.record_failure(transfer::WRITE_FAILED.into()),
+                    _ => self.unseen_transfer_failure(transfer::WRITE_FAILED.into()),
                 }
                 return;
             }
@@ -1989,6 +1990,7 @@ impl Workspace {
             self.queued = None;
             self.format_prompt = None;
             if cancel {
+                self.cancel_field_work();
                 self.cancel_open()
             }
         }
@@ -2505,8 +2507,8 @@ impl Drop for Workspace {
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
         if let Some(w) = self.field_work.take() {
-            w.cancel();
-            let _ = w.join.join();
+            w.job.cancel();
+            let _ = w.job.join.join();
         }
         if let Some(w) = self.edit_work.take() {
             w.job.cancel();
@@ -4889,6 +4891,45 @@ pub(crate) mod tests {
         assert_eq!(fs::read(path).unwrap(), source);
         assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
     }
+    #[test]
+    fn transfer_close_cancels_unstarted_copies_or_waits_for_delivery() {
+        let ctx = egui::Context::default();
+        for cancel in [true, false] {
+            let mut w = Workspace::default();
+            w.test_clipboard(Some("original"), false);
+            let clipboard = w.clipboard.clone();
+            let hold = clipboard.lock().unwrap();
+            w.write_field("first".into(), &ctx);
+            w.write_field("second".into(), &ctx);
+            w.request_close(Close::Exit);
+            w.answer_close(Some(cancel));
+            assert!(!w.exit_ready);
+            drop(hold);
+            pump(&mut w, &ctx, |w| w.exit_ready);
+            let expected = if cancel { "original" } else { "second" };
+            assert_eq!(w.clipboard_text().as_deref(), Some(expected));
+            assert!(w.exit_failure.is_none());
+        }
+    }
+
+    #[test]
+    fn transfer_close_reports_clipboard_failure_only_until_presented() {
+        let ctx = egui::Context::default();
+        for shown in [true, false] {
+            let mut w = Workspace::default();
+            w.test_clipboard(Some("original"), true);
+            w.write_field("new".into(), &ctx);
+            pump(&mut w, &ctx, |w| !w.busy());
+            let failure = w.failure.clone().unwrap();
+            if shown {
+                w.status_presented();
+            }
+            w.request_close(Close::Exit);
+            assert_eq!(w.exit_failure, (!shown).then_some(failure));
+            assert_eq!(w.clipboard_text().as_deref(), Some("original"));
+        }
+    }
+
     #[test]
     fn transfer_cancel_preserves_unseen_error_once_on_exit() {
         let ctx = egui::Context::default();
