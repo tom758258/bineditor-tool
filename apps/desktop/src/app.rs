@@ -4,7 +4,9 @@ use crate::{
     model::{self, AddressMode, Move, Radix, SpanMode},
     workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
 };
-use bineditor_tool_core::{AddressUnit, ByteRange, Format, FormatChoice, OpenOptions, Stage};
+use bineditor_tool_core::{
+    AddressUnit, ByteRange, Format, FormatChoice, HISTORY_BYTES, HISTORY_STEPS, OpenOptions, Stage,
+};
 use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
 };
@@ -314,6 +316,7 @@ impl App {
             return;
         }
         let (id, byte, version) = (tab.id, selection.cursor, tab.content_version());
+        self.ws.retain_edit_focus();
         if let Some((d, b, v, high)) = self
             .grid
             .draft
@@ -781,22 +784,35 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100))
         }
     }
-    fn history_hint(&self, redo: bool) -> String {
+    fn history_action(&self, redo: bool) -> (bool, String) {
         let s = self.ws.history_summary();
         let next = if redo { s.next_redo } else { s.next_undo };
         let operation = if redo { "Redo" } else { "Undo" };
-        let details = next.map_or("無歷史 / No history".into(), |r| {
-            format!(
-                "Overwrite · 0x{:X}–0x{:X} · {} Bytes",
-                r.start(),
-                r.end() - 1,
-                r.len()
-            )
-        });
-        format!(
-            "{operation}: {details}\nUndo {} · Redo {} · Total {}/200 · {} / 536870912 Bytes",
-            s.undo, s.redo, s.steps, s.bytes
-        )
+        let draft = !redo && self.grid.draft.is_some();
+        let (available, details) = match self.ws.active_tab() {
+            None => (false, "無文件 / No document".into()),
+            Some(t) if t.invalid => (false, "失效 / Invalid".into()),
+            Some(t) if t.error.is_some() => (false, "讀取失敗 / Read failed".into()),
+            Some(t) if !t.editable() => (false, t.state_label().into()),
+            Some(_) if draft => (true, "取消 HEX / Cancel draft".into()),
+            Some(_) => match next {
+                Some(r) => (
+                    true,
+                    format!(
+                        "Overwrite · 0x{:X}–0x{:X} · {} Bytes",
+                        r.start(),
+                        r.end() - 1,
+                        r.len()
+                    ),
+                ),
+                None => (false, "無歷史 / No history".into()),
+            },
+        };
+        let hint = format!(
+            "{operation}: {details}\nUndo {} · Redo {} · Total {}/{} · {} / {} Bytes",
+            s.undo, s.redo, s.steps, HISTORY_STEPS, s.bytes, HISTORY_BYTES
+        );
+        (available, hint)
     }
     fn menu(&mut self, ui: &mut egui::Ui) {
         let mut command = None;
@@ -830,19 +846,12 @@ impl App {
                     }
                 });
                 ui.menu_button("編輯 / Edit", |ui| {
-                    let summary = self.ws.history_summary();
-                    let editable = self.ws.active_tab().is_some_and(|t| t.editable());
-                    for (i, c, available) in [
-                        (
-                            0,
-                            Command::Undo,
-                            editable && (summary.undo > 0 || self.grid.draft.is_some()),
-                        ),
-                        (1, Command::Redo, editable && summary.redo > 0),
-                    ] {
+                    for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
+                        let (available, hint) = self.history_action(c == Command::Redo);
                         if ui
                             .add_enabled(available, egui::Button::new(EDIT_LABELS[i]))
-                            .on_hover_text(self.history_hint(c == Command::Redo))
+                            .on_hover_text(&hint)
+                            .on_disabled_hover_text(&hint)
                             .clicked()
                         {
                             command = Some(c);
@@ -898,19 +907,15 @@ impl App {
                 {
                     command = Some(Command::Jump)
                 }
-                let summary = self.ws.history_summary();
-                let editable = self.ws.active_tab().is_some_and(|t| t.editable());
-                for (label, c, available) in [
-                    (
-                        "復原 / Undo",
-                        Command::Undo,
-                        editable && (summary.undo > 0 || self.grid.draft.is_some()),
-                    ),
-                    ("重做 / Redo", Command::Redo, editable && summary.redo > 0),
+                for (label, c) in [
+                    ("復原 / Undo", Command::Undo),
+                    ("重做 / Redo", Command::Redo),
                 ] {
+                    let (available, hint) = self.history_action(c == Command::Redo);
                     if ui
                         .add_enabled(available, egui::Button::new(label))
-                        .on_hover_text(self.history_hint(c == Command::Redo))
+                        .on_hover_text(&hint)
+                        .on_disabled_hover_text(&hint)
                         .clicked()
                     {
                         command = Some(c);
@@ -1783,6 +1788,29 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
         }
+        fn right_click(&mut self, label: &str) {
+            let out = self.frame(vec![]);
+            let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            self.frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            }]);
+            assert!(egui::Popup::is_any_open(&self.ctx));
+            self.key(Key::Escape, Modifiers::NONE, None);
+            self.frame(vec![]);
+            assert!(!egui::Popup::is_any_open(&self.ctx));
+        }
         fn tab(&self) -> &crate::workspace::Tab {
             self.app.ws.active_tab().unwrap()
         }
@@ -1797,6 +1825,228 @@ mod tests {
             self.key(key, Modifiers::NONE, Some(text));
         }
     }
+    #[test]
+    fn history_action_reasons_are_shared_and_match_current_document() {
+        let mut h = EditUi::new();
+        fn check(h: &EditUi, redo: bool, enabled: bool, reason: &str) {
+            let (available, hint) = h.app.history_action(redo);
+            assert_eq!(available, enabled);
+            assert!(hint.contains(reason), "{hint}");
+            assert!(hint.contains(&format!("/{}", HISTORY_STEPS)));
+            assert!(hint.contains(&format!("/ {} Bytes", HISTORY_BYTES)));
+            let font = FontId::proportional(14.);
+            h.ctx
+                .fonts_mut(|f| assert!(f.has_glyphs(&font, &hint.replace('\n', " ")), "{hint}"));
+        }
+        h.frame(vec![]);
+        for redo in [false, true] {
+            check(&h, redo, false, "No document");
+        }
+        let a = h.open("history.bin", &[0], false);
+        for redo in [false, true] {
+            check(&h, redo, false, "No history");
+        }
+        h.click("00");
+        h.typing(Key::A, "a");
+        check(&h, false, true, "Cancel draft");
+        h.typing(Key::B, "b");
+        check(&h, false, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        check(&h, true, false, "No history");
+        h.key(Key::Z, EditUi::ctrl(), None);
+        check(&h, true, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        let readonly = h.open("readonly.bin", &[0], true);
+        for redo in [false, true] {
+            check(&h, redo, false, "Requested read-only");
+        }
+        h.open("valid.hex", b":01000000FF00\n:00000001FF\n", false);
+        for redo in [false, true] {
+            check(&h, redo, false, "Browse only");
+        }
+        h.app.ws.switch(readonly);
+        h.app.ws.active_tab_mut().unwrap().permission =
+            bineditor_tool_core::Permission::CapacityReadOnly;
+        for redo in [false, true] {
+            check(&h, redo, false, "Capacity read-only");
+        }
+        // A disabled button must show its tooltip, not just compute a reason.
+        fn has_text(out: &egui::FullOutput, needle: &str) -> bool {
+            fn find(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => t.galley.text().contains(needle),
+                    egui::Shape::Vec(v) => v.iter().any(|s| find(s, needle)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|s| find(&s.shape, needle))
+        }
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, "復原 / Undo").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        assert!((0..60).any(|_| has_text(
+            &h.frame(vec![]),
+            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
+        )));
+        h.click("編輯 / Edit");
+        let out = h.frame(vec![]);
+        let pos = find_text(&out, EDIT_LABELS[0]).unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        assert!((0..60).any(|_| has_text(
+            &h.frame(vec![]),
+            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
+        )));
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.ws.switch(a);
+        check(&h, true, true, "Overwrite");
+    }
+
+    #[test]
+    fn right_click_relocation_uses_actual_hex_or_ascii_column() {
+        let mut h = EditUi::new();
+        h.open("right-click.bin", b"qwxy", false);
+        h.click("q");
+        assert!(!h.tab().hex_input);
+        h.right_click("71"); // context click inside the same selected Byte
+        assert!(!h.tab().hex_input);
+        h.right_click("77");
+        assert!(h.tab().hex_input);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+        h.typing(Key::A, "a");
+        h.typing(Key::A, "a");
+        assert_eq!(h.tab().cell(1), Cell::Data(0xaa));
+        h.right_click("y");
+        assert!(!h.tab().hex_input);
+        h.typing(Key::B, "b");
+        h.typing(Key::B, "b");
+        assert_eq!(h.tab().cell(3), Cell::Data(b'y'));
+        h.click("79");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().tail_stop);
+        // Context invocation at the existing selection is not a reselect.
+        h.right_click("AB");
+        assert!(h.tab().tail_stop);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(3), Cell::Data(0xab));
+        h.right_click("71");
+        assert!(!h.tab().tail_stop);
+        assert!(h.tab().hex_input);
+        h.typing(Key::C, "c");
+        h.typing(Key::D, "d");
+        assert_eq!(h.tab().cell(0), Cell::Data(0xcd));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("right-click.bin")).unwrap(),
+            b"qwxy"
+        );
+    }
+
+    fn check_open_completion_during_edit(committed: bool) {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        let mut h = EditUi::new();
+        let a = h.open("a.bin", &[0, 1, 2], false);
+        let path = h.temp.0.join("b.bin");
+        std::fs::write(&path, [9, 8, 7]).unwrap();
+        h.click("00");
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, false);
+        h.typing(Key::A, "a");
+        if committed {
+            h.typing(Key::B, "b");
+            assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        } else {
+            assert!(h.app.grid.draft.is_some());
+        }
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        assert_eq!(h.app.ws.active, Some(a), "committed={committed}");
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        if committed {
+            h.typing(Key::C, "c");
+            h.typing(Key::D, "d");
+            assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+        } else {
+            assert!(h.app.grid.draft.is_some());
+            h.typing(Key::B, "b");
+        }
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(
+            h.app.ws.tabs.iter().find(|t| t.id != a).unwrap().cell(0),
+            Cell::Data(9)
+        );
+        assert_eq!(std::fs::read(h.temp.0.join("a.bin")).unwrap(), [0, 1, 2]);
+        assert_eq!(std::fs::read(h.temp.0.join("b.bin")).unwrap(), [9, 8, 7]);
+    }
+    #[test]
+    fn open_completion_after_draft_or_byte_does_not_steal_edit_focus_draft() {
+        check_open_completion_during_edit(false);
+    }
+    #[test]
+    fn open_completion_after_draft_or_byte_does_not_steal_edit_focus_byte() {
+        check_open_completion_during_edit(true);
+    }
+    #[test]
+    fn existing_tab_open_completion_preserves_active_hex_edit_and_existing_data() {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        for repeat in [false, true] {
+            let mut h = EditUi::new();
+            let a = h.open("active.bin", &[0, 1, 2], false);
+            let b = h.open("existing.bin", &[9, 8, 7], false);
+            h.click("09");
+            h.typing(Key::E, "e");
+            h.typing(Key::F, "f");
+            h.app.ws.switch(a);
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            h.click("00");
+            let path = h.temp.0.join("existing.bin");
+            let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, repeat);
+            // Exercise one path with A_ and the other after a confirmed Byte.
+            h.typing(Key::A, "a");
+            if repeat {
+                h.typing(Key::B, "b");
+            }
+            release.send(()).unwrap();
+            wait_for_checked_open(&h.app.ws);
+            h.frame(vec![]);
+            assert_eq!(h.app.ws.active, Some(a), "repeat={repeat}");
+            assert_eq!(h.app.ws.tabs.len(), 2);
+            if repeat {
+                h.typing(Key::C, "c");
+                h.typing(Key::D, "d");
+                assert_eq!(h.tab().cell(1), Cell::Data(0xcd));
+            } else {
+                assert!(h.app.grid.draft.is_some());
+                h.typing(Key::B, "b");
+            }
+            assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+            h.app.ws.switch(b);
+            assert_eq!(h.tab().cell(0), Cell::Data(0xef));
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+            assert_eq!(
+                std::fs::read(h.temp.0.join("existing.bin")).unwrap(),
+                [9, 8, 7]
+            );
+        }
+    }
+
+    #[test]
+    fn open_completion_while_idle_still_activates_new_tab() {
+        use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+        let mut h = EditUi::new();
+        let a = h.open("idle-a.bin", &[1], false);
+        let path = h.temp.0.join("idle-b.bin");
+        std::fs::write(&path, [2]).unwrap();
+        h.click("01");
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, false);
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        assert_ne!(h.app.ws.active, Some(a));
+        assert_eq!(h.tab().cell(0), Cell::Data(2));
+    }
+
     #[test]
     fn physical_modifiers_preserve_draft_and_completed_group() {
         let mut h = EditUi::new();

@@ -365,6 +365,12 @@ pub(crate) fn draw(
                     let r = s.range();
                     byte >= r.start() && byte < r.end()
                 }) {
+                    // Relocation through a context click has the same input
+                    // column and EOF consequences as other pointer selections.
+                    // A context click inside the existing selection is not a
+                    // reselect and keeps its mode/latch.
+                    tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+                    tab.tail_stop = false;
                     tab.position.choose(byte, false, rows)
                 }
                 response.request_focus()

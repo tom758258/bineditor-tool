@@ -489,6 +489,14 @@ impl Workspace {
         self.active = Some(id);
         self.refresh_active();
     }
+    pub fn retain_edit_focus(&mut self) {
+        // An open accepted after editing began must not select another tab.
+        // Use the existing request-focus epoch, just as an explicit tab
+        // switch disqualifies an older open from stealing focus.
+        if self.opening.is_some() || self.queued.is_some() {
+            self.epoch = self.epoch.wrapping_add(1);
+        }
+    }
     pub fn refresh_active(&mut self) {
         if let Some(t) = self.active_tab_mut()
             && !t.invalid
@@ -763,10 +771,13 @@ impl Workspace {
                     t.position.reveal_column = true;
                 }
                 t.tail_stop = byte == end;
-                if result.evicted > 0 {
-                    self.success("歷史已淘汰 / Older history removed");
-                } else if byte == end {
-                    self.success("檔尾 / End of file");
+                match (result.evicted > 0, byte == end) {
+                    (true, true) => {
+                        self.success("歷史已淘汰 / Older history removed · 檔尾 / End of file")
+                    }
+                    (true, false) => self.success("歷史已淘汰 / Older history removed"),
+                    (false, true) => self.success("檔尾 / End of file"),
+                    (false, false) => {}
                 }
                 true
             }
@@ -804,6 +815,7 @@ impl Workspace {
                 t.refresh();
                 t.position.choose_range(result.range, t.visible_rows);
                 t.position.reveal_column = true;
+                self.retain_edit_focus();
             }
             Err(e) => self.record_failure(format!("歷史失敗 / History failed: {e}")),
         }
@@ -818,7 +830,18 @@ impl Workspace {
                         _ => true,
                     }
             })
-            .map(Tab::name)
+            .map(|t| {
+                let name = t.name();
+                if self
+                    .tabs
+                    .iter()
+                    .any(|other| other.id != t.id && other.name() == name)
+                {
+                    t.path.display().to_string()
+                } else {
+                    name
+                }
+            })
             .collect()
     }
     pub fn answer_discard(&mut self, discard: bool) {
@@ -1407,6 +1430,45 @@ pub(crate) mod tests {
             fs::remove_dir_all(&self.0).unwrap();
         }
     }
+    // Hold the completion of the actual final source-checked open stage; the
+    // caller controls which frame accepts the already-loaded valid result.
+    pub(crate) fn hold_checked_open(
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        path: PathBuf,
+        repeat: bool,
+    ) -> mpsc::Sender<()> {
+        assert!(!ws.opening());
+        let request = OpenRequest::new(path.clone(), OpenOptions::default());
+        let doc = Document::open(&path, OpenOptions::default()).unwrap();
+        let (release, wait) = mpsc::channel();
+        ws.opening = Some(Opening {
+            epoch: ws.epoch,
+            path,
+            job: task(ctx, "controlled-checked-open", move |_| {
+                let outcome = if wait.recv().is_ok() {
+                    let checked = if repeat {
+                        OpenOutcome::Repeat(doc.source().clone())
+                    } else {
+                        OpenOutcome::Loaded(Box::new(doc))
+                    };
+                    OpenOutcome::Checked(Box::new(checked))
+                } else {
+                    OpenOutcome::Failed(Error::Cancelled)
+                };
+                (request, outcome)
+            })
+            .unwrap(),
+        });
+        release
+    }
+    pub(crate) fn wait_for_checked_open(ws: &Workspace) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ws.opening.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < end);
+            std::thread::yield_now();
+        }
+    }
     fn pump(ws: &mut Workspace, ctx: &egui::Context, done: impl Fn(&Workspace) -> bool) {
         let timeout = Instant::now() + Duration::from_secs(5);
         while !done(ws) {
@@ -1422,6 +1484,57 @@ pub(crate) mod tests {
     fn view(ws: &mut Workspace, ctx: &egui::Context, rows: u64) {
         ws.demand_view(rows, ctx);
         pump(ws, ctx, |s| s.reading.is_none());
+    }
+    #[test]
+    fn duplicate_dirty_names_include_paths_and_eof_eviction_reports_both() {
+        let ctx = egui::Context::default();
+        let temp = Temp::new();
+        for parent in ["left", "right"] {
+            fs::create_dir(temp.0.join(parent)).unwrap();
+            fs::write(temp.0.join(parent).join("same.bin"), [0]).unwrap();
+        }
+        let mut w = Workspace::default();
+        // Construct parent paths portably.
+        let a = temp.0.join("left").join("same.bin");
+        let b = temp.0.join("right").join("same.bin");
+        open(&mut w, a.clone(), OpenOptions::default(), &ctx);
+        let a_id = w.active.unwrap();
+        assert!(w.overwrite(0, 1, 0));
+        open(&mut w, b.clone(), OpenOptions::default(), &ctx);
+        assert_eq!(
+            w.dirty_names(Close::Page(a_id)),
+            vec![a.display().to_string()]
+        );
+        assert!(w.overwrite(0, 2, 0));
+        let names = w.dirty_names(Close::All);
+        assert_eq!(
+            names,
+            vec![a.display().to_string(), b.display().to_string()]
+        );
+        assert_eq!(w.dirty_names(Close::Exit), names);
+        w.request_close(Close::All);
+        w.answer_discard(false);
+        assert_eq!(w.tabs.len(), 2);
+        assert!(w.tabs.iter().all(Tab::modified));
+        w.request_close(Close::All);
+        w.answer_discard(true);
+        assert_eq!(fs::read(a).unwrap(), [0]);
+        assert_eq!(fs::read(b).unwrap(), [0]);
+
+        let n = bineditor_tool_core::HISTORY_STEPS;
+        let path = temp.file("eof.bin", &vec![0; n + 1]);
+        open(&mut w, path.clone(), OpenOptions::default(), &ctx);
+        for i in 0..=n {
+            w.break_group();
+            assert!(w.overwrite(i as u64, 1, i as u64));
+        }
+        assert_eq!(w.history_summary().steps, n);
+        assert!(w.active_tab().unwrap().tail_stop);
+        assert_eq!(w.active_tab().unwrap().cell(n as u64), Cell::Data(1));
+        let notice = w.notice.as_deref().unwrap();
+        assert!(notice.contains("Older history removed") && notice.contains("End of file"));
+        assert_eq!(w.dirty_names(Close::All), vec!["eof.bin"]);
+        assert_eq!(fs::read(path).unwrap(), vec![0; n + 1]);
     }
     #[test]
     fn actual_files_duplicate_alias_unknown_format_and_snapshot() {

@@ -131,11 +131,13 @@ impl History {
         let additional = (range.start()..range.end())
             .filter(|address| !doc.original.contains_key(address))
             .count();
-        doc.original
-            .try_reserve(additional)
-            .map_err(|_| Error::Allocation {
-                requested: range.len(),
-            })?;
+        if additional > 0 {
+            doc.original
+                .try_reserve(additional)
+                .map_err(|_| Error::Allocation {
+                    requested: range.len(),
+                })?;
+        }
         Ok(())
     }
 
@@ -143,11 +145,15 @@ impl History {
         if before == after {
             return;
         }
-        let baseline = original.get(&address).copied().unwrap_or(before);
-        if after == baseline {
-            original.remove(&address);
+        if let Some(&baseline) = original.get(&address) {
+            // A retained baseline never changes. Even inserting an existing
+            // HashMap key may grow a full table, so do not insert it again.
+            if after == baseline {
+                original.remove(&address);
+            }
         } else {
-            original.insert(address, baseline);
+            // reserve_dirty has already prepared this genuinely new key.
+            original.insert(address, before);
         }
     }
 
@@ -397,6 +403,73 @@ mod tests {
         put(h, d, a, v, 0).unwrap();
     }
     #[test]
+    fn dirty_map_full_existing_byte_never_grows_on_edit_or_history() {
+        let temp = Temp::new();
+        let mut d = open(&temp, "full-map.bin", &[0; 32]);
+        let mut h = History::default();
+        put(&mut h, &mut d, 0, 1, 0).unwrap();
+        let capacity = d.original.capacity();
+        assert!(capacity > 0 && capacity < 32);
+        for byte in 1..capacity as u64 {
+            h.break_group();
+            put(&mut h, &mut d, byte, 1, byte).unwrap();
+        }
+        assert_eq!(d.original.len(), capacity);
+        h.break_group();
+        let before = h.summary(d.id());
+        let version = d.version();
+        h.fail_prepare = true;
+        assert!(put(&mut h, &mut d, 0, 2, 100).is_err());
+        h.fail_prepare = false;
+        assert_eq!(d.original.capacity(), capacity);
+        assert_eq!(h.summary(d.id()), before);
+        assert_eq!(d.version(), version);
+        assert_eq!(byte(&d, 0), 1);
+        put(&mut h, &mut d, 0, 2, 100).unwrap();
+        assert_eq!(d.original.capacity(), capacity);
+        assert_eq!(d.original.get(&0), Some(&0));
+        for redoing in [false, true] {
+            let state = h.summary(d.id());
+            let version = d.version();
+            let id = d.id();
+            let value = byte(&d, 0);
+            h.fail_prepare = true;
+            assert!(
+                if redoing {
+                    h.redo(&mut d, id, version)
+                } else {
+                    h.undo(&mut d, id, version)
+                }
+                .is_err()
+            );
+            h.fail_prepare = false;
+            assert_eq!(h.summary(d.id()), state);
+            assert_eq!(d.version(), version);
+            assert_eq!(byte(&d, 0), value);
+            assert_eq!(d.original.capacity(), capacity);
+            assert_eq!(d.original.get(&0), Some(&0));
+            if !redoing {
+                undo(&mut h, &mut d);
+                assert_eq!(byte(&d, 0), 1);
+            }
+        }
+        redo(&mut h, &mut d);
+        assert_eq!(byte(&d, 0), 2);
+        assert_eq!(d.original.capacity(), capacity);
+        h.break_group();
+        put(&mut h, &mut d, 0, 0, 101).unwrap();
+        assert!(!d.modified_at(0));
+        assert_eq!(d.original.len(), capacity - 1);
+        undo(&mut h, &mut d);
+        assert_eq!(d.original.get(&0), Some(&0));
+        assert_eq!(byte(&d, 0), 2);
+        redo(&mut h, &mut d);
+        assert_eq!(byte(&d, 0), 0);
+        assert!(!d.modified_at(0));
+        assert_eq!(std::fs::read(d.source().path()).unwrap(), [0; 32]);
+    }
+
+    #[test]
     fn single_byte_bounds_version_permissions_and_original() {
         let temp = Temp::new();
         let path = temp.write("ten.bin", (0..10u8).collect::<Vec<_>>());
@@ -406,12 +479,14 @@ mod tests {
         for a in [10, u64::MAX] {
             assert!(put(&mut h, &mut d, a, 0xaa, 0).is_err());
         }
+        let id = d.id();
+        let version = d.version();
         assert!(matches!(
-            h.overwrite(&mut d, u64::MAX, 0, 9, 0xaa, 0),
+            h.overwrite(&mut d, id ^ u64::MAX, version, 9, 0xaa, 0),
             Err(Error::StaleEdit)
         ));
         assert!(matches!(
-            h.overwrite(&mut d, source.original_len(), 1, 9, 0xaa, 0),
+            h.overwrite(&mut d, id, version + 1, 9, 0xaa, 0),
             Err(Error::StaleEdit)
         ));
         assert_eq!(d.version(), 0);
@@ -426,6 +501,19 @@ mod tests {
         assert_eq!(r.version, 1);
         assert_eq!(r.range, ByteRange::new(9, 10).unwrap());
         assert!(d.modified_at(9));
+        assert_eq!(byte(&d, 9), 0xaa);
+        let current = d.version();
+        let history = h.summary(id);
+        assert!(matches!(
+            h.overwrite(&mut d, id, version, 9, 0xbb, 0),
+            Err(Error::StaleEdit)
+        ));
+        assert!(matches!(
+            h.undo(&mut d, id ^ u64::MAX, current),
+            Err(Error::StaleEdit)
+        ));
+        assert_eq!(d.version(), current);
+        assert_eq!(h.summary(id), history);
         assert_eq!(byte(&d, 9), 0xaa);
         undo(&mut h, &mut d);
         assert_eq!(d.version(), 2);
