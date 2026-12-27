@@ -12,6 +12,30 @@ pub(crate) enum TransferReady {
     Plan(Box<TransferPlan>),
 }
 
+impl TransferKind {
+    fn from_file(file: Option<&SourceInfo>) -> Self {
+        file.map_or(Self::Paste, |f| Self::Import(f.path().to_owned()))
+    }
+}
+
+pub(crate) enum TransferOutcome {
+    Ready(TransferReady),
+    Failed(Message),
+    Cancelled,
+}
+
+pub(crate) fn transfer_failure(path: Option<&Path>, error: &Error) -> Message {
+    let reason = message(error);
+    let Some(path) = path else { return reason };
+    let source = source_text(path);
+    msg!(
+        lang,
+        "匯入失敗 · {source} · {}",
+        "Import failed · {source} · {}",
+        reason.get(lang)
+    )
+}
+
 // Keep ownership of the selection on Linux. Never substitute a private
 // clipboard when the system service rejects a request.
 #[derive(Default)]
@@ -479,7 +503,7 @@ impl Workspace {
         {
             t.invalid = true;
             t.refresh();
-            t.error = Some(ReadFailure::Failed(message(&e)));
+            t.error = Some(ReadFailure::Reported(message(&e)));
         }
         self.report_copy_failure(self.target_failure(target, message(&e)));
     }
@@ -500,8 +524,8 @@ impl Workspace {
     ) -> Result<u64, Error> {
         let paste = matches!(input, TransferInput::Clipboard | TransferInput::Text(_));
         let kind = match &input {
-            TransferInput::File(..) => TransferKind::Import,
-            TransferInput::Preview(source, ..) if source.file().is_some() => TransferKind::Import,
+            TransferInput::File(path, ..) => TransferKind::Import(path.clone()),
+            TransferInput::Preview(source, ..) => TransferKind::from_file(source.file()),
             _ => TransferKind::Paste,
         };
         // The previous write failed after input dispatch. Keep that error
@@ -572,16 +596,17 @@ impl Workspace {
         });
         Ok(serial)
     }
-    pub fn take_transfer(&mut self, serial: u64) -> Option<Result<TransferReady, Error>> {
+    pub fn take_transfer(&mut self, serial: u64) -> Option<TransferOutcome> {
         if self.transfer_result.as_ref().is_some_and(|r| r.0 == serial) {
             let (_, target, r) = self.transfer_result.take().unwrap();
-            return Some(if self.target_valid(target) {
-                r
-            } else {
-                Err(Error::StaleEdit)
+            return Some(match r {
+                TransferOutcome::Ready(_) if !self.target_valid(target) => {
+                    TransferOutcome::Failed(message(&Error::StaleEdit))
+                }
+                other => other,
             });
         }
-        (self.edit_work_serial() != Some(serial)).then_some(Err(Error::Cancelled))
+        (self.edit_work_serial() != Some(serial)).then_some(TransferOutcome::Cancelled)
     }
     pub fn cancel_transfer(&mut self, serial: u64) {
         self.cancel_edit_serial(serial);
@@ -590,11 +615,9 @@ impl Workspace {
             self.report_discarded_transfer(result);
         }
     }
-    pub(super) fn report_discarded_transfer(&mut self, result: Result<TransferReady, Error>) {
-        if let Err(e) = result
-            && !matches!(e, Error::Cancelled)
-        {
-            self.unseen_transfer_failure(message(&e));
+    pub(super) fn report_discarded_transfer(&mut self, result: TransferOutcome) {
+        if let TransferOutcome::Failed(error) = result {
+            self.unseen_transfer_failure(error);
         }
     }
     pub fn unseen_transfer_failure(&mut self, error: Message) {
@@ -603,7 +626,7 @@ impl Workspace {
         // that call build the exit list once, including any later retry.
         let exit = (!self.picker_exit_pending && self.exit_pending())
             .then(|| Self::append_failure(&mut self.exit_failure, &error));
-        let status = Self::append_failure(&mut self.failure, &error);
+        let status = self.append_status_error(&error);
         self.unseen_transfer_errors.push(UnseenTransferError {
             status,
             exit,
@@ -661,11 +684,7 @@ impl Workspace {
         let placement = Placement::Transfer(
             target.selection,
             plan.preview().written,
-            if plan.file().is_some() {
-                TransferKind::Import
-            } else {
-                TransferKind::Paste
-            },
+            TransferKind::from_file(plan.file()),
         );
         self.start_preparation(target, placement, true, ctx, move |c| {
             plan.confirm(evictions, allow_outside, c)

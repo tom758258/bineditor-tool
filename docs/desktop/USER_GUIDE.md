@@ -324,7 +324,11 @@ If a path cannot be shown as Unicode, look for a quoted path with escapes such a
 
 After 300 ms, check the operation, source, stage and elapsed time above the
 status summary or in the operation window. A percentage applies to the current
-stage. **Cancel** takes effect before commit and cleanup must finish before
+stage. Sparse edits show **Working** when no Byte total is available.
+If a new error arrives while you hold **Dismiss**, review the list and click again.
+Choosing **Return** at the close prompt lets a pending copy finish if its source and selection are still valid.
+
+**Cancel** takes effect before commit and cleanup must finish before
 handoff. It cannot interrupt an OS call, recall a delivered clipboard write
 or undo a committed edit.
 

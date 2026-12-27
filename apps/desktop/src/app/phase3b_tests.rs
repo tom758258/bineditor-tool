@@ -1248,6 +1248,121 @@ fn status_gestures_bind_to_one_open_wait_read_and_retry() {
 }
 
 #[test]
+fn dismiss_gesture_cannot_clear_an_unseen_arrival() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("test.bin", &[0], false);
+    h.app.ws.record_failure("original".into());
+    let pos = r3_press(&mut h, "Dismiss");
+    let new = "未讀 repeated error\n".repeat(40);
+    h.app.ws.unseen_transfer_failure(new.clone().into());
+    h.frame(vec![r3_release(pos)]);
+    let (release, _) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+    h.app.ws.request_close(Close::Exit);
+    assert_eq!(h.app.ws.exit_failure, Some(new.into()));
+    assert!(h.app.ws.failure.is_some());
+    h.app.ws.answer_close(None);
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.app.ws.set_language(Lang::Zh);
+    let pos = r3_press(&mut h, "清除");
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.failure.is_some());
+    h.click("清除");
+    assert!(h.app.ws.failure.is_none());
+    h.app.ws.unseen_transfer_failure("same".into());
+    let pos = r3_press(&mut h, "清除");
+    h.app.ws.unseen_transfer_failure("same".into());
+    h.frame(vec![r3_release(pos)]);
+    assert_eq!(
+        h.app
+            .ws
+            .failure
+            .as_ref()
+            .unwrap()
+            .get(Lang::Zh)
+            .matches("same")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn sparse_edit_progress_uses_checkpoints_not_bytes() {
+    use bineditor_tool_core::{Control, Document, History, Progress};
+    #[derive(Default)]
+    struct Events(Vec<Progress>);
+    impl Control for Events {
+        fn cancelled(&mut self) -> bool {
+            false
+        }
+        fn progress(&mut self, p: Progress) {
+            self.0.push(p);
+        }
+    }
+    let temp = crate::workspace::tests::Temp::new();
+    let path = temp.0.join("empty.hex");
+    std::fs::write(&path, b":00000001FF\n").unwrap();
+    let mut doc = Document::open(path, OpenOptions::default()).unwrap();
+    let id = doc.id();
+    let mut history = History::default();
+    let mut events = Events::default();
+    let edit = doc
+        .edit_snapshot()
+        .unwrap()
+        .prepare_pattern(id, 0, 0, &[0xaa], 270_017, EditMode::Insert, &mut events)
+        .unwrap();
+    history.commit_prepared(&mut doc, edit).unwrap();
+    let mut replay = Events::default();
+    let undo = history
+        .prepare_move(id, false)
+        .unwrap()
+        .prepare(&doc.edit_snapshot().unwrap(), doc.version(), &mut replay)
+        .unwrap();
+    history.commit_prepared(&mut doc, undo).unwrap();
+    assert_eq!(doc.defined_bytes(), 0);
+    let mut labels = Vec::new();
+    for (events, stage) in [
+        (&events, Stage::PreviewEdit),
+        (&events, Stage::PrepareEdit),
+        (&replay, Stage::PrepareEdit),
+    ] {
+        let p = events
+            .0
+            .iter()
+            .rev()
+            .find(|p| p.stage == stage && p.processed > 0)
+            .unwrap();
+        assert_eq!(p.total, None);
+        for lang in [Lang::En, Lang::Zh] {
+            let r = crate::workspace::ProgressReport {
+                id: 1,
+                serial: None,
+                operation: "HEX",
+                cancellable: true,
+                opening: false,
+                editing: true,
+                source: "empty.hex".into(),
+                full_path: None,
+                value: Some(*p),
+                elapsed: Duration::from_secs(2),
+                cancelling: false,
+            };
+            let text = progress_text(lang, &r);
+            assert!(text.contains(lang.text("進行中", "Working")));
+            labels.push(text);
+        }
+    }
+    assert!(
+        labels
+            .iter()
+            .all(|s| !s.contains("Bytes") && !s.contains('%')),
+        "{labels:?}"
+    );
+}
+
+#[test]
 fn progress_labels_are_localized_and_reset_totals() {
     let mut report = crate::workspace::ProgressReport {
         id: 1,
@@ -1277,6 +1392,17 @@ fn progress_labels_are_localized_and_reset_totals() {
         let text = progress_text(Lang::En, &report);
         assert!(text.contains(expected) && text.contains("records") && text.contains("A.bin"));
         assert_eq!(text.contains('%'), !expected.is_empty());
+        assert!(progress_text(Lang::Zh, &report).contains("記錄"));
+    }
+    for stage in [Stage::PreviewEdit, Stage::PrepareEdit] {
+        report.value = Some(bineditor_tool_core::Progress {
+            stage,
+            processed: 96,
+            total: Some(256),
+        });
+        for lang in [Lang::En, Lang::Zh] {
+            assert!(progress_text(lang, &report).contains("96 / 256 Bytes (37.5%)"));
+        }
     }
     report.operation = "開啟中";
     report.value = Some(bineditor_tool_core::Progress {

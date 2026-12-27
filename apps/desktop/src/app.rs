@@ -56,6 +56,14 @@ fn progress_text(lang: Lang, r: &crate::workspace::ProgressReport) -> String {
         r.elapsed.as_secs_f64()
     );
     if let Some(p) = r.value {
+        // Sparse edits count index visits and chunks, not bytes.
+        if p.total.is_none() && matches!(p.stage, Stage::PreviewEdit | Stage::PrepareEdit) {
+            return format!(
+                "{text} · {} · {}",
+                stage_label(lang, p.stage),
+                lang.text("進行中", "Working")
+            );
+        }
         let unit = match p.stage {
             Stage::OrganizeHex => lang.text("記錄", "records"),
             Stage::VerifySource | Stage::Open => "",
@@ -1166,8 +1174,11 @@ impl App {
                     .set_title(title)
                     .pick_file()
                     .map(|path| {
-                        let name = source_text(&path);
-                        OpenRequest::selected(path, options).map_err(|e| {
+                        OpenRequest::selected(path.clone(), options).map_err(|e| {
+                            if import {
+                                return crate::workspace::transfer_failure(Some(&path), &e);
+                            }
+                            let name = source_text(&path);
                             msg!(
                                 lang,
                                 "{name} · 開啟失敗：{}",
@@ -1802,9 +1813,14 @@ impl App {
         let lang = self.ws.lang;
         if self.ws.failure.is_some()
             && ui
-                .push_id("status-dismiss", |ui| {
-                    ui.small_button(lang.text("清除", "Dismiss"))
-                })
+                .push_id(
+                    (
+                        "status-dismiss",
+                        self.gesture_epoch,
+                        self.ws.failure_revision,
+                    ),
+                    |ui| ui.small_button(lang.text("清除", "Dismiss")),
+                )
                 .inner
                 .clicked()
         {

@@ -776,6 +776,12 @@ fn transfer_exit_reports_only_unseen_preview_failures() {
         h.key(Key::Escape, Modifiers::NONE, None);
         h.app.ws.request_close(Close::Exit);
         assert_eq!(h.app.ws.exit_failure.is_some(), !reveal);
+        if let Some(error) = &h.app.ws.exit_failure {
+            for (lang, action) in [(Lang::Zh, "匯入"), (Lang::En, "Import")] {
+                let text = error.get(lang);
+                assert!(text.contains(action) && text.contains("bad.hex"), "{text}");
+            }
+        }
     }
 }
 

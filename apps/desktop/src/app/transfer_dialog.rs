@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::{TransferInput, TransferReady, transfer_error};
+use crate::workspace::{TransferInput, TransferOutcome, TransferReady, transfer_failure};
 use bineditor_tool_core::{Error, SourceInfo, TransferPlan, TransferSource};
 use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
 use std::{path::PathBuf, sync::Arc};
@@ -414,7 +414,10 @@ impl TransferDialog {
         }
     }
     fn work_error(&mut self, error: &Error) {
-        self.error = Some(transfer_error(error));
+        if matches!(error, Error::Cancelled) {
+            return;
+        }
+        self.error = Some(transfer_failure(self.path.as_deref(), error));
         self.unseen_preview_error = true;
     }
     fn has_gaps(&self) -> bool {
@@ -433,7 +436,7 @@ impl TransferDialog {
         {
             self.pending = None;
             match result {
-                Ok(TransferReady::Source(src)) => {
+                TransferOutcome::Ready(TransferReady::Source(src)) => {
                     let start = if src.format() == Format::IntelHex {
                         src.bounds().start()
                     } else {
@@ -444,15 +447,20 @@ impl TransferDialog {
                     self.start = format!("{start:X}");
                     self.source = Some(src);
                 }
-                Ok(TransferReady::Plan(plan)) => match ws.transfer_evictions(&plan) {
-                    Ok(n) => {
-                        self.evictions = n;
-                        self.plan = Some(plan);
+                TransferOutcome::Ready(TransferReady::Plan(plan)) => {
+                    match ws.transfer_evictions(&plan) {
+                        Ok(n) => {
+                            self.evictions = n;
+                            self.plan = Some(plan);
+                        }
+                        Err(e) => self.work_error(&e),
                     }
-                    Err(e) => self.work_error(&e),
-                },
-                Err(Error::Cancelled) => return,
-                Err(e) => self.work_error(&e),
+                }
+                TransferOutcome::Cancelled => return,
+                TransferOutcome::Failed(error) => {
+                    self.error = Some(error);
+                    self.unseen_preview_error = true;
+                }
             }
         }
         if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
@@ -466,7 +474,7 @@ impl TransferDialog {
                         TransferInput::File(path.clone(), self.format, self.expected.clone()),
                         ctx,
                     ),
-                    Err(e) => self.error = Some(transfer_error(&e)),
+                    Err(e) => self.work_error(&e),
                 }
             }
             return;
