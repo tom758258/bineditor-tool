@@ -1028,8 +1028,7 @@ impl Workspace {
             OpenOutcome::Repeat(probe) => match matching(&probe, &self.existing()) {
                 Ok(Some(id)) => {
                     if focus {
-                        self.switch(id);
-                        self.epoch = request_id_epoch;
+                        self.activate_result(id);
                     }
                     self.success(msg!(
                         "已開啟，沿用原格式與唯讀資格",
@@ -1054,8 +1053,7 @@ impl Workspace {
             {
                 Ok(Some(id)) => {
                     if focus {
-                        self.switch(id);
-                        self.epoch = request_id_epoch;
+                        self.activate_result(id);
                     }
                     self.success(msg!(
                         "已開啟，沿用原格式與唯讀資格",
@@ -1066,9 +1064,7 @@ impl Workspace {
                     let id = self.next_id();
                     self.tabs.push(Tab::new(id, *doc));
                     if focus || self.active.is_none() {
-                        let epoch = self.epoch;
-                        self.switch(id);
-                        self.epoch = epoch;
+                        self.activate_result(id);
                     }
                     self.success(msg!("開啟成功", "Opened"));
                 }
@@ -1443,13 +1439,20 @@ impl Workspace {
             self.preview_result = None;
         }
     }
+    // Automatic activation is not a new navigation intent. A later accepted
+    // open can still activate unless the user moved or edited in the meantime.
+    fn activate_result(&mut self, id: DocumentId) {
+        let epoch = self.epoch;
+        self.switch(id);
+        self.epoch = epoch;
+    }
     fn create_tab(&mut self, doc: Document, unit: AddressUnit, epoch: u64) {
         let id = self.next_id();
         let mut tab = Tab::new(id, doc);
         tab.position.unit = unit;
         self.tabs.push(tab);
         if epoch == self.epoch || self.active.is_none() {
-            self.switch(id);
+            self.activate_result(id);
         }
         self.success(msg!("新增成功", "Created"));
     }
@@ -1537,6 +1540,10 @@ impl Workspace {
         Ok(())
     }
     fn commit_result(&mut self, id: DocumentId, result: EditResult, placement: Placement) {
+        self.retain_edit_focus();
+        self.apply_result(id, result, placement);
+    }
+    fn apply_result(&mut self, id: DocumentId, result: EditResult, placement: Placement) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.edit_committed(result, placement);
             if let Placement::Transfer(_, written, _) = placement {
@@ -1555,7 +1562,6 @@ impl Workspace {
                 return;
             }
             let tail = t.tail_stop && matches!(placement, Placement::Typed(_));
-            self.retain_edit_focus();
             match (result.evicted > 0, tail) {
                 (true, true) => self.success(msg!(
                     "歷史已淘汰 · 檔尾",
@@ -2112,7 +2118,12 @@ impl Workspace {
                                 prepared,
                             ) {
                                 Ok(result) => {
-                                    self.commit_result(target.id, result, placement);
+                                    // Finishing on another tab must not move focus away
+                                    // from the user's current editing session.
+                                    if self.active != Some(target.id) {
+                                        self.retain_edit_focus();
+                                    }
+                                    self.apply_result(target.id, result, placement);
                                     Ok(())
                                 }
                                 Err(e) => Err(e),
@@ -2128,7 +2139,7 @@ impl Workspace {
             // The pending origin may need to retry after cancellation or a
             // real failure. If still active, an older queued open must not
             // move the user away from that target.
-            if target.is_some() && target == self.active {
+            if target == self.active || (target.is_none() && completion) {
                 self.retain_edit_focus();
             }
             if matches!(e, Error::Cancelled) {
@@ -5816,6 +5827,32 @@ pub(crate) mod tests {
         assert!(w.failure.is_some());
         assert_eq!(w.clipboard_text().as_deref(), Some("sentinel"));
         assert_eq!(fs::read(&path).unwrap(), [0xbb]);
+    }
+
+    #[test]
+    fn queued_open_follows_automatic_activation_unless_user_intervenes() {
+        let ctx = egui::Context::default();
+        let dir = Temp::new();
+        for intervene in [false, true] {
+            let mut w = Workspace::default();
+            w.new_bin(3, vec![0], AddressUnit::Byte, &ctx).unwrap();
+            let first = w.active;
+            w.new_bin(SYNC_EDIT_BYTES + 1, vec![7], AddressUnit::Byte, &ctx)
+                .unwrap();
+            let path = dir.file("later.bin", &[8]);
+            w.launch_open(OpenRequest::new(path.clone(), OpenOptions::default()), &ctx);
+            if intervene {
+                assert!(w.overwrite(0, 0xbb, 0));
+            }
+            pump(&mut w, &ctx, |w| !w.busy() && w.queued.is_none());
+            assert_eq!(w.tabs.len(), 3);
+            if intervene {
+                assert_eq!(w.active, first);
+                assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0xbb));
+            } else {
+                assert_eq!(w.active_tab().unwrap().path.as_ref(), Some(&path));
+            }
+        }
     }
 
     #[test]

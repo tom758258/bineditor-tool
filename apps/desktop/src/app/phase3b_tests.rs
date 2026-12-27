@@ -564,6 +564,7 @@ fn phase3b_pending_open_wait_return_and_committed_edit() {
         phase3b_wait(&mut h, |h| !h.app.ws.busy() && h.app.ws.queued.is_none());
         assert!(!cancelled());
         assert!(h.app.pending_open.is_none());
+        assert_eq!(h.app.ws.active == Some(a), choice == "Return");
         let t = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
         assert_eq!(t.content_version(), 1);
         assert!(t.modified());
