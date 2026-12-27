@@ -1181,7 +1181,7 @@ fn status_gestures_bind_to_one_open_wait_read_and_retry() {
     h.open("read.bin", &[7; 64], true);
     let path = h.temp.0.join("same.bin");
     std::fs::write(&path, [8]).unwrap();
-    let waiting = h.temp.0.join("other/same.bin");
+    let waiting = h.temp.0.join("other").join("same.bin");
     std::fs::create_dir(waiting.parent().unwrap()).unwrap();
     std::fs::write(&waiting, [9]).unwrap();
     let request = || OpenRequest::new(waiting.clone(), OpenOptions::default());
