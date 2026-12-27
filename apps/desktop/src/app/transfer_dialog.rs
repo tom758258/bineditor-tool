@@ -1,5 +1,7 @@
 use super::*;
-use crate::workspace::{TransferInput, TransferOutcome, TransferReady, transfer_failure};
+use crate::workspace::{
+    TransferInput, TransferOutcome, TransferReady, transfer_error, transfer_failure,
+};
 use bineditor_tool_core::{Error, SourceInfo, TransferPlan, TransferSource};
 use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
 use std::{path::PathBuf, sync::Arc};
@@ -333,6 +335,7 @@ pub(super) struct TransferDialog {
     pub path: Option<PathBuf>,
     expected: Option<SourceInfo>,
     format: FormatChoice,
+    format_prompt: Option<Message>,
     source: Option<Arc<TransferSource>>,
     start: String,
     mode: EditMode,
@@ -364,6 +367,7 @@ impl TransferDialog {
             path: None,
             expected: None,
             format: FormatChoice::Auto,
+            format_prompt: None,
             source: None,
             start: String::new(),
             mode: EditMode::Overwrite,
@@ -391,6 +395,7 @@ impl TransferDialog {
             ws.cancel_transfer(serial);
         }
         self.plan = None;
+        self.format_prompt = None;
         self.outside = false;
         self.same = false;
         if let Some(error) = self.error.take()
@@ -463,7 +468,12 @@ impl TransferDialog {
                 }
             }
         }
-        if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
+        if ws.editing()
+            || self.pending.is_some()
+            || self.plan.is_some()
+            || self.error.is_some()
+            || self.format_prompt.is_some()
+        {
             return;
         }
         let Some(source) = &self.source else {
@@ -474,6 +484,8 @@ impl TransferDialog {
                         TransferInput::File(path.clone(), self.format, self.expected.clone()),
                         ctx,
                     ),
+                    // Choosing a format precedes any work. It cannot produce an unread failure.
+                    Err(e @ Error::FormatRequired) => self.format_prompt = Some(transfer_error(&e)),
                     Err(e) => self.work_error(&e),
                 }
             }
@@ -617,6 +629,10 @@ impl TransferDialog {
                     "BIN"
                 }
             ));
+        }
+        if let Some(prompt) = &self.format_prompt {
+            ui.label(prompt.get(lang));
+            return;
         }
         if let Some(error) = &self.error {
             let row = ui.colored_label(ui.visuals().error_fg_color, error.get(lang));

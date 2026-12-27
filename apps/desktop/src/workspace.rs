@@ -607,7 +607,6 @@ enum Placement {
     Redo,
 }
 mod transfer;
-#[cfg(test)]
 pub(crate) use transfer::message as transfer_error;
 pub(crate) use transfer::{TransferInput, TransferOutcome, TransferReady, transfer_failure};
 
