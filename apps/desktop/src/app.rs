@@ -282,7 +282,7 @@ pub(crate) struct App {
     system_language: Lang,
     preference: Preference,
     next_preference: Option<Preference>,
-    view_grid_owner: Option<DocumentId>,
+    menu_grid_owner: Option<DocumentId>,
     retry_error: Option<Message>,
     ws: Workspace,
     grid: GridState,
@@ -361,7 +361,7 @@ impl App {
             system_language: Lang::En,
             preference: Preference::System,
             next_preference: None,
-            view_grid_owner: None,
+            menu_grid_owner: None,
             retry_error: None,
             grid: GridState::default(),
             view: GridOptions::default(),
@@ -1339,7 +1339,8 @@ impl App {
         let settings_hint = lang.text("請先處理原設定", "Resolve previous settings first");
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button(lang.text("檔案", "File"), |ui| {
+                let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+                let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
                     if ui
                         .add_enabled(
                             settings,
@@ -1381,7 +1382,7 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button(lang.text("編輯", "Edit"), |ui| {
+                let edit = ui.menu_button(lang.text("編輯", "Edit"), |ui| {
                     for (label, c, allowed) in [
                         (
                             copy(lang),
@@ -1468,7 +1469,7 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button(lang.text("導覽", "Navigate"), |ui| {
+                let navigate = ui.menu_button(lang.text("導覽", "Navigate"), |ui| {
                     for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                         if ui
                             .add_enabled(selection, egui::Button::new(command_labels(lang)[i]))
@@ -1516,23 +1517,27 @@ impl App {
                         ui.selectable_value(&mut self.theme, theme, label);
                     }
                 });
-                // The grid surrenders focus later in the opening click's frame.
-                // Remember its owner only for this View menu, never a later popup.
-                if view.inner.is_none()
+                // Clicking any title releases grid focus later in this frame.
+                // Moving between titles opens a sibling by hover, so keep the
+                // original owner for the entire menu bar interaction.
+                let menu_visible = [file, edit, navigate, view]
+                    .iter()
+                    .any(|menu| menu.inner.is_some());
+                if !menu_visible
                     || !enabled
                     || self.ime
                     || ui.input(|i| {
                         !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
                     })
                 {
-                    self.view_grid_owner = None;
-                } else if view.response.clicked() {
-                    self.view_grid_owner = self
+                    self.menu_grid_owner = None;
+                } else if !popup_was_open {
+                    self.menu_grid_owner = self
                         .ws
                         .active
                         .filter(|_| ui.memory(|m| m.has_focus(grid::grid_id())));
-                } else if self.view_grid_owner != self.ws.active {
-                    self.view_grid_owner = None;
+                } else if self.menu_grid_owner != self.ws.active {
+                    self.menu_grid_owner = None;
                 }
             })
         });
@@ -3034,7 +3039,7 @@ impl App {
         // Keys run before the next grid draw. Return focus now, after routing
         // menu input and adopting any worker result, without displacing a widget.
         if view_selected
-            && let Some(owner) = self.view_grid_owner.take()
+            && let Some(owner) = self.menu_grid_owner.take()
             && self.ws.active == Some(owner)
             && !self.modal()
             && !egui::Popup::is_any_open(&ctx)

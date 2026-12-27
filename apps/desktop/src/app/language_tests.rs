@@ -3,6 +3,10 @@
 fn open_language(h: &mut EditUi) -> Pos2 {
     let en = h.app.ws.lang == Lang::En;
     h.click(if en { "View" } else { "檢視" });
+    hover_language(h)
+}
+fn hover_language(h: &mut EditUi) -> Pos2 {
+    let en = h.app.ws.lang == Lang::En;
     h.frame(vec![]);
     let pos = find_text(&h.frame(vec![]), if en { "Language" } else { "語言" }).unwrap();
     h.frame(vec![egui::Event::PointerMoved(pos)]);
@@ -522,4 +526,74 @@ fn language_view_does_not_claim_unowned_input() {
     assert!(h.app.number.is_some());
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(field));
     assert_eq!(h.tab().content_version(), 0);
+}
+
+#[test]
+fn language_view_cross_menu_keyboard_owner() {
+    let mut h = EditUi::new();
+    let data = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    h.open("A.bin", &data, false);
+    h.click("04");
+    for _ in 0..2 {
+        h.typing(Key::A, "a");
+    }
+    h.key(Key::Z, EditUi::ctrl(), None);
+    let hover = |h: &mut EditUi, label: &str| {
+        let pos = find_text(&h.frame(vec![]), label).unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        h.frame(vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx));
+    };
+    let state = |h: &EditUi| {
+        (
+            h.tab().id,
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary(),
+        )
+    };
+    let saved = state(&h);
+    h.click("File");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert_eq!(state(&h), saved);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert_eq!(h.tab().cell(4), Cell::Data(0xaa));
+    h.key(Key::Z, EditUi::ctrl(), None);
+    h.click("檢視");
+    for label in ["檔案", "編輯", "導覽", "檢視"] {
+        hover(&mut h, label);
+    }
+    hover_language(&mut h);
+    h.click("English");
+    assert_eq!(h.app.ws.lang, Lang::En);
+    for _ in 0..2 {
+        h.typing(Key::B, "b");
+    }
+    assert_eq!(h.tab().cell(4), Cell::Data(0xbb));
+    h.click("Edit");
+    hover(&mut h, "View");
+    h.click("Light");
+    h.key(Key::Z, EditUi::ctrl(), None);
+    // Ending a menu session must not lend its focus to the next one.
+    let saved = state(&h);
+    h.click("Navigate");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(h.app.ws.lang, Lang::En);
+    h.ctx.memory_mut(|m| m.surrender_focus(grid::grid_id()));
+    h.click("File");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    assert_eq!(state(&h), saved);
+    phase3b_data(&h, &data);
+    assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), data);
 }
