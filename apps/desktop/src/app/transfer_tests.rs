@@ -242,9 +242,21 @@ fn transfer_unknown_extension_and_changed_source_during_confirmation() {
     let path = h.temp.0.join("測試 file.otp");
     std::fs::write(&path, [0xaa, 0xbb]).unwrap();
     transfer_picker(&mut h, "測試 file.otp");
-    phase3b_wait(&mut h, |h| {
-        h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
-    });
+    for (lang, prompt) in [
+        (Lang::Zh, "請指定來源格式"),
+        (Lang::En, "Choose the source format"),
+    ] {
+        h.app.ws.set_language(lang);
+        h.frame(vec![]);
+        assert!(find_text(&h.frame(vec![]), prompt).is_some());
+        let dialog = h.app.transfer.as_ref().unwrap();
+        assert!(!dialog.ready() && !dialog.failed() && dialog.work().is_none());
+    }
+    h.click("Binary");
+    transfer_ready(&mut h);
+    h.click("Auto");
+    assert!(find_text(&h.frame(vec![]), "Choose the source format").is_some());
+    assert!(!h.app.transfer.as_ref().unwrap().ready());
     h.click("Binary");
     transfer_ready(&mut h);
     std::fs::write(&path, [0x11, 0x22]).unwrap();
@@ -260,6 +272,101 @@ fn transfer_unknown_extension_and_changed_source_during_confirmation() {
     h.click("Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0x11, 0x22, 0, 0]);
+}
+
+#[test]
+fn transfer_format_choice_imports_once_without_clearing_other_errors() {
+    for (name, bytes, choice) in [
+        ("sample.otp", &[0xaa, 0xbb][..], "Binary"),
+        (
+            "fp.fpga",
+            &b":02000000AABB99\n:00000001FF\n"[..],
+            "Intel HEX",
+        ),
+    ] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 320.);
+        h.open("target.bin", &[0; 4], false);
+        std::fs::write(h.temp.0.join(name), bytes).unwrap();
+        if choice == "Binary" {
+            h.app
+                .ws
+                .unseen_transfer_failure("earlier I/O failure".into());
+        }
+        let previous = h.app.ws.failure.clone();
+        transfer_picker(&mut h, name);
+        h.frame(vec![]);
+        h.click(choice);
+        h.screen = egui::vec2(1060., 720.);
+        transfer_ready(&mut h);
+        h.app.ws.set_language(Lang::Zh);
+        h.frame(vec![]);
+        h.click("覆寫 2 位元組");
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        phase3b_data(&h, &[0xaa, 0xbb, 0, 0]);
+        assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(h.app.ws.failure, previous, "{name}");
+        h.frame(vec![]);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        phase3b_data(&h, &[0; 4]);
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+    }
+}
+
+#[test]
+fn transfer_format_escape_has_no_exit_error() {
+    for (name, lang) in [("plain", Lang::Zh), ("sample.otp", Lang::En)] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 320.);
+        h.open("target.bin", &[0; 4], false);
+        std::fs::write(h.temp.0.join(name), [0xaa]).unwrap();
+        h.app.ws.set_language(lang);
+        transfer_picker(&mut h, name);
+        h.frame(vec![]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.transfer.is_none());
+        phase3b_data(&h, &[0; 4]);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(h.app.ws.exit_failure, None);
+        assert_eq!(h.app.ws.failure, None);
+    }
+}
+
+#[test]
+fn transfer_format_only_real_hex_failure_reaches_exit() {
+    for name in ["known.hex", "broken.otp"] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 320.);
+        h.open("target.bin", &[0; 4], false);
+        std::fs::write(h.temp.0.join(name), b":01000000AA54\n:00000001FF\n").unwrap();
+        transfer_picker(&mut h, name);
+        if name == "broken.otp" {
+            h.frame(vec![]);
+            h.click("Intel HEX");
+        }
+        phase3b_wait(&mut h, |h| {
+            h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
+        });
+        h.key(Key::Escape, Modifiers::NONE, None);
+        phase3b_data(&h, &[0; 4]);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        h.app.ws.request_close(Close::Exit);
+        assert_eq!(h.app.ws.failure, h.app.ws.exit_failure);
+        let failure = h.app.ws.failure.as_ref().unwrap();
+        for (lang, action, reason) in [
+            (
+                Lang::En,
+                "Import failed",
+                "Intel HEX line 1: checksum mismatch",
+            ),
+            (Lang::Zh, "匯入失敗", "第 1 行的 Intel HEX 校驗碼錯誤"),
+        ] {
+            let text = failure.get(lang);
+            assert_eq!(text.matches(action).count(), 1, "{text}");
+            assert!(text.contains(name) && text.contains(reason), "{text}");
+        }
+    }
 }
 
 #[test]
@@ -776,6 +883,12 @@ fn transfer_exit_reports_only_unseen_preview_failures() {
         h.key(Key::Escape, Modifiers::NONE, None);
         h.app.ws.request_close(Close::Exit);
         assert_eq!(h.app.ws.exit_failure.is_some(), !reveal);
+        if let Some(error) = &h.app.ws.exit_failure {
+            for (lang, action) in [(Lang::Zh, "匯入"), (Lang::En, "Import")] {
+                let text = error.get(lang);
+                assert!(text.contains(action) && text.contains("bad.hex"), "{text}");
+            }
+        }
     }
 }
 

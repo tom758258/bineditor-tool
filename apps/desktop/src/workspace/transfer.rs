@@ -12,6 +12,30 @@ pub(crate) enum TransferReady {
     Plan(Box<TransferPlan>),
 }
 
+impl TransferKind {
+    fn from_file(file: Option<&SourceInfo>) -> Self {
+        file.map_or(Self::Paste, |f| Self::Import(f.path().to_owned()))
+    }
+}
+
+pub(crate) enum TransferOutcome {
+    Ready(TransferReady),
+    Failed(Message),
+    Cancelled,
+}
+
+pub(crate) fn transfer_failure(path: Option<&Path>, error: &Error) -> Message {
+    let reason = message(error);
+    let Some(path) = path else { return reason };
+    let source = source_text(path);
+    msg!(
+        lang,
+        "匯入失敗 · {source} · {}",
+        "Import failed · {source} · {}",
+        reason.get(lang)
+    )
+}
+
 // Keep ownership of the selection on Linux. Never substitute a private
 // clipboard when the system service rejects a request.
 #[derive(Default)]
@@ -378,11 +402,15 @@ impl Workspace {
             }));
             return;
         }
+        self.continue_copy(target, ctx);
+    }
+    pub(super) fn continue_copy(&mut self, target: EditTarget, ctx: &egui::Context) {
+        let range = target.selection.unwrap().range();
         let serial = self.next_id();
         let tab = self.active_tab_mut().unwrap();
         let Some(doc) = tab.doc.as_ref() else {
             // The visible reader temporarily owns the read-only document.
-            self.pending_copy = Some(target);
+            self.pending_copy = Some((operation_id(), target));
             return;
         };
         let slot = Arc::new(Mutex::new(doc.copy_reader().or_else(|| tab.doc.take())));
@@ -434,6 +462,9 @@ impl Workspace {
         let tab = self.active_tab().unwrap();
         let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
         let clipboard = self.clipboard.clone();
+        if let Ok(mut p) = signal.progress.lock() {
+            *p = None;
+        }
         let job = task_with_signal(ctx, "publish-hex", signal, move |c| {
             let result = (|| {
                 let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
@@ -472,9 +503,9 @@ impl Workspace {
         {
             t.invalid = true;
             t.refresh();
-            t.error = Some(ReadFailure::Failed(message(&e)));
+            t.error = Some(ReadFailure::Reported(message(&e)));
         }
-        self.report_copy_failure(message(&e));
+        self.report_copy_failure(self.target_failure(target, message(&e)));
     }
 
     pub(super) fn report_copy_failure(&mut self, error: Message) {
@@ -492,6 +523,11 @@ impl Workspace {
         ctx: &egui::Context,
     ) -> Result<u64, Error> {
         let paste = matches!(input, TransferInput::Clipboard | TransferInput::Text(_));
+        let kind = match &input {
+            TransferInput::File(path, ..) => TransferKind::Import(path.clone()),
+            TransferInput::Preview(source, ..) => TransferKind::from_file(source.file()),
+            _ => TransferKind::Paste,
+        };
         // The previous write failed after input dispatch. Keep that error
         // and discard both a dependent read and any pre-sampled payload.
         if paste && self.clipboard_write_failed {
@@ -555,21 +591,22 @@ impl Workspace {
         self.active_tab_mut().unwrap().edit_busy = true;
         self.edit_work = Some(EditWork {
             serial,
-            kind: EditWorkKind::Transfer { target },
+            kind: EditWorkKind::Transfer { target, kind },
             job,
         });
         Ok(serial)
     }
-    pub fn take_transfer(&mut self, serial: u64) -> Option<Result<TransferReady, Error>> {
+    pub fn take_transfer(&mut self, serial: u64) -> Option<TransferOutcome> {
         if self.transfer_result.as_ref().is_some_and(|r| r.0 == serial) {
             let (_, target, r) = self.transfer_result.take().unwrap();
-            return Some(if self.target_valid(target) {
-                r
-            } else {
-                Err(Error::StaleEdit)
+            return Some(match r {
+                TransferOutcome::Ready(_) if !self.target_valid(target) => {
+                    TransferOutcome::Failed(message(&Error::StaleEdit))
+                }
+                other => other,
             });
         }
-        (self.edit_work_serial() != Some(serial)).then_some(Err(Error::Cancelled))
+        (self.edit_work_serial() != Some(serial)).then_some(TransferOutcome::Cancelled)
     }
     pub fn cancel_transfer(&mut self, serial: u64) {
         self.cancel_edit_serial(serial);
@@ -578,11 +615,9 @@ impl Workspace {
             self.report_discarded_transfer(result);
         }
     }
-    pub(super) fn report_discarded_transfer(&mut self, result: Result<TransferReady, Error>) {
-        if let Err(e) = result
-            && !matches!(e, Error::Cancelled)
-        {
-            self.unseen_transfer_failure(message(&e));
+    pub(super) fn report_discarded_transfer(&mut self, result: TransferOutcome) {
+        if let TransferOutcome::Failed(error) = result {
+            self.unseen_transfer_failure(error);
         }
     }
     pub fn unseen_transfer_failure(&mut self, error: Message) {
@@ -591,7 +626,7 @@ impl Workspace {
         // that call build the exit list once, including any later retry.
         let exit = (!self.picker_exit_pending && self.exit_pending())
             .then(|| Self::append_failure(&mut self.exit_failure, &error));
-        let status = Self::append_failure(&mut self.failure, &error);
+        let status = self.append_status_error(&error);
         self.unseen_transfer_errors.push(UnseenTransferError {
             status,
             exit,
@@ -646,7 +681,11 @@ impl Workspace {
         {
             return Err(Error::EditUnavailable);
         }
-        let placement = Placement::Transfer(target.selection, plan.preview().written);
+        let placement = Placement::Transfer(
+            target.selection,
+            plan.preview().written,
+            TransferKind::from_file(plan.file()),
+        );
         self.start_preparation(target, placement, true, ctx, move |c| {
             plan.confirm(evictions, allow_outside, c)
         })

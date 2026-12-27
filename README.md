@@ -195,6 +195,10 @@ platform; the embedded UI font covers shipped labels, while arbitrary path
 characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 
+One large job can run alongside a visible read. One more file can wait to open.
+Use Withdraw to remove that request. Other tabs still allow small, independent
+edits. Review and resubmit any blocked edit after the job finishes.
+
 ## License
 
 [MIT](LICENSE). Embedded fonts have separate [licenses and source details](licenses/README.md).

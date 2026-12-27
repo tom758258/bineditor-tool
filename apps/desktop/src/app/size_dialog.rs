@@ -476,7 +476,19 @@ impl SizeDialog {
             _ => None,
         }
     }
-    fn preview_ui(&self, lang: Lang, ui: &mut egui::Ui) {
+    pub(super) fn work(&self) -> Option<u64> {
+        if let Preview::Pending(id, _) = self.state {
+            Some(id)
+        } else {
+            None
+        }
+    }
+    fn preview_ui(&self, lang: Lang, ui: &mut egui::Ui, ws: &Workspace) {
+        if let Some(id) = self.work()
+            && let Some(r) = ws.progress().filter(|r| r.serial == Some(id))
+        {
+            super::progress_label(ui, lang, r);
+        }
         ui.label(tr!(lang, "目標：{}", "Target: {}", self.name.get(lang)));
         ui.label(tr!(
             lang,
@@ -639,7 +651,7 @@ impl SizeDialog {
                     let changed;
                     (move_focus, changed) = self.controls(lang, controls, enter);
                     self.observe(ws, changed, allow_submit, &ctx);
-                    self.preview_ui(lang, preview);
+                    self.preview_ui(lang, preview, ws);
                 };
                 if wide {
                     ui.columns(2, |cols| {
@@ -651,7 +663,7 @@ impl SizeDialog {
                     (move_focus, changed) = self.controls(lang, ui, enter);
                     self.observe(ws, changed, allow_submit, &ctx);
                     ui.separator();
-                    self.preview_ui(lang, ui);
+                    self.preview_ui(lang, ui, ws);
                 }
             });
         let (outside, clear) = match &self.state {

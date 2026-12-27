@@ -1,5 +1,7 @@
 use super::*;
-use crate::workspace::{TransferInput, TransferReady, transfer_error};
+use crate::workspace::{
+    TransferInput, TransferOutcome, TransferReady, transfer_error, transfer_failure,
+};
 use bineditor_tool_core::{Error, SourceInfo, TransferPlan, TransferSource};
 use edit_dialog::{edit_color, fresh_key, input, repeated_confirmation};
 use std::{path::PathBuf, sync::Arc};
@@ -333,6 +335,7 @@ pub(super) struct TransferDialog {
     pub path: Option<PathBuf>,
     expected: Option<SourceInfo>,
     format: FormatChoice,
+    format_prompt: Option<Message>,
     source: Option<Arc<TransferSource>>,
     start: String,
     mode: EditMode,
@@ -347,6 +350,9 @@ pub(super) struct TransferDialog {
     unseen_preview_error: bool,
 }
 impl TransferDialog {
+    pub(super) fn work(&self) -> Option<u64> {
+        self.pending
+    }
     #[cfg(test)]
     pub(super) fn ready(&self) -> bool {
         self.plan.is_some()
@@ -361,6 +367,7 @@ impl TransferDialog {
             path: None,
             expected: None,
             format: FormatChoice::Auto,
+            format_prompt: None,
             source: None,
             start: String::new(),
             mode: EditMode::Overwrite,
@@ -388,6 +395,7 @@ impl TransferDialog {
             ws.cancel_transfer(serial);
         }
         self.plan = None;
+        self.format_prompt = None;
         self.outside = false;
         self.same = false;
         if let Some(error) = self.error.take()
@@ -411,7 +419,10 @@ impl TransferDialog {
         }
     }
     fn work_error(&mut self, error: &Error) {
-        self.error = Some(transfer_error(error));
+        if matches!(error, Error::Cancelled) {
+            return;
+        }
+        self.error = Some(transfer_failure(self.path.as_deref(), error));
         self.unseen_preview_error = true;
     }
     fn has_gaps(&self) -> bool {
@@ -430,7 +441,7 @@ impl TransferDialog {
         {
             self.pending = None;
             match result {
-                Ok(TransferReady::Source(src)) => {
+                TransferOutcome::Ready(TransferReady::Source(src)) => {
                     let start = if src.format() == Format::IntelHex {
                         src.bounds().start()
                     } else {
@@ -441,18 +452,28 @@ impl TransferDialog {
                     self.start = format!("{start:X}");
                     self.source = Some(src);
                 }
-                Ok(TransferReady::Plan(plan)) => match ws.transfer_evictions(&plan) {
-                    Ok(n) => {
-                        self.evictions = n;
-                        self.plan = Some(plan);
+                TransferOutcome::Ready(TransferReady::Plan(plan)) => {
+                    match ws.transfer_evictions(&plan) {
+                        Ok(n) => {
+                            self.evictions = n;
+                            self.plan = Some(plan);
+                        }
+                        Err(e) => self.work_error(&e),
                     }
-                    Err(e) => self.work_error(&e),
-                },
-                Err(Error::Cancelled) => return,
-                Err(e) => self.work_error(&e),
+                }
+                TransferOutcome::Cancelled => return,
+                TransferOutcome::Failed(error) => {
+                    self.error = Some(error);
+                    self.unseen_preview_error = true;
+                }
             }
         }
-        if ws.editing() || self.pending.is_some() || self.plan.is_some() || self.error.is_some() {
+        if ws.editing()
+            || self.pending.is_some()
+            || self.plan.is_some()
+            || self.error.is_some()
+            || self.format_prompt.is_some()
+        {
             return;
         }
         let Some(source) = &self.source else {
@@ -463,7 +484,9 @@ impl TransferDialog {
                         TransferInput::File(path.clone(), self.format, self.expected.clone()),
                         ctx,
                     ),
-                    Err(e) => self.error = Some(transfer_error(&e)),
+                    // Choosing a format precedes any work. It cannot produce an unread failure.
+                    Err(e @ Error::FormatRequired) => self.format_prompt = Some(transfer_error(&e)),
+                    Err(e) => self.work_error(&e),
                 }
             }
             return;
@@ -495,7 +518,7 @@ impl TransferDialog {
         let lang = ws.lang;
         let mut changed = false;
         if let Some(path) = &self.path {
-            ui.label(tr!(lang, "來源 · {}", "Source · {}", path.display()));
+            ui.label(tr!(lang, "來源 · {}", "Source · {}", source_text(path)));
             ui.label(lang.text(
                 "磁碟版本，不含分頁未儲存的修改",
                 "Disk version, excludes unsaved tab edits",
@@ -606,6 +629,10 @@ impl TransferDialog {
                     "BIN"
                 }
             ));
+        }
+        if let Some(prompt) = &self.format_prompt {
+            ui.label(prompt.get(lang));
+            return;
         }
         if let Some(error) = &self.error {
             let row = ui.colored_label(ui.visuals().error_fg_color, error.get(lang));
@@ -745,16 +772,10 @@ impl TransferDialog {
         {
             return DialogAction::Close;
         }
-        if self.pending.is_some()
-            && let Some(progress) = ws.progress()
+        if let Some(id) = self.pending
+            && let Some(r) = ws.progress().filter(|r| r.serial == Some(id))
         {
-            let stage = progress.value.map_or_else(String::new, |p| match p.total {
-                Some(total) => {
-                    format!("{} · {} / {total}", stage_label(lang, p.stage), p.processed)
-                }
-                None => format!("{} · {}", stage_label(lang, p.stage), p.processed),
-            });
-            ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
+            super::progress_label(ui, lang, r);
         }
         let same = self.plan.as_ref().is_some_and(|p| ws.same_file(p.file()));
         if ws.field_submit_blocked {

@@ -556,7 +556,7 @@ fn phase3b_pending_open_wait_return_and_committed_edit() {
             assert!(
                 find_text(&h.frame(vec![]), "Current work finished").is_some()
             );
-            h.click(choice);
+            h.click("Open now");
         } else {
             h.click(choice);
             release.send(()).unwrap();
@@ -564,6 +564,7 @@ fn phase3b_pending_open_wait_return_and_committed_edit() {
         phase3b_wait(&mut h, |h| !h.app.ws.busy() && h.app.ws.queued.is_none());
         assert!(!cancelled());
         assert!(h.app.pending_open.is_none());
+        assert_eq!(h.app.ws.active == Some(a), choice == "Return");
         let t = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
         assert_eq!(t.content_version(), 1);
         assert!(t.modified());
@@ -1170,4 +1171,270 @@ fn r3_preview_and_submit_copy_failure_retries() {
     phase3b_wait(&mut h, |h| h.app.new_dialog.is_none());
     phase3b_data(&h, &[0x20; 5]);
     assert_eq!(std::fs::read(h.temp.0.join("preview.bin")).unwrap(), src);
+}
+
+#[test]
+fn status_gestures_bind_to_one_open_wait_read_and_retry() {
+    use crate::workspace::tests::hold_actual_open;
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("read.bin", &[7; 64], true);
+    let path = h.temp.0.join("same.bin");
+    std::fs::write(&path, [8]).unwrap();
+    let waiting = h.temp.0.join("other").join("same.bin");
+    std::fs::create_dir(waiting.parent().unwrap()).unwrap();
+    std::fs::write(&waiting, [9]).unwrap();
+    let request = || OpenRequest::new(waiting.clone(), OpenOptions::default());
+    let (release, _) = hold_actual_open(&mut h.app.ws, path.clone(), &h.ctx);
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel");
+    h.app.ws.cancel_open();
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.opening());
+    let (release, cancelled) = hold_actual_open(&mut h.app.ws, path.clone(), &h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.app.ws.launch_open(request(), &h.ctx);
+    let out = h.frame(vec![]);
+    let name = std::path::Path::new("other").join("same.bin");
+    assert!(status_readable(&out, &format!("One waiting · {}", name.display())).is_some());
+    assert!(status_readable(&out, &format!("Opening · {}", h.temp.0.file_name().unwrap().to_string_lossy())).is_some());
+    let pos = r3_press(&mut h, "Withdraw");
+    let old = h.app.ws.queued.as_ref().unwrap().serial;
+    h.app.ws.withdraw(old);
+    h.app.ws.launch_open(request(), &h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.queued.is_some());
+    h.click("Withdraw");
+    assert!(h.app.ws.queued.is_none());
+    let pos = r3_press(&mut h, "Cancel");
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.click("Cancel");
+    assert!(cancelled());
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel");
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let (release, cancelled) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.click("Cancel");
+    assert!(cancelled());
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Retry read");
+    let key = h.app.ws.retry_key().unwrap();
+    h.app.ws.retry_read(key);
+    let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.app.ws.cancel_read();
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.retry_key().is_some());
+    h.click("Retry read");
+    phase3b_wait(&mut h, |h| {
+        !h.app.ws.busy() && h.tab().cell(0) == Cell::Data(7)
+    });
+}
+
+#[test]
+fn dismiss_gesture_cannot_clear_an_unseen_arrival() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("test.bin", &[0], false);
+    h.app.ws.record_failure("original".into());
+    let pos = r3_press(&mut h, "Dismiss");
+    let new = "未讀 repeated error\n".repeat(40);
+    h.app.ws.unseen_transfer_failure(new.clone().into());
+    h.frame(vec![r3_release(pos)]);
+    let (release, _) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+    h.app.ws.request_close(Close::Exit);
+    assert_eq!(h.app.ws.exit_failure, Some(new.into()));
+    assert!(h.app.ws.failure.is_some());
+    h.app.ws.answer_close(None);
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.app.ws.set_language(Lang::Zh);
+    let pos = r3_press(&mut h, "清除");
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.failure.is_some());
+    h.click("清除");
+    assert!(h.app.ws.failure.is_none());
+    h.app.ws.unseen_transfer_failure("same".into());
+    let pos = r3_press(&mut h, "清除");
+    h.app.ws.unseen_transfer_failure("same".into());
+    h.frame(vec![r3_release(pos)]);
+    assert_eq!(
+        h.app
+            .ws
+            .failure
+            .as_ref()
+            .unwrap()
+            .get(Lang::Zh)
+            .matches("same")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn sparse_edit_progress_uses_checkpoints_not_bytes() {
+    use bineditor_tool_core::{Control, Document, History, Progress};
+    #[derive(Default)]
+    struct Events(Vec<Progress>);
+    impl Control for Events {
+        fn cancelled(&mut self) -> bool {
+            false
+        }
+        fn progress(&mut self, p: Progress) {
+            self.0.push(p);
+        }
+    }
+    let temp = crate::workspace::tests::Temp::new();
+    let path = temp.0.join("empty.hex");
+    std::fs::write(&path, b":00000001FF\n").unwrap();
+    let mut doc = Document::open(path, OpenOptions::default()).unwrap();
+    let id = doc.id();
+    let mut history = History::default();
+    let mut events = Events::default();
+    let edit = doc
+        .edit_snapshot()
+        .unwrap()
+        .prepare_pattern(id, 0, 0, &[0xaa], 270_017, EditMode::Insert, &mut events)
+        .unwrap();
+    history.commit_prepared(&mut doc, edit).unwrap();
+    let mut replay = Events::default();
+    let undo = history
+        .prepare_move(id, false)
+        .unwrap()
+        .prepare(&doc.edit_snapshot().unwrap(), doc.version(), &mut replay)
+        .unwrap();
+    history.commit_prepared(&mut doc, undo).unwrap();
+    assert_eq!(doc.defined_bytes(), 0);
+    let mut labels = Vec::new();
+    for (events, stage) in [
+        (&events, Stage::PreviewEdit),
+        (&events, Stage::PrepareEdit),
+        (&replay, Stage::PrepareEdit),
+    ] {
+        let p = events
+            .0
+            .iter()
+            .rev()
+            .find(|p| p.stage == stage && p.processed > 0)
+            .unwrap();
+        assert_eq!(p.total, None);
+        for lang in [Lang::En, Lang::Zh] {
+            let r = crate::workspace::ProgressReport {
+                id: 1,
+                serial: None,
+                operation: "HEX",
+                cancellable: true,
+                opening: false,
+                editing: true,
+                source: "empty.hex".into(),
+                full_path: None,
+                value: Some(*p),
+                elapsed: Duration::from_secs(2),
+                cancelling: false,
+            };
+            let text = progress_text(lang, &r);
+            assert!(text.contains(lang.text("進行中", "Working")));
+            labels.push(text);
+        }
+    }
+    assert!(
+        labels
+            .iter()
+            .all(|s| !s.contains("Bytes") && !s.contains('%')),
+        "{labels:?}"
+    );
+}
+
+#[test]
+fn progress_labels_are_localized_and_reset_totals() {
+    let mut report = crate::workspace::ProgressReport {
+        id: 1,
+        serial: None,
+        operation: "Opening",
+        cancellable: true,
+        opening: true,
+        editing: false,
+        source: "A.bin".into(),
+        full_path: None,
+        elapsed: Duration::from_secs(2),
+        cancelling: false,
+        value: None,
+    };
+    for (processed, total, expected) in [
+        (96, Some(256), "37.5%"),
+        (0, Some(1), "0.0%"),
+        (1, Some(1), "100.0%"),
+        (1, None, ""),
+        (1, Some(0), ""),
+    ] {
+        report.value = Some(bineditor_tool_core::Progress {
+            stage: Stage::OrganizeHex,
+            processed,
+            total,
+        });
+        let text = progress_text(Lang::En, &report);
+        assert!(text.contains(expected) && text.contains("records") && text.contains("A.bin"));
+        assert_eq!(text.contains('%'), !expected.is_empty());
+        assert!(progress_text(Lang::Zh, &report).contains("記錄"));
+    }
+    for stage in [Stage::PreviewEdit, Stage::PrepareEdit] {
+        report.value = Some(bineditor_tool_core::Progress {
+            stage,
+            processed: 96,
+            total: Some(256),
+        });
+        for lang in [Lang::En, Lang::Zh] {
+            assert!(progress_text(lang, &report).contains("96 / 256 Bytes (37.5%)"));
+        }
+    }
+    report.operation = "開啟中";
+    report.value = Some(bineditor_tool_core::Progress {
+        stage: Stage::VerifySource,
+        processed: 0,
+        total: None,
+    });
+    let text = progress_text(Lang::Zh, &report);
+    assert!(text.contains("查驗來源") && !text.contains('%') && !text.contains("records"));
+}
+
+#[test]
+fn completed_work_removes_cancel_from_open_close_prompt() {
+    let mut h = EditUi::new();
+    let id = h.open("closing.bin", &[0; 32], false);
+    let (release, cancelled) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+    h.app.ws.request_close(Close::Page(id));
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel work then close");
+    release.send(()).unwrap();
+    crate::workspace::tests::wait_for_edit_finished(&h.app.ws);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let out = h.frame(vec![r3_release(pos)]);
+    assert!(find_text(&out, "Current work finished").is_some());
+    assert!(find_text(&out, "Cancel work then close").is_none());
+    assert_eq!(h.app.ws.close_prompt, Some(Close::Page(id)));
+    assert!(!cancelled());
+    h.click("Close");
+    assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(id)));
+    h.frame(vec![]);
+    h.click("Cancel");
+    assert_eq!(h.app.ws.history_summary().undo, 1);
+    phase3b_data(&h, &[0xaa; 32]);
 }
