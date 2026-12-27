@@ -1279,3 +1279,28 @@ fn progress_labels_are_localized_and_reset_totals() {
     let text = progress_text(Lang::Zh, &report);
     assert!(text.contains("查驗來源") && !text.contains('%') && !text.contains("records"));
 }
+
+#[test]
+fn completed_work_removes_cancel_from_open_close_prompt() {
+    let mut h = EditUi::new();
+    let id = h.open("closing.bin", &[0; 32], false);
+    let (release, cancelled) = crate::workspace::tests::hold_actual_edit(&mut h.app.ws, &h.ctx);
+    h.app.ws.request_close(Close::Page(id));
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel work then close");
+    release.send(()).unwrap();
+    crate::workspace::tests::wait_for_edit_finished(&h.app.ws);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let out = h.frame(vec![r3_release(pos)]);
+    assert!(find_text(&out, "Current work finished").is_some());
+    assert!(find_text(&out, "Cancel work then close").is_none());
+    assert_eq!(h.app.ws.close_prompt, Some(Close::Page(id)));
+    assert!(!cancelled());
+    h.click("Close");
+    assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(id)));
+    h.frame(vec![]);
+    h.click("Cancel");
+    assert_eq!(h.app.ws.history_summary().undo, 1);
+    phase3b_data(&h, &[0xaa; 32]);
+}

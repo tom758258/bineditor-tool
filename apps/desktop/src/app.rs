@@ -2147,11 +2147,16 @@ impl App {
             egui::Modal::new(Id::unique(("close-work", self.gesture_epoch, which, &ids))).show(
                 ctx,
                 |ui| {
-                    ui.heading(lang.text("工作進行中", "Work in progress"));
+                    ui.heading(if labels.is_empty() {
+                        lang.text("目前工作已完成", "Current work finished")
+                    } else {
+                        lang.text("工作進行中", "Work in progress")
+                    });
                     match which {
                         Close::Page(id) => {
                             if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
-                                ui.label(tab.name().get(lang));
+                                ui.add(egui::Label::new(tab.name().get(lang)).truncate())
+                                    .on_hover_text(tab.source_label().get(lang));
                             }
                         }
                         Close::All => {
@@ -2170,7 +2175,11 @@ impl App {
                         answer = Some(None)
                     }
                     if ui
-                        .button(lang.text("等待後關閉", "Wait then close"))
+                        .button(if labels.is_empty() {
+                            lang.text("關閉", "Close")
+                        } else {
+                            lang.text("等待後關閉", "Wait then close")
+                        })
                         .clicked()
                     {
                         answer = Some(Some(false))
@@ -2435,13 +2444,18 @@ impl App {
             )))
             .show(ctx, |ui| {
                 ui.heading(lang.text("請選擇格式", "Choose source format"));
-                ui.label(
-                    request
-                        .path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy(),
-                );
+                ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
+                ui.add(
+                    egui::Label::new(
+                        request
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy(),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(request.path.display().to_string());
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }

@@ -499,6 +499,11 @@ impl Workspace {
         ctx: &egui::Context,
     ) -> Result<u64, Error> {
         let paste = matches!(input, TransferInput::Clipboard | TransferInput::Text(_));
+        let kind = match &input {
+            TransferInput::File(..) => TransferKind::Import,
+            TransferInput::Preview(source, ..) if source.file().is_some() => TransferKind::Import,
+            _ => TransferKind::Paste,
+        };
         // The previous write failed after input dispatch. Keep that error
         // and discard both a dependent read and any pre-sampled payload.
         if paste && self.clipboard_write_failed {
@@ -562,7 +567,7 @@ impl Workspace {
         self.active_tab_mut().unwrap().edit_busy = true;
         self.edit_work = Some(EditWork {
             serial,
-            kind: EditWorkKind::Transfer { target },
+            kind: EditWorkKind::Transfer { target, kind },
             job,
         });
         Ok(serial)
@@ -653,7 +658,15 @@ impl Workspace {
         {
             return Err(Error::EditUnavailable);
         }
-        let placement = Placement::Transfer(target.selection, plan.preview().written);
+        let placement = Placement::Transfer(
+            target.selection,
+            plan.preview().written,
+            if plan.file().is_some() {
+                TransferKind::Import
+            } else {
+                TransferKind::Paste
+            },
+        );
         self.start_preparation(target, placement, true, ctx, move |c| {
             plan.confirm(evictions, allow_outside, c)
         })

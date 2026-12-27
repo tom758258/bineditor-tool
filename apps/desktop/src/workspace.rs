@@ -254,7 +254,9 @@ impl Tab {
                 }
                 self.tail_stop = result.mode == EditMode::Overwrite && byte + 1 == end;
             }
-            Placement::Batch(selection) | Placement::Transfer(selection, _) if result.changed => {
+            Placement::Batch(selection, _) | Placement::Transfer(selection, ..)
+                if result.changed =>
+            {
                 let moved_selection = selection.filter(|s| {
                     result.mode == EditMode::Insert
                         && s.range().len() > 1
@@ -269,7 +271,7 @@ impl Tab {
                         },
                         self.visible_rows,
                     );
-                } else if matches!(placement, Placement::Transfer(Some(s), _) if s.anchor > s.cursor)
+                } else if matches!(placement, Placement::Transfer(Some(s), ..) if s.anchor > s.cursor)
                 {
                     self.position.choose_selection(
                         Selection {
@@ -284,7 +286,7 @@ impl Tab {
                 self.position.reveal_column = true;
                 self.tail_stop = false;
             }
-            Placement::Resize | Placement::History if result.changed => {
+            Placement::Resize(_) | Placement::Undo | Placement::Redo if result.changed => {
                 let end = self.position.bounds.end();
                 if self.position.bounds.is_empty() {
                     self.position.selection = None;
@@ -594,16 +596,31 @@ pub(crate) enum PreviewResult {
 #[derive(Clone, Copy)]
 enum Placement {
     Typed(Option<u64>),
-    Batch(Option<Selection>),
-    Resize,
-    Transfer(Option<Selection>, u64),
-    History,
+    Batch(Option<Selection>, EditMode),
+    Resize(EditOperation),
+    Transfer(Option<Selection>, u64, TransferKind),
+    Undo,
+    Redo,
 }
 mod transfer;
 pub(crate) use transfer::{TransferInput, TransferReady, message as transfer_error};
 
+#[derive(Clone, Copy)]
+enum TransferKind {
+    Import,
+    Paste,
+}
+impl TransferKind {
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Import => lang.text("匯入檔案", "Import file"),
+            Self::Paste => lang.text("貼上 HEX", "Paste HEX"),
+        }
+    }
+}
 enum EditWorkKind {
     Transfer {
+        kind: TransferKind,
         target: EditTarget,
     },
     Publish {
@@ -646,7 +663,7 @@ impl EditWork {
             EditWorkKind::Create { .. } => None,
             EditWorkKind::Publish { target }
             | EditWorkKind::Copy { target, .. }
-            | EditWorkKind::Transfer { target }
+            | EditWorkKind::Transfer { target, .. }
             | EditWorkKind::Preview { target }
             | EditWorkKind::Commit { target, .. } => Some(target.id),
         }
@@ -1522,7 +1539,7 @@ impl Workspace {
     fn commit_result(&mut self, id: DocumentId, result: EditResult, placement: Placement) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.edit_committed(result, placement);
-            if let Placement::Transfer(_, written) = placement {
+            if let Placement::Transfer(_, written, _) = placement {
                 let status = if result.changed {
                     msg!("完成", "Complete")
                 } else {
@@ -1656,7 +1673,7 @@ impl Workspace {
             let expected = preview.clone();
             self.start_preparation(
                 target,
-                Placement::Batch(target.selection),
+                Placement::Batch(target.selection, mode),
                 true,
                 ctx,
                 move |c| {
@@ -1695,7 +1712,7 @@ impl Workspace {
                 let result = self
                     .history
                     .commit_prepared(t.doc.as_mut().unwrap(), prepared)?;
-                self.commit_result(target.id, result, Placement::Batch(target.selection));
+                self.commit_result(target.id, result, Placement::Batch(target.selection, mode));
                 return Ok(());
             }
             let actual = self.preview(target, start, &pattern, len, mode)?;
@@ -1713,7 +1730,7 @@ impl Workspace {
                 len,
                 mode,
             )?;
-            self.commit_result(target.id, result, Placement::Batch(target.selection));
+            self.commit_result(target.id, result, Placement::Batch(target.selection, mode));
             Ok(())
         }
     }
@@ -1759,15 +1776,21 @@ impl Workspace {
         {
             let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
             let expected = preview.clone();
-            self.start_preparation(target, Placement::Resize, true, ctx, move |c| {
-                if sparse {
-                    return snapshot.prepare_confirmed_sparse(&expected, &[], c);
-                }
-                if snapshot.preview_resize(core_id, target.version, request, c)? != expected {
-                    return Err(Error::StaleEdit);
-                }
-                snapshot.prepare_resize(core_id, target.version, request, c)
-            })
+            self.start_preparation(
+                target,
+                Placement::Resize(preview.operation),
+                true,
+                ctx,
+                move |c| {
+                    if sparse {
+                        return snapshot.prepare_confirmed_sparse(&expected, &[], c);
+                    }
+                    if snapshot.preview_resize(core_id, target.version, request, c)? != expected {
+                        return Err(Error::StaleEdit);
+                    }
+                    snapshot.prepare_resize(core_id, target.version, request, c)
+                },
+            )
         } else {
             if sparse {
                 let prepared = t
@@ -1781,7 +1804,7 @@ impl Workspace {
                 let result = self
                     .history
                     .commit_prepared(t.doc.as_mut().unwrap(), prepared)?;
-                self.commit_result(target.id, result, Placement::Resize);
+                self.commit_result(target.id, result, Placement::Resize(preview.operation));
                 return Ok(());
             }
             let actual =
@@ -1800,7 +1823,7 @@ impl Workspace {
                 target.version,
                 request,
             )?;
-            self.commit_result(target.id, result, Placement::Resize);
+            self.commit_result(target.id, result, Placement::Resize(preview.operation));
             Ok(())
         }
     }
@@ -1893,9 +1916,17 @@ impl Workspace {
             };
             if work_len > SYNC_EDIT_BYTES {
                 let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
-                self.start_preparation(target, Placement::History, false, ctx, move |c| {
-                    replay.prepare(&snapshot, target.version, c)
-                })
+                self.start_preparation(
+                    target,
+                    if redo {
+                        Placement::Redo
+                    } else {
+                        Placement::Undo
+                    },
+                    false,
+                    ctx,
+                    move |c| replay.prepare(&snapshot, target.version, c),
+                )
             } else {
                 drop(replay);
                 let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
@@ -1905,7 +1936,15 @@ impl Workspace {
                 } else {
                     self.history.undo(d, core_id, target.version)
                 }?;
-                self.commit_result(target.id, result, Placement::History);
+                self.commit_result(
+                    target.id,
+                    result,
+                    if redo {
+                        Placement::Redo
+                    } else {
+                        Placement::Undo
+                    },
+                );
                 Ok(())
             }
         })();
@@ -1988,7 +2027,7 @@ impl Workspace {
                 }
                 return;
             }
-            EditWorkKind::Transfer { target } => {
+            EditWorkKind::Transfer { target, .. } => {
                 let result = match joined {
                     Ok(EditWorkResult::ClipboardReadFailed) => {
                         self.unseen_transfer_failure(transfer::READ_FAILED.into());
@@ -2782,14 +2821,18 @@ impl Workspace {
         match w.kind {
             EditWorkKind::Copy { .. } => l.text("複製 HEX", "Copy HEX"),
             EditWorkKind::Publish { .. } => l.text("寫入剪貼簿", "Write clipboard"),
-            EditWorkKind::Transfer { .. } => l.text("匯入或貼上", "Import or paste"),
+            EditWorkKind::Transfer { kind, .. } => kind.label(l),
             EditWorkKind::Create { .. } => l.text("新增 BIN", "New BIN"),
             EditWorkKind::Preview { .. } => l.text("準備預覽", "Preparing preview"),
             EditWorkKind::Commit { placement, .. } => match placement {
-                Placement::Resize => l.text("調整檔案大小", "Resize"),
-                Placement::Transfer(..) => l.text("匯入或貼上", "Import or paste"),
-                Placement::History => l.text("復原或重做", "Undo or redo"),
-                Placement::Batch(_) => l.text("大量修改", "Batch edit"),
+                Placement::Resize(EditOperation::Delete) => l.text("範圍刪除", "Delete range"),
+                Placement::Resize(EditOperation::Crop) => l.text("裁切", "Crop"),
+                Placement::Resize(_) => l.text("擴充", "Expand"),
+                Placement::Transfer(_, _, kind) => kind.label(l),
+                Placement::Undo => l.text("復原", "Undo"),
+                Placement::Redo => l.text("重做", "Redo"),
+                Placement::Batch(_, EditMode::Overwrite) => l.text("覆寫", "Overwrite"),
+                Placement::Batch(_, EditMode::Insert) => l.text("插入", "Insert"),
                 Placement::Typed(_) => l.text("準備修改", "Preparing edit"),
             },
         }
@@ -4015,7 +4058,7 @@ pub(crate) mod tests {
         let (release, wait) = mpsc::channel();
         ws.start_preparation(
             target,
-            Placement::Batch(target.selection),
+            Placement::Batch(target.selection, EditMode::Overwrite),
             false,
             ctx,
             move |c| {
@@ -4048,7 +4091,7 @@ pub(crate) mod tests {
         let (release, wait) = mpsc::channel();
         ws.start_preparation(
             target,
-            Placement::Batch(target.selection),
+            Placement::Batch(target.selection, EditMode::Overwrite),
             true,
             ctx,
             move |c| {
@@ -4092,16 +4135,26 @@ pub(crate) mod tests {
         let snapshot = t.doc.as_ref().unwrap().edit_snapshot().unwrap();
         let id = t.core_id;
         let (release, wait) = mpsc::channel();
-        ws.start_preparation(target, Placement::Resize, true, ctx, move |c| {
-            wait.recv().map_err(|_| Error::Cancelled)?;
-            let prepared = snapshot.prepare_resize(id, target.version, request, c)?;
-            if fail {
-                return Err(Error::Allocation {
-                    requested: target.len,
-                });
-            }
-            Ok(prepared)
-        })
+        ws.start_preparation(
+            target,
+            Placement::Resize(match request {
+                EditRequest::Delete(_) => EditOperation::Delete,
+                EditRequest::Crop { .. } => EditOperation::Crop,
+                EditRequest::Expand { .. } => EditOperation::Expand,
+            }),
+            true,
+            ctx,
+            move |c| {
+                wait.recv().map_err(|_| Error::Cancelled)?;
+                let prepared = snapshot.prepare_resize(id, target.version, request, c)?;
+                if fail {
+                    return Err(Error::Allocation {
+                        requested: target.len,
+                    });
+                }
+                Ok(prepared)
+            },
+        )
         .unwrap();
         release
     }
@@ -5967,9 +6020,13 @@ pub(crate) mod tests {
             &c,
         );
         let target = w.edit_target().unwrap();
-        w.start_preparation(target, Placement::Batch(None), false, &c, |_| {
-            panic!("injected edit failure")
-        })
+        w.start_preparation(
+            target,
+            Placement::Batch(None, EditMode::Overwrite),
+            false,
+            &c,
+            |_| panic!("injected edit failure"),
+        )
         .unwrap();
         pump(&mut w, &c, |w| !w.busy());
         assert_eq!(w.edit_target(), Some(target));
