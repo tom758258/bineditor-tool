@@ -19,6 +19,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Reserve a leading quote for escaped native paths. Quote literal lookalikes
+// too, so neither escape text nor a real U+FFFD can impersonate raw units.
+pub(crate) fn source_text(path: &Path) -> String {
+    match path.to_str() {
+        Some(text) if !text.starts_with('"') => text.to_owned(),
+        _ => format!("{path:?}"),
+    }
+}
+
 pub(crate) type DocumentId = u64;
 // Bulk preparation builds a replacement; bound synchronous work by the actual
 // data involved, rather than the count of newly inserted bytes.
@@ -153,20 +162,13 @@ impl Tab {
     pub fn name(&self) -> Message {
         self.path.as_ref().map_or_else(
             || msg!("未命名 {}", "Untitled {}", self.id),
-            |path| {
-                path.file_name()
-                    .unwrap_or(path.as_os_str())
-                    .to_string_lossy()
-                    .as_ref()
-                    .into()
-            },
+            |path| source_text(Path::new(path.file_name().unwrap_or(path.as_os_str()))).into(),
         )
     }
     pub fn source_label(&self) -> Message {
-        self.path.as_ref().map_or_else(
-            || self.name(),
-            |path| path.to_string_lossy().as_ref().into(),
-        )
+        self.path
+            .as_ref()
+            .map_or_else(|| self.name(), |path| source_text(path).into())
     }
     pub fn cell(&self, byte: u64) -> Cell {
         if !self.position.contains(byte) {
@@ -911,7 +913,7 @@ impl Workspace {
     }
     pub fn waiting_full(&mut self) -> bool {
         let Some(r) = &self.queued else { return false };
-        let name = r.path.display();
+        let name = source_text(&r.path);
         self.record_failure(msg!(
             "已有一件等候開啟 · {name}，請先撤回",
             "An open request is already waiting · {name}. Withdraw it first."
@@ -960,7 +962,7 @@ impl Workspace {
             Err(e) => self.record_failure(msg!(
                 "{} · 無法開始開啟：{e}",
                 "{} · Cannot start open: {e}",
-                path.display()
+                source_text(&path)
             )),
         }
     }
@@ -1003,13 +1005,13 @@ impl Workspace {
             OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(msg!(
                 "{} · 開啟失敗，來源變更，請再次選檔，已開啟請先關閉舊頁",
                 "{} · Open failed: source changed. Select again, close existing tab first.",
-                request.path.display()
+                source_text(&request.path)
             )),
             OpenOutcome::Failed(e) => self.record_failure(msg!(
                 lang,
                 "{} · 開啟失敗：{}",
                 "{} · Open failed: {}",
-                request.path.display(),
+                source_text(&request.path),
                 lang.error(&e)
             )),
             OpenOutcome::Format(probe) => {
@@ -1035,7 +1037,7 @@ impl Workspace {
                     lang,
                     "{} · 來源變更，請關閉舊頁再開：{}",
                     "{} · Source changed. Close old tab and reopen: {}",
-                    request.path.display(),
+                    source_text(&request.path),
                     lang.error(&e)
                 )),
             },
@@ -1065,7 +1067,7 @@ impl Workspace {
                     lang,
                     "{} · 來源變更，請關閉舊頁再開：{}",
                     "{} · Source changed. Close old tab and reopen: {}",
-                    request.path.display(),
+                    source_text(&request.path),
                     lang.error(&e)
                 )),
             },
@@ -1166,7 +1168,7 @@ impl Workspace {
             Err(e) => self.record_failure(msg!(
                 "{} · 無法查驗來源：{e}",
                 "{} · Cannot verify source: {e}",
-                path.display()
+                source_text(&path)
             )),
         }
     }
@@ -2397,7 +2399,7 @@ impl Workspace {
                 Err(_) => self.record_failure(msg!(
                     "{} · 開啟工作異常結束，請再次選檔",
                     "{} · Open worker ended unexpectedly. Select again.",
-                    opening.path.display()
+                    source_text(&opening.path)
                 )),
             }
         }
@@ -2842,10 +2844,7 @@ impl Workspace {
         for _ in 0..=shared {
             parts.next_back();
         }
-        path.strip_prefix(parts.as_path())
-            .unwrap_or(path)
-            .display()
-            .to_string()
+        source_text(path.strip_prefix(parts.as_path()).unwrap_or(path))
     }
     fn tab_label(&self, id: DocumentId) -> String {
         self.tabs
@@ -2917,7 +2916,7 @@ impl Workspace {
             if let Some(o) = &self.opening {
                 labels.push((
                     o.job.signal.id,
-                    format!("{} · {}", l.text("開啟中", "Opening"), o.path.display()),
+                    format!("{} · {}", l.text("開啟中", "Opening"), source_text(&o.path)),
                 ));
                 cancel |= !o.job.signal.cancelled();
             }
@@ -2927,7 +2926,7 @@ impl Workspace {
                     format!(
                         "{} · {}",
                         l.text("請選擇格式", "Choose source format"),
-                        r.path.display()
+                        source_text(&r.path)
                     ),
                 ));
                 cancel = true;
@@ -2936,7 +2935,7 @@ impl Workspace {
                 if let Some(r) = &self.queued {
                     labels.push((
                         r.serial,
-                        format!("{} · {}", l.text("等候", "Waiting"), r.path.display()),
+                        format!("{} · {}", l.text("等候", "Waiting"), source_text(&r.path)),
                     ));
                 }
                 if let Some(f) = &self.field_work {
@@ -3035,7 +3034,7 @@ impl Workspace {
                 (_, Some(t)) => t.name().get(lang).to_owned(),
                 _ => lang.text("未命名", "Untitled").into(),
             },
-            full_path: path.map(|p| p.display().to_string()),
+            full_path: path.map(source_text),
             value: signal.progress.try_lock().ok().and_then(|p| *p),
             elapsed,
             cancelling: signal.cancelled(),
@@ -5035,6 +5034,98 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn native_source_text_distinguishes_raw_units_and_literal_escapes() {
+        #[cfg(unix)]
+        let raw = {
+            use std::os::unix::ffi::OsStringExt;
+            [0xfe, 0xff].map(|b| std::ffi::OsString::from_vec(vec![b]))
+        };
+        #[cfg(windows)]
+        let raw = {
+            use std::os::windows::ffi::OsStringExt;
+            [0xd800, 0xd801].map(|unit| std::ffi::OsString::from_wide(&[unit]))
+        };
+        let [a, b] = raw.map(|s| source_text(Path::new(&s)));
+        assert_ne!(a, b);
+        for escaped in [a, b] {
+            assert!(!escaped.contains('�'));
+            assert_ne!(source_text(Path::new(&escaped)), escaped);
+            for literal in [
+                "�",
+                r"\xFE",
+                r"\xFF",
+                r"\u{d800}",
+                "%FE",
+                "目錄/韌體 🦀.bin",
+            ] {
+                assert_eq!(source_text(Path::new(literal)), literal);
+                assert_ne!(escaped, literal);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_sources_survive_wait_close_and_failed_final_check() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let temp = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let make = |byte| {
+            let dir = temp.0.join(OsStr::from_bytes(&[byte]));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("same.bin");
+            fs::write(&path, [byte]).unwrap();
+            path
+        };
+        let a = make(0xfe);
+        let b = make(0xff);
+        let (release, _) = hold_actual_open(&mut w, a.clone(), &ctx);
+        let single = w.progress().unwrap();
+        assert_eq!(single.source, "same.bin");
+        w.launch_open(OpenRequest::new(b.clone(), OpenOptions::default()), &ctx);
+        let both = w.progress().unwrap();
+        let waiting = w.work_path(&b);
+        let labels = w.work_labels(Some(Close::Exit)).0;
+        w.withdraw(w.queued.as_ref().unwrap().serial);
+        release.send(()).unwrap();
+        pump(&mut w, &ctx, |w| !w.opening());
+        let first = w.active_tab().unwrap().source_label();
+
+        w.launch_open(OpenRequest::new(b.clone(), OpenOptions::default()), &ctx);
+        wait_open_worker(&w);
+        fs::remove_file(&b).unwrap();
+        let os = fs::File::open(&b).unwrap_err().to_string();
+        pump(&mut w, &ctx, |w| !w.opening());
+        let error = w.failure.as_ref().unwrap();
+        assert_ne!(both.source, waiting, "{labels:?} {error:?}");
+        let second = source_text(&b);
+        assert_ne!(first.get(Lang::En), second);
+        for name in ["�", r"\xFE", r"\xFF", "%FE", "韌體"] {
+            let literal = temp.0.join(name).join("same.bin");
+            let short = w.work_path(&literal);
+            assert_eq!(short, format!("{name}/same.bin"));
+            assert_ne!(short, both.source);
+            assert_ne!(short, waiting);
+            assert_ne!(source_text(&literal), second);
+        }
+        assert_eq!(both.full_path, single.full_path);
+        assert_eq!(labels.len(), 2);
+        for lang in [Lang::En, Lang::Zh] {
+            assert_eq!(first.get(lang), single.full_path.as_deref().unwrap());
+            assert!(labels[0].1.contains(first.get(lang)));
+            assert!(labels[1].1.contains(&second));
+            assert!(error.get(lang).contains(&second));
+            assert!(error.get(lang).contains(&os));
+            assert!(!error.get(lang).contains(first.get(lang)));
+        }
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(data(w.active_tab().unwrap()), [0xfe]);
     }
 
     #[test]

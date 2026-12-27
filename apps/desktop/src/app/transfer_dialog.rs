@@ -498,7 +498,7 @@ impl TransferDialog {
         let lang = ws.lang;
         let mut changed = false;
         if let Some(path) = &self.path {
-            ui.label(tr!(lang, "來源 · {}", "Source · {}", path.display()));
+            ui.label(tr!(lang, "來源 · {}", "Source · {}", source_text(path)));
             ui.label(lang.text(
                 "磁碟版本，不含分頁未儲存的修改",
                 "Disk version, excludes unsaved tab edits",

@@ -320,6 +320,7 @@ file changes or disappears while waiting, select it again. Moving to another
 tab or editing there keeps the new file from taking focus.
 
 For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Withdraw** to see the full path.
+If a path cannot be shown as Unicode, look for a quoted path with escapes such as `\xFE`. A literal leading quote is escaped too.
 
 After 300 ms, check the operation, source, stage and elapsed time above the
 status summary or in the operation window. A percentage applies to the current

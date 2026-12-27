@@ -3,7 +3,7 @@ use crate::{
     TITLE,
     grid::{self, GridOptions, GridState},
     model::{self, AddressMode, Move, Radix, SpanMode},
-    workspace::{Cell, Close, DocumentId, OpenRequest, Workspace},
+    workspace::{Cell, Close, DocumentId, OpenRequest, Workspace, source_text},
 };
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
@@ -1166,7 +1166,7 @@ impl App {
                     .set_title(title)
                     .pick_file()
                     .map(|path| {
-                        let name = path.display().to_string();
+                        let name = source_text(&path);
                         OpenRequest::selected(path, options).map_err(|e| {
                             msg!(
                                 lang,
@@ -1826,7 +1826,7 @@ impl App {
                     ("status-withdraw", self.gesture_epoch, queued.serial),
                     |ui| {
                         ui.small_button(lang.text("撤回", "Withdraw"))
-                            .on_hover_text(queued.path.display().to_string())
+                            .on_hover_text(source_text(&queued.path))
                     },
                 )
                 .inner
@@ -1884,7 +1884,7 @@ impl App {
                 "一件等候 · {name}",
                 "One waiting · {name}"
             )))
-            .on_hover_text(queued.path.display().to_string());
+            .on_hover_text(source_text(&queued.path));
         }
         rows
     }
@@ -2412,7 +2412,7 @@ impl App {
                     lang.text("目前工作已完成", "Current work finished")
                 });
                 ui.add(work_label(self.ws.work_path(&r.path)))
-                    .on_hover_text(r.path.display().to_string());
+                    .on_hover_text(source_text(&r.path));
                 ui.push_id((incumbent, self.gesture_epoch), |ui| {
                     if ui
                         .button(if incumbent.is_some() {
@@ -2457,7 +2457,7 @@ impl App {
                 ui.heading(lang.text("請選擇格式", "Choose source format"));
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 ui.add(work_label(self.ws.work_path(&request.path)))
-                    .on_hover_text(request.path.display().to_string());
+                    .on_hover_text(source_text(&request.path));
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
