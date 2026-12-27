@@ -308,16 +308,25 @@ when the window is narrow.
 
 ## Busy, cancellation and errors
 
-Opens, read-only/sparse visible reads, and sufficiently large editing work use
-background jobs. Editable BIN stays in memory. A second open can wait or cancel
-the current blocking open or editing work then wait; only one waiting request is retained. Conflicting
-edits cannot be queued to run automatically. Retain/review the input and
-submit again when available.
-The selected source is checked before waiting and at handoff; a changed or
-missing source is rejected and must be selected again.
-The progress and action area above the status summary appears after a short delay and offers cancellation, which
-cannot interrupt pending OS I/O or undo an already committed edit. After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
-Wait then close, or Cancel work then close. A genuine error during shutdown
+One large job can run alongside one visible read. Scroll to request the latest
+view or switch tabs to make a small, independent edit. A large change such as
+inserting one Byte at the start of a long file may need to wait. Review the
+input and submit it again yourself when the busy job finishes.
+
+When opening another file, choose **Wait then open**, **Cancel current then open**
+when available, or **Return**. Only one file can wait. **Withdraw** removes just
+that request. A format question keeps its place until answered. If the selected
+file changes or disappears while waiting, select it again. Moving to another
+tab or editing there keeps the new file from taking focus.
+
+After 300 ms, check the operation, source, stage and elapsed time above the
+status summary or in the operation window. A percentage applies to the current
+stage. **Cancel** takes effect before commit and cleanup must finish before
+handoff. It cannot interrupt an OS call, recall a delivered clipboard write
+or undo a committed edit.
+
+After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
+Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting open once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows
 retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are

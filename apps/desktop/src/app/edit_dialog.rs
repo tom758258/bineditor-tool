@@ -859,8 +859,12 @@ impl PatternDialog {
             _ => None,
         }
     }
-    pub(super) fn preview_pending(&self) -> bool {
-        matches!(self.state, State::Pending(_))
+    pub(super) fn work(&self) -> Option<u64> {
+        if let State::Pending(id) = self.state {
+            Some(id)
+        } else {
+            None
+        }
     }
     fn preview_ui(&self, lang: Lang, ui: &mut egui::Ui, ws: &Workspace) {
         ui.label(tr!(lang, "目標：{}", "Target: {}", self.name.get(lang)));
@@ -870,23 +874,8 @@ impl PatternDialog {
             }
             State::Pending(_) => {
                 ui.label(lang.text("等待預覽", "Waiting for preview"));
-                if let Some(report) = ws.progress().filter(|r| r.editing) {
-                    ui.spinner();
-                    ui.label(format!(
-                        "{} · {:.1}s",
-                        report.source,
-                        report.elapsed.as_secs_f64()
-                    ));
-                    if let Some(p) = report.value {
-                        if let Some(total) = p.total.filter(|n| *n > 0) {
-                            ui.add(egui::ProgressBar::new(
-                                (p.processed as f64 / total as f64).clamp(0., 1.) as f32,
-                            ));
-                            ui.label(format!("{} / {total}", p.processed));
-                        } else {
-                            ui.label(format!("{}", p.processed));
-                        }
-                    }
+                if let Some(report) = ws.progress().filter(|r| r.serial == self.work()) {
+                    ui.label(super::progress_text(lang, &report));
                 }
             }
             State::Error(e) => {

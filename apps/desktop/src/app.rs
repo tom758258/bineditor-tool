@@ -48,6 +48,38 @@ fn stage_label(lang: Lang, stage: Stage) -> &'static str {
     }
 }
 
+fn progress_text(lang: Lang, r: &crate::workspace::ProgressReport) -> String {
+    let mut text = format!(
+        "{} · {} · {:.1}s",
+        r.operation,
+        r.source,
+        r.elapsed.as_secs_f64()
+    );
+    if let Some(p) = r.value {
+        let unit = match p.stage {
+            Stage::OrganizeHex => lang.text("記錄", "records"),
+            Stage::VerifySource | Stage::Open => "",
+            _ => "Bytes",
+        };
+        text.push_str(&format!(
+            " · {} · {}",
+            stage_label(lang, p.stage),
+            p.processed
+        ));
+        if let Some(total) = p.total.filter(|v| *v > 0) {
+            text.push_str(&format!(
+                " / {total} {unit} ({:.1}%)",
+                100.0 * p.processed.min(total) as f64 / total as f64
+            ));
+        } else {
+            text.push_str(&format!(" {unit}"))
+        }
+    } else {
+        text.push_str(lang.text(" · 進行中", " · Working"))
+    }
+    text
+}
+
 fn unit_options(lang: Lang) -> [(AddressUnit, &'static str); 3] {
     [
         (AddressUnit::Byte, lang.text("1 位元組", "1 Byte")),
@@ -305,6 +337,7 @@ pub(crate) struct App {
     paste_selection: Option<(Id, Option<egui::text::CCursorRange>)>,
     focus_grid: bool,
     was_focused: bool,
+    gesture_epoch: u64,
     ime: bool,
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
@@ -383,6 +416,7 @@ impl App {
             paste_selection: None,
             focus_grid: false,
             was_focused: true,
+            gesture_epoch: 0,
             ime: false,
             keyboard_menu: false,
             keyboard_anchor: None,
@@ -600,11 +634,7 @@ impl App {
                 }
             }
             Command::Open(read_only) => {
-                if self.ws.queued.is_some() {
-                    self.ws.record_failure(msg!(
-                        "已有等候開啟，請先撤回",
-                        "A request is waiting. Withdraw it first."
-                    ));
+                if self.ws.waiting_full() {
                     return;
                 }
                 self.open_options = Some(OpenOptions {
@@ -1178,10 +1208,9 @@ impl App {
                         }
                     }
                     Ok(Some(Ok(r))) => {
-                        if self.ws.queued.is_some()
-                            || self.pending_open.is_some()
-                            || self.ws.closing()
-                        {
+                        if self.ws.waiting_full() {
+                            ctx.request_repaint();
+                        } else if self.pending_open.is_some() || self.ws.closing() {
                             self.ws.unseen_transfer_failure(msg!(
                                 "已有等候開啟或正在關閉",
                                 "A request is waiting or closing"
@@ -1767,28 +1796,25 @@ impl App {
         {
             self.ws.dismiss_failures();
         }
-        if self
-            .ws
-            .active_tab()
-            .is_some_and(|t| t.error.is_some() && !t.invalid)
+        if let Some(key) = self.ws.retry_key()
             && ui
-                .push_id("status-retry", |ui| {
+                .push_id(("status-retry", self.gesture_epoch, key), |ui| {
                     ui.small_button(lang.text("重試讀取", "Retry read"))
                 })
                 .inner
                 .clicked()
         {
-            self.ws.retry_read();
+            self.ws.retry_read(key);
         }
-        if self.ws.queued.is_some()
+        if let Some(serial) = self.ws.queued.as_ref().map(|r| r.serial)
             && ui
-                .push_id("status-withdraw", |ui| {
+                .push_id(("status-withdraw", self.gesture_epoch, serial), |ui| {
                     ui.small_button(lang.text("撤回", "Withdraw"))
                 })
                 .inner
                 .clicked()
         {
-            self.ws.queued = None;
+            self.ws.withdraw(serial);
         }
     }
     fn failure_rows(ui: &mut egui::Ui, error: &str) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
@@ -1884,26 +1910,23 @@ impl App {
             |ui| {
                 ui.set_min_height(24.0);
                 let report = self.ws.progress().filter(|r| {
-                    !(r.editing
-                        && ((self.pending_dialog.is_some()
-                            && self.pending_error.is_none()
-                            && !self.modal())
-                            || self.transfer.is_some()
-                            || self
-                                .pattern_dialog
-                                .as_ref()
-                                .is_some_and(PatternDialog::preview_pending)))
+                    let Some(serial) = r.serial else { return true };
+                    !(self.pending_dialog.is_some()
+                        && self.pending_error.is_none()
+                        && !self.modal()
+                        && self.ws.dialog_work_serial() == Some(serial)
+                        || self.transfer.as_ref().and_then(TransferDialog::work) == Some(serial)
+                        || self.size_dialog.as_ref().and_then(SizeDialog::work) == Some(serial)
+                        || self.pattern_dialog.as_ref().and_then(PatternDialog::work)
+                            == Some(serial))
                 });
-                if let Some(report) = &report {
-                    let opening = report.opening;
-                    let editing = report.editing;
-                    let cancelled = report.cancelling;
-                    let serial = self.ws.edit_work_serial();
-                    let clicked = ui
-                        .push_id(("status-cancel", opening, editing, serial), |ui| {
+                if let Some(r) = &report
+                    && r.cancellable
+                    && ui
+                        .push_id(("status-cancel", self.gesture_epoch, r.id), |ui| {
                             ui.add_enabled(
-                                !cancelled,
-                                egui::Button::new(if cancelled {
+                                !r.cancelling,
+                                egui::Button::new(if r.cancelling {
                                     lang.text("正在取消", "Cancelling")
                                 } else {
                                     lang.text("取消", "Cancel")
@@ -1911,51 +1934,13 @@ impl App {
                             )
                             .clicked()
                         })
-                        .inner;
-                    if clicked {
-                        if editing {
-                            if let Some(serial) = serial {
-                                self.ws.cancel_edit_serial(serial);
-                            }
-                        } else if opening {
-                            self.ws.cancel_open()
-                        } else {
-                            self.ws.cancel_read()
-                        }
-                    }
+                        .inner
+                {
+                    self.ws.cancel_progress(r.id);
                 }
                 self.work_status_actions(ui);
-                if let Some(report) = report {
-                    let opening = report.opening;
-                    let editing = report.editing;
-                    let mut text = format!(
-                        "{} · {:.1}s",
-                        if editing {
-                            lang.text("準備修改", "Preparing edit")
-                        } else if opening {
-                            lang.text("開啟中", "Opening")
-                        } else {
-                            lang.text("讀取中", "Reading")
-                        },
-                        report.elapsed.as_secs_f64()
-                    );
-                    if let Some(p) = report.value {
-                        let stage = stage_label(lang, p.stage);
-                        if let Some(total) = p.total.filter(|v| *v > 0) {
-                            if ui.available_width() >= 200.0 {
-                                ui.add(
-                                    egui::ProgressBar::new(
-                                        (p.processed as f64 / total as f64).clamp(0.0, 1.0) as f32,
-                                    )
-                                    .desired_width(80.0),
-                                );
-                            }
-                            text.push_str(&format!(" · {stage} · {} / {total}", p.processed));
-                        } else {
-                            text.push_str(&format!(" · {stage} · {}", p.processed));
-                        }
-                    }
-                    text.push_str(&format!(" · {}", report.source));
+                if let Some(r) = report {
+                    let text = progress_text(lang, &r);
                     ui.add(egui::Label::new(&text).truncate())
                         .on_hover_text(text);
                 }
@@ -2157,39 +2142,52 @@ impl App {
         }
         if let Some(which) = self.ws.close_prompt {
             let mut answer = None;
-            egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
-                ui.heading(lang.text("工作進行中", "Work in progress"));
-                match which {
-                    Close::Page(id) => {
-                        if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
-                            ui.label(tab.name().get(lang));
+            let (labels, cancellable) = self.ws.work_labels(Some(which));
+            let ids: Vec<_> = labels.iter().map(|(id, _)| *id).collect();
+            egui::Modal::new(Id::unique(("close-work", self.gesture_epoch, which, &ids))).show(
+                ctx,
+                |ui| {
+                    ui.heading(lang.text("工作進行中", "Work in progress"));
+                    match which {
+                        Close::Page(id) => {
+                            if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
+                                ui.label(tab.name().get(lang));
+                            }
+                        }
+                        Close::All => {
+                            ui.label(lang.text("全部關閉", "Close all"));
+                        }
+                        Close::Exit => {
+                            ui.label(lang.text("結束", "Exit"));
                         }
                     }
-                    Close::All => {
-                        ui.label(lang.text("全部關閉", "Close all"));
+                    ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
+                    for (_, label) in &labels {
+                        ui.add(egui::Label::new(label).truncate())
+                            .on_hover_text(label);
                     }
-                    Close::Exit => {
-                        ui.label(lang.text("結束", "Exit"));
+                    if ui.button(lang.text("返回", "Return")).clicked() {
+                        answer = Some(None)
                     }
-                }
-                if ui.button(lang.text("返回", "Return")).clicked() {
-                    answer = Some(None)
-                }
-                if ui
-                    .button(lang.text("等待後關閉", "Wait then close"))
-                    .clicked()
-                {
-                    answer = Some(Some(false))
-                }
-                if !(matches!(which, Close::All | Close::Exit) && self.ws.cut_pending())
-                    && ui
-                        .button(lang.text("取消工作並關閉", "Cancel work then close"))
+                    if ui
+                        .button(lang.text("等待後關閉", "Wait then close"))
                         .clicked()
-                {
-                    answer = Some(Some(true))
-                }
-            });
+                    {
+                        answer = Some(Some(false))
+                    }
+                    if cancellable
+                        && ui
+                            .button(lang.text("取消工作並關閉", "Cancel work then close"))
+                            .clicked()
+                    {
+                        answer = Some(Some(true))
+                    }
+                },
+            );
             if let Some(v) = answer.or(escape.then_some(None)) {
+                if v.is_some() && matches!(which, Close::All | Close::Exit) {
+                    self.pending_open = None;
+                }
                 self.ws.answer_close(v);
                 self.focus_grid = true
             }
@@ -2199,6 +2197,11 @@ impl App {
             egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
                 ui.spinner();
                 ui.label(lang.text("等待工作收尾", "Waiting for work to finish"));
+                ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
+                for (_, label) in self.ws.closing_labels() {
+                    ui.add(egui::Label::new(&label).truncate())
+                        .on_hover_text(label);
+                }
             });
             return;
         }
@@ -2371,36 +2374,52 @@ impl App {
         }
         if let Some(r) = self.pending_open.take() {
             let mut selected = None;
-            egui::Modal::new(Id::unique("pending-open")).show(ctx, |ui| {
-                ui.heading(if self.ws.editing() {
+            let incumbent = self.ws.incumbent();
+            egui::Modal::new(Id::unique(("pending-open", r.serial))).show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
+                for (_, label) in self.ws.work_labels(None).0 {
+                    ui.add(egui::Label::new(&label).truncate())
+                        .on_hover_text(label);
+                }
+                ui.heading(if self.ws.editing() || self.ws.grid_copy_pending() {
                     lang.text("目前工作進行中", "Current edit in progress")
                 } else if self.ws.open_incumbent() {
                     lang.text("另一份正在開啟", "Another file is opening")
                 } else {
                     lang.text("目前工作已完成", "Current work finished")
                 });
-                ui.label(r.path.file_name().unwrap_or_default().to_string_lossy());
-                if ui
-                    .button(lang.text("等待後開啟", "Wait then open"))
-                    .clicked()
-                {
-                    selected = Some(1)
-                }
-                if ui
-                    .button(lang.text("取消目前，再開啟", "Cancel current then open"))
-                    .clicked()
-                {
-                    selected = Some(2)
-                }
-                if ui.button(lang.text("返回", "Return")).clicked() {
-                    selected = Some(0)
-                }
+                ui.add(
+                    egui::Label::new(r.path.file_name().unwrap_or_default().to_string_lossy())
+                        .truncate(),
+                )
+                .on_hover_text(r.path.display().to_string());
+                ui.push_id((incumbent, self.gesture_epoch), |ui| {
+                    if ui
+                        .button(if incumbent.is_some() {
+                            lang.text("等待後開啟", "Wait then open")
+                        } else {
+                            lang.text("開啟檔案", "Open now")
+                        })
+                        .clicked()
+                    {
+                        selected = Some(1)
+                    }
+                    if self.ws.can_replace()
+                        && ui
+                            .button(lang.text("取消目前，再開啟", "Cancel current then open"))
+                            .clicked()
+                    {
+                        selected = Some(2)
+                    }
+                    if ui.button(lang.text("返回", "Return")).clicked() {
+                        selected = Some(0)
+                    }
+                });
             });
             match selected.or(escape.then_some(0)) {
                 Some(1) => self.ws.launch_open(r, ctx),
                 Some(2) => {
-                    self.ws.cancel_open_incumbent();
-                    self.ws.launch_open(r, ctx)
+                    self.pending_open = self.ws.replace_and_open(incumbent.unwrap(), r, ctx);
                 }
                 Some(_) => self.focus_grid = true,
                 None => self.pending_open = Some(r),
@@ -2409,7 +2428,12 @@ impl App {
         }
         if let Some(request) = &self.ws.format_prompt {
             let mut result = None;
-            egui::Modal::new(Id::unique("unknown-format")).show(ctx, |ui| {
+            egui::Modal::new(Id::unique((
+                "unknown-format",
+                self.gesture_epoch,
+                request.serial,
+            )))
+            .show(ctx, |ui| {
                 ui.heading(lang.text("請選擇格式", "Choose source format"));
                 ui.label(
                     request
@@ -2609,7 +2633,10 @@ impl App {
             return;
         }
         let serial = self.ws.dialog_work_serial();
-        let report = self.ws.progress().filter(|r| r.editing && serial.is_some());
+        let report = self
+            .ws
+            .progress()
+            .filter(|r| serial.is_some() && r.serial == serial);
         if report.is_none() && self.pending_error.is_none() {
             return;
         }
@@ -2617,7 +2644,11 @@ impl App {
         let mut dismiss = false;
         let mut shown = false;
         egui::Window::new(lang.text("編輯工作", "Edit work"))
-            .id(Id::unique(("pending-edit-dialog", serial)))
+            .id(Id::unique((
+                "pending-edit-dialog",
+                self.gesture_epoch,
+                serial,
+            )))
             .collapsible(false)
             .default_width(360.)
             .show(ctx, |ui| {
@@ -2677,15 +2708,7 @@ impl App {
                     {
                         self.ws.cancel_dialog_work(serial);
                     }
-                    ui.label(format!("{} · {:.1}s", r.source, r.elapsed.as_secs_f64()));
-                    if let Some(p) = r.value {
-                        if let Some(total) = p.total.filter(|t| *t > 0) {
-                            ui.add(egui::ProgressBar::new(
-                                (p.processed as f64 / total as f64).clamp(0., 1.) as f32,
-                            ));
-                        }
-                        ui.label(format!("{} · {}", stage_label(lang, p.stage), p.processed));
-                    }
+                    ui.label(progress_text(lang, &r));
                 }
             });
         if matches!(self.pending_dialog, Some(PendingDialog::Transfer(_)))
@@ -2769,8 +2792,10 @@ impl App {
                 if let Some(mut d) = self.size_dialog.take() {
                     d.cancel_work(&mut self.ws);
                 }
-                self.pending_open = None;
-                self.ws.request_close(Close::Exit)
+                self.ws.request_close(Close::Exit);
+                if self.ws.close_prompt.is_none() {
+                    self.pending_open = None;
+                }
             }
         }
         if self.ws.exit_ready {
@@ -2807,6 +2832,7 @@ impl App {
             ctx.request_repaint();
         }
         if !focused {
+            self.gesture_epoch = self.gesture_epoch.wrapping_add(1);
             self.cancel_edit();
             self.grid.reset();
             self.ime = false;
@@ -2818,6 +2844,11 @@ impl App {
         // The context popup is rendered beside an already-painted grid.
         // Commit its selection command before drawing the following frame,
         // keeping the selection highlights and status on the same snapshot.
+        let position = |ws: &Workspace| {
+            ws.active_tab()
+                .map(|t| (t.id, t.position.selection, t.position.top))
+        };
+        let before_input = position(&self.ws);
         if let Some(id) = self.context_select_all.take()
             && self.ws.active == Some(id)
         {
@@ -2992,6 +3023,9 @@ impl App {
             .inner;
         if self.modal() {
             self.dialogs(&ctx)
+        }
+        if before_input != position(&self.ws) {
+            self.ws.retain_edit_focus();
         }
         self.check_paste_selection(&ctx);
         // First route current input and retire stale demands, then collect
@@ -4116,7 +4150,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }

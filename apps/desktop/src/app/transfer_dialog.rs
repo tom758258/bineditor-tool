@@ -347,6 +347,9 @@ pub(super) struct TransferDialog {
     unseen_preview_error: bool,
 }
 impl TransferDialog {
+    pub(super) fn work(&self) -> Option<u64> {
+        self.pending
+    }
     #[cfg(test)]
     pub(super) fn ready(&self) -> bool {
         self.plan.is_some()
@@ -745,16 +748,10 @@ impl TransferDialog {
         {
             return DialogAction::Close;
         }
-        if self.pending.is_some()
-            && let Some(progress) = ws.progress()
+        if let Some(id) = self.pending
+            && let Some(r) = ws.progress().filter(|r| r.serial == Some(id))
         {
-            let stage = progress.value.map_or_else(String::new, |p| match p.total {
-                Some(total) => {
-                    format!("{} · {} / {total}", stage_label(lang, p.stage), p.processed)
-                }
-                None => format!("{} · {}", stage_label(lang, p.stage), p.processed),
-            });
-            ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
+            ui.label(super::progress_text(lang, &r));
         }
         let same = self.plan.as_ref().is_some_and(|p| ws.same_file(p.file()));
         if ws.field_submit_blocked {

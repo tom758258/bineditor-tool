@@ -378,11 +378,15 @@ impl Workspace {
             }));
             return;
         }
+        self.continue_copy(target, ctx);
+    }
+    pub(super) fn continue_copy(&mut self, target: EditTarget, ctx: &egui::Context) {
+        let range = target.selection.unwrap().range();
         let serial = self.next_id();
         let tab = self.active_tab_mut().unwrap();
         let Some(doc) = tab.doc.as_ref() else {
             // The visible reader temporarily owns the read-only document.
-            self.pending_copy = Some(target);
+            self.pending_copy = Some((operation_id(), target));
             return;
         };
         let slot = Arc::new(Mutex::new(doc.copy_reader().or_else(|| tab.doc.take())));
@@ -434,6 +438,9 @@ impl Workspace {
         let tab = self.active_tab().unwrap();
         let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
         let clipboard = self.clipboard.clone();
+        if let Ok(mut p) = signal.progress.lock() {
+            *p = None;
+        }
         let job = task_with_signal(ctx, "publish-hex", signal, move |c| {
             let result = (|| {
                 let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());

@@ -556,7 +556,7 @@ fn phase3b_pending_open_wait_return_and_committed_edit() {
             assert!(
                 find_text(&h.frame(vec![]), "Current work finished").is_some()
             );
-            h.click(choice);
+            h.click("Open now");
         } else {
             h.click(choice);
             release.send(()).unwrap();
@@ -1170,4 +1170,112 @@ fn r3_preview_and_submit_copy_failure_retries() {
     phase3b_wait(&mut h, |h| h.app.new_dialog.is_none());
     phase3b_data(&h, &[0x20; 5]);
     assert_eq!(std::fs::read(h.temp.0.join("preview.bin")).unwrap(), src);
+}
+
+#[test]
+fn status_gestures_bind_to_one_open_wait_read_and_retry() {
+    use crate::workspace::tests::hold_actual_open;
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("read.bin", &[7; 64], true);
+    let path = h.temp.0.join("same.bin");
+    std::fs::write(&path, [8]).unwrap();
+    let request = || OpenRequest::new(path.clone(), OpenOptions::default());
+    let (release, _) = hold_actual_open(&mut h.app.ws, path.clone(), &h.ctx);
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel");
+    h.app.ws.cancel_open();
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.opening());
+    let (release, cancelled) = hold_actual_open(&mut h.app.ws, path.clone(), &h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.app.ws.launch_open(request(), &h.ctx);
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Withdraw");
+    let old = h.app.ws.queued.as_ref().unwrap().serial;
+    h.app.ws.withdraw(old);
+    h.app.ws.launch_open(request(), &h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.queued.is_some());
+    h.click("Withdraw");
+    assert!(h.app.ws.queued.is_none());
+    let pos = r3_press(&mut h, "Cancel");
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.click("Cancel");
+    assert!(cancelled());
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Cancel");
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let (release, cancelled) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(!cancelled());
+    h.click("Cancel");
+    assert!(cancelled());
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    let pos = r3_press(&mut h, "Retry read");
+    let key = h.app.ws.retry_key().unwrap();
+    h.app.ws.retry_read(key);
+    let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+    h.app.ws.cancel_read();
+    release.send(()).unwrap();
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    h.frame(vec![r3_release(pos)]);
+    assert!(h.app.ws.retry_key().is_some());
+    h.click("Retry read");
+    phase3b_wait(&mut h, |h| {
+        !h.app.ws.busy() && h.tab().cell(0) == Cell::Data(7)
+    });
+}
+
+#[test]
+fn progress_labels_are_localized_and_reset_totals() {
+    let mut report = crate::workspace::ProgressReport {
+        id: 1,
+        serial: None,
+        operation: "Opening",
+        cancellable: true,
+        opening: true,
+        editing: false,
+        source: "A.bin".into(),
+        elapsed: Duration::from_secs(2),
+        cancelling: false,
+        value: None,
+    };
+    for (processed, total, expected) in [
+        (96, Some(256), "37.5%"),
+        (0, Some(1), "0.0%"),
+        (1, Some(1), "100.0%"),
+        (1, None, ""),
+        (1, Some(0), ""),
+    ] {
+        report.value = Some(bineditor_tool_core::Progress {
+            stage: Stage::OrganizeHex,
+            processed,
+            total,
+        });
+        let text = progress_text(Lang::En, &report);
+        assert!(text.contains(expected) && text.contains("records") && text.contains("A.bin"));
+        assert_eq!(text.contains('%'), !expected.is_empty());
+    }
+    report.operation = "開啟中";
+    report.value = Some(bineditor_tool_core::Progress {
+        stage: Stage::VerifySource,
+        processed: 0,
+        total: None,
+    });
+    let text = progress_text(Lang::Zh, &report);
+    assert!(text.contains("查驗來源") && !text.contains('%') && !text.contains("records"));
 }
