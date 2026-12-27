@@ -410,3 +410,116 @@ fn language_new_documents_and_numeric_errors() {
         assert_ne!(h.tab().id, id);
     }
 }
+
+#[test]
+fn language_view_preserves_grid_keyboard_owner() {
+    let mut h = EditUi::new();
+    let original = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let id = h.open("A.bin", &original, false);
+    h.click("09");
+    for _ in 0..2 {
+        h.typing(Key::A, "a");
+    }
+    let undo = |h: &mut EditUi| h.key(Key::Z, EditUi::ctrl(), None);
+    let redo = |h: &mut EditUi| h.key(Key::Y, EditUi::ctrl(), None);
+    undo(&mut h);
+    redo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    undo(&mut h);
+    let state = |h: &EditUi| {
+        (
+            h.tab().id,
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary(),
+        )
+    };
+    let saved = state(&h);
+    assert!(h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    // A shortcut delivered with the release still belongs to the menu.
+    // The very next frame must accept a fresh shortcut without an idle frame.
+    open_language(&mut h);
+    let pos = find_text(&h.frame(vec![]), "繁體中文").unwrap();
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let shortcut = |pressed| egui::Event::Key {
+        key: Key::Y,
+        physical_key: Some(Key::Y),
+        pressed,
+        repeat: false,
+        modifiers: EditUi::ctrl(),
+    };
+    h.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+    h.frame(vec![pointer(false), shortcut(true), shortcut(false)]);
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert_eq!(state(&h), saved);
+    redo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    choose_language(&mut h, "English");
+    undo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    choose_language(&mut h, "System");
+    h.typing(Key::B, "b");
+    assert!(h.app.grid.draft.is_some());
+    choose_language(&mut h, "English");
+    assert!(h.app.grid.draft.is_none());
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    for _ in 0..2 {
+        h.typing(Key::B, "b");
+    }
+    assert_eq!(h.tab().cell(9), Cell::Data(0xbb));
+    h.click("View");
+    h.click("Light");
+    undo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    assert_eq!(h.tab().id, id);
+    assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), original);
+}
+
+#[test]
+fn language_view_does_not_claim_unowned_input() {
+    let mut h = EditUi::new();
+    let other = h.open("other.bin", &[2], false);
+    h.open("current.bin", &[1], false);
+    // Escape and window deactivation must retire the pending owner.
+    open_language(&mut h);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(h.app.preference, Preference::System);
+    h.click("01");
+    open_language(&mut h);
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    h.ctx.memory_mut(|m| m.surrender_focus(grid::grid_id()));
+    choose_language(&mut h, "繁體中文");
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    h.typing(Key::A, "a");
+    assert!(h.app.grid.draft.is_none());
+    // Simulate another document becoming active while the menu is open.
+    h.click("01");
+    open_language(&mut h);
+    h.app.ws.switch(other);
+    h.click("English");
+    h.frame(vec![]);
+    assert_eq!(h.app.ws.lang, Lang::En);
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    phase3b_data(&h, &[2]);
+    h.click("02");
+    focus_go_to(&mut h);
+    let field = h.ctx.memory(|m| m.focused()).unwrap();
+    assert_ne!(field, grid::grid_id());
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "編".into(),
+        active_range_chars: None,
+    })]);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(h.app.number.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field));
+    assert_eq!(h.tab().content_version(), 0);
+}

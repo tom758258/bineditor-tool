@@ -282,6 +282,7 @@ pub(crate) struct App {
     system_language: Lang,
     preference: Preference,
     next_preference: Option<Preference>,
+    view_grid_owner: Option<DocumentId>,
     retry_error: Option<Message>,
     ws: Workspace,
     grid: GridState,
@@ -360,6 +361,7 @@ impl App {
             system_language: Lang::En,
             preference: Preference::System,
             next_preference: None,
+            view_grid_owner: None,
             retry_error: None,
             grid: GridState::default(),
             view: GridOptions::default(),
@@ -1477,7 +1479,7 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button(lang.text("檢視", "View"), |ui| {
+                let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
                     for (value, label) in [
                         &mut self.view.lines,
                         &mut self.view.ascii,
@@ -1514,6 +1516,24 @@ impl App {
                         ui.selectable_value(&mut self.theme, theme, label);
                     }
                 });
+                // The grid surrenders focus later in the opening click's frame.
+                // Remember its owner only for this View menu, never a later popup.
+                if view.inner.is_none()
+                    || !enabled
+                    || self.ime
+                    || ui.input(|i| {
+                        !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                    })
+                {
+                    self.view_grid_owner = None;
+                } else if view.response.clicked() {
+                    self.view_grid_owner = self
+                        .ws
+                        .active
+                        .filter(|_| ui.memory(|m| m.has_focus(grid::grid_id())));
+                } else if self.view_grid_owner != self.ws.active {
+                    self.view_grid_owner = None;
+                }
             })
         });
         ui.add_enabled_ui(enabled, |ui| {
@@ -2981,6 +3001,7 @@ impl App {
         self.pending_edit_window(&ctx);
         self.acknowledge_status(&ctx, status_rows);
         // Finish acknowledging the old layout before changing its byte offsets.
+        let view_selected = self.next_preference.is_some() || self.theme != previous;
         if let Some(pref) = self.next_preference.take() {
             self.preference = pref;
             self.ws.set_language(pref.resolve(self.system_language));
@@ -3009,6 +3030,20 @@ impl App {
             // typing group that Workspace just committed asynchronously.
             self.grid.reset();
             self.grid.broke_edit = false;
+        }
+        // Keys run before the next grid draw. Return focus now, after routing
+        // menu input and adopting any worker result, without displacing a widget.
+        if view_selected
+            && let Some(owner) = self.view_grid_owner.take()
+            && self.ws.active == Some(owner)
+            && !self.modal()
+            && !egui::Popup::is_any_open(&ctx)
+        {
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(grid::grid_id());
+                }
+            });
         }
         // A completed worker's repaint may have produced this very frame.
         // Give the newly adopted result a rendering pass without a busy idle loop.
