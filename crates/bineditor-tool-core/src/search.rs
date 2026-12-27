@@ -74,6 +74,14 @@ impl SearchSource {
             None
         };
         let result = self.scan(range, text, request, file.as_mut(), c, PAGE_SIZE);
+        // A failed identity check already terminates the scan. Repeating it
+        // would publish the same invalidation as a second failure.
+        if let Err(error @ (Error::SourceChanged | Error::SourceCheck(_))) = result {
+            return Err(SearchFailure {
+                error,
+                verification: None,
+            });
+        }
         if file.is_some() {
             progress(c, Stage::VerifySource, 1, Some(1));
         }
@@ -569,6 +577,31 @@ mod tests {
     fn search_paged_final_check_beats_cancel() {
         let tmp = Temp::new();
         let path = tmp.write("test.bin", [1, 2, 3]);
+        let d = Document::open_limited(
+            &path,
+            OpenOptions::default(),
+            &mut NoControl,
+            Limits {
+                edit: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        struct Truncate<'a>(&'a Path);
+        impl Control for Truncate<'_> {
+            fn progress(&mut self, p: Progress) {
+                if p.stage == Stage::Search && p.processed == 0 {
+                    std::fs::write(self.0, [1]).unwrap();
+                }
+            }
+        }
+        let failure = d
+            .search_source()
+            .search(d.bounds(), "01", All, &mut Truncate(&path))
+            .unwrap_err();
+        assert!(matches!(failure.error, Error::SourceChanged));
+        assert!(failure.verification.is_none());
+        let path = tmp.write("late.bin", [1, 2, 3]);
         let d = Document::open_limited(
             &path,
             OpenOptions::default(),
