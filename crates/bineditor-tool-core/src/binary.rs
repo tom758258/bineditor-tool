@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
 };
 
-fn fill<R: Read>(
+pub(crate) fn fill<R: Read>(
     reader: &mut R,
     buffer: &mut [u8],
     control: &mut dyn Control,

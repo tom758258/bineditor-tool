@@ -1,4 +1,7 @@
+#[path = "search.rs"]
+mod search;
 use crate::{AddressUnit, SourceInfo, StartAddresses, binary, intel_hex};
+pub use search::{SEARCH_PAGE, SearchFailure, SearchRequest, SearchResult, SearchSource};
 use std::{
     fmt, io,
     path::Path,
@@ -317,6 +320,8 @@ pub enum Stage {
     PreviewEdit,
     ValidateHexText,
     DecodeHexText,
+    PrepareSearch,
+    Search,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -453,7 +458,7 @@ impl Budget {
 enum Storage {
     Contiguous(Arc<Vec<u8>>),
     Paged(binary::Paged),
-    Sparse(intel_hex::Sparse),
+    Sparse(Arc<intel_hex::Sparse>),
     EditableHex(Arc<HexState>),
 }
 
@@ -527,12 +532,15 @@ impl Document {
                 let (sparse, digest) = intel_hex::parse(&mut file, length, limits.work, control)?;
                 let bounds = sparse.bounds();
                 let defined = sparse.defined();
-                (Storage::Sparse(sparse), bounds, defined, digest)
+                (Storage::Sparse(Arc::new(sparse)), bounds, defined, digest)
             }
         };
         let storage = match storage {
             Storage::Sparse(s) if defined <= limits.edit && !options.read_only => {
-                Storage::EditableHex(Arc::new(HexState::new(s, control)?))
+                Storage::EditableHex(Arc::new(HexState::new(
+                    Arc::into_inner(s).expect("new index"),
+                    control,
+                )?))
             }
             other => other,
         };

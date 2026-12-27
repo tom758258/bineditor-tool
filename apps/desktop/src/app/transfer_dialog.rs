@@ -111,7 +111,7 @@ impl App {
 
     // Drop repeats before they can interrupt a pending field read.
     pub(super) fn check_field_focus(&mut self, ctx: &egui::Context) {
-        if self.modal() && ctx.egui_wants_keyboard_input() {
+        if (self.modal() || self.owns_search(ctx)) && ctx.egui_wants_keyboard_input() {
             ctx.input_mut(|i| {
                 i.events.retain_mut(|e| {
                     let Some(shortcut) = field_shortcut(e) else {

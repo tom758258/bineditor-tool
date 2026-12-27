@@ -501,8 +501,7 @@ impl Workspace {
         if matches!(e, Error::SourceChanged | Error::SourceCheck(_))
             && let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id)
         {
-            t.invalid = true;
-            t.refresh();
+            t.invalidate();
             t.error = Some(ReadFailure::Reported(message(&e)));
         }
         self.report_copy_failure(self.target_failure(target, message(&e)));

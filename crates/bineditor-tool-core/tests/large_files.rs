@@ -115,6 +115,26 @@ fn actual_sparse_bin_32() {
     );
     assert_eq!(doc.read_stats().cached_pages, 2);
     assert_eq!(doc.read_stats().sequential_bytes, 4);
+    let before = doc.read_stats();
+    let source = doc.search_source();
+    for (range, q, expected) in [
+        (doc.bounds(), SearchRequest::All, vec![g - 1]),
+        (doc.bounds(), SearchRequest::Previous(n - 1), vec![g - 1]),
+        (
+            ByteRange::from_len(g - 1, 1).unwrap(),
+            SearchRequest::All,
+            vec![],
+        ),
+    ] {
+        let now = Instant::now();
+        let r = source.search(range, "AA 55", q, &mut NoControl).unwrap();
+        println!("{q:?}: {r:?} elapsed={:?} {}", now.elapsed(), rss());
+        assert_eq!(r.starts, expected);
+        if q == SearchRequest::All {
+            assert_eq!(r.total, Some(expected.len() as u64))
+        }
+        assert_eq!(doc.read_stats(), before);
+    }
     report("32", started, &path, &doc);
 }
 fn generate(

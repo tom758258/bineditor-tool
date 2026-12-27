@@ -593,7 +593,7 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(h.tab().cell(4), Cell::Data(0xaa));
     h.key(Key::Z, EditUi::ctrl(), None);
     h.click("檢視");
-    for label in ["檔案", "編輯", "導覽", "檢視"] {
+    for label in ["檔案", "編輯", "搜尋", "檢視"] {
         hover(&mut h, label);
     }
     hover_language(&mut h);
@@ -609,7 +609,7 @@ fn language_view_cross_menu_keyboard_owner() {
     h.key(Key::Z, EditUi::ctrl(), None);
     // Ending a menu session must not lend its focus to the next one.
     let saved = state(&h);
-    h.click("Navigate");
+    h.click("Search");
     hover(&mut h, "View");
     hover_language(&mut h);
     h.key(Key::Escape, Modifiers::NONE, None);
@@ -626,4 +626,94 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(state(&h), saved);
     phase3b_data(&h, &data);
     assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), data);
+}
+
+#[test]
+fn search_field_clipboard_language_and_first_key() {
+    let mut h = EditUi::new();
+    h.key(Key::F3, Modifiers::NONE, None);
+    assert!(!h.app.search.open);
+    h.open("A.bin", &[0x11, 0xaa, 0xaa, 0xaa], false);
+    h.key(Key::F3, Modifiers::SHIFT, None);
+    h.frame(vec![]);
+    assert!(h.app.owns_search(&h.ctx));
+    h.frame(vec![egui::Event::Paste("Aa AA".into())]);
+    h.frame(vec![]);
+    assert_eq!(h.tab().search.text, "Aa AA");
+    h.key(Key::F3, Modifiers::NONE, None);
+    for _ in 0..100 {
+        h.frame(vec![]);
+        if !h.app.ws.busy() {
+            break;
+        }
+    }
+    assert_eq!(h.tab().search.hit.unwrap(), ByteRange::new(1, 3).unwrap());
+    assert!(h.app.owns_search(&h.ctx));
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert!(h.tab().search.text.contains('\n'));
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::Delete, Modifiers::NONE, None);
+    assert!(h.tab().search.text.is_empty());
+    h.click("Search");
+    let view = find_text(&h.frame(vec![]), "View").unwrap();
+    h.frame(vec![egui::Event::PointerMoved(view)]);
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert!(h.app.owns_search(&h.ctx));
+    h.typing(Key::F, "f");
+    assert_eq!(h.tab().search.text, "f");
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "候".into(),
+        active_range_chars: None,
+    })]);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(h.app.search.open);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Commit("選".into()))]);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(!h.app.search.open);
+    assert_eq!(h.tab().content_version(), 0);
+    phase3b_data(&h, &[0x11, 0xaa, 0xaa, 0xaa]);
+}
+
+#[test]
+fn search_field_waits_for_copy_and_discards_interrupted_paste() {
+    for interrupt in ["", "type", "selection", "close", "focus", "failure"] {
+        let mut h = EditUi::new();
+        h.open("A.bin", &[0xa5, 0x12], true);
+        h.app.ws.test_clipboard(Some("CD"), interrupt == "failure");
+        let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+        h.key(Key::C, EditUi::ctrl(), None);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("12".into())]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::V, EditUi::ctrl(), None);
+        assert!(h.app.ws.field_read_pending());
+        match interrupt {
+            "type" => h.typing(Key::B, "b"),
+            "selection" => h.key(Key::ArrowLeft, Modifiers::NONE, None),
+            "close" => {
+                h.key(Key::Escape, Modifiers::NONE, None);
+                h.key(Key::F, EditUi::ctrl(), None)
+            }
+            "focus" => {
+                h.frame_with_focus(vec![], false);
+            }
+            _ => {}
+        }
+        release.send(()).unwrap();
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.tab().search.text,
+            match interrupt {
+                "" => "A5",
+                "type" => "b",
+                _ => "12",
+            },
+            "{interrupt}"
+        );
+        assert_eq!(h.app.ws.failure.is_some(), interrupt == "failure");
+        assert_eq!(h.tab().content_version(), 0);
+    }
 }
