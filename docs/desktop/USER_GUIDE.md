@@ -115,6 +115,8 @@ Use **Edit → Copy HEX** (Ctrl+C) or the grid context menu. Copy includes
 unsaved changes and reads from low to high address, even for reversed
 selections. Read-only tabs can copy. The result looks like `00 35 46 F7`. A gap
 or an oversized selection stops the operation before a clipboard write.
+Closing another tab keeps the copy pending. Wait for **Copied HEX** before
+switching to the destination tab.
 Copying or cutting text in a field supersedes a pending grid copy. For a paged
 BIN, the editor rereads the selected bytes before delivery. If they differ,
 it leaves the clipboard unchanged and marks the source as changed. If the

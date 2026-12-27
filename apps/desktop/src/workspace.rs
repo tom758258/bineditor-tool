@@ -1764,6 +1764,15 @@ impl Workspace {
             self.record_failure(format!("歷史失敗 / History failed: {e}"));
         }
     }
+
+    // Keep an accepted copy until the other tab's close decision, then recheck its target.
+    fn copy_waits_for_close(&self, source: DocumentId) -> bool {
+        matches!(
+            self.close_prompt.or(self.closing).or(self.discard_prompt),
+            Some(Close::Page(other)) if other != source
+        )
+    }
+
     fn poll_edit(&mut self, ctx: &egui::Context) {
         if let Some(EditWork {
             kind: EditWorkKind::Publish { target },
@@ -1776,7 +1785,12 @@ impl Workspace {
         {
             job.cancel();
         }
-        if !self.edit_work.as_ref().is_some_and(|w| w.job.finished()) {
+        let Some(work) = &self.edit_work else {
+            return;
+        };
+        if !work.job.finished()
+            || matches!(work.kind, EditWorkKind::Copy { target, .. } if self.copy_waits_for_close(target.id))
+        {
             return;
         }
         let work = self.edit_work.take().unwrap();
@@ -1993,8 +2007,11 @@ impl Workspace {
                 }
             }
         }
-        self.pending_copy = None;
-        self.paste_after_grid_copy = None;
+        // Switching tabs already retires the active tab's clipboard requests.
+        if !matches!(which, Close::Page(id) if self.active != Some(id)) {
+            self.pending_copy = None;
+            self.paste_after_grid_copy = None;
+        }
         let blocked = match which {
             Close::Page(id) => {
                 self.reading.as_ref().is_some_and(|r| r.key.id == id)
@@ -2251,6 +2268,7 @@ impl Workspace {
         self.poll_edit(ctx);
         self.poll_field(ctx);
         if let Some(target) = self.pending_copy
+            && !self.copy_waits_for_close(target.id)
             && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
         {
             self.pending_copy = None;
@@ -4957,6 +4975,54 @@ pub(crate) mod tests {
         assert_eq!(fs::read(path).unwrap(), source);
         assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
     }
+
+    #[test]
+    fn transfer_copy_survives_closing_another_tab() {
+        let ctx = egui::Context::default();
+        for (dirty, reading) in [(false, true), (true, true), (true, false)] {
+            let t = Temp::new();
+            let mut w = Workspace::default();
+            open(
+                &mut w,
+                t.file("other.bin", &[0]),
+                OpenOptions::default(),
+                &ctx,
+            );
+            let other = w.active.unwrap();
+            if dirty {
+                assert!(w.overwrite(0, 1, 0));
+            }
+            open(
+                &mut w,
+                t.file("source.bin", &[0xa5]),
+                OpenOptions {
+                    read_only: true,
+                    ..Default::default()
+                },
+                &ctx,
+            );
+            view(&mut w, &ctx, 8);
+            w.test_clipboard(Some("CD"), false);
+            let release = reading.then(|| w.hold_visible_read_for_test(&ctx).0);
+            w.copy(&ctx);
+            w.request_close(Close::Page(other));
+            if let Some(release) = release {
+                release.send(()).unwrap();
+                pump(&mut w, &ctx, |w| w.reading.is_none());
+            } else {
+                wait_for_edit_finished(&w);
+                w.poll(&ctx);
+            }
+            if dirty {
+                assert_eq!(w.discard_prompt, Some(Close::Page(other)));
+                w.answer_discard(false);
+            }
+            pump(&mut w, &ctx, |w| !w.grid_copy_pending());
+            assert_eq!(w.clipboard_text().as_deref(), Some("A5"));
+            assert_eq!(w.history_summary().steps, usize::from(dirty));
+        }
+    }
+
     #[test]
     fn transfer_close_cancels_unstarted_copies_or_waits_for_delivery() {
         let ctx = egui::Context::default();
