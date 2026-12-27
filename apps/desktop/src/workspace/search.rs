@@ -394,6 +394,8 @@ impl Workspace {
                         .unwrap_or(0);
                     s.status = if total == 0 {
                         msg!("找不到", "No matches")
+                    } else if total == 1 {
+                        msg!("共 1 筆", "1 match")
                     } else {
                         msg!("共 {total} 筆", "{total} matches")
                     };
