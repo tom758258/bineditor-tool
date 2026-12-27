@@ -95,8 +95,16 @@ impl App {
         let mut rejected = false;
         let mut conflict = false;
         let busy = self.ws.field_clipboard_busy();
-        let ready = self.ws.take_field_paste(id);
-        let dragging_field = Workspace::dragging_field(ctx);
+        let grid_copy = self.ws.grid_copy_pending() && !busy;
+        // TextEdit updates drag selections after processing keyboard input.
+        // Hold the result until the selection gesture has finished.
+        let selecting = ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+        let mut check_selection = self.ws.field_read_pending();
+        let ready = if selecting {
+            None
+        } else {
+            self.ws.take_field_paste(id)
+        };
         ctx.input_mut(|i| {
             // Each native payload accounts for one shortcut, never the whole batch.
             let mut supplied = i
@@ -119,7 +127,7 @@ impl App {
                     _ => {}
                 }
                 if matches!(event, egui::Event::Paste(_)) {
-                    if writes {
+                    if writes || grid_copy {
                         // A supplied payload can predate this frame's write.
                         pastes += 1;
                         return false;
@@ -142,10 +150,9 @@ impl App {
                     }
                     writes = true;
                     cut_queued |= matches!(event, egui::Event::Cut);
-                } else if pastes > 0
-                    && (Workspace::interrupts_field_paste(event)
-                        || dragging_field && matches!(event, egui::Event::PointerMoved(_)))
-                {
+                } else if pastes > 0 && matches!(event, egui::Event::PointerMoved(_)) {
+                    check_selection = true;
+                } else if pastes > 0 && Workspace::interrupts_field_paste(event) {
                     // Match the next-frame rule. Never deliver an earlier
                     // read into a newer selection or after newly typed text.
                     pastes = 0;
@@ -157,6 +164,14 @@ impl App {
                 i.events.insert(0, egui::Event::Paste(text));
             }
         });
+        if selecting && check_selection {
+            self.paste_selection = egui::TextEdit::load_state(ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .map(|range| (id, range));
+            if ctx.input(|i| i.pointer.primary_released()) {
+                ctx.request_repaint();
+            }
+        }
         if rejected {
             self.ws.report_queued_cut();
         }
@@ -169,6 +184,19 @@ impl App {
             self.paste_after_write = Some((id, pastes));
         } else {
             self.read_field_pastes(id, pastes, ctx);
+        }
+    }
+
+    pub(super) fn check_paste_selection(&mut self, ctx: &egui::Context) {
+        if let Some((id, before)) = self.paste_selection.take()
+            && egui::TextEdit::load_state(ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .is_none_or(|after| {
+                    after.primary != before.primary || after.secondary != before.secondary
+                })
+        {
+            self.paste_after_write = None;
+            self.ws.cancel_field_paste();
         }
     }
 

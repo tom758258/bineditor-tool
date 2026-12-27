@@ -267,6 +267,7 @@ pub(crate) struct App {
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
     paste_after_write: Option<(Id, usize)>,
+    paste_selection: Option<(Id, egui::text::CCursorRange)>,
     focus_grid: bool,
     was_focused: bool,
     ime: bool,
@@ -336,6 +337,7 @@ impl App {
             pending_dialog: None,
             pending_error: None,
             paste_after_write: None,
+            paste_selection: None,
             focus_grid: false,
             was_focused: true,
             ime: false,
@@ -1626,12 +1628,29 @@ impl App {
     fn failure_rows(ui: &mut egui::Ui, error: &str) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
         let mut rows = Vec::new();
         let mut offset = 0;
-        for line in error.split('\n') {
-            let row = ui.colored_label(ui.visuals().error_fg_color, line);
-            if ui.is_visible() && ui.clip_rect().contains_rect(row.rect) {
-                rows.push((offset..offset + line.len(), row.rect));
+        for line in error.split_inclusive('\n') {
+            let text =
+                egui::RichText::new(line.trim_end_matches('\n')).color(ui.visuals().error_fg_color);
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                None,
+                ui.available_width(),
+                egui::FontSelection::Default,
+            );
+            let origin = ui.label(galley.clone()).rect.min;
+            let end = offset + line.len();
+            for (i, row) in galley.rows.iter().enumerate() {
+                let next = if i + 1 == galley.rows.len() {
+                    end
+                } else {
+                    offset + row.glyphs.iter().map(|g| g.chr.len_utf8()).sum::<usize>()
+                };
+                let rect = row.rect().translate(origin.to_vec2());
+                if ui.is_visible() && ui.clip_rect().contains_rect(rect) {
+                    rows.push((offset..next, rect));
+                }
+                offset = next;
             }
-            offset += line.len() + 1;
         }
         rows
     }
@@ -1683,7 +1702,7 @@ impl App {
             }
         });
         // A hidden line can split a run of visible messages.
-        for run in rows.chunk_by(|a, b| a.0.end + 1 == b.0.start) {
+        for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
             self.ws
                 .status_presented(run[0].0.start..run.last().unwrap().0.end);
         }
@@ -1931,7 +1950,7 @@ impl App {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let rows = Self::failure_rows(ui, error);
                             if which == Close::Exit && !ctx.will_discard() {
-                                for run in rows.chunk_by(|a, b| a.0.end + 1 == b.0.start) {
+                                for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
                                     self.ws.exit_errors_presented(
                                         run[0].0.start..run.last().unwrap().0.end,
                                     );
@@ -2741,6 +2760,7 @@ impl App {
         if self.modal() {
             self.dialogs(&ctx)
         }
+        self.check_paste_selection(&ctx);
         // First route current input and retire stale demands, then collect
         // workers. This avoids a late count/error taking precedence over a
         // selection change delivered in the same frame. Both grid and status

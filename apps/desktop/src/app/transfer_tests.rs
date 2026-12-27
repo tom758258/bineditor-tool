@@ -340,6 +340,34 @@ fn transfer_field_keys(h: &mut EditUi, keys: impl IntoIterator<Item = (Key, bool
 }
 
 #[test]
+fn transfer_field_paste_waits_for_grid_publication() {
+    for (fail, supplied) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = EditUi::new();
+        h.open("source.bin", &[4; 64], true);
+        h.app.ws.test_clipboard(Some("09"), fail);
+        let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+        h.key(Key::C, EditUi::ctrl(), None);
+        focus_go_to(&mut h);
+        h.key(Key::A, EditUi::ctrl(), None);
+        if supplied {
+            h.frame(vec![egui::Event::Paste("09".into())]);
+        } else {
+            h.key(Key::V, EditUi::ctrl(), None);
+        }
+        release.send(()).unwrap();
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.app.number.as_ref().unwrap().start,
+            if fail { "0" } else { "04" }
+        );
+        let errors = h.app.ws.failure.as_deref().unwrap_or_default();
+        assert_eq!(errors.lines().count(), usize::from(fail));
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+}
+
+#[test]
 fn transfer_field_paste_waits_for_copy_or_cut_and_stops_on_write_failure() {
     for key in [Key::C, Key::X] {
         for fail in [false, true] {
@@ -463,6 +491,59 @@ fn transfer_drag_during_paste_keeps_the_new_selection() {
     assert_eq!(h.app.number.as_ref().unwrap().start, "14");
     h.frame(vec![egui::Event::Text("3".into())]);
     assert_eq!(h.app.number.as_ref().unwrap().start, "3");
+}
+
+#[test]
+fn transfer_field_paste_follows_selection_changes_during_a_hold() {
+    for scroll in [false, true] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        let text = format!("{}14", "0".repeat(if scroll { 100 } else { 0 }));
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text(text.clone())]);
+        h.key(Key::End, Modifiers::NONE, None);
+        h.time += 1.;
+        let (_, rect, clip) = status_texts(&h.frame(vec![]))
+            .into_iter()
+            .rfind(|(s, _, _)| s == &text)
+            .unwrap();
+        let start = rect.right_center() - egui::vec2(1., 0.);
+        let end = if scroll {
+            egui::pos2(clip.left() - 24., start.y)
+        } else {
+            start + egui::vec2(2., 0.)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        if scroll {
+            h.frame(vec![egui::Event::PointerMoved(end)]);
+        }
+        h.app.ws.test_clipboard(Some("3"), false);
+        let clipboard = h.app.ws.clipboard_for_test();
+        let hold = clipboard.lock().unwrap();
+        h.key(Key::V, EditUi::ctrl(), None);
+        if !scroll {
+            h.frame(vec![egui::Event::PointerMoved(end)]);
+        }
+        h.time += 1.;
+        for _ in 0..8 {
+            h.frame(vec![]);
+        }
+        h.frame(vec![button(end, false)]);
+        drop(hold);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.app.number.as_ref().unwrap().start,
+            if scroll { text.as_str() } else { "143" }
+        );
+    }
 }
 
 #[test]

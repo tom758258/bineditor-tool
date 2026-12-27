@@ -101,14 +101,23 @@ pub(super) struct FieldWork {
 }
 
 impl Workspace {
-    pub fn supersede_copy(&mut self) {
-        self.pending_copy = None;
-        if let Some(w) = &self.edit_work
-            && matches!(
+    fn grid_copy_work(&self) -> Option<&EditWork> {
+        self.edit_work.as_ref().filter(|w| {
+            matches!(
                 w.kind,
                 EditWorkKind::Copy { .. } | EditWorkKind::Publish { .. }
             )
-        {
+        })
+    }
+
+    pub fn grid_copy_pending(&self) -> bool {
+        self.pending_copy.is_some() || self.grid_copy_work().is_some()
+    }
+
+    pub fn supersede_copy(&mut self) {
+        self.paste_after_grid_copy = None;
+        self.pending_copy = None;
+        if let Some(w) = self.grid_copy_work() {
             w.job.cancel();
         }
     }
@@ -126,9 +135,14 @@ impl Workspace {
 
     pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) -> bool {
         self.field_submit_blocked = true;
-        if self.field_pending.is_some() {
+        if self.field_pending.is_some() || self.paste_after_grid_copy.is_some() {
             self.report_field_busy();
             return false;
+        }
+        // A newer field write supersedes the grid copy and owns the queue.
+        if self.field_work.is_none() && self.grid_copy_pending() {
+            self.paste_after_grid_copy = Some(id);
+            return true;
         }
         self.field_pending = Some(FieldRequest::Read(id));
         // Only collect a running read once per frame, after the widget
@@ -179,21 +193,11 @@ impl Workspace {
         self.field_paste = None;
     }
 
-    pub fn dragging_field(ctx: &egui::Context) -> bool {
-        let Some(id) = ctx.dragged_id() else {
-            return false;
-        };
-        // A short motion can become a drag on a later frame with no new event.
-        let started = ctx.drag_started_id() == Some(id);
-        ctx.memory(|m| m.has_focus(id))
-            && ctx.input(|i| {
-                let delta = if started {
-                    i.pointer.total_drag_delta().unwrap_or_default()
-                } else {
-                    i.pointer.delta()
-                };
-                delta != egui::Vec2::ZERO
-            })
+    pub fn field_read_pending(&self) -> bool {
+        self.paste_after_grid_copy.is_some()
+            || self.field_work.as_ref().is_some_and(|w| w.reading)
+            || matches!(self.field_pending, Some(FieldRequest::Read(_)))
+            || self.field_paste.is_some()
     }
 
     pub fn interrupts_field_paste(e: &egui::Event) -> bool {
@@ -219,9 +223,7 @@ impl Workspace {
 
     pub fn check_field_focus(&mut self, ctx: &egui::Context) {
         // A press that interrupts a paste must not submit the old value on release.
-        self.field_submit_blocked = self.field_work.as_ref().is_some_and(|w| w.reading)
-            || matches!(self.field_pending, Some(FieldRequest::Read(_)))
-            || self.field_paste.is_some()
+        self.field_submit_blocked = self.field_read_pending()
             || self.field_submit_blocked
                 && (self.field_read_failed
                     || ctx.input(|i| {
@@ -232,17 +234,22 @@ impl Workspace {
             !i.focused
                 || i.pointer.any_pressed()
                 || i.events.iter().any(Self::interrupts_field_paste)
-        }) || Self::dragging_field(ctx);
+        });
         if interrupted || !ctx.egui_wants_keyboard_input() {
-            self.field_paste = None;
-            if matches!(self.field_pending, Some(FieldRequest::Read(_))) {
-                self.field_pending = None;
-            }
-            if let Some(w) = &self.field_work
-                && w.reading
-            {
-                w.job.cancel();
-            }
+            self.cancel_field_paste();
+        }
+    }
+
+    pub fn cancel_field_paste(&mut self) {
+        self.paste_after_grid_copy = None;
+        self.field_paste = None;
+        if matches!(self.field_pending, Some(FieldRequest::Read(_))) {
+            self.field_pending = None;
+        }
+        if let Some(w) = &self.field_work
+            && w.reading
+        {
+            w.job.cancel();
         }
     }
 
@@ -255,7 +262,7 @@ impl Workspace {
 
     pub(super) fn poll_field(&mut self, ctx: &egui::Context) {
         if let Some(w) = &self.field_work
-            && !w.job.finished()
+            && (!w.job.finished() || w.reading && self.field_paste.is_some())
         {
             return;
         }
@@ -537,20 +544,20 @@ impl Workspace {
         let exit = (!self.picker_exit_pending && self.exit_pending())
             .then(|| Self::append_failure(&mut self.exit_failure, &error));
         let status = Self::append_failure(&mut self.failure, &error);
-        self.unseen_transfer_errors
-            .push(UnseenTransferError { status, exit });
+        self.unseen_transfer_errors.push(UnseenTransferError {
+            status,
+            exit,
+            seen: Vec::new(),
+        });
     }
     pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
         self.unseen_transfer_errors
-            .retain(|e| e.status.start < visible.start || e.status.end > visible.end);
+            .retain_mut(|e| !e.presented(&visible, false));
     }
     pub fn exit_errors_presented(&mut self, visible: std::ops::Range<usize>) {
         // Keep the current exit report for final acknowledgement after Discard.
-        self.unseen_transfer_errors.retain(|e| {
-            e.exit
-                .as_ref()
-                .is_none_or(|r| r.start < visible.start || r.end > visible.end)
-        });
+        self.unseen_transfer_errors
+            .retain_mut(|e| !e.presented(&visible, true));
     }
     pub fn transfer_error_presented(&mut self) {
         if let Some(range) = self.pending_transfer_error.take() {

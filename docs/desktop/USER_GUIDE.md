@@ -134,12 +134,16 @@ Clipboard access runs in the background. Keep a text field focused while
 pasting into it. Wait for the new value and preview before applying. Pasting
 clears prior confirmations. A click that interrupts the read cannot apply
 the old value. Typing, moving the caret or changing the selection cancels
-the pending paste. This includes dragging to select text while the read is
-in progress. If the read fails, check the field before trying again.
+the pending paste, including when a long field scrolls during a drag.
+If the caret and selection stay put, a slight mouse movement still lets the
+paste finish when you release the button. If the read fails, check the field
+before trying again.
 
 In a text field, release the copy, cut or paste shortcut before using it
 again. Two quick paste presses count separately. A paste immediately after
-a copy or cut waits for the write to succeed. With no text selected, copy
+a copy or cut waits for the write to succeed. This also applies when copying
+HEX from the grid into a field. If that copy fails or is cancelled, the
+field keeps its value. With no text selected, copy
 and cut leave the clipboard unchanged and you can still paste. If an
 earlier write fails, the pending paste stops. Pressing Copy or Cut with
 no selection does not clear that failure. Check the clipboard and paste again.
@@ -156,7 +160,7 @@ before exit about unseen clipboard, file selection and import errors, including
 failures to start a preview or apply an edit. Messages hidden behind a
 dialog or below the visible preview count as unseen. If you cancel exit, only
 errors you haven't fully viewed or dismissed appear on the next attempt.
-Scroll through long lists to see each message.
+You can read a long message in sections by scrolling through all its lines.
 
 During validation and decoding, progress counts input text
 bytes including whitespace. The preview keeps the original clipboard sample.

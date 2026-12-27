@@ -636,6 +636,40 @@ pub(crate) enum Close {
 struct UnseenTransferError {
     status: std::ops::Range<usize>,
     exit: Option<std::ops::Range<usize>>,
+    seen: Vec<std::ops::Range<usize>>,
+}
+
+impl UnseenTransferError {
+    // Relative byte ranges survive scrolling, wrapping and rebuilding the exit list.
+    fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool) -> bool {
+        let range = if exit {
+            let Some(range) = &self.exit else {
+                return false;
+            };
+            range
+        } else {
+            &self.status
+        };
+        if visible.start <= range.start && visible.end >= range.end {
+            return true;
+        }
+        if visible.end <= range.start || visible.start >= range.end {
+            return false;
+        }
+        let mut part =
+            visible.start.saturating_sub(range.start)..visible.end.min(range.end) - range.start;
+        self.seen.retain(|old| {
+            if old.end < part.start || old.start > part.end {
+                return true;
+            }
+            part.start = part.start.min(old.start);
+            part.end = part.end.max(old.end);
+            false
+        });
+        let complete = part.len() == range.len();
+        self.seen.push(part);
+        complete
+    }
 }
 
 #[derive(Default)]
@@ -654,6 +688,7 @@ pub(crate) struct Workspace {
     pending_transfer_error: Option<std::ops::Range<usize>>,
     field_read_failed: bool,
     pending_copy: Option<EditTarget>,
+    paste_after_grid_copy: Option<egui::Id>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
     field_work: Option<transfer::FieldWork>,
     pub(crate) field_submit_blocked: bool,
@@ -1771,7 +1806,10 @@ impl Workspace {
             EditWorkKind::Publish { target } => {
                 match joined {
                     Ok(EditWorkResult::Published(Ok(()))) => {
-                        self.success("已複製 HEX / Copied HEX")
+                        self.success("已複製 HEX / Copied HEX");
+                        if !cancelled && let Some(id) = self.paste_after_grid_copy.take() {
+                            self.read_field(id, ctx);
+                        }
                     }
                     Ok(EditWorkResult::Published(Err(Error::Cancelled))) => {
                         self.success("已取消 / Cancelled")
@@ -1955,6 +1993,7 @@ impl Workspace {
             }
         }
         self.pending_copy = None;
+        self.paste_after_grid_copy = None;
         let blocked = match which {
             Close::Page(id) => {
                 self.reading.as_ref().is_some_and(|r| r.key.id == id)
@@ -2214,6 +2253,10 @@ impl Workspace {
             if self.copy_target() == Some(target) {
                 self.copy(ctx);
             }
+        }
+        // Only a successful publication above can release a dependent paste.
+        if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
+            self.field_read_failed = true;
         }
         if let Some(which) = self.closing {
             let ready = match which {
@@ -4947,6 +4990,34 @@ pub(crate) mod tests {
             assert_eq!(w.exit_failure, (!shown).then_some(failure));
             assert_eq!(w.clipboard_text().as_deref(), Some("original"));
         }
+    }
+
+    #[test]
+    fn transfer_exit_tracks_visible_parts_across_cancel_and_reopen() {
+        let ctx = egui::Context::default();
+        let t = Temp::new();
+        let mut w = Workspace::default();
+        open(
+            &mut w,
+            t.file("dst.bin", &[0]),
+            OpenOptions::default(),
+            &ctx,
+        );
+        assert!(w.overwrite(0, 0xaa, 0));
+        let message = "alpha\n中\nomega";
+        w.unseen_transfer_failure("earlier".into());
+        w.unseen_transfer_failure(message.into());
+        w.request_close(Close::Exit);
+        let joined = w.exit_failure.clone().unwrap();
+        w.exit_errors_presented(joined.find("omega").unwrap()..joined.len());
+        w.exit_errors_presented(0..joined.find('中').unwrap());
+        w.answer_discard(false);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure.as_deref(), Some(message));
+        w.exit_errors_presented("alpha\n".len().."alpha\n中\n".len());
+        w.answer_discard(false);
+        w.request_close(Close::Exit);
+        assert!(w.exit_failure.is_none());
     }
 
     #[test]
