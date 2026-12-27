@@ -31,12 +31,11 @@ fn endpoints(range: egui::text::CCursorRange) -> (egui::text::CCursor, egui::tex
     (range.primary, range.secondary)
 }
 
-// Only lives between routing input and drawing this field in the same pass.
+// A pointer gesture is resolved by TextEdit after its keyboard input.
 #[derive(Clone)]
 struct HeldPaste {
     text: Option<String>,
     pointer: Option<egui::Pos2>,
-    followed_by_motion: bool,
 }
 
 pub(super) fn show_field(
@@ -45,27 +44,34 @@ pub(super) fn show_field(
 ) -> egui::text_edit::TextEditOutput {
     let out = field.show(ui);
     let id = out.response.id;
-    if let Some(pos) = out.response.interact_pointer_pos()
-        && (ui.is_being_dragged(id) || ui.input(|i| i.pointer.primary_pressed()))
-    {
-        // TextEdit applies keyboard input before pointer selection. Compare
-        // with the caret at the request, not the start of the frame.
-        let cursor = |p| out.galley.cursor_from_pos(p - out.galley_pos);
-        ui.data_mut(|data| {
-            if let Some(mut pastes) = data.remove_temp::<Vec<HeldPaste>>(id) {
-                pastes.retain(|paste| {
-                    !paste.followed_by_motion
-                        || match paste.pointer {
-                            Some(from) => cursor(from) == cursor(pos),
-                            None => {
-                                out.cursor_range.map(endpoints)
-                                    == out.state.cursor.char_range().map(endpoints)
-                            }
-                        }
-                });
-                data.insert_temp(id, pastes);
+    if let Some(mut held) = ui.data_mut(|d| d.remove_temp::<Vec<HeldPaste>>(id)) {
+        let dragged = ui.is_being_dragged(id);
+        let after = out.state.cursor.char_range().map(endpoints);
+        held.retain(|paste| {
+            // No preceding motion: compare the keyboard selection even on a
+            // stationary auto-scroll pass. A preceding drag uses egui's own
+            // character, word or line selection rules on a copy of the cursor.
+            let mut at_request = out.cursor_range.map(endpoints);
+            if let Some(pos) = paste.pointer
+                && let Some(end) = out.response.interact_pointer_pos()
+            {
+                if pos == end {
+                    return true;
+                }
+                let mut cursor = out.state.cursor;
+                if cursor.pointer_interaction(
+                    ui,
+                    &out.response,
+                    out.galley.cursor_from_pos(pos - out.galley_pos),
+                    &out.galley,
+                    dragged,
+                ) {
+                    at_request = cursor.char_range().map(endpoints);
+                }
             }
+            at_request == after
         });
+        ui.data_mut(|d| d.insert_temp(id, held));
     }
     out
 }
@@ -138,7 +144,7 @@ impl App {
         let mut rejected = false;
         let mut conflict = false;
         let busy = self.ws.field_clipboard_busy();
-        let grid_copy = self.ws.grid_copy_pending() && !busy;
+        let wait_for_write = self.ws.field_paste_waits_for_write();
         // TextEdit updates drag selections after processing keyboard input.
         // Hold the result until the selection gesture has finished.
         let selecting = ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
@@ -156,11 +162,7 @@ impl App {
                 .filter(|e| matches!(e, egui::Event::Paste(_)))
                 .count();
             let mut pointer = None;
-            let mut moves_left = i
-                .events
-                .iter()
-                .filter(|e| matches!(e, egui::Event::PointerMoved(_)))
-                .count();
+            let mut last_pos = i.pointer.latest_pos().map(|p| p - i.pointer.delta());
             i.events.retain_mut(|event| {
                 let shortcut = field_shortcut(event);
                 match shortcut {
@@ -175,7 +177,7 @@ impl App {
                 if shortcut == Some(Key::Paste) || matches!(event, egui::Event::Paste(_)) {
                     // A supplied payload can predate this frame's write.
                     let text = if !writes
-                        && !grid_copy
+                        && !wait_for_write
                         && let egui::Event::Paste(text) = event
                     {
                         if busy {
@@ -190,11 +192,7 @@ impl App {
                         None
                     };
                     if selecting {
-                        held.push(HeldPaste {
-                            text,
-                            pointer,
-                            followed_by_motion: moves_left > 0,
-                        });
+                        held.push(HeldPaste { text, pointer });
                     } else {
                         pastes += 1;
                     }
@@ -210,14 +208,22 @@ impl App {
                         conflict = true;
                         return false;
                     }
+                    if matches!(event, egui::Event::Cut) {
+                        pointer = None;
+                    }
                     writes = true;
                     cut_queued |= matches!(event, egui::Event::Cut);
                 } else if let egui::Event::PointerMoved(pos) = event {
-                    pointer = Some(*pos);
-                    moves_left -= 1;
+                    if last_pos != Some(*pos) {
+                        pointer = Some(*pos);
+                        last_pos = pointer;
+                    }
                 } else if Workspace::interrupts_field_paste(event) {
                     pointer = match event {
-                        egui::Event::PointerButton { pos, .. } => Some(*pos),
+                        egui::Event::PointerButton { pos, .. } => {
+                            last_pos = Some(*pos);
+                            last_pos
+                        }
                         _ => None,
                     };
                     if pastes > 0 || !held.is_empty() {

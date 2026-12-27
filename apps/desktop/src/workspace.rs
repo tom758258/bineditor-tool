@@ -687,6 +687,7 @@ pub(crate) struct Workspace {
     unseen_transfer_errors: Vec<UnseenTransferError>,
     pending_transfer_error: Option<std::ops::Range<usize>>,
     field_read_failed: bool,
+    clipboard_write_failed: bool,
     pending_copy: Option<EditTarget>,
     paste_after_grid_copy: Option<egui::Id>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
@@ -1815,7 +1816,7 @@ impl Workspace {
                         self.success("已取消 / Cancelled")
                     }
                     Ok(EditWorkResult::Published(Err(e))) => self.copy_failure(target, e),
-                    _ => self.unseen_transfer_failure(transfer::WRITE_FAILED.into()),
+                    _ => self.report_copy_failure(transfer::WRITE_FAILED.into()),
                 }
                 return;
             }
@@ -2244,6 +2245,9 @@ impl Workspace {
                 self.record_failure(error);
             }
         }
+        // The UI has now routed the input collected before the last error
+        // could be drawn. Later paste commands are explicit retries.
+        self.clipboard_write_failed = false;
         self.poll_edit(ctx);
         self.poll_field(ctx);
         if let Some(target) = self.pending_copy

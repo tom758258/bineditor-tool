@@ -126,6 +126,16 @@ impl Workspace {
         self.field_work.is_some()
     }
 
+    pub fn field_paste_waits_for_write(&self) -> bool {
+        self.clipboard_write_failed
+            || self.grid_copy_pending() && !self.field_clipboard_busy()
+            || self.field_work.as_ref().is_some_and(|w| !w.reading)
+            || matches!(
+                self.field_pending,
+                Some(FieldRequest::Write(_) | FieldRequest::Cut(_))
+            )
+    }
+
     pub fn report_field_busy(&mut self) {
         self.field_submit_blocked = true;
         self.unseen_transfer_failure(
@@ -135,6 +145,9 @@ impl Workspace {
 
     pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) -> bool {
         self.field_submit_blocked = true;
+        if self.clipboard_write_failed {
+            return false;
+        }
         if self.field_pending.is_some() || self.paste_after_grid_copy.is_some() {
             self.report_field_busy();
             return false;
@@ -281,7 +294,8 @@ impl Workspace {
             let failed = !matches!(result, Ok(Ok(_)));
             let queued_read = matches!(self.field_pending, Some(FieldRequest::Read(_)));
             self.field_read_failed = failed && (w.reading || queued_read);
-            if failed && !w.reading && queued_read {
+            self.clipboard_write_failed = failed && !w.reading;
+            if self.clipboard_write_failed && queued_read {
                 // Never read the old clipboard after a failed Copy or Cut.
                 self.field_pending = None;
             }
@@ -303,6 +317,9 @@ impl Workspace {
         let clipboard = self.clipboard.clone();
         let reading = matches!(request, FieldRequest::Read(_));
         let cut = matches!(request, FieldRequest::Cut(_));
+        if !reading {
+            self.clipboard_write_failed = false;
+        }
         match task(ctx, "text-clipboard", move |c| {
             let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
             match request {
@@ -318,8 +335,13 @@ impl Workspace {
             }
         }) {
             Ok(job) => self.field_work = Some(FieldWork { job, reading, cut }),
-            Err(e) => self
-                .unseen_transfer_failure(format!("剪貼簿工作失敗 / Clipboard worker failed: {e}")),
+            Err(e) => {
+                self.clipboard_write_failed = !reading;
+                self.unseen_transfer_failure(format!(
+                    "剪貼簿工作失敗 / Clipboard worker failed: {e}"
+                ));
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -336,18 +358,18 @@ impl Workspace {
     }
     pub fn copy(&mut self, ctx: &egui::Context) {
         let Some(target) = self.copy_target() else {
-            self.unseen_transfer_failure(
+            self.report_copy_failure(
                 "無法複製，請確認選區 / Check selection before copying".into(),
             );
             return;
         };
         if !self.large_available() || self.field_work.is_some() {
-            self.unseen_transfer_failure(Self::busy_error().to_string());
+            self.report_copy_failure(Self::busy_error().to_string());
             return;
         }
         let range = target.selection.unwrap().range();
         if range.len() > CLIPBOARD_LIMIT {
-            self.unseen_transfer_failure(message(&Error::ResourceLimit {
+            self.report_copy_failure(message(&Error::ResourceLimit {
                 requested: range.len(),
                 limit: CLIPBOARD_LIMIT,
             }));
@@ -378,7 +400,7 @@ impl Workspace {
                 if tab.doc.is_none() {
                     tab.doc = slot.lock().unwrap().take();
                 }
-                self.unseen_transfer_failure(format!("無法複製 / Cannot start copy: {e}"));
+                self.report_copy_failure(format!("無法複製 / Cannot start copy: {e}"));
             }
         }
     }
@@ -437,7 +459,7 @@ impl Workspace {
                     job,
                 });
             }
-            Err(e) => self.unseen_transfer_failure(format!("無法複製 / Cannot start copy: {e}")),
+            Err(e) => self.report_copy_failure(format!("無法複製 / Cannot start copy: {e}")),
         }
     }
 
@@ -449,8 +471,17 @@ impl Workspace {
             t.refresh();
             t.error = Some(message(&e));
         }
-        self.unseen_transfer_failure(message(&e));
+        self.report_copy_failure(message(&e));
     }
+
+    pub(super) fn report_copy_failure(&mut self, error: String) {
+        // A newer field write can supersede a grid job before its error arrives.
+        if !self.field_clipboard_busy() {
+            self.clipboard_write_failed = true;
+        }
+        self.unseen_transfer_failure(error);
+    }
+
     pub fn request_transfer(
         &mut self,
         target: EditTarget,

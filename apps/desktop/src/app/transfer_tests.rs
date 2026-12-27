@@ -356,6 +356,16 @@ fn transfer_field_paste_waits_for_grid_publication() {
         }
         release.send(()).unwrap();
         phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        if fail {
+            // Input can also arrive after collection but before the first error display.
+            h.app.ws.test_clipboard(Some("09"), false);
+            if supplied {
+                h.frame(vec![egui::Event::Paste("09".into())]);
+            } else {
+                transfer_field_frame(&mut h, Key::V, &[true, false]);
+            }
+            phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        }
         h.frame(vec![]);
         assert_eq!(
             h.app.number.as_ref().unwrap().start,
@@ -946,5 +956,117 @@ fn transfer_newer_text_copy_and_cut_supersede_waiting_grid_copy() {
         release.send(()).unwrap();
         phase3b_wait(&mut h, |h| !h.app.ws.busy());
         assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("12"));
+    }
+}
+
+#[test]
+fn transfer_paste_uses_effective_selection_during_drag() {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let selection = |h: &EditUi| {
+        let id = h.ctx.memory(|m| m.focused()).unwrap();
+        let range = egui::TextEdit::load_state(&h.ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        (range.primary.index, range.secondary.index)
+    };
+    for clicks in [1, 2, 3] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        let scroll = clicks == 1;
+        let text = if scroll {
+            format!("{}14", "0".repeat(80))
+        } else {
+            "1234".into()
+        };
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text(text.clone())]);
+        h.key(Key::End, Modifiers::NONE, None);
+        h.time += 1.;
+        let (_, r, clip) = status_texts(&h.frame(vec![]))
+            .into_iter()
+            .rfind(|(s, _, _)| s == &text)
+            .unwrap();
+        let right = r.right_center() - egui::vec2(1., 0.);
+        let start = if scroll {
+            right
+        } else {
+            r.left_center() + egui::vec2(1., 0.)
+        };
+        for _ in 1..clicks {
+            status_click(&mut h, start);
+        }
+        h.frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let end = if scroll {
+            egui::pos2(clip.left() - 26., right.y)
+        } else {
+            right
+        };
+        let mut events = Vec::new();
+        if scroll {
+            h.frame(vec![egui::Event::PointerMoved(end)]);
+            h.frame(vec![]);
+        } else {
+            events.push(egui::Event::PointerMoved(r.center()));
+        }
+        let before = selection(&h);
+        h.app.ws.test_clipboard(Some("9"), false);
+        events.extend([true, false].map(|pressed| egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed,
+            repeat: false,
+            modifiers: EditUi::ctrl(),
+        }));
+        if !scroll {
+            events.push(egui::Event::PointerMoved(end));
+        }
+        h.frame(events);
+        assert_eq!(selection(&h) != before, scroll);
+        h.frame(vec![button(end, false)]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.app.number.as_ref().unwrap().start,
+            if scroll { text.as_str() } else { "9" }
+        );
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+}
+
+#[test]
+fn transfer_paste_queued_before_the_write_error_is_drawn() {
+    for key in [Key::C, Key::X] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.app.ws.test_clipboard(Some("9"), true);
+        transfer_field_frame(&mut h, key, &[true, false]);
+        phase3b_wait(&mut h, |h| !h.app.ws.field_clipboard_busy());
+        assert!(h.app.ws.failure.is_some());
+        // The worker failed after routing input. No frame has displayed the error yet.
+        h.app.ws.test_clipboard(Some("9"), false);
+        transfer_field_frame(&mut h, Key::V, &[true, false]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.app.number.as_ref().unwrap().start,
+            if key == Key::C { "0" } else { "" }
+        );
+        h.app.ws.test_clipboard(Some("7"), false);
+        h.key(Key::A, EditUi::ctrl(), None);
+        transfer_field_frame(&mut h, Key::V, &[true, false]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(h.app.number.as_ref().unwrap().start, "7");
+        assert_eq!(h.app.ws.history_summary().steps, 0);
     }
 }
