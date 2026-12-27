@@ -2456,7 +2456,8 @@ impl Workspace {
             }
         }
     }
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// Return the tab needing input correction for this frame only.
+    pub fn poll(&mut self, ctx: &egui::Context) -> Option<DocumentId> {
         if self.opening.as_ref().is_some_and(|r| r.job.finished()) {
             let opening = self.opening.take().unwrap();
             let signal = opening.job.signal.clone();
@@ -2629,7 +2630,7 @@ impl Workspace {
         if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
             self.field_read_failed = true;
         }
-        self.collect_search();
+        let correct_search = self.collect_search();
 
         if let Some(which) = self.closing {
             let ready = match which {
@@ -2672,6 +2673,7 @@ impl Workspace {
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        correct_search
     }
     pub fn demand_view(&mut self, rows: u64, ctx: &egui::Context) {
         if self.closing() || self.picker_exit_pending || self.close_prompt.is_some() {
@@ -3467,6 +3469,39 @@ pub(crate) mod tests {
             [2]
         );
         assert!(w.active_tab().unwrap().editable());
+    }
+    #[test]
+    fn search_full_queue_rejects_new_conditions_without_cancelling() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![0xaa, 0xbb], AddressUnit::Byte, &c)
+            .unwrap();
+        let id = w.active.unwrap();
+        w.active_tab_mut().unwrap().search.text = "AA".into();
+        let q = w.query(All, 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.launch_open(
+            OpenRequest::new(tmp.file("B.bin", &[7]), OpenOptions::default()),
+            &c,
+        );
+        let serial = w.queued.as_ref().unwrap().serial;
+        assert!(w.query(Next(0), 0).is_none());
+        for fixed in [None, Some(ByteRange::new(0, 2).unwrap())] {
+            let t = w.active_tab_mut().unwrap();
+            t.search.text = "BB".into();
+            t.search.fixed = fixed;
+            t.search.changed();
+            assert!(w.query(All, 0).is_none());
+            assert_eq!(w.queued.as_ref().unwrap().serial, serial);
+            assert!(!w.searching.as_ref().unwrap().job.signal.cancelled());
+        }
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        assert_eq!(w.tabs.len(), 2);
+        w.switch(id);
+        let t = w.active_tab().unwrap();
+        assert!(t.search.list.is_none() && t.editable());
     }
     fn data(t: &Tab) -> Vec<u8> {
         (t.position.bounds.start()..t.position.bounds.end())
@@ -5693,7 +5728,9 @@ pub(crate) mod tests {
         let mut w = Workspace::default();
         w.success("Opened");
         w.record_failure("keep error".into());
-        let mut out = ctx.run_ui(egui::RawInput::default(), |_| w.poll(&ctx));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            w.poll(&ctx);
+        });
         out.textures_delta.clear();
         assert_eq!(w.notice.as_ref().map(|m| m.get(Lang::En)), Some("Opened"));
         w.success_at = Some(Instant::now() - Duration::from_secs(3));

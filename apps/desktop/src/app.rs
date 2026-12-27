@@ -3154,8 +3154,17 @@ impl App {
             // so a failed earlier write can still cancel its dependent read.
             self.read_field_pastes(id, count, &ctx);
         }
-        self.ws.poll(&ctx);
+        let correct_search = self.ws.poll(&ctx);
         self.poll_picker(&ctx);
+        if correct_search.is_some_and(|id| self.ws.active == Some(id))
+            && !self.modal()
+            && focused
+            && !egui::Popup::is_any_open(&ctx)
+        {
+            self.open_search();
+            ctx.memory_mut(|m| m.request_focus(self.search_id()));
+            ctx.request_repaint();
+        }
         self.collect_edit_completion();
         if active_before != self.ws.active {
             self.focus_grid = true;

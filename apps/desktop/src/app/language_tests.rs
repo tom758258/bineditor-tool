@@ -717,3 +717,56 @@ fn search_field_waits_for_copy_and_discards_interrupted_paste() {
         assert_eq!(h.tab().content_version(), 0);
     }
 }
+
+#[test]
+fn search_step_reopens_only_for_current_invalid_input() {
+    for (i, text) in ["A", "g", "", " \t\n", "F F", "AA B", "0xFF", "ＡＡ", "AA??"]
+        .iter()
+        .enumerate()
+    {
+        let mut h = EditUi::new();
+        h.open("A.bin", &[0xaa, 0xbb, 0xaa], false);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("aa".into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.key(Key::F3, Modifiers::NONE, None);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert!(!h.app.search.open);
+        assert_eq!(h.tab().search.hit.unwrap().start(), 0);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Delete, Modifiers::NONE, None);
+        h.frame(vec![egui::Event::Text((*text).into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.search.open);
+        let back = i % 2 == 1;
+        if i < 4 {
+            h.key(
+                Key::F3,
+                Modifiers {
+                    shift: back,
+                    ..Default::default()
+                },
+                None,
+            );
+        } else {
+            h.click("Search");
+            h.click(if back {
+                "Previous (Shift+F3)"
+            } else {
+                "Next (F3)"
+            });
+        }
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert!(h.app.search.open, "{text:?}");
+        assert!(h.app.owns_search(&h.ctx), "{text:?}");
+        assert_eq!(h.tab().search.text, *text);
+        assert_eq!(
+            h.tab().search.status.get(Lang::En),
+            "Enter complete HEX bytes"
+        );
+        assert!(h.tab().search.hit.is_none() && h.tab().search.list.is_none());
+        assert_eq!(h.tab().content_version(), 0);
+    }
+}

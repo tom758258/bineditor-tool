@@ -119,11 +119,11 @@ pub(crate) struct Query {
     offset: u64,
 }
 impl Query {
+    fn source_valid(&self, t: &Tab) -> bool {
+        !t.invalid && self.id == t.id && self.core == t.core_id && self.version == t.version
+    }
     fn valid(&self, t: &Tab) -> bool {
-        !t.invalid
-            && self.id == t.id
-            && self.core == t.core_id
-            && self.version == t.version
+        self.source_valid(t)
             && self.generation == t.search.generation
             && !t.search.stale
             && self.range == t.search.fixed.unwrap_or(t.position.bounds)
@@ -218,12 +218,12 @@ impl Workspace {
         if self.edit_blocked() || !self.tabs.iter().any(|t| q.valid(t)) {
             return;
         }
+        if replace.is_some_and(|id| self.incumbent() != Some(id) || !self.can_replace()) {
+            return;
+        }
         if self.queued.as_ref().and_then(Waiting::search_id) == Some(q.id) {
             self.queued = None
-        }
-        if self.waiting_full()
-            || replace.is_some_and(|id| self.incumbent() != Some(id) || !self.can_replace())
-        {
+        } else if self.waiting_full() {
             return;
         }
         if self.open_incumbent() {
@@ -301,31 +301,30 @@ impl Workspace {
         {
             self.queued = None
         }
+        // Changing the query retires its results, not the running job.
+        // Only source invalidation or an explicit cancellation stops it.
         if let Some(w) = &self.searching
-            && !self.tabs.iter().any(|t| w.query.valid(t))
+            && !self.tabs.iter().any(|t| w.query.source_valid(t))
         {
             w.job.cancel()
         }
     }
-    pub(super) fn collect_search(&mut self) {
+    pub(super) fn collect_search(&mut self) -> Option<DocumentId> {
         if let Some(t) = self.active_tab_mut() {
             t.observe_position()
         }
         self.retire_search();
         if !self.searching.as_ref().is_some_and(|w| w.job.finished()) {
-            return;
+            return None;
         }
         let Running { query: q, job } = self.searching.take().unwrap();
         let cancelled = job.signal.cancelled();
         let result = job.join.join();
         let jump = self.active == Some(q.id) && !self.edit_blocked();
-        let Some(t) = self
+        let t = self
             .tabs
             .iter_mut()
-            .find(|t| t.id == q.id && t.core_id == q.core)
-        else {
-            return;
-        };
+            .find(|t| t.id == q.id && t.core_id == q.core)?;
         t.search_busy = false;
         let source = t.source_label();
         let valid = q.valid(t);
@@ -343,7 +342,16 @@ impl Workspace {
                 verification: None,
             })) => {
                 if valid {
-                    s.status = msg!("請輸入完整 HEX 位元組", "Enter complete HEX bytes")
+                    s.status = msg!("請輸入完整 HEX 位元組", "Enter complete HEX bytes");
+                    if notify
+                        && !cancelled
+                        && matches!(
+                            q.request,
+                            SearchRequest::Next(_) | SearchRequest::Previous(_)
+                        )
+                    {
+                        return Some(q.id);
+                    }
                 }
             }
             Ok(Err(SearchFailure {
@@ -424,5 +432,6 @@ impl Workspace {
         {
             self.success(t.search.status.clone());
         }
+        None
     }
 }
