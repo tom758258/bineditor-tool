@@ -1,4 +1,5 @@
-use super::{Radix, UNIT_OPTIONS, model};
+use super::{Radix, model, unit_options};
+use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
     AddressUnit, EDIT_LIMIT, EditMode, EditPreview, Error, checked_group_length, parse_hex_pattern,
@@ -18,11 +19,11 @@ impl EditKind {
             Self::Insert => EditMode::Insert,
         }
     }
-    pub(super) fn label(self) -> &'static str {
+    pub(super) fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Overwrite => "覆寫 / Overwrite",
-            Self::Insert => "插入 / Insert",
-            Self::Fill => "填滿選區 / Fill selection",
+            Self::Overwrite => lang.text("覆寫", "Overwrite"),
+            Self::Insert => lang.text("插入", "Insert"),
+            Self::Fill => lang.text("填滿選區", "Fill selection"),
         }
     }
 }
@@ -35,27 +36,31 @@ enum Amount {
 
 // Keep the Core's structured range context, and explain the actionable
 // distinction between extending an overwrite and using an insertion.
-fn pattern_error(mode: EditMode, error: &Error, sparse: bool) -> String {
+fn pattern_error(mode: EditMode, error: &Error, sparse: bool) -> Message {
     if sparse {
-        return crate::workspace::localized_edit_error(error);
+        return Message::error(error);
     }
     if mode == EditMode::Overwrite
         && let Error::OutOfBounds { requested, bounds } = error
         && requested.end() > bounds.end()
     {
         let eof = if bounds.is_empty() {
-            "空檔 / Empty file".to_owned()
+            msg!("空檔", "Empty file")
         } else {
-            format!("0x{:X}", bounds.end() - 1)
+            format!("0x{:X}", bounds.end() - 1).into()
         };
-        format!(
-            "請先擴大檔案，再覆寫 / Expand file first before overwriting: 要求 / Requested 0x{:X}～0x{:X}, 檔尾 / EOF {eof}, 還差 / Missing {} Bytes",
+        msg!(
+            lang,
+            "請先擴大檔案，再覆寫：要求 0x{:X}～0x{:X}，檔尾 {}，還差 {} {}",
+            "Expand file first before overwriting: Requested 0x{:X}～0x{:X}, EOF {}, Missing {} {}",
             requested.start(),
             requested.end() - 1,
-            dual(requested.end() - bounds.end())
+            eof.get(lang),
+            dual(requested.end() - bounds.end()),
+            lang.bytes(requested.end() - bounds.end())
         )
     } else {
-        error.to_string()
+        Message::error(error)
     }
 }
 
@@ -71,12 +76,12 @@ impl ParsedPattern {
     fn allocation_failed(&self) -> bool {
         matches!(self.0, Some(Err(Error::Allocation { .. })))
     }
-    fn bytes(&self) -> Result<&[u8], String> {
+    fn bytes(&self) -> Result<&[u8], Message> {
         self.0
             .as_ref()
             .expect("pattern refreshed after input")
             .as_deref()
-            .map_err(ToString::to_string)
+            .map_err(Message::error)
     }
 }
 
@@ -91,11 +96,14 @@ pub(super) fn fail_next_pattern_copy() {
 
 // Work owns its input after launch; retain the cached parse in the dialog
 // for retry. Allocate only on preview launch or explicit submission.
-fn copy_pattern(pattern: &[u8]) -> Result<Vec<u8>, String> {
+fn copy_pattern(pattern: &[u8]) -> Result<Vec<u8>, Message> {
     let error = || {
-        format!(
-            "無法配置記憶體 / Cannot allocate pattern: {} Bytes",
-            pattern.len()
+        msg!(
+            lang,
+            "無法配置記憶體：{} {}",
+            "Cannot allocate pattern: {} {}",
+            pattern.len(),
+            lang.bytes(pattern.len() as u64)
         )
     };
     #[cfg(test)]
@@ -184,7 +192,7 @@ pub(super) fn sample(
 ) {
     ui.colored_label(color, hex(first));
     if omitted > 0 {
-        ui.label(format!("… {} Bytes", dual(omitted)));
+        ui.label(format!("… {} B", dual(omitted)));
     }
     if !last.is_empty() {
         ui.colored_label(color, hex(last));
@@ -206,48 +214,71 @@ pub(super) fn sparse_sample(
     };
     ui.colored_label(color, format(first));
     if omitted > 0 {
-        ui.label(format!("… {} Bytes", dual(omitted)));
+        ui.label(format!("… {} B", dual(omitted)));
     }
     if !last.is_empty() {
         ui.colored_label(color, format(last));
     }
 }
-pub(super) const HEX_SHIFT_WARNING: &str = "位移不修正指標, 跳址目標或 03/05 起始記錄 / Shift does not update pointers, jump targets or 03/05 start records";
-pub(super) fn sparse_info(ui: &mut egui::Ui, p: &EditPreview) {
+pub(super) fn hex_shift_warning(lang: Lang) -> &'static str {
+    lang.text(
+        "位移不修正指標、跳址目標或 03/05 起始記錄",
+        "Shift does not update pointers, jump targets or 03/05 start records",
+    )
+}
+pub(super) fn sparse_info(lang: Lang, ui: &mut egui::Ui, p: &EditPreview) {
     if let Some(s) = &p.sparse {
-        ui.label(format!(
-            "有效資料 / Defined: {} → {} Bytes",
+        ui.label(tr!(
+            lang,
+            "有效資料：{} → {} {}",
+            "Defined: {} → {} {}",
             dual(s.old_defined),
-            dual(s.new_defined)
+            dual(s.new_defined),
+            lang.bytes(s.new_defined)
         ));
         if s.moved_segments > 0 {
-            ui.label(format!(
-                "移動區段 / Moved segments: {} · 位移 / Shift: {} Bytes",
+            ui.label(tr!(
+                lang,
+                "移動區段：{} · 位移：{} {}",
+                "Moved segments: {} · Shift: {} {}",
                 s.moved_segments,
-                dual(s.shift_bytes)
+                dual(s.shift_bytes),
+                lang.bytes(s.shift_bytes)
             ));
-            ui.label(HEX_SHIFT_WARNING);
+            ui.label(hex_shift_warning(lang));
         } else if p.operation != bineditor_tool_core::EditOperation::Overwrite {
-            ui.label(format!(
-                "處理長度 / Operation length: {} Bytes · 無搬移 / No movement",
-                dual(p.range.len())
+            ui.label(tr!(
+                lang,
+                "處理長度：{} {} · 無搬移",
+                "Operation length: {} {} · No movement",
+                dual(p.range.len()),
+                lang.bytes(p.range.len())
             ));
         }
         if p.operation == bineditor_tool_core::EditOperation::Delete {
-            ui.label(format!(
-                "移除 / Removed: {} Bytes · 未定義 / Gaps: {}",
+            ui.label(tr!(
+                lang,
+                "移除：{} {} · 未定義：{}",
+                "Removed: {} {} · Gaps: {}",
                 dual(s.removed_defined),
+                lang.bytes(s.removed_defined),
                 dual(p.range.len() - s.removed_defined)
             ));
         } else {
-            ui.label(format!(
-                "新增有效資料 / Newly defined: {} Bytes",
-                dual(s.new_defined - s.old_defined)
+            ui.label(tr!(
+                lang,
+                "新增有效資料：{} {}",
+                "Newly defined: {} {}",
+                dual(s.new_defined - s.old_defined),
+                lang.bytes(s.new_defined - s.old_defined)
             ));
         }
-        for (label, r) in [("Before", s.old_bounds), ("After", s.new_bounds)] {
+        for (label, r) in [
+            (lang.text("修改前", "Before"), s.old_bounds),
+            (lang.text("修改後", "After"), s.new_bounds),
+        ] {
             ui.label(if r.is_empty() {
-                format!("{label}: 0 Bytes")
+                format!("{label}: 0 {}", lang.bytes(0))
             } else {
                 format!("{label}: 0x{:X}–0x{:X}", r.start(), r.end() - 1)
             });
@@ -279,7 +310,7 @@ pub(super) struct NewDialog {
     pub inclusive_end: bool,
     radix: Radix,
     fresh: bool,
-    error: Option<String>,
+    error: Option<Message>,
 }
 impl Default for NewDialog {
     fn default() -> Self {
@@ -302,20 +333,23 @@ impl NewDialog {
         self.parsed.invalidate();
         self.error = None;
     }
-    pub(super) fn retry(&mut self, error: String) {
+    pub(super) fn retry(&mut self, error: Message) {
         self.error = Some(error);
     }
-    fn calculate(&self) -> Result<(u64, &[u8]), String> {
-        let v = model::parse(&self.size, self.radix).map_err(str::to_owned)?;
+    fn calculate(&self) -> Result<(u64, &[u8]), Message> {
+        let v = model::parse(&self.size, self.radix)?;
         let n = if self.inclusive_end {
             self.unit
                 .inclusive_end_length(v)
-                .map_err(|_| "數值溢位 / Number overflow")?
+                .map_err(|_| msg!("數值溢位", "Number overflow"))?
         } else {
             v
         };
         if n == 0 || n > EDIT_LIMIT {
-            return Err(format!("大小無效 / Invalid size: 1 … {EDIT_LIMIT} Bytes"));
+            return Err(msg!(
+                "大小無效：1 … {EDIT_LIMIT} 位元組",
+                "Invalid size: 1 … {EDIT_LIMIT} Bytes"
+            ));
         }
         let pattern = self.parsed.bytes()?;
         Ok((n, pattern))
@@ -327,12 +361,13 @@ impl NewDialog {
         ime: bool,
         allow_submit: bool,
     ) -> DialogAction {
+        let lang = ws.lang;
         let enter = fresh_key(ui.ctx(), Key::Enter);
         let mut move_focus = false;
         let old_radix = self.radix;
         let old_value = model::parse(&self.size, old_radix).ok();
-        ui.heading("新增 BIN / New BIN");
-        ui.label(super::MEMORY_NOTICE);
+        ui.heading(lang.text("新增 BIN", "New BIN"));
+        ui.label(super::memory_notice(lang));
         let before = (self.inclusive_end, self.unit, self.radix);
         let mut input_changed = false;
         egui::ScrollArea::vertical()
@@ -340,11 +375,15 @@ impl NewDialog {
             .show(ui, |ui| {
                 let mut fields = |ui: &mut egui::Ui, d: &mut Self| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(&mut d.inclusive_end, false, "大小 (Bytes) / Size");
+                        ui.radio_value(
+                            &mut d.inclusive_end,
+                            false,
+                            lang.text("大小（位元組）", "Size (Bytes)"),
+                        );
                         ui.radio_value(
                             &mut d.inclusive_end,
                             true,
-                            "含尾最終位址 / Inclusive final address",
+                            lang.text("含尾最終位址", "Inclusive final address"),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -352,10 +391,14 @@ impl NewDialog {
                         ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
                         egui::ComboBox::from_id_salt("new-unit")
                             .selected_text(
-                                UNIT_OPTIONS.iter().find(|(u, _)| *u == d.unit).unwrap().1,
+                                unit_options(lang)
+                                    .iter()
+                                    .find(|(u, _)| *u == d.unit)
+                                    .unwrap()
+                                    .1,
                             )
                             .show_ui(ui, |ui| {
-                                for (u, label) in UNIT_OPTIONS {
+                                for (u, label) in unit_options(lang) {
                                     ui.selectable_value(&mut d.unit, u, label);
                                 }
                             });
@@ -374,7 +417,7 @@ impl NewDialog {
                         r.request_focus();
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
-                    ui.label("初始填值 (HEX) / Initial pattern");
+                    ui.label(lang.text("初始填值 (HEX)", "Initial pattern (HEX)"));
                     let pattern_changed = pattern_field(ui, &mut d.pattern, false);
                     if pattern_changed {
                         d.parsed.invalidate();
@@ -386,13 +429,24 @@ impl NewDialog {
                 };
                 let preview = |ui: &mut egui::Ui, d: &Self| match d.calculate() {
                     Ok((n, pattern)) => {
-                        ui.label(format!("結果大小 / Result size: {} Bytes", dual(n)));
-                        ui.label(format!("新增 / Added: Byte 0x0～0x{:X}", n - 1));
+                        ui.label(tr!(
+                            lang,
+                            "結果大小：{} {}",
+                            "Result size: {} {}",
+                            dual(n),
+                            lang.bytes(n)
+                        ));
+                        ui.label(tr!(
+                            lang,
+                            "新增：位元組 0x0～0x{:X}",
+                            "Added: Byte 0x0～0x{:X}",
+                            n - 1
+                        ));
                         let (first, last, omitted) = pattern_sample(n, pattern);
                         sample(ui, &first, &last, omitted, edit_color(ui, true));
                     }
                     Err(e) => {
-                        ui.colored_label(ui.visuals().error_fg_color, e);
+                        ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
                     }
                 };
                 if ui.available_width() >= 580. {
@@ -410,13 +464,13 @@ impl NewDialog {
             self.error = None;
         }
         if let Some(e) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
         }
         let valid = self.calculate().is_ok();
         let mut action = DialogAction::Keep;
         ui.horizontal_wrapped(|ui| {
             let able = valid && !ime && !ws.editing() && allow_submit && !ws.field_submit_blocked;
-            let submit = ui.add_enabled(able, egui::Button::new("建立 / Create"));
+            let submit = ui.add_enabled(able, egui::Button::new(lang.text("建立", "Create")));
             if move_focus && able {
                 submit.request_focus();
             }
@@ -426,7 +480,7 @@ impl NewDialog {
                     .and_then(|(n, p)| Ok((n, copy_pattern(p)?)));
                 match result.and_then(|(n, p)| {
                     ws.new_bin(n, p, self.unit, ui.ctx())
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| Message::error(&e))
                 }) {
                     Ok(()) => {
                         action = if ws.completion_pending() {
@@ -438,13 +492,14 @@ impl NewDialog {
                     Err(e) => self.error = Some(e),
                 }
             }
-            if self.parsed.allocation_failed() && ui.button("重試預覽 / Retry preview").clicked()
+            if self.parsed.allocation_failed()
+                && ui.button(lang.text("重試預覽", "Retry preview")).clicked()
             {
                 self.parsed.invalidate();
                 self.error = None;
                 ui.ctx().request_repaint();
             }
-            if ui.button("取消 / Cancel").clicked() {
+            if ui.button(lang.text("取消", "Cancel")).clicked() {
                 action = DialogAction::Close;
             }
         });
@@ -475,11 +530,11 @@ enum State {
     Idle,
     Pending(u64),
     Ready(EditPreview),
-    Error(String),
+    Error(Message),
 }
 pub(super) struct PatternDialog {
     pub target: EditTarget,
-    pub name: String,
+    pub name: Message,
     pub inline: bool,
     params: Params,
     parsed: ParsedPattern,
@@ -487,12 +542,12 @@ pub(super) struct PatternDialog {
     confirmed: bool,
     fresh: bool,
     rounding: Option<(u64, u64, u64)>,
-    error: Option<String>,
+    error: Option<Message>,
 }
 impl PatternDialog {
     pub(super) fn new(
         target: EditTarget,
-        name: String,
+        name: Message,
         kind: EditKind,
         inline: bool,
         append: bool,
@@ -533,12 +588,12 @@ impl PatternDialog {
         self.state = State::Idle;
         self.confirmed = false;
     }
-    pub(super) fn retry(&mut self, ws: &mut Workspace, error: String) {
+    pub(super) fn retry(&mut self, ws: &mut Workspace, error: Message) {
         self.cancel(ws);
         self.fresh = true;
         self.error = Some(error);
     }
-    fn request(&self) -> Result<Request<'_>, String> {
+    fn request(&self) -> Result<Request<'_>, Message> {
         let pattern = self.parsed.bytes()?;
         let start = if self.params.append && self.params.kind == EditKind::Insert {
             self.target.append
@@ -549,29 +604,29 @@ impl PatternDialog {
         {
             self.target.append
         } else {
-            return Err("無選區 / No selection".into());
+            return Err(msg!("無選區", "No selection"));
         };
         let length = if self.params.kind == EditKind::Fill {
             self.target
                 .selection
                 .map(|s| s.range().len())
-                .ok_or("無選區 / No selection")?
+                .ok_or(msg!("無選區", "No selection"))?
         } else {
             match self.params.amount {
                 Amount::Once => pattern.len() as u64,
                 Amount::Groups => checked_group_length(
-                    model::parse(&self.params.quantity, self.params.radix)
-                        .map_err(str::to_owned)?,
+                    model::parse(&self.params.quantity, self.params.radix)?,
                     pattern.len() as u64,
                 )
-                .map_err(|_| "數值溢位 / Number overflow")?,
-                Amount::Bytes => {
-                    model::parse(&self.params.quantity, self.params.radix).map_err(str::to_owned)?
-                }
+                .map_err(|_| msg!("數值溢位", "Number overflow"))?,
+                Amount::Bytes => model::parse(&self.params.quantity, self.params.radix)?,
             }
         };
         if length == 0 || length > EDIT_LIMIT {
-            return Err(format!("長度無效 / Invalid length: 1 … {EDIT_LIMIT} Bytes"));
+            return Err(msg!(
+                "長度無效：1 … {EDIT_LIMIT} 位元組",
+                "Invalid length: 1 … {EDIT_LIMIT} Bytes"
+            ));
         }
         Ok(Request {
             start,
@@ -612,7 +667,7 @@ impl PatternDialog {
         }
         if !ws.target_valid(self.target) {
             self.cancel(ws);
-            self.state = State::Error("目標已變更 / Target changed".into());
+            self.state = State::Error(msg!("目標已變更", "Target changed"));
         }
     }
     fn update_preview(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
@@ -642,7 +697,7 @@ impl PatternDialog {
             },
         };
     }
-    fn controls(&mut self, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
+    fn controls(&mut self, lang: Lang, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
         let before = (
             self.params.kind,
             self.params.append,
@@ -656,15 +711,18 @@ impl PatternDialog {
         let old_value = model::parse(&self.params.quantity, old_radix).ok();
         ui.horizontal_wrapped(|ui| {
             for kind in [EditKind::Overwrite, EditKind::Insert, EditKind::Fill] {
-                ui.selectable_value(&mut self.params.kind, kind, kind.label());
+                ui.selectable_value(&mut self.params.kind, kind, kind.label(lang));
             }
         });
         if self.params.kind == EditKind::Insert {
-            ui.checkbox(&mut self.params.append, "檔尾追加 / Append at EOF");
+            ui.checkbox(
+                &mut self.params.append,
+                lang.text("檔尾追加", "Append at EOF"),
+            );
         } else {
             self.params.append = false;
         }
-        ui.label("HEX 序列 / HEX pattern");
+        ui.label(lang.text("HEX 序列", "HEX pattern"));
         let pattern_changed = pattern_field(
             ui,
             &mut self.params.pattern,
@@ -678,12 +736,20 @@ impl PatternDialog {
         let mut move_focus = false;
         if self.params.kind != EditKind::Fill {
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.params.amount, Amount::Once, "一次 / Once");
-                ui.radio_value(&mut self.params.amount, Amount::Groups, "組數 / Groups");
+                ui.radio_value(
+                    &mut self.params.amount,
+                    Amount::Once,
+                    lang.text("一次", "Once"),
+                );
+                ui.radio_value(
+                    &mut self.params.amount,
+                    Amount::Groups,
+                    lang.text("組數", "Groups"),
+                );
                 ui.radio_value(
                     &mut self.params.amount,
                     Amount::Bytes,
-                    "總 Bytes / Total Bytes",
+                    lang.text("總位元組數", "Total Bytes"),
                 );
             });
             if before_amount != self.params.amount {
@@ -735,14 +801,21 @@ impl PatternDialog {
                 }
             }
             if let Some((lower, lower_bytes, upper_bytes)) = self.rounding {
-                ui.label(
-                    "選擇組數，不自動調整長度 / Choose groups; length is not rounded automatically",
-                );
+                ui.label(lang.text(
+                    "選擇組數，不自動調整長度",
+                    "Choose groups. Length is not rounded automatically.",
+                ));
                 for (g, n) in [(lower, lower_bytes), (lower + 1, upper_bytes)] {
                     if ui
                         .add_enabled(
                             g > 0 && n <= EDIT_LIMIT,
-                            egui::Button::new(format!("{g} 組 / groups = {n} Bytes")),
+                            egui::Button::new(tr!(
+                                lang,
+                                "{g} {} = {n} {}",
+                                "{g} {} = {n} {}",
+                                lang.text("組", if g == 1 { "group" } else { "groups" }),
+                                lang.bytes(n)
+                            )),
                         )
                         .clicked()
                     {
@@ -755,7 +828,10 @@ impl PatternDialog {
                         self.rounding = None;
                     }
                 }
-                if ui.button("保留總長度 / Keep total Bytes").clicked() {
+                if ui
+                    .button(lang.text("保留總長度", "Keep total Bytes"))
+                    .clicked()
+                {
                     self.rounding = None;
                 }
             }
@@ -786,14 +862,14 @@ impl PatternDialog {
     pub(super) fn preview_pending(&self) -> bool {
         matches!(self.state, State::Pending(_))
     }
-    fn preview_ui(&self, ui: &mut egui::Ui, ws: &Workspace) {
-        ui.label(format!("目標 / Target: {}", self.name));
+    fn preview_ui(&self, lang: Lang, ui: &mut egui::Ui, ws: &Workspace) {
+        ui.label(tr!(lang, "目標：{}", "Target: {}", self.name.get(lang)));
         match &self.state {
             State::Idle => {
-                ui.label("等待預覽 / Waiting for preview");
+                ui.label(lang.text("等待預覽", "Waiting for preview"));
             }
             State::Pending(_) => {
-                ui.label("等待預覽 / Waiting for preview");
+                ui.label(lang.text("等待預覽", "Waiting for preview"));
                 if let Some(report) = ws.progress().filter(|r| r.editing) {
                     ui.spinner();
                     ui.label(format!(
@@ -814,26 +890,33 @@ impl PatternDialog {
                 }
             }
             State::Error(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
             State::Ready(p) => {
                 ui.label(format!(
-                    "{} · Byte 0x{:X}～0x{:X}",
-                    self.params.kind.label(),
+                    "{} · {} 0x{:X}～0x{:X}",
+                    self.params.kind.label(lang),
+                    lang.text("位元組", "Byte"),
                     p.range.start(),
                     p.range.end() - 1
                 ));
-                ui.label(format!(
-                    "寫入 / Write: {} Bytes · 改值 / Changed: {}",
+                ui.label(tr!(
+                    lang,
+                    "寫入：{} {} · 改值：{}",
+                    "Write: {} {} · Changed: {}",
                     dual(p.range.len()),
+                    lang.bytes(p.range.len()),
                     dual(p.changed_bytes)
                 ));
-                ui.label(format!(
-                    "長度 / Length: {} → {} Bytes",
+                ui.label(tr!(
+                    lang,
+                    "長度：{} → {} {}",
+                    "Length: {} → {} {}",
                     dual(p.old_len),
-                    dual(p.new_len)
+                    dual(p.new_len),
+                    lang.bytes(p.new_len)
                 ));
-                sparse_info(ui, p);
+                sparse_info(lang, ui, p);
                 if let Some(r) = p.moved_range {
                     ui.colored_label(
                         if ui.visuals().dark_mode {
@@ -841,32 +924,38 @@ impl PatternDialog {
                         } else {
                             egui::Color32::from_rgb(25, 80, 164)
                         },
-                        format!(
-                            "移動 / Move: 0x{:X}～0x{:X} → 0x{:X}～0x{:X}, {} Bytes",
+                        tr!(
+                            lang,
+                            "移動：0x{:X}～0x{:X} → 0x{:X}～0x{:X}，{} {}",
+                            "Move: 0x{:X}～0x{:X} → 0x{:X}～0x{:X}, {} {}",
                             r.start(),
                             r.end() - 1,
                             r.start() + p.range.len(),
                             r.end() - 1 + p.range.len(),
-                            dual(p.moved_bytes)
+                            dual(p.moved_bytes),
+                            lang.bytes(p.moved_bytes)
                         ),
                     );
                 }
                 if self.target.selection.is_some_and(|s| s.range().len() > 1) {
-                    ui.label(format!(
-                        "選區外 / Outside selection: {} Bytes",
-                        dual(self.outside(p))
+                    ui.label(tr!(
+                        lang,
+                        "選區外：{} {}",
+                        "Outside selection: {} {}",
+                        dual(self.outside(p)),
+                        lang.bytes(self.outside(p))
                     ));
                 } else {
                     ui.label(if self.params.append {
-                        "檔尾起點 / Starting at EOF"
+                        lang.text("檔尾起點", "Starting at EOF")
                     } else {
-                        "游標起點 / Starting at cursor"
+                        lang.text("游標起點", "Starting at cursor")
                     });
                 }
                 if p.changed_bytes == 0 && p.mode == EditMode::Overwrite {
-                    ui.label("無變更 / No change");
+                    ui.label(lang.text("無變更", "No change"));
                 }
-                ui.label("修改前 / Before");
+                ui.label(lang.text("修改前", "Before"));
                 if let Some(s) = &p.sparse
                     && !s.before_cells.is_empty()
                 {
@@ -878,7 +967,7 @@ impl PatternDialog {
                         ui.visuals().text_color(),
                     );
                 } else if p.before_first.is_empty() {
-                    ui.label("無原值 / No previous Bytes");
+                    ui.label(lang.text("無原值", "No previous Bytes"));
                 } else {
                     sample(
                         ui,
@@ -888,17 +977,25 @@ impl PatternDialog {
                         ui.visuals().text_color(),
                     );
                 }
-                ui.label("修改後 / After");
+                ui.label(lang.text("修改後", "After"));
                 let color = edit_color(ui, p.mode == EditMode::Insert);
                 sample(ui, &p.first, &p.last, p.omitted, color);
-                ui.label("保留 / Retained: unchanged outside write or moved range");
-                ui.label(format!(
-                    "歷史資料 / History payload: {} Bytes; allocation checked at commit",
-                    dual(p.history_payload_bytes)
+                ui.label(lang.text(
+                    "保留：寫入及移動範圍外不變",
+                    "Retained: unchanged outside write or moved range",
+                ));
+                ui.label(tr!(
+                    lang,
+                    "歷史資料：{} {}，提交時檢查配置",
+                    "History payload: {} {}, allocation checked at commit",
+                    dual(p.history_payload_bytes),
+                    lang.bytes(p.history_payload_bytes)
                 ));
                 if let Some(sel) = self.target.selection {
-                    ui.label(format!(
-                        "原選區 / Original selection: 0x{:X}～0x{:X}",
+                    ui.label(tr!(
+                        lang,
+                        "原選區：0x{:X}～0x{:X}",
+                        "Original selection: 0x{:X}～0x{:X}",
                         sel.range().start(),
                         sel.range().end() - 1
                     ));
@@ -913,13 +1010,14 @@ impl PatternDialog {
         ime: bool,
         allow_submit: bool,
     ) -> DialogAction {
+        let lang = ws.lang;
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
         let mut move_focus = false;
         ui.heading(if self.inline {
-            "序列寫入 / Sequence write"
+            lang.text("序列寫入", "Sequence write")
         } else {
-            "重複寫入 / Repeat write"
+            lang.text("重複寫入", "Repeat write")
         });
         let available = ui.available_width();
         // Keep the bottom confirmation and actions visible even when the
@@ -945,22 +1043,22 @@ impl PatternDialog {
                 if available >= 780. {
                     ui.columns(2, |cols| {
                         let changed;
-                        (move_focus, changed) = self.controls(&mut cols[0], enter);
+                        (move_focus, changed) = self.controls(lang, &mut cols[0], enter);
                         self.observe(ws, changed);
                         if allow_submit {
                             self.update_preview(ws, &ctx);
                         }
-                        self.preview_ui(&mut cols[1], ws);
+                        self.preview_ui(lang, &mut cols[1], ws);
                     });
                 } else {
                     let changed;
-                    (move_focus, changed) = self.controls(ui, enter);
+                    (move_focus, changed) = self.controls(lang, ui, enter);
                     self.observe(ws, changed);
                     if allow_submit {
                         self.update_preview(ws, &ctx);
                     }
                     ui.separator();
-                    self.preview_ui(ui, ws);
+                    self.preview_ui(lang, ui, ws);
                 }
             });
         let outside = match &self.state {
@@ -975,7 +1073,12 @@ impl PatternDialog {
                 !ws.field_submit_blocked,
                 egui::Checkbox::new(
                     &mut self.confirmed,
-                    format!("確認額外寫入 / Confirm outside selection: {outside} Bytes"),
+                    tr!(
+                        lang,
+                        "確認額外寫入：{outside} {}",
+                        "Confirm outside selection: {outside} {}",
+                        lang.bytes(outside)
+                    ),
                 ),
             );
         }
@@ -984,7 +1087,7 @@ impl PatternDialog {
                 .id_salt("pattern-error")
                 .max_height(42.)
                 .show(ui, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
                 });
         }
         let mut action = DialogAction::Keep;
@@ -997,8 +1100,13 @@ impl PatternDialog {
                 && !ws.editing()
                 && allow_submit;
             let label = match &self.state {
-                State::Ready(p) => format!("{} {} Bytes", self.params.kind.label(), p.range.len()),
-                _ => "套用 / Apply".into(),
+                State::Ready(p) => format!(
+                    "{} {} {}",
+                    self.params.kind.label(lang),
+                    p.range.len(),
+                    lang.bytes(p.range.len())
+                ),
+                _ => lang.text("套用", "Apply").into(),
             };
             let response = ui.add_enabled(enabled, egui::Button::new(label));
             if move_focus && enabled {
@@ -1031,7 +1139,7 @@ impl PatternDialog {
                 }
             }
             if matches!(self.state, State::Error(_))
-                && ui.button("重試預覽 / Retry preview").clicked()
+                && ui.button(lang.text("重試預覽", "Retry preview")).clicked()
             {
                 self.cancel(ws);
                 if self.parsed.bytes().is_err() {
@@ -1040,7 +1148,7 @@ impl PatternDialog {
                 self.error = None;
                 ctx.request_repaint();
             }
-            if ui.button("取消 / Cancel").clicked() {
+            if ui.button(lang.text("取消", "Cancel")).clicked() {
                 self.cancel(ws);
                 action = DialogAction::Close;
             }
@@ -1060,14 +1168,14 @@ mod tests {
             bounds: bineditor_tool_core::ByteRange::new(0, 4).unwrap(),
         };
         let hint = pattern_error(EditMode::Overwrite, &error, false);
-        assert!(hint.contains("Expand file first"));
-        assert!(hint.contains("0x3～0x4"));
-        assert!(hint.contains("EOF 0x3"));
-        assert!(hint.contains("Missing 0x1 (1) Bytes"));
-        assert!(!hint.contains("ByteRange"));
+        assert!(hint.en.contains("Expand file first"));
+        assert!(hint.en.contains("0x3～0x4"));
+        assert!(hint.en.contains("EOF 0x3"));
+        assert!(hint.en.contains("Missing 0x1 (1) Byte"));
+        assert!(!hint.en.contains("ByteRange"));
         assert_eq!(
             pattern_error(EditMode::Insert, &error, false),
-            error.to_string()
+            Message::error(&error)
         );
         for error in [
             Error::StaleEdit,
@@ -1082,7 +1190,7 @@ mod tests {
         ] {
             assert_eq!(
                 pattern_error(EditMode::Overwrite, &error, false),
-                error.to_string()
+                Message::error(&error)
             );
         }
     }
@@ -1145,6 +1253,7 @@ mod tests {
         assert!(
             copy_pattern(cache.bytes().unwrap())
                 .unwrap_err()
+                .get(Lang::En)
                 .contains("Cannot allocate pattern")
         );
         assert_eq!(cache.bytes().unwrap().as_ptr(), ptr);

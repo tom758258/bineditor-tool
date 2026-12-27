@@ -60,40 +60,39 @@ impl Clipboard {
         }
     }
 }
-pub(crate) fn message(e: &Error) -> String {
+pub(crate) fn message(e: &Error) -> Message {
     match e {
         Error::ResourceLimit {
             limit: CLIPBOARD_LIMIT,
             ..
-        } => "超過 4 MiB，請縮小選區或使用匯入 / Over 4 MiB. Select less or import a file.".into(),
-        Error::UndefinedBytes => "選區含未定義資料 / Cannot copy gaps".into(),
-        Error::EmptySource => "來源沒有資料 / Empty source".into(),
-        Error::InvalidPattern => "請輸入完整 HEX Byte / Expected complete HEX bytes".into(),
-        Error::InvalidRange => "請選取有效位置或追加 / Select a valid position or append".into(),
-        Error::FormatRequired => "請指定來源格式 / Choose the source format".into(),
-        Error::OutOfBounds { requested, .. } => format!(
-            "超出範圍 / Out of bounds 0x{:X}–0x{:X}",
-            requested.start(),
-            requested.end() - 1
+        } => msg!(
+            "超過 4 MiB，請縮小選區或使用匯入",
+            "Over 4 MiB. Select less or import a file."
         ),
-        Error::Hex { .. } | Error::Conflict { .. } => format!("來源格式錯誤 / {e}"),
-        Error::ResourceLimit { .. } | Error::Allocation { .. } => {
-            format!("超過容量或記憶體不足 / {e}")
-        }
-        _ => localized_edit_error(e),
+        Error::UndefinedBytes => msg!("選區含未定義資料", "Cannot copy gaps"),
+        Error::EmptySource => msg!("來源沒有資料", "Empty source"),
+        Error::InvalidPattern => msg!("請輸入完整 HEX 位元組", "Expected complete HEX bytes"),
+        Error::InvalidRange => msg!("請選取有效位置或追加", "Select a valid position or append"),
+        Error::FormatRequired => msg!("請指定來源格式", "Choose the source format"),
+        _ => Message::error(e),
     }
 }
 
-pub(super) const READ_FAILED: &str = "剪貼簿沒有文字或讀取失敗 / No text or clipboard read failed";
-pub(super) const WRITE_FAILED: &str =
-    "剪貼簿寫入結果不明 / Clipboard write failed or outcome unknown";
+pub(super) const READ_FAILED: (&str, &str) = (
+    "剪貼簿沒有文字或讀取失敗",
+    "No text or clipboard read failed",
+);
+pub(super) const WRITE_FAILED: (&str, &str) = (
+    "剪貼簿寫入結果不明",
+    "Clipboard write failed or outcome unknown",
+);
 
 pub(super) enum FieldRequest {
     Read(egui::Id),
     Write(String),
     Cut(String),
 }
-type FieldResult = Result<Option<(egui::Id, String)>, &'static str>;
+type FieldResult = Result<Option<(egui::Id, String)>, (&'static str, &'static str)>;
 pub(super) struct FieldWork {
     pub(super) job: Task<FieldResult>,
     reading: bool,
@@ -138,9 +137,10 @@ impl Workspace {
 
     pub fn report_field_busy(&mut self) {
         self.field_submit_blocked = true;
-        self.unseen_transfer_failure(
-            "剪貼簿有工作等候，請稍後再試 / Clipboard busy. Retry after it finishes.".into(),
-        );
+        self.unseen_transfer_failure(msg!(
+            "剪貼簿有工作等候，請稍後再試",
+            "Clipboard busy. Retry after it finishes."
+        ));
     }
 
     pub fn read_field(&mut self, id: egui::Id, ctx: &egui::Context) -> bool {
@@ -190,9 +190,10 @@ impl Workspace {
     }
 
     pub fn report_queued_cut(&mut self) {
-        self.unseen_transfer_failure(
-            "剪貼簿有工作等候，請稍後再試 / Cut queued. Retry after it finishes.".into(),
-        );
+        self.unseen_transfer_failure(msg!(
+            "剪下工作等候中，請稍後再試",
+            "Cut queued. Retry after it finishes."
+        ));
     }
 
     pub(super) fn cancel_field_work(&mut self) {
@@ -307,7 +308,7 @@ impl Workspace {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => self.unseen_transfer_failure(e.into()),
                 Err(_) => {
-                    self.unseen_transfer_failure("剪貼簿工作失敗 / Clipboard worker failed".into())
+                    self.unseen_transfer_failure(msg!("剪貼簿工作失敗", "Clipboard worker failed"))
                 }
             }
         }
@@ -337,8 +338,9 @@ impl Workspace {
             Ok(job) => self.field_work = Some(FieldWork { job, reading, cut }),
             Err(e) => {
                 self.clipboard_write_failed = !reading;
-                self.unseen_transfer_failure(format!(
-                    "剪貼簿工作失敗 / Clipboard worker failed: {e}"
+                self.unseen_transfer_failure(msg!(
+                    "剪貼簿工作失敗：{e}",
+                    "Clipboard worker failed: {e}"
                 ));
                 ctx.request_repaint();
             }
@@ -358,13 +360,14 @@ impl Workspace {
     }
     pub fn copy(&mut self, ctx: &egui::Context) {
         let Some(target) = self.copy_target() else {
-            self.report_copy_failure(
-                "無法複製，請確認選區 / Check selection before copying".into(),
-            );
+            self.report_copy_failure(msg!(
+                "無法複製，請確認選區",
+                "Check selection before copying"
+            ));
             return;
         };
         if !self.large_available() || self.field_work.is_some() {
-            self.report_copy_failure(Self::busy_error().to_string());
+            self.report_copy_failure(Message::error(&Self::busy_error()));
             return;
         }
         let range = target.selection.unwrap().range();
@@ -400,7 +403,7 @@ impl Workspace {
                 if tab.doc.is_none() {
                     tab.doc = slot.lock().unwrap().take();
                 }
-                self.report_copy_failure(format!("無法複製 / Cannot start copy: {e}"));
+                self.report_copy_failure(msg!("無法複製：{e}", "Cannot start copy: {e}"));
             }
         }
     }
@@ -419,10 +422,10 @@ impl Workspace {
         }
         drop(slot);
         let text = match result {
-            Err(Error::Cancelled) => return self.success("已取消 / Cancelled"),
+            Err(Error::Cancelled) => return self.success(msg!("已取消", "Cancelled")),
             Err(e) => return self.copy_failure(target, e),
             Ok(_) if signal.cancelled() || self.copy_target() != Some(target) => {
-                return self.success("已取消 / Cancelled");
+                return self.success(msg!("已取消", "Cancelled"));
             }
             Ok(text) => text,
         };
@@ -444,7 +447,7 @@ impl Workspace {
                     return Err(Error::Cancelled);
                 }
                 clipboard.set(text).map_err(|_| Error::Io {
-                    operation: WRITE_FAILED,
+                    operation: "publish clipboard",
                     source: std::io::Error::other("clipboard unavailable"),
                 })
             })();
@@ -459,7 +462,7 @@ impl Workspace {
                     job,
                 });
             }
-            Err(e) => self.report_copy_failure(format!("無法複製 / Cannot start copy: {e}")),
+            Err(e) => self.report_copy_failure(msg!("無法複製：{e}", "Cannot start copy: {e}")),
         }
     }
 
@@ -469,12 +472,12 @@ impl Workspace {
         {
             t.invalid = true;
             t.refresh();
-            t.error = Some(message(&e));
+            t.error = Some(ReadFailure::Failed(message(&e)));
         }
         self.report_copy_failure(message(&e));
     }
 
-    pub(super) fn report_copy_failure(&mut self, error: String) {
+    pub(super) fn report_copy_failure(&mut self, error: Message) {
         // A newer field write can supersede a grid job before its error arrives.
         if !self.field_clipboard_busy() {
             self.clipboard_write_failed = true;
@@ -582,7 +585,7 @@ impl Workspace {
             self.unseen_transfer_failure(message(&e));
         }
     }
-    pub fn unseen_transfer_failure(&mut self, error: String) {
+    pub fn unseen_transfer_failure(&mut self, error: Message) {
         // Track each occurrence separately, including identical service failures.
         // A pending picker starts request_close only after collection. Let
         // that call build the exit list once, including any later retry.
@@ -597,16 +600,16 @@ impl Workspace {
     }
     pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
         self.unseen_transfer_errors
-            .retain_mut(|e| !e.presented(&visible, false));
+            .retain_mut(|e| !e.presented(&visible, false, self.lang));
     }
     pub fn exit_errors_presented(&mut self, visible: std::ops::Range<usize>) {
         // Keep the current exit report for final acknowledgement after Discard.
         self.unseen_transfer_errors
-            .retain_mut(|e| !e.presented(&visible, true));
+            .retain_mut(|e| !e.presented(&visible, true, self.lang));
     }
     pub fn transfer_error_presented(&mut self) {
         if let Some(range) = self.pending_transfer_error.take() {
-            self.status_presented(range);
+            self.status_presented(range.get(self.lang).clone());
         }
     }
     pub fn dismiss_failures(&mut self) {

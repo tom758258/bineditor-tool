@@ -1,0 +1,629 @@
+// Drive the real menu hierarchy. The System theme and language labels
+// can coincide, so restrict the final click to the submenu.
+fn open_language(h: &mut EditUi) -> Pos2 {
+    let en = h.app.ws.lang == Lang::En;
+    h.click(if en { "View" } else { "檢視" });
+    hover_language(h)
+}
+fn hover_language(h: &mut EditUi) -> Pos2 {
+    let en = h.app.ws.lang == Lang::En;
+    h.frame(vec![]);
+    let pos = find_text(&h.frame(vec![]), if en { "Language" } else { "語言" }).unwrap();
+    h.frame(vec![egui::Event::PointerMoved(pos)]);
+    for _ in 0..6 {
+        h.frame(vec![]);
+    }
+    pos
+}
+fn choose_language(h: &mut EditUi, label: &str) {
+    let pos = open_language(h);
+    let out = h.frame(vec![]);
+    let items: Vec<_> = find_texts(&out, label)
+        .into_iter()
+        .filter(|p| p.x > pos.x + 50.)
+        .collect();
+    assert_eq!(items.len(), 1, "{label}");
+    status_click(h, items[0]);
+    h.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+}
+#[test]
+fn language_menu_round_trip_and_escape() {
+    for system in [Lang::En, Lang::Zh] {
+        let mut h = EditUi::new();
+        h.app.system_language = system;
+        h.app.ws.set_language(system);
+        let first = h.frame(vec![]);
+        assert!(
+            find_text(
+                &first,
+                if system == Lang::Zh {
+                    "新增 BIN"
+                } else {
+                    "New BIN"
+                }
+            )
+            .is_some()
+        );
+        open_language(&mut h);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert_eq!(h.app.preference, Preference::System);
+        assert!(h.app.ws.tabs.is_empty());
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        for (label, lang) in [
+            ("繁體中文", Lang::Zh),
+            ("繁體中文", Lang::Zh),
+            ("English", Lang::En),
+        ] {
+            choose_language(&mut h, label);
+            assert_eq!(h.app.preference, Preference::Fixed(lang));
+            assert_eq!(h.app.ws.lang, lang);
+            let out = h.frame(vec![]);
+            assert_eq!(find_text(&out, "New BIN").is_some(), lang == Lang::En);
+            assert_eq!(find_text(&out, "新增 BIN").is_some(), lang == Lang::Zh);
+        }
+        choose_language(&mut h, "System");
+        assert_eq!(h.app.preference, Preference::System);
+        assert_eq!(h.app.ws.lang, system);
+    }
+}
+
+#[test]
+fn language_preserves_edit_history_bytes_and_draft_rules() {
+    let mut h = EditUi::new();
+    let a = h.open(
+        "Open 未命名 (100%).bin",
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        false,
+    );
+    hex_select(&mut h, 9, 9);
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    h.click("08");
+    h.typing(Key::B, "b");
+    assert!(h.app.grid.draft.is_some());
+    let before = (
+        h.tab().content_version(),
+        h.tab().position.selection,
+        h.app.ws.history_summary(),
+    );
+    choose_language(&mut h, "繁體中文");
+    assert!(h.app.grid.draft.is_none());
+    assert_eq!(
+        before,
+        (
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary()
+        )
+    );
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    h.click("復原");
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    hex_select(&mut h, 8, 5);
+    h.app.ws.active_tab_mut().unwrap().position.unit = AddressUnit::FourBytes;
+    let before = (
+        h.tab().content_version(),
+        h.tab().position.selection,
+        h.app.ws.history_summary(),
+    );
+    choose_language(&mut h, "English");
+    assert_eq!(h.tab().id, a);
+    assert_eq!(h.tab().name().en, "Open 未命名 (100%).bin");
+    assert_eq!(h.tab().position.unit, AddressUnit::FourBytes);
+    assert_eq!(
+        before,
+        (
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary()
+        )
+    );
+    h.click("Redo");
+    phase3b_data(&h, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 0xaa]);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("Open 未命名 (100%).bin")).unwrap(),
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
+    let ro = h.open("readonly.bin", &[1], true);
+    choose_language(&mut h, "繁體中文");
+    assert_eq!(h.tab().id, ro);
+    assert!(!h.tab().editable());
+    status_summary_visible(&mut h, &["指定唯讀", "長度：0x1 (1) 位元組"]);
+}
+
+#[test]
+fn language_sparse_summary_first_viewport() {
+    for (width, height) in [(680., 440.), (1060., 640.), (1440., 900.), (848., 512.)] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(width, height);
+        if width == 848. {
+            h.ctx.set_zoom_factor(1.25);
+        }
+        h.open(
+            "H.hex",
+            b":01100000AA45\n:01100300BB31\n:00000001FF\n",
+            false,
+        );
+        h.app.ws.record_failure("路徑 path ".repeat(150).into());
+        for lang in [Lang::Zh, Lang::En] {
+            h.app.ws.set_language(lang);
+            hex_select(&mut h, 0x1003, 0x1000);
+            if lang == Lang::Zh {
+                status_summary_visible(
+                    &mut h,
+                    &[
+                        "選取 0x1000 (4096)～0x1003 (4099)",
+                        "0x4 (4) 個位址 · 0x4 (4) 位元組",
+                        "已定義：0x2 (2)",
+                        "長度：0x4 (4)",
+                        "全檔定義：0x2 (2)",
+                        "覆寫",
+                        "未修改",
+                        "尚無法儲存",
+                    ],
+                );
+            } else {
+                status_summary_visible(
+                    &mut h,
+                    &[
+                        "Selection 0x1000 (4096)～0x1003 (4099)",
+                        "0x4 (4) addresses · 0x4 (4) Bytes",
+                        "Defined: 0x2 (2)",
+                        "Length: 0x4 (4)",
+                        "File defined: 0x2 (2)",
+                        "Overwrite",
+                        "Unmodified",
+                        "Save unavailable",
+                    ],
+                );
+            }
+            hex_select(&mut h, 0x1001, 0x1002);
+            status_summary_visible(
+                &mut h,
+                &[if lang == Lang::Zh {
+                    "已定義：0x0 (0)"
+                } else {
+                    "Defined: 0x0 (0)"
+                }],
+            );
+        }
+    }
+}
+
+#[test]
+fn language_stage_and_error_details() {
+    use bineditor_tool_core::{Error, HexErrorKind};
+    for stage in [
+        Stage::Open,
+        Stage::ReadSource,
+        Stage::OrganizeHex,
+        Stage::VerifySource,
+        Stage::ReadRange,
+        Stage::PrepareEdit,
+        Stage::CreateDocument,
+        Stage::PreviewEdit,
+        Stage::ValidateHexText,
+        Stage::DecodeHexText,
+    ] {
+        assert!(!stage_label(Lang::Zh, stage).is_ascii());
+        assert!(stage_label(Lang::En, stage).is_ascii());
+    }
+    for (e, zh, en) in [
+        (
+            Error::Hex {
+                line: 2,
+                reason: HexErrorKind::ChecksumMismatch,
+            },
+            "第 2 行的 Intel HEX 校驗碼錯誤",
+            "Intel HEX line 2: checksum mismatch",
+        ),
+        (
+            Error::Conflict {
+                address: 4096,
+                first_line: 1,
+                second_line: 2,
+            },
+            "Intel HEX 位址 0x1000 衝突，行號 1、2",
+            "Intel HEX conflict at 0x1000: lines 1 and 2",
+        ),
+        (
+            Error::HexShiftOverflow {
+                last: 0x100000000,
+                shift: 1,
+            },
+            "位移 1 位元組後檔尾 0x100000000 超出 0xFFFFFFFF",
+            "Shifted last address 0x100000000 exceeds 0xFFFFFFFF (shift 1 B)",
+        ),
+    ] {
+        let m = crate::workspace::transfer_error(&e);
+        assert_eq!(m.zh, zh);
+        assert_eq!(m.en, en);
+    }
+}
+
+#[test]
+fn language_non_regular_source_and_os_diagnostics() {
+    use bineditor_tool_core::SourceInfo;
+    let temp = crate::workspace::tests::Temp::new();
+    let path = temp.0.join("source.bin");
+    std::fs::write(&path, [0xa5]).unwrap();
+    let source = SourceInfo::probe(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let errors = || {
+        [
+            SourceInfo::probe(&path).unwrap_err(),
+            source.verify_snapshot().unwrap_err(),
+        ]
+    };
+    let os = std::fs::metadata(&path).unwrap_err().to_string();
+    for error in errors() {
+        let message = Message::error(&error);
+        assert!(message.zh.contains(&os) && message.en.contains(&os));
+    }
+
+    std::fs::create_dir(&path).unwrap();
+    for error in errors() {
+        let message = Message::error(&error);
+        assert!(message.zh.contains("一般檔案") && !message.zh.contains("系統"));
+        assert!(!message.zh.chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(message.en.contains("regular file") && !message.en.contains("OS:"));
+    }
+}
+
+#[test]
+fn language_background_copy_across_unrelated_close_and_paste() {
+    for discard in [None, Some(false), Some(true)] {
+        let mut h = EditUi::new();
+        let dst = h.open("dst.bin", &[0x88], false);
+        let other = h.open("other.bin", &[0], false);
+        if discard.is_some() {
+            assert!(h.app.ws.overwrite(0, 1, 0));
+        }
+        let source = h.open("source.bin", &[0xa5], true);
+        h.app.ws.test_clipboard(Some("CD"), false);
+        let (release, cancelled) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+        h.app.ws.copy(&h.ctx);
+        h.app.ws.request_close(Close::Page(other));
+        if let Some(discard) = discard {
+            assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(other)));
+            if !discard {
+                release.send(()).unwrap();
+                phase3b_wait(&mut h, |h| !h.app.ws.busy());
+                assert!(h.app.ws.grid_copy_pending());
+                assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+                h.click("Cancel");
+            } else {
+                h.frame(vec![]);
+                h.click("Discard");
+                release.send(()).unwrap();
+            }
+        } else {
+            release.send(()).unwrap();
+        }
+        assert_eq!(h.tab().id, source);
+        assert!(!cancelled());
+        choose_language(&mut h, "繁體中文");
+        phase3b_wait(&mut h, |h| !h.app.ws.grid_copy_pending());
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("A5"));
+        assert_eq!(
+            h.app.ws.tabs.iter().any(|t| t.id == other),
+            discard == Some(false)
+        );
+        h.app.ws.switch(dst);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::V, EditUi::ctrl(), None);
+        transfer_ready(&mut h);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "88 → A5").is_some());
+        h.click("覆寫 1 位元組");
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        phase3b_data(&h, &[0xa5]);
+        h.frame(vec![]);
+        h.click("復原");
+        phase3b_data(&h, &[0x88]);
+    }
+}
+
+#[test]
+fn language_paste_snapshot_and_failed_import_keep_redo() {
+    for (lang, apply, undo, redo) in [
+        (Lang::Zh, "覆寫 4 位元組", "復原", "重做"),
+        (Lang::En, "Overwrite 4 Bytes", "Undo", "Redo"),
+    ] {
+        let mut h = EditUi::new();
+        h.app.ws.set_language(lang);
+        h.open("target.bin", &[17, 34, 51, 68], false);
+        hex_select(&mut h, 0, 3);
+        h.app.ws.test_clipboard(Some("00 35 46 f7"), false);
+        h.key(Key::V, EditUi::ctrl(), None);
+        transfer_ready(&mut h);
+        h.app.ws.test_clipboard(Some("AB CD"), false);
+        h.click(apply);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        phase3b_data(&h, &[0, 0x35, 0x46, 0xf7]);
+        h.frame(vec![]);
+        h.click(undo);
+        phase3b_data(&h, &[17, 34, 51, 68]);
+        let state = (
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary(),
+        );
+        for (record, zh, en) in [
+            (
+                ":01100300BB30",
+                "第 2 行的 Intel HEX 校驗碼錯誤",
+                "Intel HEX line 2: checksum mismatch",
+            ),
+            (
+                ":01100000BB34",
+                "位址 0x1000 衝突，行號 1、2",
+                "conflict at 0x1000: lines 1 and 2",
+            ),
+        ] {
+            std::fs::write(
+                h.temp.0.join("bad.hex"),
+                format!(":01100000AA45\n{record}\n:00000001FF\n"),
+            )
+            .unwrap();
+            transfer_picker(&mut h, "bad.hex");
+            phase3b_wait(&mut h, |h| {
+                h.app.transfer.as_ref().is_some_and(TransferDialog::failed)
+            });
+            h.frame(vec![]);
+            assert!(
+                status_readable(&h.frame(vec![]), if lang == Lang::Zh { zh } else { en }).is_some()
+            );
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert_eq!(
+                state,
+                (
+                    h.tab().content_version(),
+                    h.tab().position.selection,
+                    h.app.ws.history_summary()
+                )
+            );
+            phase3b_data(&h, &[17, 34, 51, 68]);
+        }
+        h.click(redo);
+        phase3b_data(&h, &[0, 0x35, 0x46, 0xf7]);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("target.bin")).unwrap(),
+            [17, 34, 51, 68]
+        );
+    }
+}
+#[test]
+fn language_new_documents_and_numeric_errors() {
+    for (lang, new, create, invalid, overflow, untitled) in [
+        (Lang::Zh, "新增", "建立", "無效數字", "數值溢位", "未命名"),
+        (
+            Lang::En,
+            "New",
+            "Create",
+            "Invalid number",
+            "Number overflow",
+            "Untitled",
+        ),
+    ] {
+        let mut h = EditUi::new();
+        h.app.ws.set_language(lang);
+        h.frame(vec![]);
+        h.click(new);
+        for (bad, reason) in [("3g", invalid), ("18446744073709551616", overflow)] {
+            h.app.new_dialog.as_mut().unwrap().size = bad.into();
+            h.frame(vec![]);
+            assert!(status_readable(&h.frame(vec![]), reason).is_some());
+            h.click(create);
+            assert!(h.app.ws.tabs.is_empty());
+        }
+        let d = h.app.new_dialog.as_mut().unwrap();
+        d.size = "5".into();
+        d.set_pattern("FF 03");
+        h.click(create);
+        phase3b_wait(&mut h, |h| !h.app.ws.tabs.is_empty());
+        let id = h.tab().id;
+        phase3b_data(&h, &[255, 3, 255, 3, 255]);
+        h.click(new);
+        let d = h.app.new_dialog.as_mut().unwrap();
+        d.inclusive_end = true;
+        d.unit = AddressUnit::TwoBytes;
+        d.size = "255".into();
+        h.click(create);
+        phase3b_wait(&mut h, |h| h.app.ws.tabs.len() == 2);
+        assert_eq!(h.tab().position.bounds.len(), 512);
+        assert_eq!(
+            h.app.ws.tabs[0].name().get(lang),
+            format!("{untitled} {id}")
+        );
+        assert_ne!(h.tab().id, id);
+    }
+}
+
+#[test]
+fn language_view_preserves_grid_keyboard_owner() {
+    let mut h = EditUi::new();
+    let original = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let id = h.open("A.bin", &original, false);
+    h.click("09");
+    for _ in 0..2 {
+        h.typing(Key::A, "a");
+    }
+    let undo = |h: &mut EditUi| h.key(Key::Z, EditUi::ctrl(), None);
+    let redo = |h: &mut EditUi| h.key(Key::Y, EditUi::ctrl(), None);
+    undo(&mut h);
+    redo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    undo(&mut h);
+    let state = |h: &EditUi| {
+        (
+            h.tab().id,
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary(),
+        )
+    };
+    let saved = state(&h);
+    assert!(h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    // A shortcut delivered with the release still belongs to the menu.
+    // The very next frame must accept a fresh shortcut without an idle frame.
+    open_language(&mut h);
+    let pos = find_text(&h.frame(vec![]), "繁體中文").unwrap();
+    let pointer = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let shortcut = |pressed| egui::Event::Key {
+        key: Key::Y,
+        physical_key: Some(Key::Y),
+        pressed,
+        repeat: false,
+        modifiers: EditUi::ctrl(),
+    };
+    h.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+    h.frame(vec![pointer(false), shortcut(true), shortcut(false)]);
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert_eq!(state(&h), saved);
+    redo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(0xaa));
+    choose_language(&mut h, "English");
+    undo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    choose_language(&mut h, "System");
+    h.typing(Key::B, "b");
+    assert!(h.app.grid.draft.is_some());
+    choose_language(&mut h, "English");
+    assert!(h.app.grid.draft.is_none());
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    for _ in 0..2 {
+        h.typing(Key::B, "b");
+    }
+    assert_eq!(h.tab().cell(9), Cell::Data(0xbb));
+    h.click("View");
+    h.click("Light");
+    undo(&mut h);
+    assert_eq!(h.tab().cell(9), Cell::Data(9));
+    assert_eq!(h.tab().id, id);
+    assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), original);
+}
+
+#[test]
+fn language_view_does_not_claim_unowned_input() {
+    let mut h = EditUi::new();
+    let other = h.open("other.bin", &[2], false);
+    h.open("current.bin", &[1], false);
+    // Escape and window deactivation must retire the pending owner.
+    open_language(&mut h);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(h.app.preference, Preference::System);
+    h.click("01");
+    open_language(&mut h);
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![]);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    h.ctx.memory_mut(|m| m.surrender_focus(grid::grid_id()));
+    choose_language(&mut h, "繁體中文");
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    h.typing(Key::A, "a");
+    assert!(h.app.grid.draft.is_none());
+    // Simulate another document becoming active while the menu is open.
+    h.click("01");
+    open_language(&mut h);
+    h.app.ws.switch(other);
+    h.click("English");
+    h.frame(vec![]);
+    assert_eq!(h.app.ws.lang, Lang::En);
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    phase3b_data(&h, &[2]);
+    h.click("02");
+    focus_go_to(&mut h);
+    let field = h.ctx.memory(|m| m.focused()).unwrap();
+    assert_ne!(field, grid::grid_id());
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "編".into(),
+        active_range_chars: None,
+    })]);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(h.app.number.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field));
+    assert_eq!(h.tab().content_version(), 0);
+}
+
+#[test]
+fn language_view_cross_menu_keyboard_owner() {
+    let mut h = EditUi::new();
+    let data = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    h.open("A.bin", &data, false);
+    h.click("04");
+    for _ in 0..2 {
+        h.typing(Key::A, "a");
+    }
+    h.key(Key::Z, EditUi::ctrl(), None);
+    let hover = |h: &mut EditUi, label: &str| {
+        let pos = find_text(&h.frame(vec![]), label).unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos)]);
+        h.frame(vec![]);
+        assert!(egui::Popup::is_any_open(&h.ctx));
+    };
+    let state = |h: &EditUi| {
+        (
+            h.tab().id,
+            h.tab().content_version(),
+            h.tab().position.selection,
+            h.app.ws.history_summary(),
+        )
+    };
+    let saved = state(&h);
+    h.click("File");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert_eq!(state(&h), saved);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert_eq!(h.tab().cell(4), Cell::Data(0xaa));
+    h.key(Key::Z, EditUi::ctrl(), None);
+    h.click("檢視");
+    for label in ["檔案", "編輯", "導覽", "檢視"] {
+        hover(&mut h, label);
+    }
+    hover_language(&mut h);
+    h.click("English");
+    assert_eq!(h.app.ws.lang, Lang::En);
+    for _ in 0..2 {
+        h.typing(Key::B, "b");
+    }
+    assert_eq!(h.tab().cell(4), Cell::Data(0xbb));
+    h.click("Edit");
+    hover(&mut h, "View");
+    h.click("Light");
+    h.key(Key::Z, EditUi::ctrl(), None);
+    // Ending a menu session must not lend its focus to the next one.
+    let saved = state(&h);
+    h.click("Navigate");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(h.app.ws.lang, Lang::En);
+    h.ctx.memory_mut(|m| m.surrender_focus(grid::grid_id()));
+    h.click("File");
+    hover(&mut h, "View");
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    assert_eq!(state(&h), saved);
+    phase3b_data(&h, &data);
+    assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), data);
+}

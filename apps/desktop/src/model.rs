@@ -1,4 +1,5 @@
 //! Per-tab address, selection and viewport state. No byte storage is duplicated here.
+use crate::i18n::Message;
 use bineditor_tool_core::{AddressUnit, ByteRange, Error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,7 +231,7 @@ pub(crate) enum SpanMode {
     Length,
 }
 
-pub(crate) fn parse(input: &str, radix: Radix) -> Result<u64, &'static str> {
+pub(crate) fn parse(input: &str, radix: Radix) -> Result<u64, Message> {
     let s = input.trim();
     let (s, base) = match radix {
         Radix::Hex => (
@@ -246,9 +247,9 @@ pub(crate) fn parse(input: &str, radix: Radix) -> Result<u64, &'static str> {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && (base == 16 || c.is_ascii_digit()))
     {
-        return Err("無效數字 / Invalid number");
+        return Err(msg!("無效數字", "Invalid number"));
     }
-    u64::from_str_radix(s, base).map_err(|_| "數值溢位 / Number overflow")
+    u64::from_str_radix(s, base).map_err(|_| msg!("數值溢位", "Number overflow"))
 }
 pub(crate) fn jump(
     bounds: ByteRange,

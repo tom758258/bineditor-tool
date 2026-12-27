@@ -269,6 +269,7 @@ dependencies = [
  "eframe",
  "futures-lite",
  "rfd",
+ "sys-locale",
  "zbus",
 ]
 
