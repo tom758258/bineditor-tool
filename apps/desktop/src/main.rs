@@ -1,5 +1,7 @@
 use eframe::egui;
 use std::process::ExitCode;
+#[macro_use]
+mod i18n;
 mod app;
 mod grid;
 #[cfg(target_os = "linux")]

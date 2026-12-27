@@ -8,6 +8,7 @@ use super::{
     },
     model,
 };
+use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
     AddressUnit, ByteRange, EDIT_LIMIT, EditOperation, EditPreview, EditRequest, Error,
@@ -37,11 +38,11 @@ enum Preview {
     Idle,
     Ready(EditPreview, EditRequest),
     Pending(u64, EditRequest),
-    Error(String),
+    Error(Message),
 }
 pub(super) struct SizeDialog {
     pub target: EditTarget,
-    pub name: String,
+    pub name: Message,
     form: Form,
     radix: Radix,
     state: Preview,
@@ -49,7 +50,7 @@ pub(super) struct SizeDialog {
     clear_confirmed: bool,
     fresh: bool,
     conversion_hint: Option<&'static str>,
-    error: Option<String>,
+    error: Option<Message>,
 }
 fn number(n: u64, radix: Radix) -> String {
     if radix == Radix::Hex {
@@ -63,11 +64,11 @@ fn convert(text: &mut String, before: Radix, after: Radix) {
         *text = number(n, after);
     }
 }
-fn operation_label(op: EditOperation) -> &'static str {
+fn operation_label(lang: Lang, op: EditOperation) -> &'static str {
     match op {
-        EditOperation::Delete => "刪除 / Delete",
-        EditOperation::Expand => "擴充 / Expand",
-        EditOperation::Crop => "裁切 / Crop",
+        EditOperation::Delete => lang.text("刪除", "Delete"),
+        EditOperation::Expand => lang.text("擴充", "Expand"),
+        EditOperation::Crop => lang.text("裁切", "Crop"),
         _ => unreachable!("size dialog only handles removal and resize"),
     }
 }
@@ -76,9 +77,9 @@ fn delete_range(
     second: &str,
     by_length: bool,
     radix: Radix,
-) -> Result<ByteRange, String> {
-    let start = model::parse(start, radix).map_err(str::to_owned)?;
-    let second = model::parse(second, radix).map_err(str::to_owned)?;
+) -> Result<ByteRange, Message> {
+    let start = model::parse(start, radix)?;
+    let second = model::parse(second, radix)?;
     let r = if by_length {
         ByteRange::from_len(start, second)
     } else {
@@ -86,7 +87,7 @@ fn delete_range(
     }
     .map_err(|e| byte_range_error(&e))?;
     if r.is_empty() {
-        return Err("刪除長度必須大於零 / Delete length must be positive".into());
+        return Err(msg!("刪除長度必須大於零", "Delete length must be positive"));
     }
     Ok(r)
 }
@@ -95,50 +96,58 @@ fn target_size(
     end_address: bool,
     unit: AddressUnit,
     radix: Radix,
-) -> Result<u64, String> {
-    let n = model::parse(value, radix).map_err(str::to_owned)?;
+) -> Result<u64, Message> {
+    let n = model::parse(value, radix)?;
     if end_address {
         unit.inclusive_end_length(n)
-            .map_err(|_| "數值溢位 / Number overflow".into())
+            .map_err(|_| msg!("數值溢位", "Number overflow"))
     } else {
         Ok(n)
     }
 }
-fn exact_fill(text: &str) -> Result<u8, String> {
+fn exact_fill(text: &str) -> Result<u8, Message> {
     let text = text.trim();
     if text.len() != 2 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return Err("填值須為一個完整 HEX Byte / Fill requires exactly one HEX Byte".into());
+        return Err(msg!(
+            "填值須為一個完整 HEX 位元組",
+            "Fill requires exactly one HEX Byte"
+        ));
     }
-    u8::from_str_radix(text, 16).map_err(|_| "填值無效 / Invalid fill".into())
+    u8::from_str_radix(text, 16).map_err(|_| msg!("填值無效", "Invalid fill"))
 }
-fn range_label(range: ByteRange) -> String {
+fn range_label(lang: Lang, range: ByteRange) -> String {
     if range.is_empty() {
-        return "無 / None".into();
+        return lang.text("無", "None").into();
     }
     format!("0x{:X}～0x{:X}", range.start(), range.end() - 1)
 }
-fn byte_range_error(error: &Error) -> String {
+fn byte_range_error(error: &Error) -> Message {
     if let Error::OutOfBounds { requested, bounds } = error {
-        format!(
-            "範圍超界 / Range outside document: {} · 可用 / Available {}",
-            range_label(*requested),
-            range_label(*bounds)
+        msg!(
+            lang,
+            "範圍超界：{} · 可用 {}",
+            "Range outside document: {} · Available {}",
+            range_label(lang, *requested),
+            range_label(lang, *bounds)
         )
     } else {
         match error {
-            Error::Overflow => "數值溢位 / Number overflow".into(),
-            Error::InvalidRange => "起訖無效 / Invalid range".into(),
-            Error::StaleEdit => "目標已變更 / Target changed".into(),
-            Error::Allocation { requested } => format!(
-                "無法配置記憶體 / Cannot allocate {} Bytes",
-                dual(*requested)
+            Error::Overflow => msg!("數值溢位", "Number overflow"),
+            Error::InvalidRange => msg!("起訖無效", "Invalid range"),
+            Error::StaleEdit => msg!("目標已變更", "Target changed"),
+            Error::Allocation { requested } => msg!(
+                lang,
+                "無法配置記憶體：{} {}",
+                "Cannot allocate {} {}",
+                dual(*requested),
+                lang.bytes(*requested)
             ),
-            _ => error.to_string(),
+            _ => Message::error(error),
         }
     }
 }
 impl SizeDialog {
-    pub(super) fn delete(target: EditTarget, name: String) -> Self {
+    pub(super) fn delete(target: EditTarget, name: Message) -> Self {
         let range = target.selection.map(|s| s.range());
         Self::new(
             target,
@@ -151,7 +160,7 @@ impl SizeDialog {
             },
         )
     }
-    pub(super) fn resize(target: EditTarget, name: String) -> Self {
+    pub(super) fn resize(target: EditTarget, name: Message) -> Self {
         Self::new(
             target,
             name,
@@ -165,7 +174,7 @@ impl SizeDialog {
             },
         )
     }
-    fn new(target: EditTarget, name: String, radix: Radix, form: Form) -> Self {
+    fn new(target: EditTarget, name: Message, radix: Radix, form: Form) -> Self {
         Self {
             target,
             name,
@@ -193,11 +202,11 @@ impl SizeDialog {
         self.outside_confirmed = false;
         self.clear_confirmed = false;
     }
-    pub(super) fn retry(&mut self, error: String) {
+    pub(super) fn retry(&mut self, error: Message) {
         self.cancel();
         self.error = Some(error);
     }
-    fn request(&self) -> Result<EditRequest, String> {
+    fn request(&self) -> Result<EditRequest, Message> {
         match &self.form {
             Form::Delete {
                 start,
@@ -222,13 +231,19 @@ impl SizeDialog {
             } => {
                 let n = target_size(value, *end_address, self.target.unit, self.radix)?;
                 if n > EDIT_LIMIT {
-                    return Err(format!("大小無效 / Invalid size: 0 … {EDIT_LIMIT} Bytes"));
+                    return Err(msg!(
+                        "大小無效：0 … {EDIT_LIMIT} 位元組",
+                        "Invalid size: 0 … {EDIT_LIMIT} Bytes"
+                    ));
                 }
                 if *expand {
                     if n < self.target.len {
-                        return Err(format!(
-                            "擴充不可縮小 / Expand cannot reduce size: {} Bytes",
-                            dual(self.target.len)
+                        return Err(msg!(
+                            lang,
+                            "擴充不可縮小：{} {}",
+                            "Expand cannot reduce size: {} {}",
+                            dual(self.target.len),
+                            lang.bytes(self.target.len)
                         ));
                     }
                     // Same size is a no-op; a valid single-Byte value is still
@@ -239,9 +254,12 @@ impl SizeDialog {
                     })
                 } else {
                     if n > self.target.len {
-                        return Err(format!(
-                            "裁切不可增大 / Crop cannot increase size: {} Bytes",
-                            dual(self.target.len)
+                        return Err(msg!(
+                            lang,
+                            "裁切不可增大：{} {}",
+                            "Crop cannot increase size: {} {}",
+                            dual(self.target.len),
+                            lang.bytes(self.target.len)
                         ));
                     }
                     Ok(EditRequest::Crop { target: n })
@@ -249,7 +267,7 @@ impl SizeDialog {
             }
         }
     }
-    fn controls(&mut self, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
+    fn controls(&mut self, lang: Lang, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
         let before_radix = self.radix;
         ui.horizontal(|ui| {
             ui.radio_value(&mut self.radix, Radix::Hex, "HEX");
@@ -279,8 +297,8 @@ impl SizeDialog {
                 }
                 let old = *by_length;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(by_length, false, "含尾終點 / Inclusive end");
-                    ui.radio_value(by_length, true, "起點＋長度 / Start + length");
+                    ui.radio_value(by_length, false, lang.text("含尾終點", "Inclusive end"));
+                    ui.radio_value(by_length, true, lang.text("起點＋長度", "Start + length"));
                 });
                 if old != *by_length {
                     mode_changed = true;
@@ -290,16 +308,17 @@ impl SizeDialog {
                         self.conversion_hint = None;
                     } else {
                         *by_length = old;
-                        self.conversion_hint =
-                            Some("先修正範圍，再切換 / Correct the range before switching");
+                        self.conversion_hint = Some(
+                            lang.text("先修正範圍，再切換", "Correct the range before switching"),
+                        );
                     }
                 }
-                ui.label("起點 (Byte) / Start");
+                ui.label(lang.text("起點（位元組）", "Start (Byte)"));
                 field(ui, start, std::mem::take(&mut self.fresh));
                 ui.label(if *by_length {
-                    "長度 (Bytes) / Length"
+                    lang.text("長度（位元組）", "Length (Bytes)")
                 } else {
-                    "含尾終點 (Byte) / Inclusive end"
+                    lang.text("含尾終點（位元組）", "Inclusive end (Byte)")
                 });
                 field(ui, second, false);
             }
@@ -316,14 +335,22 @@ impl SizeDialog {
                 }
                 let was_expand = *expand;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(expand, true, "擴充 / Expand");
-                    ui.radio_value(expand, false, "裁切 / Crop");
+                    ui.radio_value(expand, true, lang.text("擴充", "Expand"));
+                    ui.radio_value(expand, false, lang.text("裁切", "Crop"));
                 });
                 mode_changed |= was_expand != *expand;
                 let old = *end_address;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(end_address, false, "目標大小 (Bytes) / Target size");
-                    ui.radio_value(end_address, true, "含尾最終位址 / Inclusive final address");
+                    ui.radio_value(
+                        end_address,
+                        false,
+                        lang.text("目標大小（位元組）", "Target size (Bytes)"),
+                    );
+                    ui.radio_value(
+                        end_address,
+                        true,
+                        lang.text("含尾最終位址", "Inclusive final address"),
+                    );
                 });
                 if old != *end_address {
                     mode_changed = true;
@@ -349,9 +376,10 @@ impl SizeDialog {
                         // display address. Do not resurrect another draft
                         // or silently round it: require explicit input.
                         *alternate = std::mem::take(value);
-                        self.conversion_hint = Some(
-                            "無法精確換算，請輸入數字 / Cannot convert exactly; enter a number",
-                        );
+                        self.conversion_hint = Some(lang.text(
+                            "無法精確換算，請輸入數字",
+                            "Cannot convert exactly. Enter a number.",
+                        ));
                     } else if value.is_empty() {
                         // Returning from the still-blank unrepresentable
                         // target preserves the user's previous exact amount.
@@ -359,23 +387,26 @@ impl SizeDialog {
                         self.conversion_hint = None;
                     } else {
                         *end_address = old;
-                        self.conversion_hint =
-                            Some("先修正數字，再切換 / Correct the number before switching");
+                        self.conversion_hint = Some(
+                            lang.text("先修正數字，再切換", "Correct the number before switching"),
+                        );
                     }
                 }
                 if *end_address {
-                    ui.label(format!(
-                        "每位址 / Bytes per address: {}",
+                    ui.label(tr!(
+                        lang,
+                        "每位址位元組數：{}",
+                        "Bytes per address: {}",
                         self.target.unit.bytes()
                     ));
                 } else {
-                    ui.label("精確 Bytes / Exact Bytes");
+                    ui.label(lang.text("精確位元組數", "Exact Bytes"));
                 }
                 if field(ui, value, std::mem::take(&mut self.fresh)) {
                     alternate.clear();
                 }
                 if *expand {
-                    ui.label("填值 (HEX Byte) / Fill value");
+                    ui.label(lang.text("填值（HEX 位元組）", "Fill value (HEX Byte)"));
                     field(ui, fill, false);
                 }
             }
@@ -401,7 +432,7 @@ impl SizeDialog {
         }
         if !ws.target_valid(self.target) {
             self.cancel_work(ws);
-            self.state = Preview::Error("目標已變更 / Target changed".into());
+            self.state = Preview::Error(msg!("目標已變更", "Target changed"));
         }
         if let Preview::Pending(serial, request) = self.state
             && let Some(result) = ws.take_preview(serial)
@@ -445,28 +476,34 @@ impl SizeDialog {
             _ => None,
         }
     }
-    fn preview_ui(&self, ui: &mut egui::Ui) {
-        ui.label(format!("目標 / Target: {}", self.name));
-        ui.label(format!(
-            "目前大小 / Current size: {} Bytes",
-            dual(self.target.len)
+    fn preview_ui(&self, lang: Lang, ui: &mut egui::Ui) {
+        ui.label(tr!(lang, "目標：{}", "Target: {}", self.name.get(lang)));
+        ui.label(tr!(
+            lang,
+            "目前大小：{} {}",
+            "Current size: {} {}",
+            dual(self.target.len),
+            lang.bytes(self.target.len)
         ));
         match &self.state {
             Preview::Idle | Preview::Pending(..) => {
-                ui.label("等待預覽 / Waiting for preview");
+                ui.label(lang.text("等待預覽", "Waiting for preview"));
             }
             Preview::Error(e) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
             Preview::Ready(p, _) => {
-                ui.label(format!(
-                    "長度 / Length: {} → {} Bytes",
+                ui.label(tr!(
+                    lang,
+                    "長度：{} → {} {}",
+                    "Length: {} → {} {}",
                     dual(p.old_len),
-                    dual(p.new_len)
+                    dual(p.new_len),
+                    lang.bytes(p.new_len)
                 ));
-                sparse_info(ui, p);
+                sparse_info(lang, ui, p);
                 if p.range.is_empty() {
-                    ui.label("無變更 / No change");
+                    ui.label(lang.text("無變更", "No change"));
                 } else {
                     let removing =
                         matches!(p.operation, EditOperation::Delete | EditOperation::Crop);
@@ -482,10 +519,11 @@ impl SizeDialog {
                     ui.colored_label(
                         color,
                         format!(
-                            "{}: {} · {} Bytes",
-                            operation_label(p.operation),
-                            range_label(p.range),
-                            dual(p.range.len())
+                            "{}: {} · {} {}",
+                            operation_label(lang, p.operation),
+                            range_label(lang, p.range),
+                            dual(p.range.len()),
+                            lang.bytes(p.range.len())
                         ),
                     );
                     if let Some(r) = p.moved_range {
@@ -499,26 +537,30 @@ impl SizeDialog {
                         };
                         ui.colored_label(
                             color,
-                            format!(
-                                "前移 / Move toward start: {} → {}, {} Bytes; 位移 / Shift: {} Bytes",
-                                range_label(r),
-                                range_label(dest),
+                            tr!(
+                                lang,
+                                "前移：{} → {}，{} {}，位移：{} {}",
+                                "Move toward start: {} → {}, {} {}, Shift: {} {}",
+                                range_label(lang, r),
+                                range_label(lang, dest),
                                 dual(p.moved_bytes),
-                                dual(p.range.len())
+                                lang.bytes(p.moved_bytes),
+                                dual(p.range.len()),
+                                lang.bytes(p.range.len())
                             ),
                         );
                     } else {
-                        ui.label("搬移 / Move: 0 Bytes");
+                        ui.label(lang.text("搬移：0 位元組", "Move: 0 Bytes"));
                     }
-                    ui.label("修改前 / Before");
+                    ui.label(lang.text("修改前", "Before"));
                     if let Some(s) = &p.sparse {
                         sparse_sample(ui, &s.before_cells, &s.before_tail, p.before_omitted, color);
                     } else if p.before_first.is_empty() {
-                        ui.label("無原值 / No previous Bytes");
+                        ui.label(lang.text("無原值", "No previous Bytes"));
                     } else {
                         sample(ui, &p.before_first, &p.before_last, p.before_omitted, color);
                     }
-                    ui.label("修改後 / After");
+                    ui.label(lang.text("修改後", "After"));
                     if let Some(s) = &p.sparse
                         && !s.after_cells.is_empty()
                     {
@@ -530,7 +572,7 @@ impl SizeDialog {
                             ui.visuals().text_color(),
                         );
                     } else if p.first.is_empty() {
-                        ui.label("檔尾 / EOF");
+                        ui.label(lang.text("檔尾", "EOF"));
                     } else {
                         sample(
                             ui,
@@ -552,12 +594,20 @@ impl SizeDialog {
                         ByteRange::new(self.target.bounds.start(), p.range.start())
                             .expect("validated prefix")
                     };
-                    ui.label(format!(
-                        "保留前段 / Retained prefix: {}",
-                        range_label(prefix)
+                    ui.label(tr!(
+                        lang,
+                        "保留前段：{}",
+                        "Retained prefix: {}",
+                        range_label(lang, prefix)
                     ));
                 }
-                ui.label(format!("歷史資料 / History payload: {} Bytes; 完整計費於提交檢查 / Full charge checked at commit",dual(p.history_payload_bytes)));
+                ui.label(tr!(
+                    lang,
+                    "歷史資料：{} {}，提交時檢查完整用量",
+                    "History payload: {} {}, full charge checked at commit",
+                    dual(p.history_payload_bytes),
+                    lang.bytes(p.history_payload_bytes)
+                ));
             }
         }
     }
@@ -568,13 +618,14 @@ impl SizeDialog {
         ime: bool,
         allow_submit: bool,
     ) -> DialogAction {
+        let lang = ws.lang;
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
         let mut move_focus = false;
         ui.heading(if self.is_delete() {
-            "範圍刪除 / Delete range"
+            lang.text("範圍刪除", "Delete range")
         } else {
-            "調整檔案大小 / Resize file"
+            lang.text("調整檔案大小", "Resize file")
         });
         let wide = ui.available_width() >= 780.;
         let footer = 110. + if self.error.is_some() { 52. } else { 0. };
@@ -586,9 +637,9 @@ impl SizeDialog {
             .show(ui, |ui| {
                 let mut body = |controls: &mut egui::Ui, preview: &mut egui::Ui| {
                     let changed;
-                    (move_focus, changed) = self.controls(controls, enter);
+                    (move_focus, changed) = self.controls(lang, controls, enter);
                     self.observe(ws, changed, allow_submit, &ctx);
-                    self.preview_ui(preview);
+                    self.preview_ui(lang, preview);
                 };
                 if wide {
                     ui.columns(2, |cols| {
@@ -597,10 +648,10 @@ impl SizeDialog {
                     });
                 } else {
                     let changed;
-                    (move_focus, changed) = self.controls(ui, enter);
+                    (move_focus, changed) = self.controls(lang, ui, enter);
                     self.observe(ws, changed, allow_submit, &ctx);
                     ui.separator();
-                    self.preview_ui(ui);
+                    self.preview_ui(lang, ui);
                 }
             });
         let (outside, clear) = match &self.state {
@@ -616,7 +667,12 @@ impl SizeDialog {
                 !ws.field_submit_blocked,
                 egui::Checkbox::new(
                     &mut self.outside_confirmed,
-                    format!("確認額外刪除 / Confirm outside selection: {outside} Bytes"),
+                    tr!(
+                        lang,
+                        "確認額外刪除：{outside} {}",
+                        "Confirm outside selection: {outside} {}",
+                        lang.bytes(outside)
+                    ),
                 ),
             );
         }
@@ -625,7 +681,7 @@ impl SizeDialog {
                 !ws.field_submit_blocked,
                 egui::Checkbox::new(
                     &mut self.clear_confirmed,
-                    "確認清空整份文件 / Confirm clearing the entire document",
+                    lang.text("確認清空整份文件", "Confirm clearing the entire document"),
                 ),
             );
         }
@@ -634,7 +690,7 @@ impl SizeDialog {
                 .id_salt("size-error")
                 .max_height(42.)
                 .show(ui, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
                 });
         }
         let mut action = DialogAction::Keep;
@@ -648,9 +704,14 @@ impl SizeDialog {
                 && (!clear || self.clear_confirmed);
             let label = match &self.state {
                 Preview::Ready(p, _) => {
-                    format!("{} {} Bytes", operation_label(p.operation), p.range.len())
+                    format!(
+                        "{} {} {}",
+                        operation_label(lang, p.operation),
+                        p.range.len(),
+                        lang.bytes(p.range.len())
+                    )
                 }
-                _ => "套用 / Apply".into(),
+                _ => lang.text("套用", "Apply").into(),
             };
             let response = ui.add_enabled(enabled, egui::Button::new(label));
             if move_focus && enabled {
@@ -677,13 +738,13 @@ impl SizeDialog {
                 }
             }
             if matches!(self.state, Preview::Error(_))
-                && ui.button("重試預覽 / Retry preview").clicked()
+                && ui.button(lang.text("重試預覽", "Retry preview")).clicked()
             {
                 self.cancel();
                 self.error = None;
                 ctx.request_repaint();
             }
-            if ui.button("取消 / Cancel").clicked() {
+            if ui.button(lang.text("取消", "Cancel")).clicked() {
                 self.cancel_work(ws);
                 action = DialogAction::Close;
             }

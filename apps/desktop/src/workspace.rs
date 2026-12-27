@@ -1,5 +1,6 @@
 //! The workspace transfers the Core document to one visible-read worker at a time.
 //! Results are adopted only for their exact tab and current request. No source writes.
+use crate::i18n::{Lang, Message};
 use crate::model::{Position, Selection};
 use bineditor_tool_core::{
     AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview,
@@ -19,7 +20,6 @@ use std::{
 };
 
 pub(crate) type DocumentId = u64;
-const READ_CANCELLED: &str = "讀取已取消 / Read cancelled";
 // Bulk preparation builds a replacement; bound synchronous work by the actual
 // data involved, rather than the count of newly inserted bytes.
 const SYNC_EDIT_BYTES: u64 = 256 * 1024;
@@ -32,13 +32,13 @@ pub(crate) enum Cell {
     Data(u8),
 }
 impl Cell {
-    pub fn label(self) -> String {
+    pub fn label(self, lang: Lang) -> String {
         match self {
             Self::Data(v) => format!("{v:02X}"),
-            Self::Gap => "未定義 / Undefined".into(),
-            Self::Outside => "範圍外 / Outside".into(),
-            Self::Unavailable => "錯誤 / Error".into(),
-            Self::Pending => "讀取中 / Pending".into(),
+            Self::Gap => lang.text("未定義", "Undefined").into(),
+            Self::Outside => lang.text("範圍外", "Outside").into(),
+            Self::Unavailable => lang.text("錯誤", "Error").into(),
+            Self::Pending => lang.text("讀取中", "Pending").into(),
         }
     }
 }
@@ -85,6 +85,18 @@ struct Demand {
     cursor: Option<u64>,
 }
 
+pub(crate) enum ReadFailure {
+    Cancelled,
+    Failed(Message),
+}
+impl ReadFailure {
+    pub fn get(&self, lang: Lang) -> &str {
+        match self {
+            Self::Cancelled => lang.text("讀取已取消", "Read cancelled"),
+            Self::Failed(message) => message.get(lang),
+        }
+    }
+}
 pub(crate) struct Tab {
     pub id: DocumentId,
     pub path: Option<PathBuf>,
@@ -98,7 +110,7 @@ pub(crate) struct Tab {
     pub position: Position,
     doc: Option<Document>,
     pub view: Option<View>,
-    pub error: Option<String>,
+    pub error: Option<ReadFailure>,
     pub invalid: bool,
     count: Option<(ByteRange, u64)>,
     cursor_value: Option<(u64, Cell)>,
@@ -138,21 +150,23 @@ impl Tab {
             edit_busy: false,
         }
     }
-    pub fn name(&self) -> String {
+    pub fn name(&self) -> Message {
         self.path.as_ref().map_or_else(
-            || format!("未命名 {} / Untitled {}", self.id, self.id),
+            || msg!("未命名 {}", "Untitled {}", self.id),
             |path| {
                 path.file_name()
                     .unwrap_or(path.as_os_str())
                     .to_string_lossy()
-                    .into_owned()
+                    .as_ref()
+                    .into()
             },
         )
     }
-    pub fn source_label(&self) -> String {
-        self.path
-            .as_ref()
-            .map_or_else(|| self.name(), |path| path.display().to_string())
+    pub fn source_label(&self) -> Message {
+        self.path.as_ref().map_or_else(
+            || self.name(),
+            |path| path.to_string_lossy().as_ref().into(),
+        )
     }
     pub fn cell(&self, byte: u64) -> Cell {
         if !self.position.contains(byte) {
@@ -301,16 +315,20 @@ impl Tab {
     pub fn modified_at(&self, byte: u64) -> bool {
         self.doc.as_ref().is_some_and(|doc| doc.modified_at(byte))
     }
-    pub fn state_label(&self) -> &'static str {
+    pub fn state_label(&self, lang: Lang) -> &'static str {
         match self.permission {
             Permission::Editable => match (self.mode, self.modified()) {
-                (EditMode::Overwrite, true) => "覆寫 · 修改 / Overwrite · Modified",
-                (EditMode::Overwrite, false) => "覆寫 / Overwrite · Memory only",
-                (EditMode::Insert, true) => "插入 · 修改 / Insert · Modified",
-                (EditMode::Insert, false) => "插入 / Insert · Memory only",
+                (EditMode::Overwrite, true) => lang.text("覆寫 · 修改", "Overwrite · Modified"),
+                (EditMode::Overwrite, false) => {
+                    lang.text("覆寫 · 僅在記憶體", "Overwrite · Memory only")
+                }
+                (EditMode::Insert, true) => lang.text("插入 · 修改", "Insert · Modified"),
+                (EditMode::Insert, false) => lang.text("插入 · 僅在記憶體", "Insert · Memory only"),
             },
-            Permission::RequestedReadOnly => "指定唯讀 / Requested read-only",
-            Permission::CapacityReadOnly => "超過 256 MiB，唯讀 / Capacity read-only",
+            Permission::RequestedReadOnly => lang.text("指定唯讀", "Requested read-only"),
+            Permission::CapacityReadOnly => {
+                lang.text("超過 256 MiB，唯讀", "Over 256 MiB, read-only")
+            }
         }
     }
     fn refresh(&mut self) {
@@ -340,21 +358,6 @@ impl Signal {
     }
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
-    }
-}
-pub(crate) fn localized_edit_error(e: &Error) -> String {
-    match e {
-        Error::SourceChanged | Error::SourceCheck(_) => {
-            "來源已變更或無法查驗，請重新選取 / Source changed or unavailable. Select it again."
-                .into()
-        }
-        Error::StaleEdit => {
-            "目標或歷史已變更，請重新預覽 / Target or history changed. Preview again.".into()
-        }
-        Error::HexShiftOverflow { last, shift } => format!(
-            "位移後檔尾超界 / Shifted last address 0x{last:X} exceeds 0xFFFFFFFF (shift {shift} Bytes)"
-        ),
-        _ => e.to_string(),
     }
 }
 struct Reporter {
@@ -633,15 +636,30 @@ pub(crate) enum Close {
     Exit,
 }
 
+#[derive(Clone)]
+// Each occurrence owns two immutable byte ranges in the append-only
+// status list. Only the current rendering accumulates visible fragments.
+struct Offsets {
+    zh: std::ops::Range<usize>,
+    en: std::ops::Range<usize>,
+}
+impl Offsets {
+    fn get(&self, lang: Lang) -> &std::ops::Range<usize> {
+        match lang {
+            Lang::Zh => &self.zh,
+            Lang::En => &self.en,
+        }
+    }
+}
 struct UnseenTransferError {
-    status: std::ops::Range<usize>,
-    exit: Option<std::ops::Range<usize>>,
+    status: Offsets,
+    exit: Option<Offsets>,
     seen: Vec<std::ops::Range<usize>>,
 }
 
 impl UnseenTransferError {
     // Relative byte ranges survive scrolling, wrapping and rebuilding the exit list.
-    fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool) -> bool {
+    fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool, lang: Lang) -> bool {
         let range = if exit {
             let Some(range) = &self.exit else {
                 return false;
@@ -649,7 +667,8 @@ impl UnseenTransferError {
             range
         } else {
             &self.status
-        };
+        }
+        .get(lang);
         if visible.start <= range.start && visible.end >= range.end {
             return true;
         }
@@ -674,6 +693,7 @@ impl UnseenTransferError {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub(crate) lang: Lang,
     pub tabs: Vec<Tab>,
     history: History,
     pub discard_prompt: Option<Close>,
@@ -685,7 +705,7 @@ pub(crate) struct Workspace {
     edit_work: Option<EditWork>,
     transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
     unseen_transfer_errors: Vec<UnseenTransferError>,
-    pending_transfer_error: Option<std::ops::Range<usize>>,
+    pending_transfer_error: Option<Offsets>,
     field_read_failed: bool,
     clipboard_write_failed: bool,
     pending_copy: Option<EditTarget>,
@@ -696,15 +716,15 @@ pub(crate) struct Workspace {
     field_pending: Option<transfer::FieldRequest>,
     field_paste: Option<(egui::Id, String)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
-    edit_completion: Option<Result<(), String>>,
+    edit_completion: Option<Result<(), Message>>,
     pub queued: Option<OpenRequest>,
     pub format_prompt: Option<OpenRequest>,
-    pub notice: Option<String>,
-    pub failure: Option<String>,
+    pub notice: Option<Message>,
+    pub failure: Option<Message>,
     pub close_prompt: Option<Close>,
     closing: Option<Close>,
     pub exit_ready: bool,
-    pub exit_failure: Option<String>,
+    pub exit_failure: Option<Message>,
     picker_exit_pending: bool,
     success_at: Option<Instant>,
 }
@@ -810,7 +830,7 @@ impl Workspace {
             work.job.cancel();
         }
     }
-    pub fn take_edit_completion(&mut self) -> Option<Result<(), String>> {
+    pub fn take_edit_completion(&mut self) -> Option<Result<(), Message>> {
         self.edit_completion.take()
     }
     pub fn launch_open(&mut self, mut request: OpenRequest, ctx: &egui::Context) {
@@ -820,7 +840,10 @@ impl Workspace {
         request.epoch.get_or_insert(self.epoch);
         if self.open_incumbent() {
             if self.queued.is_some() {
-                self.record_failure("已有一件等候開啟 / An open request is already waiting".into())
+                self.record_failure(msg!(
+                    "已有一件等候開啟",
+                    "An open request is already waiting"
+                ))
             } else {
                 self.queued = Some(request)
             }
@@ -837,7 +860,7 @@ impl Workspace {
             (request, outcome)
         }) {
             Ok(job) => self.opening = Some(Opening { job, epoch, path }),
-            Err(e) => self.record_failure(format!("無法開始開啟 / Cannot start open: {e}")),
+            Err(e) => self.record_failure(msg!("無法開始開啟：{e}", "Cannot start open: {e}")),
         }
     }
     pub fn answer_format(&mut self, format: Option<Format>, ctx: &egui::Context) {
@@ -868,7 +891,7 @@ impl Workspace {
             r.job.cancel()
         }
     }
-    pub fn success(&mut self, text: &str) {
+    pub fn success(&mut self, text: impl Into<Message>) {
         self.notice = Some(text.into());
         self.success_at = Some(Instant::now());
     }
@@ -885,17 +908,25 @@ impl Workspace {
                 self.accept_open(request_id_epoch, request, *outcome, ctx)
             }
             OpenOutcome::Failed(Error::Cancelled) => {}
-            OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(format!(
-                "{} · 開啟失敗，來源變更，請再次選檔；已開啟請先關閉舊頁 / Open failed: source changed; select again, close existing tab first",
-                request.path.file_name().unwrap_or_default().to_string_lossy()
-            )),
-            OpenOutcome::Failed(e) => self.record_failure(format!(
-                "{} · 開啟失敗 / Open failed: {e}",
+            OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(msg!(
+                "{} · 開啟失敗，來源變更，請再次選檔，已開啟請先關閉舊頁",
+                "{} · Open failed: source changed. Select again, close existing tab first.",
                 request
                     .path
                     .file_name()
                     .unwrap_or_default()
                     .to_string_lossy()
+            )),
+            OpenOutcome::Failed(e) => self.record_failure(msg!(
+                lang,
+                "{} · 開啟失敗：{}",
+                "{} · Open failed: {}",
+                request
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                lang.error(&e)
             )),
             OpenOutcome::Format(probe) => {
                 request.epoch = Some(request_id_epoch);
@@ -908,23 +939,36 @@ impl Workspace {
                         self.switch(id);
                         self.epoch = request_id_epoch;
                     }
-                    self.success("已開啟，沿用原格式與唯讀資格 / Already open; existing format and access retained");
+                    self.success(msg!(
+                        "已開啟，沿用原格式與唯讀資格",
+                        "Already open. Existing format and access retained."
+                    ));
                 }
                 Ok(None) => {
                     request.expected = Some(probe);
                     self.start_open(request, request_id_epoch, ctx)
                 }
-                Err(e) => self.record_failure(format!(
-                    "來源變更，請關閉舊頁再開 / Source changed; close old tab and reopen: {e}"
+                Err(e) => self.record_failure(msg!(
+                    lang,
+                    "來源變更，請關閉舊頁再開：{}",
+                    "Source changed. Close old tab and reopen: {}",
+                    lang.error(&e)
                 )),
             },
-            OpenOutcome::Loaded(doc) => match doc.source_opt().ok_or(Error::SourceChanged).and_then(|source| matching(source, &self.existing())) {
+            OpenOutcome::Loaded(doc) => match doc
+                .source_opt()
+                .ok_or(Error::SourceChanged)
+                .and_then(|source| matching(source, &self.existing()))
+            {
                 Ok(Some(id)) => {
                     if focus {
                         self.switch(id);
                         self.epoch = request_id_epoch;
                     }
-                    self.success("已開啟，沿用原格式與唯讀資格 / Already open; existing format and access retained");
+                    self.success(msg!(
+                        "已開啟，沿用原格式與唯讀資格",
+                        "Already open. Existing format and access retained."
+                    ));
                 }
                 Ok(None) => {
                     let id = self.next_id();
@@ -934,10 +978,13 @@ impl Workspace {
                         self.switch(id);
                         self.epoch = epoch;
                     }
-                    self.success("開啟成功 / Opened");
+                    self.success(msg!("開啟成功", "Opened"));
                 }
-                Err(e) => self.record_failure(format!(
-                    "來源變更，請關閉舊頁再開 / Source changed; close old tab and reopen: {e}"
+                Err(e) => self.record_failure(msg!(
+                    lang,
+                    "來源變更，請關閉舊頁再開：{}",
+                    "Source changed. Close old tab and reopen: {}",
+                    lang.error(&e)
                 )),
             },
         }
@@ -958,16 +1005,30 @@ impl Workspace {
             || self.closing == Some(Close::Exit)
             || self.discard_prompt == Some(Close::Exit)
     }
-    fn append_failure(slot: &mut Option<String>, error: &str) -> std::ops::Range<usize> {
-        if let Some(primary) = slot {
-            primary.push('\n');
+    fn append_failure(slot: &mut Option<Message>, error: &Message) -> Offsets {
+        let list = slot.get_or_insert_default();
+        fn append(list: &mut String, text: &str) -> std::ops::Range<usize> {
+            if !list.is_empty() {
+                list.push('\n');
+            }
+            let start = list.len();
+            list.push_str(text);
+            start..list.len()
         }
-        let list = slot.get_or_insert_with(String::new);
-        let start = list.len();
-        list.push_str(error);
-        start..list.len()
+        Offsets {
+            zh: append(&mut list.zh, &error.zh),
+            en: append(&mut list.en, &error.en),
+        }
     }
-    pub(crate) fn record_failure(&mut self, error: String) {
+    pub fn set_language(&mut self, lang: Lang) {
+        if self.lang != lang {
+            self.lang = lang;
+            for event in &mut self.unseen_transfer_errors {
+                event.seen.clear();
+            }
+        }
+    }
+    pub(crate) fn record_failure(&mut self, error: Message) {
         if self.exit_pending() {
             Self::append_failure(&mut self.exit_failure, &error);
         }
@@ -1017,7 +1078,7 @@ impl Workspace {
             (request, outcome)
         }) {
             Ok(job) => self.opening = Some(Opening { job, epoch, path }),
-            Err(e) => self.record_failure(format!("無法查驗來源 / Cannot verify source: {e}")),
+            Err(e) => self.record_failure(msg!("無法查驗來源：{e}", "Cannot verify source: {e}")),
         }
     }
     pub fn history_summary(&self) -> HistorySummary {
@@ -1049,7 +1110,7 @@ impl Workspace {
     }
     fn busy_error() -> Error {
         Error::Io {
-            operation: "工作進行中 / Work in progress",
+            operation: "work in progress",
             source: std::io::Error::new(std::io::ErrorKind::WouldBlock, "retry after completion"),
         }
     }
@@ -1101,7 +1162,7 @@ impl Workspace {
         self.retain_edit_focus();
         Ok(())
     }
-    pub fn retry_target_name(&self, target: EditTarget) -> Option<String> {
+    pub fn retry_target_name(&self, target: EditTarget) -> Option<Message> {
         self.tabs
             .iter()
             .find(|t| t.id == target.id)
@@ -1291,7 +1352,7 @@ impl Workspace {
         if epoch == self.epoch || self.active.is_none() {
             self.switch(id);
         }
-        self.success("新增成功 / Created");
+        self.success(msg!("新增成功", "Created"));
     }
     pub fn edit_work_serial(&self) -> Option<u64> {
         self.edit_work.as_ref().map(|w| w.serial)
@@ -1381,12 +1442,15 @@ impl Workspace {
             t.edit_committed(result, placement);
             if let Placement::Transfer(_, written) = placement {
                 let status = if result.changed {
-                    "完成 / Complete"
+                    msg!("完成", "Complete")
                 } else {
-                    "無變更 / No change"
+                    msg!("無變更", "No change")
                 };
-                self.success(&format!(
-                    "{status} · 寫入 / Written {written} Bytes · 淘汰 / Removed {}",
+                self.success(msg!(
+                    lang,
+                    "{} · 寫入 {written} 位元組 · 淘汰 {}",
+                    "{} · Written {written} B · Removed {}",
+                    status.get(lang),
                     result.evicted
                 ));
                 return;
@@ -1394,16 +1458,17 @@ impl Workspace {
             let tail = t.tail_stop && matches!(placement, Placement::Typed(_));
             self.retain_edit_focus();
             match (result.evicted > 0, tail) {
-                (true, true) => {
-                    self.success("歷史已淘汰 / Older history removed · 檔尾 / End of file")
-                }
-                (true, false) => self.success("歷史已淘汰 / Older history removed"),
-                (false, true) => self.success("檔尾 / End of file"),
+                (true, true) => self.success(msg!(
+                    "歷史已淘汰 · 檔尾",
+                    "Older history removed · End of file"
+                )),
+                (true, false) => self.success(msg!("歷史已淘汰", "Older history removed")),
+                (false, true) => self.success(msg!("檔尾", "End of file")),
                 (false, false) if !matches!(placement, Placement::Typed(_)) => {
                     if result.changed {
-                        self.success("完成 / Complete");
+                        self.success(msg!("完成", "Complete"));
                     } else {
-                        self.success("無變更 / No change");
+                        self.success(msg!("無變更", "No change"));
                     }
                 }
                 _ => {}
@@ -1703,9 +1768,11 @@ impl Workspace {
             }
         })();
         if let Err(e) = result {
-            self.record_failure(format!(
-                "修改失敗 / Edit failed: {}",
-                localized_edit_error(&e)
+            self.record_failure(msg!(
+                lang,
+                "修改失敗：{}",
+                "Edit failed: {}",
+                lang.error(&e)
             ));
             false
         } else {
@@ -1761,7 +1828,12 @@ impl Workspace {
             }
         })();
         if let Err(e) = result {
-            self.record_failure(format!("歷史失敗 / History failed: {e}"));
+            self.record_failure(msg!(
+                lang,
+                "歷史失敗：{}",
+                "History failed: {}",
+                lang.error(&e)
+            ));
         }
     }
 
@@ -1821,13 +1893,13 @@ impl Workspace {
             EditWorkKind::Publish { target } => {
                 match joined {
                     Ok(EditWorkResult::Published(Ok(()))) => {
-                        self.success("已複製 HEX / Copied HEX");
+                        self.success(msg!("已複製 HEX", "Copied HEX"));
                         if !cancelled && let Some(id) = self.paste_after_grid_copy.take() {
                             self.read_field(id, ctx);
                         }
                     }
                     Ok(EditWorkResult::Published(Err(Error::Cancelled))) => {
-                        self.success("已取消 / Cancelled")
+                        self.success(msg!("已取消", "Cancelled"))
                     }
                     Ok(EditWorkResult::Published(Err(e))) => self.copy_failure(target, e),
                     _ => self.report_copy_failure(transfer::WRITE_FAILED.into()),
@@ -1880,9 +1952,11 @@ impl Workspace {
                     && let Err(ref e) = result
                     && !matches!(e, Error::Cancelled | Error::StaleEdit)
                 {
-                    self.record_failure(format!(
-                        "預覽失敗 / Preview failed: {}",
-                        localized_edit_error(e)
+                    self.record_failure(msg!(
+                        lang,
+                        "預覽失敗：{}",
+                        "Preview failed: {}",
+                        lang.error(e)
                     ));
                 }
                 if self.active == Some(target.id) {
@@ -1937,9 +2011,9 @@ impl Workspace {
                 self.retain_edit_focus();
             }
             if matches!(e, Error::Cancelled) {
-                self.success("已取消 / Cancelled");
+                self.success(msg!("已取消", "Cancelled"));
             } else {
-                let error = format!("修改失敗 / Edit failed: {}", localized_edit_error(e));
+                let error = msg!(lang, "修改失敗：{}", "Edit failed: {}", lang.error(e));
                 if transfer {
                     self.unseen_transfer_failure(error);
                     self.pending_transfer_error =
@@ -1950,10 +2024,10 @@ impl Workspace {
             }
         }
         if completion {
-            self.edit_completion = Some(result.map_err(|e| localized_edit_error(&e)));
+            self.edit_completion = Some(result.map_err(|e| Message::error(&e)));
         }
     }
-    pub fn dirty_names(&self, which: Close) -> Vec<String> {
+    pub fn dirty_names(&self, which: Close) -> Vec<Message> {
         self.tabs
             .iter()
             .filter(|t| {
@@ -1965,11 +2039,9 @@ impl Workspace {
             })
             .map(|t| {
                 let name = t.name();
-                if self
-                    .tabs
-                    .iter()
-                    .any(|other| other.id != t.id && other.name() == name)
-                {
+                if self.tabs.iter().any(|other| {
+                    other.id != t.id && other.name().get(self.lang) == name.get(self.lang)
+                }) {
                     t.source_label()
                 } else {
                     name
@@ -1998,12 +2070,11 @@ impl Workspace {
         }
         if which == Close::Exit {
             for unseen in &mut self.unseen_transfer_errors {
-                if let Some(error) = self
-                    .failure
-                    .as_deref()
-                    .and_then(|s| s.get(unseen.status.clone()))
-                {
-                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, error));
+                if let Some(list) = &self.failure {
+                    let error = Message::new(|lang| {
+                        list.get(lang)[unseen.status.get(lang).clone()].to_owned()
+                    });
+                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, &error));
                 }
             }
         }
@@ -2055,8 +2126,10 @@ impl Workspace {
             .filter_map(|t| {
                 t.error
                     .as_ref()
-                    .filter(|e| e.as_str() != READ_CANCELLED)
-                    .map(|e| format!("{} · {e}", t.name()))
+                    .filter(|e| matches!(e, ReadFailure::Failed(_)))
+                    .map(|e| {
+                        Message::new(|lang| format!("{} · {}", t.name().get(lang), e.get(lang)))
+                    })
             })
             .collect();
         for error in completed_errors {
@@ -2158,7 +2231,7 @@ impl Workspace {
                     }
                 }
                 Err(_) => {
-                    self.record_failure("開啟工作異常結束 / Open worker ended unexpectedly".into())
+                    self.record_failure(msg!("開啟工作異常結束", "Open worker ended unexpectedly"))
                 }
             }
         }
@@ -2187,8 +2260,13 @@ impl Workspace {
                             && let Err(e) = &result
                             && !matches!(e, Error::Cancelled)
                         {
-                            closing_error =
-                                Some(format!("{} · 讀取失敗 / Read failed: {e}", t.name()));
+                            closing_error = Some(msg!(
+                                lang,
+                                "{} · 讀取失敗：{}",
+                                "{} · Read failed: {}",
+                                t.name().get(lang),
+                                lang.error(e)
+                            ));
                         }
                         match result {
                             Err(e @ (Error::SourceChanged | Error::SourceCheck(_))) => {
@@ -2196,9 +2274,12 @@ impl Workspace {
                                 t.view = None;
                                 t.count = None;
                                 t.cursor_value = None;
-                                t.error = Some(format!(
-                                    "來源失效，請關閉再開 / Source invalid; close and reopen: {e}"
-                                ));
+                                t.error = Some(ReadFailure::Failed(msg!(
+                                    lang,
+                                    "來源失效，請關閉再開：{}",
+                                    "Source invalid. Close and reopen: {}",
+                                    lang.error(&e)
+                                )));
                             }
                             Ok((view, count, cursor)) if current && !cancelled && !t.invalid => {
                                 if let (Some(byte), Some(cell)) = (reading.key.cursor, cursor) {
@@ -2217,11 +2298,16 @@ impl Workspace {
                             }
                             Err(e) if current && !matches!(e, Error::Cancelled) => {
                                 t.view = None;
-                                t.error = Some(format!("讀取失敗 / Read failed: {e}"));
+                                t.error = Some(ReadFailure::Failed(msg!(
+                                    lang,
+                                    "讀取失敗：{}",
+                                    "Read failed: {}",
+                                    lang.error(&e)
+                                )));
                             }
                             _ if current => {
                                 t.view = None;
-                                t.error = Some(READ_CANCELLED.into());
+                                t.error = Some(ReadFailure::Cancelled);
                             }
                             _ => {}
                         }
@@ -2231,27 +2317,35 @@ impl Workspace {
                         // document; if ownership was unexpectedly lost fail closed.
                         if t.doc.is_none() {
                             t.invalid = true;
-                            t.error = Some("目標已變更 / Target changed".into());
+                            t.error =
+                                Some(ReadFailure::Failed(msg!("目標已變更", "Target changed")));
                         }
                         if closing_tab {
-                            closing_error =
-                                Some(format!("{} · 目標已變更 / Target changed", t.name()));
+                            closing_error = Some(msg!(
+                                lang,
+                                "{} · 目標已變更",
+                                "{} · Target changed",
+                                t.name().get(lang)
+                            ));
                         }
                     }
                     Err(_) => {
                         if closing_tab {
-                            closing_error = Some(format!(
-                                "{} · 讀取工作異常結束 / Read worker ended unexpectedly",
-                                t.name()
+                            closing_error = Some(msg!(
+                                lang,
+                                "{} · 讀取工作異常結束",
+                                "{} · Read worker ended unexpectedly",
+                                t.name().get(lang)
                             ));
                         }
                         if t.doc.is_none() {
                             t.invalid = true;
                             t.view = None;
                             t.count = None;
-                            t.error = Some(
-                                "讀取工作異常結束，請關閉再開 / Read worker ended unexpectedly; reopen".into(),
-                            );
+                            t.error = Some(ReadFailure::Failed(msg!(
+                                "讀取工作異常結束，請關閉再開",
+                                "Read worker ended unexpectedly. Reopen."
+                            )));
                         }
                     }
                 }
@@ -2343,7 +2437,14 @@ impl Workspace {
             if t.view.as_ref().is_none_or(|v| v.range != range) {
                 match t.doc.as_mut().unwrap().read_range(range) {
                     Ok(f) => t.view = Some(View::from_fragments(range, f)),
-                    Err(e) => t.error = Some(format!("讀取失敗 / Read failed: {e}")),
+                    Err(e) => {
+                        t.error = Some(ReadFailure::Failed(msg!(
+                            lang,
+                            "讀取失敗：{}",
+                            "Read failed: {}",
+                            lang.error(&e)
+                        )))
+                    }
                 }
             }
             t.demand = None;
@@ -2427,7 +2528,10 @@ impl Workspace {
             Ok(job) => self.reading = Some(Reading { job, key }),
             Err(e) => {
                 t.doc = slot.lock().unwrap().take();
-                t.error = Some(format!("無法開始讀取 / Cannot start read: {e}"));
+                t.error = Some(ReadFailure::Failed(msg!(
+                    "無法開始讀取：{e}",
+                    "Cannot start read: {e}"
+                )));
             }
         }
     }
@@ -2541,11 +2645,15 @@ impl Workspace {
         self.progress_at(Instant::now())
     }
     fn progress_at(&self, now: Instant) -> Option<ProgressReport> {
+        let lang = self.lang;
         let (opening, editing, source, signal) = if let Some(w) = &self.edit_work {
             let name = w
                 .target()
                 .and_then(|id| self.tabs.iter().find(|t| t.id == id))
-                .map_or_else(|| "未命名 / Untitled".into(), Tab::name);
+                .map_or_else(
+                    || lang.text("未命名", "Untitled").into(),
+                    |t| t.name().get(lang).to_owned(),
+                );
             (false, true, name, &w.job.signal)
         } else if let Some(o) = &self.opening {
             (
@@ -2560,7 +2668,7 @@ impl Workspace {
             )
         } else if let Some(r) = &self.reading {
             let tab = self.active_tab().filter(|t| t.demand == Some(r.key))?;
-            (false, false, tab.name(), &r.job.signal)
+            (false, false, tab.name().get(lang).to_owned(), &r.job.signal)
         } else {
             return None;
         };
@@ -2876,8 +2984,9 @@ pub(crate) mod tests {
             w.poll(&c);
             let err = w.take_edit_completion().unwrap().unwrap_err();
             assert!(
-                err.contains(if fail { "allocate" } else { "cancelled" }),
-                "{err}"
+                err.get(Lang::En)
+                    .contains(if fail { "allocate" } else { "cancelled" }),
+                "{err:?}"
             );
             assert_eq!(w.active, Some(b));
             assert!(w.retry_target(target).is_ok());
@@ -3138,6 +3247,7 @@ pub(crate) mod tests {
             w.take_edit_completion()
                 .unwrap()
                 .unwrap_err()
+                .get(Lang::En)
                 .contains("cancelled")
         );
         assert_eq!(w.edit_target(), Some(target));
@@ -3470,7 +3580,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(data(w.active_tab().unwrap()), [0xff, 3, 0xff, 3, 0xff]);
         assert_ne!(w.active.unwrap(), unnamed);
-        assert_ne!(w.active_tab().unwrap().name(), w.tabs[0].name());
+        assert_ne!(
+            w.active_tab().unwrap().name().get(Lang::En),
+            w.tabs[0].name().get(Lang::En)
+        );
         open(
             &mut w,
             tmp.file("a.otp", &[0, 1, 2, 3]),
@@ -3919,7 +4032,8 @@ pub(crate) mod tests {
         pump(&mut w, &c, |w| !w.editing());
         assert!(
             w.failure
-                .as_deref()
+                .as_ref()
+                .map(|m| m.get(Lang::En))
                 .is_some_and(|s| s.contains("history") || s.contains("changed"))
         );
         assert_eq!(w.active, Some(b));
@@ -4018,13 +4132,16 @@ pub(crate) mod tests {
         open(&mut w, b.clone(), OpenOptions::default(), &ctx);
         assert_eq!(
             w.dirty_names(Close::Page(a_id)),
-            vec![a.display().to_string()]
+            vec![Message::from(a.display().to_string())]
         );
         assert!(w.overwrite(0, 2, 0));
         let names = w.dirty_names(Close::All);
         assert_eq!(
             names,
-            vec![a.display().to_string(), b.display().to_string()]
+            vec![
+                Message::from(a.display().to_string()),
+                Message::from(b.display().to_string())
+            ]
         );
         assert_eq!(w.dirty_names(Close::Exit), names);
         w.request_close(Close::All);
@@ -4046,9 +4163,9 @@ pub(crate) mod tests {
         assert_eq!(w.history_summary().steps, n);
         assert!(w.active_tab().unwrap().tail_stop);
         assert_eq!(w.active_tab().unwrap().cell(n as u64), Cell::Data(1));
-        let notice = w.notice.as_deref().unwrap();
+        let notice = w.notice.as_ref().map(|m| m.get(Lang::En)).unwrap();
         assert!(notice.contains("Older history removed") && notice.contains("End of file"));
-        assert_eq!(w.dirty_names(Close::All), vec!["eof.bin"]);
+        assert_eq!(w.dirty_names(Close::All), vec![Message::from("eof.bin")]);
         assert_eq!(fs::read(path).unwrap(), vec![0; n + 1]);
     }
     #[test]
@@ -4139,7 +4256,7 @@ pub(crate) mod tests {
         open(&mut w, bad, OpenOptions::default(), &c);
         assert_eq!(w.active, Some(id));
         assert_eq!(w.tabs.len(), 1);
-        assert!(w.failure.as_ref().unwrap().contains("line 2"));
+        assert!(w.failure.as_ref().unwrap().get(Lang::En).contains("line 2"));
         assert_eq!(fs::read(good).unwrap().len(), 40);
     }
     #[test]
@@ -4316,7 +4433,13 @@ pub(crate) mod tests {
             .unwrap(),
         });
         pump(&mut w, &c, |s| s.opening.is_none());
-        assert!(w.failure.as_ref().unwrap().contains("unexpectedly"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("unexpectedly")
+        );
         assert!(w.tabs.is_empty());
         w.request_close(Close::Exit);
         assert!(w.exit_ready);
@@ -4390,7 +4513,13 @@ pub(crate) mod tests {
             },
             Error::Allocation { requested: 100 },
         ] {
-            let expected = e.to_string();
+            let expected = match &e {
+                Error::Io { source, .. } => format!("open source: {source}"),
+                Error::IncompleteRead { .. } => "Incomplete read: expected 4 B, got 3 B".into(),
+                Error::ResourceLimit { .. } => "Resource budget exceeded: 100 > 99 B".into(),
+                Error::Allocation { .. } => "Cannot allocate 100 B".into(),
+                _ => unreachable!(),
+            };
             w.accept_open(
                 w.epoch,
                 OpenRequest::new(p.clone(), OpenOptions::default()),
@@ -4400,7 +4529,13 @@ pub(crate) mod tests {
             assert_eq!(w.active, id);
             assert_eq!(w.tabs.len(), 1);
             assert_eq!(w.active_tab().unwrap().position.selection, byte);
-            assert!(w.failure.as_ref().unwrap().contains(&expected));
+            assert!(
+                w.failure
+                    .as_ref()
+                    .unwrap()
+                    .get(Lang::En)
+                    .contains(&expected)
+            );
         }
         assert_eq!(std::fs::read(p).unwrap(), b"1234");
     }
@@ -4425,7 +4560,13 @@ pub(crate) mod tests {
         fs::write(&path, b"new").unwrap();
         pump(&mut w, &ctx, |w| !w.opening());
         assert!(w.tabs.is_empty());
-        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("source changed")
+        );
 
         let a = temp.file("a.bin", b"A");
         let b = temp.file("b.bin", b"B");
@@ -4444,7 +4585,13 @@ pub(crate) mod tests {
         pump(&mut w, &ctx, |w| !w.opening());
         assert_eq!(w.active, prior);
         assert_eq!(w.tabs.len(), 2);
-        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("source changed")
+        );
 
         // A completed check is a snapshot acceptance, not a perpetual
         // guarantee: replace after acknowledgement, then reopen explicitly.
@@ -4568,11 +4715,19 @@ pub(crate) mod tests {
             assert!(w.tabs.is_empty());
             let failure = w.failure.as_ref().unwrap();
             assert!(
-                (failure.contains("Read failed") || failure.contains("Source invalid"))
-                    && failure.contains("Open failed"),
-                "{failure}"
+                (failure.get(Lang::En).contains("Read failed")
+                    || failure.get(Lang::En).contains("Source invalid"))
+                    && failure.get(Lang::En).contains("Open failed"),
+                "{failure:?}"
             );
-            assert_eq!(failure.matches("source changed").count(), 2);
+            assert_eq!(
+                failure
+                    .get(Lang::En)
+                    .to_lowercase()
+                    .matches("source changed")
+                    .count(),
+                2
+            );
         }
     }
 
@@ -4584,7 +4739,7 @@ pub(crate) mod tests {
         w.record_failure("keep error".into());
         let mut out = ctx.run_ui(egui::RawInput::default(), |_| w.poll(&ctx));
         out.textures_delta.clear();
-        assert_eq!(w.notice.as_deref(), Some("Opened"));
+        assert_eq!(w.notice.as_ref().map(|m| m.get(Lang::En)), Some("Opened"));
         w.success_at = Some(Instant::now() - Duration::from_secs(3));
         // Observe explicit requests (rather than egui's own initial repaint)
         // even when the previous frame already requested an immediate paint.
@@ -4604,7 +4759,10 @@ pub(crate) mod tests {
         });
         out.textures_delta.clear();
         assert!(w.notice.is_none());
-        assert_eq!(w.failure.as_deref(), Some("keep error"));
+        assert_eq!(
+            w.failure.as_ref().map(|m| m.get(Lang::En)),
+            Some("keep error")
+        );
     }
     #[test]
     fn same_identity_changed_snapshot_and_waiting_replacement_are_rejected() {
@@ -4629,14 +4787,26 @@ pub(crate) mod tests {
         open(&mut w, a.clone(), OpenOptions::default(), &ctx);
         assert_eq!(w.active, first);
         assert_eq!(w.tabs.len(), 1);
-        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("source changed")
+        );
         // A separately named alias with the same recycled/changed metadata
         // also cannot skip format resolution and reuse the old tab.
         w.failure = None;
         open(&mut w, alias, OpenOptions::default(), &ctx);
         assert_eq!(w.tabs.len(), 1);
         assert_eq!(w.active, first);
-        assert!(w.failure.as_ref().unwrap().contains("source changed"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("source changed")
+        );
         view(&mut w, &ctx, 1);
         assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(b'A'));
 
@@ -4654,13 +4824,19 @@ pub(crate) mod tests {
         assert_eq!(w.tabs.len(), 1);
         assert_eq!(w.active, first);
         let failure = w.failure.as_ref().unwrap();
-        assert!(failure.contains("waiting.bin"));
-        assert!(failure.contains("source changed"));
+        assert!(failure.get(Lang::En).contains("waiting.bin"));
+        assert!(failure.get(Lang::En).contains("source changed"));
         // Old errors remain until the operator dismisses them; a valid retry
         // still opens the selected new file without altering the old tab.
         open(&mut w, b, OpenOptions::default(), &ctx);
         assert_eq!(w.tabs.len(), 2);
-        assert!(w.failure.as_ref().unwrap().contains("waiting.bin"));
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("waiting.bin")
+        );
         view(&mut w, &ctx, 1);
         assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(b'r'));
     }
@@ -4979,7 +5155,14 @@ pub(crate) mod tests {
     #[test]
     fn transfer_copy_survives_closing_another_tab() {
         let ctx = egui::Context::default();
-        for (dirty, reading) in [(false, true), (true, true), (true, false)] {
+        for (dirty, reading, discard, late) in [
+            (false, true, false, false),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, false, false),
+            (true, true, true, true),
+            (true, false, true, true),
+        ] {
             let t = Temp::new();
             let mut w = Workspace::default();
             open(
@@ -5006,6 +5189,11 @@ pub(crate) mod tests {
             let release = reading.then(|| w.hold_visible_read_for_test(&ctx).0);
             w.copy(&ctx);
             w.request_close(Close::Page(other));
+            w.set_language(Lang::Zh);
+            if late {
+                assert_eq!(w.discard_prompt, Some(Close::Page(other)));
+                w.answer_discard(discard);
+            }
             if let Some(release) = release {
                 release.send(()).unwrap();
                 pump(&mut w, &ctx, |w| w.reading.is_none());
@@ -5013,13 +5201,14 @@ pub(crate) mod tests {
                 wait_for_edit_finished(&w);
                 w.poll(&ctx);
             }
-            if dirty {
+            if dirty && !late {
                 assert_eq!(w.discard_prompt, Some(Close::Page(other)));
                 w.answer_discard(false);
             }
             pump(&mut w, &ctx, |w| !w.grid_copy_pending());
             assert_eq!(w.clipboard_text().as_deref(), Some("A5"));
-            assert_eq!(w.history_summary().steps, usize::from(dirty));
+            assert_eq!(w.history_summary().steps, usize::from(dirty && !discard));
+            assert_eq!(w.tabs.iter().any(|t| t.id == other), dirty && !discard);
         }
     }
 
@@ -5054,7 +5243,7 @@ pub(crate) mod tests {
             pump(&mut w, &ctx, |w| !w.busy());
             let failure = w.failure.clone().unwrap();
             if shown {
-                w.status_presented(0..failure.len());
+                w.status_presented(0..failure.get(Lang::En).len());
             }
             w.request_close(Close::Exit);
             assert_eq!(w.exit_failure, (!shown).then_some(failure));
@@ -5062,6 +5251,52 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn language_unread_occurrences_and_deadline() {
+        let ctx = egui::Context::default();
+        let t = Temp::new();
+        let mut w = Workspace::default();
+        open(
+            &mut w,
+            t.file("Open.bin", &[1]),
+            OpenOptions::default(),
+            &ctx,
+        );
+        assert!(w.overwrite(0, 2, 0));
+        w.success(msg!("已開啟", "Opened"));
+        let deadline = Instant::now() - Duration::from_secs(2);
+        w.success_at = Some(deadline);
+        let m = msg!("甲\n乙", "abc\ndef");
+        w.unseen_transfer_failure(m.clone());
+        w.unseen_transfer_failure(m.clone());
+        w.status_presented(0..12);
+        w.set_language(Lang::Zh);
+        assert_eq!(w.success_at, Some(deadline));
+        assert_eq!(w.notice.as_ref().unwrap().get(w.lang), "已開啟");
+        w.status_presented(12..15);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure.as_ref(), Some(&m));
+        w.answer_discard(false);
+        w.set_language(Lang::En);
+        w.status_presented(12..15);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure.as_ref(), Some(&m));
+        w.answer_discard(false);
+        w.set_language(Lang::En);
+        w.status_presented(8..12);
+        w.set_language(Lang::Zh);
+        w.request_close(Close::Exit);
+        assert!(w.exit_failure.is_none());
+        w.answer_discard(false);
+        w.unseen_transfer_failure(m);
+        w.dismiss_failures();
+        w.set_language(Lang::En);
+        assert!(w.unseen_transfer_errors.is_empty());
+        w.success_at = Some(Instant::now() - Duration::from_secs(3));
+        w.poll(&ctx);
+        w.set_language(Lang::Zh);
+        assert!(w.notice.is_none());
+    }
     #[test]
     fn transfer_exit_tracks_visible_parts_across_cancel_and_reopen() {
         let ctx = egui::Context::default();
@@ -5079,11 +5314,16 @@ pub(crate) mod tests {
         w.unseen_transfer_failure(message.into());
         w.request_close(Close::Exit);
         let joined = w.exit_failure.clone().unwrap();
-        w.exit_errors_presented(joined.find("omega").unwrap()..joined.len());
-        w.exit_errors_presented(0..joined.find('中').unwrap());
+        w.exit_errors_presented(
+            joined.get(Lang::En).find("omega").unwrap()..joined.get(Lang::En).len(),
+        );
+        w.exit_errors_presented(0..joined.get(Lang::En).find('中').unwrap());
         w.answer_discard(false);
         w.request_close(Close::Exit);
-        assert_eq!(w.exit_failure.as_deref(), Some(message));
+        assert_eq!(
+            w.exit_failure.as_ref().map(|m| m.get(Lang::En)),
+            Some(message)
+        );
         w.exit_errors_presented("alpha\n".len().."alpha\n中\n".len());
         w.answer_discard(false);
         w.request_close(Close::Exit);
@@ -5122,7 +5362,7 @@ pub(crate) mod tests {
             assert_eq!(w.history_summary().steps, 0);
             assert_eq!(data(w.active_tab().unwrap()), [0; 4]);
             let failure = w.failure.clone().unwrap();
-            assert_eq!(failure.lines().count(), 1);
+            assert_eq!(failure.get(Lang::En).lines().count(), 1);
             w.request_close(Close::Exit);
             assert_eq!(w.exit_failure, Some(failure));
         }

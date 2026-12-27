@@ -16,6 +16,22 @@ HEX copy and previewed paste up to 4 MiB of raw bytes. Undo/Redo is per document
 with global limits. All changes are in memory: saving and writing sources
 remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
+## Interface language
+
+The editor samples the system language at startup. Windows uses the preferred
+UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
+order. Chinese locales use Traditional Chinese. Other or unavailable locales
+use English. A missing translation falls back to the complete English message.
+
+Choose **View → Language** (檢視 → 語言) and select **System**, **繁體中文** or
+**English**. The radio button marks your preference. All tabs update immediately.
+System returns to the language detected at launch. This choice lasts for this
+session only. Restart to use the current system language. Native picker controls
+and OS error details may use the OS language. Close any dialog before switching.
+
+Edits stay in memory. Saving, persistent preferences, the settings shortcut
+`Ctrl+,` and built-in help are unavailable.
+
 ## Development
 
 | Component | Responsibility |

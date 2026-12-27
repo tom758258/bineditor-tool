@@ -26,7 +26,7 @@ fn transfer_paste_snapshot_cancel_confirmation_and_modes() {
     h.key(Key::V, EditUi::ctrl(), None);
     transfer_ready(&mut h);
     h.app.ws.test_clipboard(Some("CC"), false);
-    h.click("覆寫 / Overwrite 2 Bytes");
+    h.click("Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0, 1, 170, 187, 4, 5, 6, 7, 8, 9]);
     assert_eq!(
@@ -43,15 +43,15 @@ fn transfer_paste_snapshot_cancel_confirmation_and_modes() {
     phase3b_data(&h, &data);
     hex_select(&mut h, 3, 2);
     h.app.ws.test_clipboard(Some("aa\tbb\r\ncc"), false);
-    h.click("編輯 / Edit");
-    h.click(PASTE);
+    h.click("Edit");
+    h.click(paste(Lang::En));
     transfer_ready(&mut h);
-    h.click("插入資料 / Insert data");
+    h.click("Insert data");
     transfer_ready(&mut h);
-    h.click("插入 / Insert 3 Bytes");
+    h.click("Insert 3 Bytes");
     phase3b_data(&h, &data);
-    h.click("確認選區外寫入 / Confirm outside selection · 1 Bytes");
-    h.click("插入 / Insert 3 Bytes");
+    h.click("Confirm outside selection · 1 Byte");
+    h.click("Insert 3 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0, 1, 170, 187, 204, 2, 3, 4, 5, 6, 7, 8, 9]);
     assert_eq!(
@@ -76,8 +76,8 @@ fn transfer_copy_readonly_gaps_busy_and_retry() {
     assert!(h.app.transfer.is_none());
     phase3b_context_open(&mut h, "35");
     let out = h.frame(vec![]);
-    assert!(find_text(&out, PASTE).is_none());
-    h.click(COPY);
+    assert!(find_text(&out, paste(Lang::En)).is_none());
+    h.click(copy(Lang::En));
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     h.open("G.hex", HEX_A, false);
     hex_select(&mut h, 0x1003, 0x1000);
@@ -127,7 +127,7 @@ fn transfer_picker(h: &mut EditUi, name: &str) {
     h.app.import_target = Some(h.app.ws.edit_target().unwrap());
     h.app.picker = Some(Picker {
         join: thread::spawn(move || {
-            Some(OpenRequest::selected(path, OpenOptions::default()).map_err(|e| e.to_string()))
+            Some(OpenRequest::selected(path, OpenOptions::default()).map_err(|e|Message::error(&e)))
         }),
         ignored: false,
     });
@@ -145,13 +145,13 @@ fn transfer_file_relocation_fill_invalidates_confirmation() {
     });
     phase3b_replace_text(&mut h, "1000", "0");
     transfer_ready(&mut h);
-    h.click("確認選區外寫入 / Confirm outside selection · 1 Bytes");
-    h.click("填補來源空缺 / Fill source gaps");
+    h.click("Confirm outside selection · 1 Byte");
+    h.click("Fill source gaps");
     transfer_ready(&mut h);
-    h.click("覆寫 / Overwrite 4 Bytes");
+    h.click("Overwrite 4 Bytes");
     assert_eq!(h.tab().content_version(), 0);
-    h.click("確認選區外寫入 / Confirm outside selection · 2 Bytes");
-    h.click("覆寫 / Overwrite 4 Bytes");
+    h.click("Confirm outside selection · 2 Bytes");
+    h.click("Overwrite 4 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     assert_eq!(h.tab().id, target);
     assert_eq!(h.app.ws.tabs.len(), 1);
@@ -175,10 +175,10 @@ fn transfer_alias_disk_version_and_late_copy() {
     assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA 22"));
     transfer_picker(&mut h, "alias.bin");
     transfer_ready(&mut h);
-    h.click("覆寫 / Overwrite 2 Bytes");
+    h.click("Overwrite 2 Bytes");
     phase3b_data(&h, &[170, 34]);
-    h.click("確認由目前文件的磁碟原檔匯入 / Import from this document's disk file");
-    h.click("覆寫 / Overwrite 2 Bytes");
+    h.click("Import from this document's disk file");
+    h.click("Overwrite 2 Bytes");
     h.app.ws.switch(b);
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     assert_eq!(h.tab().id, b);
@@ -215,8 +215,8 @@ fn transfer_grouped_addresses_text_focus_and_switch_cancel() {
             h.frame(vec![]);
         }
         let out = h.frame(vec![]);
-        assert!(status_readable(&out, "Overwrite 1 Bytes").is_some(), "{w}");
-        assert!(status_readable(&out, "取消 / Cancel").is_some());
+        assert!(status_readable(&out, "Overwrite 1 Byte").is_some(), "{w}");
+        assert!(status_readable(&out, "Cancel").is_some());
     }
     let input = *find_texts(&h.frame(vec![]), "4").last().unwrap();
     status_click(&mut h, input);
@@ -248,16 +248,16 @@ fn transfer_unknown_extension_and_changed_source_during_confirmation() {
     h.click("Binary");
     transfer_ready(&mut h);
     std::fs::write(&path, [0x11, 0x22]).unwrap();
-    h.click("覆寫 / Overwrite 2 Bytes");
+    h.click("Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     assert!(h.app.pending_error.is_some());
     assert_eq!(h.app.ws.history_summary().steps, 0);
     phase3b_data(&h, &[0; 4]);
     assert_eq!(std::fs::read(&path).unwrap(), [0x11, 0x22]);
     h.frame(vec![]);
-    h.click("返回原文件設定 / Return to original settings");
+    h.click("Return to original settings");
     transfer_ready(&mut h);
-    h.click("覆寫 / Overwrite 2 Bytes");
+    h.click("Overwrite 2 Bytes");
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     phase3b_data(&h, &[0x11, 0x22, 0, 0]);
 }
@@ -277,7 +277,7 @@ fn transfer_pasting_into_start_cannot_apply_the_previous_address() {
     let clipboard = h.app.ws.clipboard_for_test();
     let hold = clipboard.lock().unwrap();
     h.key(Key::V, EditUi::ctrl(), None);
-    let pos = find_text(&h.frame(vec![]), "覆寫 / Overwrite 1 Bytes").unwrap();
+    let pos = find_text(&h.frame(vec![]), "Overwrite 1 Byte").unwrap();
     let button = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -302,16 +302,16 @@ fn transfer_exit_keeps_only_clipped_errors_until_seen_or_dismissed() {
         h.open("data.bin", &[0], false);
         let w = &mut h.app.ws;
         w.unseen_transfer_failure("failed".into());
-        w.record_failure("history\n".repeat(10));
+        w.record_failure("history\n".repeat(10).into());
         w.unseen_transfer_failure("failed".into());
         let out = h.frame(vec![]);
         assert!(status_readable_line(&out, "failed").is_some());
         if dismiss {
-            h.click("清除 / Dismiss");
+            h.click("Dismiss");
         }
         h.app.ws.request_close(Close::Exit);
         assert_eq!(
-            h.app.ws.exit_failure.as_deref(),
+            h.app.ws.exit_failure.as_ref().map(|m|m.get(Lang::En)),
             (!dismiss).then_some("failed")
         );
     }
@@ -393,7 +393,7 @@ fn transfer_field_paste_waits_for_grid_publication() {
             h.app.number.as_ref().unwrap().start,
             if fail { "0" } else { "04" }
         );
-        let errors = h.app.ws.failure.as_deref().unwrap_or_default();
+        let errors = h.app.ws.failure.as_ref().map(|m|m.get(Lang::En)).unwrap_or_default();
         assert_eq!(errors.lines().count(), usize::from(fail));
         assert_eq!(h.app.ws.history_summary().steps, 0);
     }
@@ -424,7 +424,7 @@ fn transfer_field_paste_waits_for_copy_or_cut_and_stops_on_write_failure() {
                 Some(if fail { "9" } else { "0" })
             );
             assert_eq!(
-                h.app.ws.failure.as_ref().map(|s| s.lines().count()),
+                h.app.ws.failure.as_ref().map(|s| s.get(Lang::En).lines().count()),
                 fail.then_some(1)
             );
         }
@@ -739,7 +739,7 @@ fn transfer_exit_before_picker_or_confirmation_error_is_drawn() {
             transfer_picker(&mut h, "source.bin");
             transfer_ready(&mut h);
             std::fs::remove_file(path).unwrap();
-            h.click("覆寫 / Overwrite 1 Bytes");
+            h.click("Overwrite 1 Byte");
             if h.app.pending_error.is_none() {
                 phase3b_wait(&mut h, |h| h.app.pending_error.is_some());
             }
@@ -806,7 +806,7 @@ fn transfer_cancelled_exit_keeps_only_unread_occurrences() {
     h.screen = egui::vec2(680., 440.);
     h.open("data.bin", &[0x33], false);
     assert!(h.app.ws.overwrite(0, 0xaa, 0));
-    h.app.ws.record_failure("older\n".repeat(16));
+    h.app.ws.record_failure("older\n".repeat(16).into());
     for _ in 0..16 {
         h.app.ws.unseen_transfer_failure("picker error".into());
     }
@@ -819,11 +819,11 @@ fn transfer_cancelled_exit_keeps_only_unread_occurrences() {
         .filter(|(s, rect, clip)| s == "picker error" && clip.contains_rect(*rect))
         .count();
     assert!((1..16).contains(&shown));
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     h.app.ws.request_close(Close::Exit);
     let report = h.app.ws.exit_failure.clone().unwrap();
-    assert_eq!(report.lines().count(), 16 - shown);
-    h.click("捨棄 / Discard");
+    assert_eq!(report.get(Lang::En).lines().count(), 16 - shown);
+    h.click("Discard");
     assert!(h.app.ws.exit_ready);
     assert_eq!(h.app.ws.exit_failure, Some(report));
     assert_eq!(std::fs::read(h.temp.0.join("data.bin")).unwrap(), [0x33]);
@@ -834,7 +834,7 @@ fn transfer_picker_failure_survives_cancelled_exit_until_shown() {
     let mut h = EditUi::new();
     h.open("target.bin", &[0x33], false);
     assert!(h.app.ws.overwrite(0, 0xaa, 0));
-    h.app.ws.record_failure("older message\n".repeat(12));
+    h.app.ws.record_failure("older message\n".repeat(12).into());
     h.app.import_target = Some(h.app.ws.edit_target().unwrap());
     h.app.picker = Some(Picker {
         join: thread::spawn(|| Some(Err("picker error".into()))),
@@ -842,15 +842,15 @@ fn transfer_picker_failure_survives_cancelled_exit_until_shown() {
     });
     h.app.ws.begin_picker_exit();
     phase3b_wait(&mut h, |h| h.app.ws.discard_prompt.is_some());
-    assert_eq!(h.app.ws.exit_failure.as_deref(), Some("picker error"));
+    assert_eq!(h.app.ws.exit_failure.as_ref().map(|m|m.get(Lang::En)), Some("picker error"));
     h.app.ws.answer_discard(false);
     h.app.ws.request_close(Close::Exit);
-    assert_eq!(h.app.ws.exit_failure.as_deref(), Some("picker error"));
+    assert_eq!(h.app.ws.exit_failure.as_ref().map(|m|m.get(Lang::En)), Some("picker error"));
     for _ in 0..4 {
         h.frame(vec![]);
     }
     assert!(status_readable_line(&h.frame(vec![]), "picker error").is_some());
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     phase3b_data(&h, &[0xaa]);
     h.app.ws.request_close(Close::Exit);
     assert!(h.app.ws.exit_failure.is_none());
@@ -894,7 +894,7 @@ fn transfer_exit_covered_error_waits_until_the_window_moves_away() {
         }
         h.app.ws.request_close(Close::Exit);
         assert_eq!(
-            h.app.ws.exit_failure.as_deref(),
+            h.app.ws.exit_failure.as_ref().map(|m|m.get(Lang::En)),
             (!uncover).then_some("hidden error")
         );
     }

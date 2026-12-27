@@ -1,4 +1,5 @@
 //! Integer-row viewport: only visible 16-byte rows are laid out or painted.
+use crate::i18n::Lang;
 use crate::workspace::{Cell, Tab};
 use eframe::egui::{
     self, Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2,
@@ -147,6 +148,7 @@ fn glyph(cell: Cell, ascii: bool) -> String {
 }
 
 pub(crate) fn draw(
+    lang: Lang,
     ui: &mut egui::Ui,
     tab: &mut Tab,
     state: &mut GridState,
@@ -450,10 +452,11 @@ pub(crate) fn draw(
     if let Some(byte) = state.hover {
         let d = tab.position.unit.display_address(byte);
         response.clone().on_hover_text(format!(
-            "0x{:X} +{} / Byte 0x{byte:X} · {}",
+            "0x{:X} +{} / {} 0x{byte:X} · {}",
             d.address,
             d.offset,
-            tab.cell(byte).label()
+            lang.text("位元組", "Byte"),
+            tab.cell(byte).label(lang)
         ));
     }
     let painter = ui.painter_at(rect);
@@ -487,7 +490,7 @@ pub(crate) fn draw(
         painter.text(
             Pos2::new(rect.left() + 3.0, rect.top() + 11.0),
             Align2::LEFT_CENTER,
-            "Address",
+            lang.text("位址", "Address"),
             font.clone(),
             text,
         );
@@ -632,7 +635,7 @@ pub(crate) fn draw(
             interactive,
             egui::Slider::new(&mut tab.position.horizontal, 0.0..=max_x)
                 .show_value(false)
-                .text("水平 / Horizontal"),
+                .text(lang.text("水平", "Horizontal")),
         );
     }
     if previous != (tab.position.selection, tab.position.top, state.hover) {
@@ -702,7 +705,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (r, _) = draw(ui, tab, state, &opts, true, false);
+                let (r, _) = draw(Lang::En, ui, tab, state, &opts, true, false);
                 grid_rect = r.rect;
                 width = ui
                     .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), '0'))
@@ -909,7 +912,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (r, n) = draw(ui, tab, state, &opts, true, false);
+                    let (r, n) = draw(Lang::En, ui, tab, state, &opts, true, false);
                     rect = r.rect;
                     rows = n;
                 },

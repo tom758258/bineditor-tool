@@ -1,3 +1,4 @@
+use crate::i18n::{Lang, Message, Preference};
 use crate::{
     TITLE,
     grid::{self, GridOptions, GridState},
@@ -13,9 +14,15 @@ mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
 use transfer_dialog::TransferDialog;
-const IMPORT: &str = "匯入檔案 / Import file (Ctrl+I)";
-const COPY: &str = "複製 HEX / Copy HEX (Ctrl+C)";
-const PASTE: &str = "貼上 HEX / Paste HEX (Ctrl+V)";
+fn import(lang: Lang) -> &'static str {
+    lang.text("匯入檔案 (Ctrl+I)", "Import file (Ctrl+I)")
+}
+fn copy(lang: Lang) -> &'static str {
+    lang.text("複製 HEX (Ctrl+C)", "Copy HEX (Ctrl+C)")
+}
+fn paste(lang: Lang) -> &'static str {
+    lang.text("貼上 HEX (Ctrl+V)", "Paste HEX (Ctrl+V)")
+}
 use edit_dialog::{DialogAction, EditKind, NewDialog, PatternDialog};
 use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
@@ -26,56 +33,79 @@ use std::{
     time::Duration,
 };
 
-fn stage_label(stage: Stage) -> &'static str {
+fn stage_label(lang: Lang, stage: Stage) -> &'static str {
     match stage {
-        Stage::Open => "開啟 / Open",
-        Stage::ReadSource => "讀取來源 / Read source",
-        Stage::OrganizeHex => "整理 HEX / Organize HEX",
-        Stage::VerifySource => "查驗來源 / Verify source",
-        Stage::ReadRange => "讀取範圍 / Read range",
-        Stage::PrepareEdit => "準備修改 / Preparing edit",
-        Stage::CreateDocument => "建立文件 / Creating document",
-        Stage::PreviewEdit => "準備預覽 / Preparing preview",
-        Stage::ValidateHexText => "查驗 HEX 文字 / Validate text bytes",
-        Stage::DecodeHexText => "讀取 HEX 文字 / Decode text bytes",
+        Stage::Open => lang.text("開啟", "Open"),
+        Stage::ReadSource => lang.text("讀取來源", "Read source"),
+        Stage::OrganizeHex => lang.text("整理 HEX", "Organize HEX"),
+        Stage::VerifySource => lang.text("查驗來源", "Verify source"),
+        Stage::ReadRange => lang.text("讀取範圍", "Read range"),
+        Stage::PrepareEdit => lang.text("準備修改", "Preparing edit"),
+        Stage::CreateDocument => lang.text("建立文件", "Creating document"),
+        Stage::PreviewEdit => lang.text("準備預覽", "Preparing preview"),
+        Stage::ValidateHexText => lang.text("查驗 HEX 文字", "Validate text bytes"),
+        Stage::DecodeHexText => lang.text("讀取 HEX 文字", "Decode text bytes"),
     }
 }
 
-const UNIT_OPTIONS: [(AddressUnit, &str); 3] = [
-    (AddressUnit::Byte, "1 Byte"),
-    (AddressUnit::TwoBytes, "2 Bytes"),
-    (AddressUnit::FourBytes, "4 Bytes"),
-];
-const THEME_OPTIONS: [(ThemePreference, &str); 3] = [
-    (ThemePreference::System, "系統 / System"),
-    (ThemePreference::Light, "淺色 / Light"),
-    (ThemePreference::Dark, "深色 / Dark"),
-];
-const FORMATS: [(FormatChoice, &str); 3] = [
-    (FormatChoice::Auto, "Auto"),
-    (FormatChoice::Explicit(Format::Binary), "Binary"),
-    (FormatChoice::Explicit(Format::IntelHex), "Intel HEX"),
-];
-const GRID_LABELS: [&str; 6] = [
-    "格線 / Grid lines",
-    "ASCII",
-    "懸停提示 / Hover",
-    "目前列 / Current row",
-    "欄標 / Columns",
-    "次欄號 / Byte subcolumns",
-];
-const EDIT_LABELS: [&str; 2] = ["復原 / Undo (Ctrl+Z)", "重做 / Redo (Ctrl+Y, Ctrl+Shift+Z)"];
-const MEMORY_NOTICE: &str = "僅在記憶體編輯，尚無法儲存 / Memory edits only; Save unavailable";
-const COMMAND_LABELS: [&str; 8] = [
-    "開啟 / Open (Ctrl+O)",
-    "唯讀開啟 / Open read-only",
-    "關閉頁籤 / Close tab (Ctrl+W)",
-    "全部關閉 / Close all",
-    "跳至 / Go to (Ctrl+G)",
-    "選取範圍 / Select range (Ctrl+Shift+G)",
-    "全選 / Select all (Ctrl+A)",
-    "結束 / Exit",
-];
+fn unit_options(lang: Lang) -> [(AddressUnit, &'static str); 3] {
+    [
+        (AddressUnit::Byte, lang.text("1 位元組", "1 Byte")),
+        (AddressUnit::TwoBytes, lang.text("2 位元組", "2 Bytes")),
+        (AddressUnit::FourBytes, lang.text("4 位元組", "4 Bytes")),
+    ]
+}
+fn theme_options(lang: Lang) -> [(ThemePreference, &'static str); 3] {
+    [
+        (ThemePreference::System, lang.text("系統", "System")),
+        (ThemePreference::Light, lang.text("淺色", "Light")),
+        (ThemePreference::Dark, lang.text("深色", "Dark")),
+    ]
+}
+fn formats(lang: Lang) -> [(FormatChoice, &'static str); 3] {
+    [
+        (FormatChoice::Auto, lang.text("自動", "Auto")),
+        (
+            FormatChoice::Explicit(Format::Binary),
+            lang.text("BIN", "Binary"),
+        ),
+        (FormatChoice::Explicit(Format::IntelHex), "Intel HEX"),
+    ]
+}
+fn grid_labels(lang: Lang) -> [&'static str; 6] {
+    [
+        lang.text("格線", "Grid lines"),
+        "ASCII",
+        lang.text("懸停提示", "Hover"),
+        lang.text("目前列", "Current row"),
+        lang.text("欄標", "Columns"),
+        lang.text("次欄號", "Byte subcolumns"),
+    ]
+}
+fn edit_labels(lang: Lang) -> [&'static str; 2] {
+    [
+        lang.text("復原 (Ctrl+Z)", "Undo (Ctrl+Z)"),
+        lang.text("重做 (Ctrl+Y, Ctrl+Shift+Z)", "Redo (Ctrl+Y, Ctrl+Shift+Z)"),
+    ]
+}
+fn memory_notice(lang: Lang) -> &'static str {
+    lang.text(
+        "僅在記憶體編輯，尚無法儲存",
+        "Memory edits only. Saving is unavailable.",
+    )
+}
+fn command_labels(lang: Lang) -> [&'static str; 8] {
+    [
+        lang.text("開啟 (Ctrl+O)", "Open (Ctrl+O)"),
+        lang.text("唯讀開啟", "Open read-only"),
+        lang.text("關閉頁籤 (Ctrl+W)", "Close tab (Ctrl+W)"),
+        lang.text("全部關閉", "Close all"),
+        lang.text("跳至 (Ctrl+G)", "Go to (Ctrl+G)"),
+        lang.text("選取範圍 (Ctrl+Shift+G)", "Select range (Ctrl+Shift+G)"),
+        lang.text("全選 (Ctrl+A)", "Select all (Ctrl+A)"),
+        lang.text("結束", "Exit"),
+    ]
+}
 
 pub(crate) fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
@@ -170,18 +200,18 @@ impl NumberDialog {
             expansion: None,
         })
     }
-    fn calculate(&self) -> Result<ByteRange, String> {
-        let start =
-            model::parse(&self.start, self.radix).map_err(|e| format!("起點 / Start: {e}"))?;
+    fn calculate(&self) -> Result<ByteRange, Message> {
+        let start = model::parse(&self.start, self.radix)
+            .map_err(|e| msg!(lang, "起點：{}", "Start: {}", e.get(lang)))?;
         if self.range {
             let end = model::parse(&self.end, self.radix)
-                .map_err(|e| format!("終點或長度 / End or length: {e}"))?;
+                .map_err(|e| msg!(lang, "終點或長度：{}", "End or length: {}", e.get(lang)))?;
             model::select(self.bounds, self.unit, self.mode, self.span, start, end)
-                .map_err(|e| format!("範圍無效 / Invalid range: {e}"))
+                .map_err(|e| msg!(lang, "範圍無效：{}", "Invalid range: {}", lang.error(&e)))
         } else {
             let b = model::jump(self.bounds, self.unit, self.mode, start)
-                .map_err(|e| format!("位址無效 / Invalid address: {e}"))?;
-            ByteRange::from_len(b, 1).map_err(|e| e.to_string())
+                .map_err(|e| msg!(lang, "位址無效：{}", "Invalid address: {}", lang.error(&e)))?;
+            ByteRange::from_len(b, 1).map_err(|e| Message::error(&e))
         }
     }
     // Presentation changes preserve a valid Byte range. Only the implicit
@@ -244,11 +274,15 @@ enum PendingDialog {
     Transfer(Box<TransferDialog>),
 }
 struct Picker {
-    join: JoinHandle<Option<Result<OpenRequest, String>>>,
+    join: JoinHandle<Option<Result<OpenRequest, Message>>>,
     ignored: bool,
 }
 
 pub(crate) struct App {
+    system_language: Lang,
+    preference: Preference,
+    next_preference: Option<Preference>,
+    retry_error: Option<Message>,
     ws: Workspace,
     grid: GridState,
     view: GridOptions,
@@ -265,7 +299,7 @@ pub(crate) struct App {
     pattern_dialog: Option<PatternDialog>,
     size_dialog: Option<SizeDialog>,
     pending_dialog: Option<PendingDialog>,
-    pending_error: Option<String>,
+    pending_error: Option<Message>,
     paste_after_write: Option<(Id, usize)>,
     paste_selection: Option<(Id, Option<egui::text::CCursorRange>)>,
     focus_grid: bool,
@@ -315,11 +349,18 @@ impl App {
                 info.name, info.backend, info.device_type
             )
         }
-        Self::empty(ctx)
+        let mut app = Self::empty(ctx);
+        app.system_language = Lang::detect(sys_locale::get_locale().as_deref());
+        app.ws.set_language(app.system_language);
+        app
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
             ws: Workspace::default(),
+            system_language: Lang::En,
+            preference: Preference::System,
+            next_preference: None,
+            retry_error: None,
             grid: GridState::default(),
             view: GridOptions::default(),
             theme: ThemePreference::System,
@@ -372,7 +413,7 @@ impl App {
     fn settings_available(&mut self) -> bool {
         if self.pending_dialog.is_some() {
             self.ws
-                .success("請先處理原設定 / Resolve previous settings first");
+                .success(msg!("請先處理原設定", "Resolve previous settings first"));
             return false;
         }
         true
@@ -383,12 +424,14 @@ impl App {
         }
         if let Some(target) = self.ws.edit_target() {
             if !delete && target.format == Format::IntelHex {
-                self.ws
-                    .success("Intel HEX · 調整大小不可用 / Resize unavailable");
+                self.ws.success(msg!(
+                    "Intel HEX · 調整大小不可用",
+                    "Intel HEX · Resize unavailable"
+                ));
                 return;
             }
             if delete && target.selection.is_none() {
-                self.ws.success("無選區 / No selection");
+                self.ws.success(msg!("無選區", "No selection"));
                 return;
             }
             let name = self
@@ -404,7 +447,7 @@ impl App {
             });
             self.grid.reset();
         } else {
-            self.ws.success("無法編輯 / Editing unavailable");
+            self.ws.success(msg!("無法編輯", "Editing unavailable"));
         }
     }
     fn open_pattern(&mut self, kind: EditKind, inline: bool, append: bool, initial: String) {
@@ -415,7 +458,7 @@ impl App {
             if target.selection.is_none()
                 && (kind != EditKind::Insert || (target.format == Format::IntelHex && !append))
             {
-                self.ws.success("無選區 / No selection");
+                self.ws.success(msg!("無選區", "No selection"));
                 return;
             }
             let name = self
@@ -429,7 +472,7 @@ impl App {
             ));
             self.grid.reset();
         } else {
-            self.ws.success("無法編輯 / Editing unavailable");
+            self.ws.success(msg!("無法編輯", "Editing unavailable"));
         }
     }
     fn nibble(&mut self, n: u8, ctx: &egui::Context) {
@@ -447,9 +490,9 @@ impl App {
         };
         if !tab.editable() || !tab.hex_input || tab.outside_input_blocked {
             let reason = if tab.can_edit() && !tab.editable() {
-                "工作進行中 / Work in progress"
+                msg!("工作進行中", "Work in progress")
             } else {
-                "選一格 / Select one editable Byte"
+                msg!("請選一個可編輯位元組", "Select one editable Byte")
             };
             self.ws.success(reason);
             self.cancel_edit();
@@ -466,7 +509,7 @@ impl App {
             return;
         }
         if tab.tail_stop && tab.mode == EditMode::Overwrite {
-            self.ws.success("檔尾 / End of file");
+            self.ws.success(msg!("檔尾", "End of file"));
             self.cancel_edit();
             return;
         }
@@ -556,9 +599,10 @@ impl App {
             }
             Command::Open(read_only) => {
                 if self.ws.queued.is_some() {
-                    self.ws.record_failure(
-                        "已有等候開啟，請先撤回 / A request is waiting; withdraw it first".into(),
-                    );
+                    self.ws.record_failure(msg!(
+                        "已有等候開啟，請先撤回",
+                        "A request is waiting. Withdraw it first."
+                    ));
                     return;
                 }
                 self.open_options = Some(OpenOptions {
@@ -774,7 +818,7 @@ impl App {
                     }
                     _ => self
                         .ws
-                        .record_failure("請貼上 HEX 文字 / Paste HEX text only".into()),
+                        .record_failure(msg!("請貼上 HEX 文字", "Paste HEX text only")),
                 }
                 return;
             }
@@ -830,7 +874,7 @@ impl App {
                         (Key::N, false) => Some(Command::New),
                         (Key::R, false) => Some(Command::Repeat(EditKind::Overwrite)),
                         (Key::S, _) => {
-                            self.ws.success("尚無法儲存 / Save unavailable");
+                            self.ws.success(msg!("尚無法儲存", "Save unavailable"));
                             None
                         }
                         (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
@@ -980,6 +1024,7 @@ impl App {
         });
     }
     fn show_context_menu(
+        lang: Lang,
         response: &egui::Response,
         keyboard_menu: &mut bool,
         keyboard_anchor: &mut Option<egui::Pos2>,
@@ -1009,27 +1054,33 @@ impl App {
             .show(|ui| {
                 for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                     if ui
-                        .add_enabled(enabled, egui::Button::new(COMMAND_LABELS[i]))
+                        .add_enabled(enabled, egui::Button::new(command_labels(lang)[i]))
                         .clicked()
                     {
                         command = Some(c);
                         ui.close()
                     }
                 }
-                if ui.add_enabled(enabled, egui::Button::new(COPY)).clicked() {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(copy(lang)))
+                    .clicked()
+                {
                     command = Some(Command::Copy);
                     ui.close();
                 }
                 if editable && enabled {
                     ui.separator();
                     for (label, c) in [
-                        (PASTE, Command::Paste),
+                        (paste(lang), Command::Paste),
                         (
-                            "重複寫入 / Repeat write",
+                            lang.text("重複寫入", "Repeat write"),
                             Command::Repeat(EditKind::Overwrite),
                         ),
-                        ("填滿選區 / Fill selection", Command::Repeat(EditKind::Fill)),
-                        ("範圍刪除 / Delete range", Command::Delete),
+                        (
+                            lang.text("填滿選區", "Fill selection"),
+                            Command::Repeat(EditKind::Fill),
+                        ),
+                        (lang.text("範圍刪除", "Delete range"), Command::Delete),
                     ] {
                         if ui.button(label).clicked() {
                             command = Some(c);
@@ -1050,17 +1101,19 @@ impl App {
         (command, shown)
     }
     fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
+        let lang = self.ws.lang;
         let import = self.import_target.is_some();
+        let title = if import {
+            lang.text("匯入 BIN 或 Intel HEX", "Import BIN or Intel HEX")
+        } else {
+            lang.text("開啟 BIN 或 Intel HEX", "Open BIN or Intel HEX")
+        };
         let repaint = ctx.clone();
         match thread::Builder::new()
             .name("native-file-picker".into())
             .spawn(move || {
                 let selected = rfd::FileDialog::new()
-                    .set_title(if import {
-                        "Import BIN or Intel HEX / 匯入檔案"
-                    } else {
-                        "Open BIN or Intel HEX / 開啟檔案"
-                    })
+                    .set_title(title)
                     .pick_file()
                     .map(|path| {
                         let name = path
@@ -1068,8 +1121,14 @@ impl App {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        OpenRequest::selected(path, options)
-                            .map_err(|e| format!("{name} · 開啟失敗 / Open failed: {e}"))
+                        OpenRequest::selected(path, options).map_err(|e| {
+                            msg!(
+                                lang,
+                                "{name} · 開啟失敗：{}",
+                                "{name} · Open failed: {}",
+                                lang.error(&e)
+                            )
+                        })
                     });
                 repaint.request_repaint();
                 selected
@@ -1082,8 +1141,9 @@ impl App {
             }
             Err(e) => {
                 self.import_target = None;
-                self.ws.unseen_transfer_failure(format!(
-                    "無法啟動選檔 / Cannot start file picker: {e}"
+                self.ws.unseen_transfer_failure(msg!(
+                    "無法啟動選檔：{e}",
+                    "Cannot start file picker: {e}"
                 ));
             }
         }
@@ -1097,7 +1157,7 @@ impl App {
             if self.ws.picker_exit_pending() {
                 let failure = match result {
                     Ok(Some(Err(e))) => Some(e),
-                    Err(_) => Some("選檔工作異常結束 / File picker failed".into()),
+                    Err(_) => Some(msg!("選檔工作異常結束", "File picker failed")),
                     _ => None,
                 };
                 if let Some(error) = failure {
@@ -1112,7 +1172,7 @@ impl App {
                             ctx.request_repaint();
                         } else {
                             self.ws
-                                .unseen_transfer_failure("目標已變更 / Target changed".into());
+                                .unseen_transfer_failure(msg!("目標已變更", "Target changed"));
                         }
                     }
                     Ok(Some(Ok(r))) => {
@@ -1120,9 +1180,10 @@ impl App {
                             || self.pending_open.is_some()
                             || self.ws.closing()
                         {
-                            self.ws.unseen_transfer_failure(
-                                "已有等候開啟或正在關閉 / A request is waiting or closing".into(),
-                            );
+                            self.ws.unseen_transfer_failure(msg!(
+                                "已有等候開啟或正在關閉",
+                                "A request is waiting or closing"
+                            ));
                         } else if self.ws.open_incumbent() {
                             self.pending_open = Some(r)
                         } else {
@@ -1130,12 +1191,13 @@ impl App {
                         }
                     }
                     Ok(Some(Err(e))) => self.ws.unseen_transfer_failure(e),
-                    Ok(None) => self
-                        .ws
-                        .success("未選取檔案；可再試 / No file selected; retry available"),
+                    Ok(None) => self.ws.success(msg!(
+                        "未選取檔案，可再試",
+                        "No file selected. Retry available."
+                    )),
                     Err(_) => self
                         .ws
-                        .unseen_transfer_failure("選檔工作異常結束 / File picker failed".into()),
+                        .unseen_transfer_failure(msg!("選檔工作異常結束", "File picker failed")),
                 }
             }
             if self.ws.picker_exit_pending() {
@@ -1149,6 +1211,7 @@ impl App {
         }
     }
     fn history_action(&self, redo: bool) -> (bool, String) {
+        let lang = self.ws.lang;
         let s = self.ws.history_summary();
         let next = if redo { s.next_redo } else { s.next_undo };
         let edit_operation = if redo {
@@ -1156,35 +1219,40 @@ impl App {
         } else {
             s.next_undo_operation
         };
-        let operation = if redo { "Redo" } else { "Undo" };
+        let operation = if redo {
+            lang.text("重做", "Redo")
+        } else {
+            lang.text("復原", "Undo")
+        };
         let draft = !redo && self.grid.draft.is_some();
         let (available, details) = match self.ws.active_tab() {
-            None => (false, "無文件 / No document".into()),
-            Some(t) if t.invalid => (false, "失效 / Invalid".into()),
-            Some(t) if t.error.is_some() => (false, "讀取失敗 / Read failed".into()),
+            None => (false, lang.text("無文件", "No document").into()),
+            Some(t) if t.invalid => (false, lang.text("失效", "Invalid").into()),
+            Some(t) if t.error.is_some() => (false, lang.text("讀取失敗", "Read failed").into()),
             Some(t) if t.can_edit() && !t.editable() => {
-                (false, "工作進行中 / Work in progress".into())
+                (false, lang.text("工作進行中", "Work in progress").into())
             }
-            Some(t) if !t.editable() => (false, t.state_label().into()),
-            Some(_) if draft => (true, "取消 HEX / Cancel draft".into()),
+            Some(t) if !t.editable() => (false, t.state_label(lang).into()),
+            Some(_) if draft => (true, lang.text("取消半碼", "Cancel draft").into()),
             Some(_) => match next {
                 Some(r) => (
                     true,
                     format!(
-                        "{} · 0x{:X}–0x{:X} · {} Bytes",
+                        "{} · 0x{:X}–0x{:X} · {} {}",
                         match edit_operation {
-                            Some(EditOperation::Insert) => "Insert",
-                            Some(EditOperation::Delete) => "刪除 / Delete",
-                            Some(EditOperation::Expand) => "擴充 / Expand",
-                            Some(EditOperation::Crop) => "裁切 / Crop",
-                            _ => "Overwrite",
+                            Some(EditOperation::Insert) => lang.text("插入", "Insert"),
+                            Some(EditOperation::Delete) => lang.text("刪除", "Delete"),
+                            Some(EditOperation::Expand) => lang.text("擴充", "Expand"),
+                            Some(EditOperation::Crop) => lang.text("裁切", "Crop"),
+                            _ => lang.text("覆寫", "Overwrite"),
                         },
                         r.start(),
                         r.end() - 1,
-                        r.len()
+                        r.len(),
+                        lang.bytes(r.len())
                     ),
                 ),
-                None => (false, "無歷史 / No history".into()),
+                None => (false, lang.text("無歷史", "No history").into()),
             },
         };
         let details = if available && !draft {
@@ -1193,33 +1261,47 @@ impl App {
             } else {
                 s.next_undo_defined
             } {
-                format!("{details} (Address span) · 有效資料 / Defined: {from} → {to} Bytes")
+                tr!(
+                    lang,
+                    "{details}（位址跨度）· 有效資料：{from} → {to} {}",
+                    "{details} (Address span) · Defined: {from} → {to} {}",
+                    lang.bytes(to)
+                )
             } else {
                 details
             }
         } else {
             details
         };
-        let hint = format!(
+        let hint = tr!(
+            lang,
+            "{operation}：{details}\n復原 {} · 重做 {} · 合計 {}/{} · {} / {} 位元組",
             "{operation}: {details}\nUndo {} · Redo {} · Total {}/{} · {} / {} Bytes",
-            s.undo, s.redo, s.steps, HISTORY_STEPS, s.bytes, HISTORY_BYTES
+            s.undo,
+            s.redo,
+            s.steps,
+            HISTORY_STEPS,
+            s.bytes,
+            HISTORY_BYTES
         );
         (available, hint)
     }
     fn edit_disabled_hint(&self, require_selection: bool) -> &str {
+        let lang = self.ws.lang;
         match self.ws.active_tab() {
-            None => "無文件 / No document",
-            Some(t) if t.invalid => "失效 / Invalid",
-            Some(t) if t.error.is_some() => "讀取失敗 / Read failed",
-            Some(t) if t.can_edit() && !t.editable() => "工作進行中 / Work in progress",
-            Some(t) if !t.editable() => t.state_label(),
+            None => lang.text("無文件", "No document"),
+            Some(t) if t.invalid => lang.text("失效", "Invalid"),
+            Some(t) if t.error.is_some() => lang.text("讀取失敗", "Read failed"),
+            Some(t) if t.can_edit() && !t.editable() => lang.text("工作進行中", "Work in progress"),
+            Some(t) if !t.editable() => t.state_label(lang),
             Some(t) if require_selection && t.position.selection.is_none() => {
-                "無選區 / No selection"
+                lang.text("無選區", "No selection")
             }
             _ => "",
         }
     }
     fn edit_menu_disabled_hint(&self, command: Command, insert_mode: bool) -> &str {
+        let lang = self.ws.lang;
         let sparse = self
             .ws
             .active_tab()
@@ -1229,12 +1311,16 @@ impl App {
                 || command == Command::Sequence && (!insert_mode || sparse),
         );
         if reason.is_empty() && sparse && command == Command::Resize {
-            "Intel HEX · 調整大小不可用 / Resize unavailable"
+            lang.text(
+                "Intel HEX · 調整大小不可用",
+                "Intel HEX · Resize unavailable",
+            )
         } else {
             reason
         }
     }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
+        let lang = self.ws.lang;
         let mut command = None;
         let any = self.ws.active.is_some();
         let selection = self
@@ -1248,12 +1334,15 @@ impl App {
             .ws
             .active_tab()
             .is_some_and(|t| t.mode == EditMode::Insert);
-        let settings_hint = "請先處理原設定 / Resolve previous settings first";
+        let settings_hint = lang.text("請先處理原設定", "Resolve previous settings first");
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("檔案 / File", |ui| {
+                ui.menu_button(lang.text("檔案", "File"), |ui| {
                     if ui
-                        .add_enabled(settings, egui::Button::new("新增 / New (Ctrl+N)"))
+                        .add_enabled(
+                            settings,
+                            egui::Button::new(lang.text("新增 (Ctrl+N)", "New (Ctrl+N)")),
+                        )
                         .on_disabled_hover_text(settings_hint)
                         .clicked()
                     {
@@ -1263,7 +1352,7 @@ impl App {
                     if ui
                         .add_enabled(
                             editable && settings && !self.ws.open_incumbent(),
-                            egui::Button::new(IMPORT),
+                            egui::Button::new(import(lang)),
                         )
                         .clicked()
                     {
@@ -1282,7 +1371,7 @@ impl App {
                         (7, Command::Close(Close::Exit), true),
                     ] {
                         if ui
-                            .add_enabled(available, egui::Button::new(COMMAND_LABELS[i]))
+                            .add_enabled(available, egui::Button::new(command_labels(lang)[i]))
                             .clicked()
                         {
                             command = Some(c);
@@ -1290,25 +1379,25 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button("編輯 / Edit", |ui| {
+                ui.menu_button(lang.text("編輯", "Edit"), |ui| {
                     for (label, c, allowed) in [
                         (
-                            COPY,
+                            copy(lang),
                             Command::Copy,
                             self.ws.copy_target().is_some() && !self.ws.open_incumbent(),
                         ),
                         (
-                            PASTE,
+                            paste(lang),
                             Command::Paste,
                             editable && settings && !self.ws.open_incumbent(),
                         ),
                         (
-                            "覆寫／插入 / Toggle mode (Insert)",
+                            lang.text("覆寫／插入 (Insert)", "Toggle mode (Insert)"),
                             Command::ToggleMode,
                             editable,
                         ),
                         (
-                            "序列寫入 / Sequence write (Enter)",
+                            lang.text("序列寫入 (Enter)", "Sequence write (Enter)"),
                             Command::Sequence,
                             editable
                                 && settings
@@ -1320,27 +1409,27 @@ impl App {
                                             .is_some_and(|t| t.format == Format::Binary))),
                         ),
                         (
-                            "重複寫入 / Repeat write (Ctrl+R)",
+                            lang.text("重複寫入 (Ctrl+R)", "Repeat write (Ctrl+R)"),
                             Command::Repeat(EditKind::Overwrite),
                             editable && settings && selection,
                         ),
                         (
-                            "填滿選區 / Fill selection",
+                            lang.text("填滿選區", "Fill selection"),
                             Command::Repeat(EditKind::Fill),
                             editable && settings && selection,
                         ),
                         (
-                            "檔尾追加 / Append at EOF",
+                            lang.text("檔尾追加", "Append at EOF"),
                             Command::Append,
                             editable && settings,
                         ),
                         (
-                            "範圍刪除 / Delete range (Delete)",
+                            lang.text("範圍刪除 (Delete)", "Delete range (Delete)"),
                             Command::Delete,
                             editable && settings && selection,
                         ),
                         (
-                            "調整檔案大小 / Resize file",
+                            lang.text("調整檔案大小", "Resize file"),
                             Command::Resize,
                             editable
                                 && settings
@@ -1367,7 +1456,7 @@ impl App {
                     for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
                         let (available, hint) = self.history_action(c == Command::Redo);
                         if ui
-                            .add_enabled(available, egui::Button::new(EDIT_LABELS[i]))
+                            .add_enabled(available, egui::Button::new(edit_labels(lang)[i]))
                             .on_hover_text(&hint)
                             .on_disabled_hover_text(&hint)
                             .clicked()
@@ -1377,10 +1466,10 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button("導覽 / Navigate", |ui| {
+                ui.menu_button(lang.text("導覽", "Navigate"), |ui| {
                     for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                         if ui
-                            .add_enabled(selection, egui::Button::new(COMMAND_LABELS[i]))
+                            .add_enabled(selection, egui::Button::new(command_labels(lang)[i]))
                             .clicked()
                         {
                             command = Some(c);
@@ -1388,7 +1477,7 @@ impl App {
                         }
                     }
                 });
-                ui.menu_button("檢視 / View", |ui| {
+                ui.menu_button(lang.text("檢視", "View"), |ui| {
                     for (value, label) in [
                         &mut self.view.lines,
                         &mut self.view.ascii,
@@ -1398,12 +1487,30 @@ impl App {
                         &mut self.view.sub_columns,
                     ]
                     .into_iter()
-                    .zip(GRID_LABELS)
+                    .zip(grid_labels(lang))
                     {
                         ui.checkbox(value, label);
                     }
                     ui.separator();
-                    for (theme, label) in THEME_OPTIONS {
+                    ui.menu_button(lang.text("語言", "Language"), |ui| {
+                        for (choice, label) in [
+                            (Preference::System, lang.text("跟隨系統", "System")),
+                            (Preference::Fixed(Lang::Zh), "繁體中文"),
+                            (Preference::Fixed(Lang::En), "English"),
+                        ] {
+                            if ui.radio(self.preference == choice, label).clicked() {
+                                self.next_preference = Some(choice);
+                                ui.close_kind(egui::UiKind::Menu);
+                            }
+                        }
+                        ui.separator();
+                        ui.label(lang.text(
+                            "僅本次使用，重新啟動後跟隨系統",
+                            "For this session only. Restart to use the system language.",
+                        ));
+                    });
+                    ui.separator();
+                    for (theme, label) in theme_options(lang) {
                         ui.selectable_value(&mut self.theme, theme, label);
                     }
                 });
@@ -1412,7 +1519,7 @@ impl App {
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(settings, egui::Button::new("新增 / New"))
+                    .add_enabled(settings, egui::Button::new(lang.text("新增", "New")))
                     .on_hover_text("Ctrl+N")
                     .on_disabled_hover_text(settings_hint)
                     .clicked()
@@ -1420,22 +1527,22 @@ impl App {
                     command = Some(Command::New);
                 }
                 if ui
-                    .button("開啟 / Open")
-                    .on_hover_text(COMMAND_LABELS[0])
+                    .button(lang.text("開啟", "Open"))
+                    .on_hover_text(command_labels(lang)[0])
                     .clicked()
                 {
                     command = Some(Command::Open(false))
                 }
                 if ui
-                    .add_enabled(selection, egui::Button::new("跳至 / Go to"))
-                    .on_hover_text(COMMAND_LABELS[4])
+                    .add_enabled(selection, egui::Button::new(lang.text("跳至", "Go to")))
+                    .on_hover_text(command_labels(lang)[4])
                     .clicked()
                 {
                     command = Some(Command::Jump)
                 }
                 for (label, c) in [
-                    ("復原 / Undo", Command::Undo),
-                    ("重做 / Redo", Command::Redo),
+                    (lang.text("復原", "Undo"), Command::Undo),
+                    (lang.text("重做", "Redo"), Command::Redo),
                 ] {
                     let (available, hint) = self.history_action(c == Command::Redo);
                     let undo = c == Command::Undo;
@@ -1473,7 +1580,7 @@ impl App {
                 if ui
                     .add_enabled(
                         editable && settings && selection,
-                        egui::Button::new("重複寫入 / Repeat"),
+                        egui::Button::new(lang.text("重複寫入", "Repeat")),
                     )
                     .on_hover_text("Ctrl+R")
                     .on_disabled_hover_text(if !settings {
@@ -1487,15 +1594,15 @@ impl App {
                 }
                 if let Some(t) = self.ws.active_tab() {
                     let label = if t.mode == EditMode::Insert {
-                        "插入 / Insert"
+                        lang.text("插入", "Insert")
                     } else {
-                        "覆寫 / Overwrite"
+                        lang.text("覆寫", "Overwrite")
                     };
                     // Both mode labels occupy the same width, including
                     // fractional scaling near a toolbar wrap boundary.
                     let font = egui::TextStyle::Button.resolve(ui.style());
                     let width = ui.fonts_mut(|f| {
-                        ["覆寫 / Overwrite", "插入 / Insert"]
+                        [lang.text("覆寫", "Overwrite"), lang.text("插入", "Insert")]
                             .iter()
                             .map(|text| {
                                 f.layout_no_wrap((*text).into(), font.clone(), egui::Color32::WHITE)
@@ -1519,14 +1626,14 @@ impl App {
                 if let Some(t) = self.ws.active_tab_mut() {
                     egui::ComboBox::from_id_salt("address-unit")
                         .selected_text(
-                            UNIT_OPTIONS
+                            unit_options(lang)
                                 .iter()
                                 .find(|(u, _)| *u == t.position.unit)
                                 .unwrap()
                                 .1,
                         )
                         .show_ui(ui, |ui| {
-                            for (unit, label) in UNIT_OPTIONS {
+                            for (unit, label) in unit_options(lang) {
                                 if ui
                                     .selectable_value(&mut t.position.unit, unit, label)
                                     .clicked()
@@ -1545,6 +1652,7 @@ impl App {
         }
     }
     fn tabs(&mut self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
         let mut select = None;
         let mut close = None;
         let enabled = !self.modal() || self.transfer.is_some() && !self.ime;
@@ -1559,17 +1667,28 @@ impl App {
                                     .selectable_label(
                                         self.ws.active == Some(t.id),
                                         if t.modified() {
-                                            format!("● {}", t.name())
+                                            format!("● {}", t.name().get(lang))
                                         } else {
-                                            t.name()
+                                            t.name().get(lang).to_owned()
                                         },
                                     )
                                     .on_hover_text(format!(
-                                        "{}\n{} · {:?} / {:?}",
-                                        t.source_label(),
-                                        t.state_label(),
-                                        t.format,
-                                        t.storage
+                                        "{}\n{} · {} / {}",
+                                        t.source_label().get(lang),
+                                        t.state_label(lang),
+                                        if t.format == Format::IntelHex {
+                                            "Intel HEX"
+                                        } else {
+                                            "BIN"
+                                        },
+                                        match t.storage {
+                                            bineditor_tool_core::StorageKind::Paged =>
+                                                lang.text("分頁讀取", "Paged"),
+                                            bineditor_tool_core::StorageKind::Sparse =>
+                                                lang.text("稀疏", "Sparse"),
+                                            bineditor_tool_core::StorageKind::Contiguous =>
+                                                lang.text("連續", "Contiguous"),
+                                        }
                                     ));
                                 if r.clicked() {
                                     select = Some(t.id)
@@ -1578,14 +1697,14 @@ impl App {
                                     close = Some(t.id)
                                 }
                                 r.context_menu(|ui| {
-                                    if ui.button(COMMAND_LABELS[2]).clicked() {
+                                    if ui.button(command_labels(lang)[2]).clicked() {
                                         close = Some(t.id);
                                         ui.close()
                                     }
                                 });
                                 if ui
                                     .small_button("×")
-                                    .on_hover_text(COMMAND_LABELS[2])
+                                    .on_hover_text(command_labels(lang)[2])
                                     .clicked()
                                 {
                                     close = Some(t.id)
@@ -1612,9 +1731,12 @@ impl App {
     // Keep actions outside the scrollable message text, so even a very
     // long accumulated failure cannot bury Dismiss, Retry or Withdraw.
     fn work_status_actions(&mut self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
         if self.ws.failure.is_some()
             && ui
-                .push_id("status-dismiss", |ui| ui.small_button("清除 / Dismiss"))
+                .push_id("status-dismiss", |ui| {
+                    ui.small_button(lang.text("清除", "Dismiss"))
+                })
                 .inner
                 .clicked()
         {
@@ -1626,7 +1748,7 @@ impl App {
             .is_some_and(|t| t.error.is_some() && !t.invalid)
             && ui
                 .push_id("status-retry", |ui| {
-                    ui.small_button("重試讀取 / Retry read")
+                    ui.small_button(lang.text("重試讀取", "Retry read"))
                 })
                 .inner
                 .clicked()
@@ -1635,7 +1757,9 @@ impl App {
         }
         if self.ws.queued.is_some()
             && ui
-                .push_id("status-withdraw", |ui| ui.small_button("撤回 / Withdraw"))
+                .push_id("status-withdraw", |ui| {
+                    ui.small_button(lang.text("撤回", "Withdraw"))
+                })
                 .inner
                 .clicked()
         {
@@ -1672,16 +1796,17 @@ impl App {
         rows
     }
     fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+        let lang = self.ws.lang;
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
-            rows = Self::failure_rows(ui, error);
+            rows = Self::failure_rows(ui, error.get(lang));
         } else if let Some(notice) = &self.ws.notice {
-            ui.label(notice);
+            ui.label(notice.get(lang));
         }
         if let Some(t) = self.ws.active_tab()
             && let Some(e) = &t.error
         {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
         }
         if let Some(queued) = &self.ws.queued {
             let name = queued
@@ -1689,7 +1814,7 @@ impl App {
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy();
-            ui.label(format!("一件等候 / One waiting · {name}"));
+            ui.label(tr!(lang, "一件等候 · {name}", "One waiting · {name}"));
         }
         rows
     }
@@ -1725,6 +1850,7 @@ impl App {
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
         // Stable, non-scrolling row: long filenames and accumulated errors
         // cannot push the cancel control out of the visible status area.
         ui.allocate_ui_with_layout(
@@ -1753,9 +1879,9 @@ impl App {
                             ui.add_enabled(
                                 !cancelled,
                                 egui::Button::new(if cancelled {
-                                    "正在取消 / Cancelling"
+                                    lang.text("正在取消", "Cancelling")
                                 } else {
-                                    "取消 / Cancel"
+                                    lang.text("取消", "Cancel")
                                 }),
                             )
                             .clicked()
@@ -1780,16 +1906,16 @@ impl App {
                     let mut text = format!(
                         "{} · {:.1}s",
                         if editing {
-                            "準備修改 / Preparing edit"
+                            lang.text("準備修改", "Preparing edit")
                         } else if opening {
-                            "開啟中 / Opening"
+                            lang.text("開啟中", "Opening")
                         } else {
-                            "讀取中 / Reading"
+                            lang.text("讀取中", "Reading")
                         },
                         report.elapsed.as_secs_f64()
                     );
                     if let Some(p) = report.value {
-                        let stage = stage_label(p.stage);
+                        let stage = stage_label(lang, p.stage);
                         if let Some(total) = p.total.filter(|v| *v > 0) {
                             if ui.available_width() >= 200.0 {
                                 ui.add(
@@ -1815,6 +1941,7 @@ impl App {
     // narrow windows is preferable to hiding any selection or cursor value.
     // Only work messages scroll; the document summary never does.
     fn status(&self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(t) = self.ws.active_tab() {
@@ -1830,19 +1957,25 @@ impl App {
                     } else {
                         format!("{}～{}", dual(a), dual(z))
                     };
-                    let mut text = format!(
-                        "選取 / Selection {span} · {} 位址 / addresses · {} Bytes",
+                    let addresses = if a == z { "address" } else { "addresses" };
+                    let mut text = tr!(
+                        lang,
+                        "選取 {span} · {} 個位址 · {} {}",
+                        "Selection {span} · {} {addresses} · {} {}",
                         dual(z - a + 1),
-                        dual(r.len())
+                        dual(r.len()),
+                        lang.bytes(r.len())
                     );
                     if t.format == Format::IntelHex {
-                        text.push_str(&format!(
-                            " · 已定義 / Defined: {}",
+                        text.push_str(&tr!(
+                            lang,
+                            " · 已定義：{}",
+                            " · Defined: {}",
                             t.selection_defined().map_or_else(
                                 || if t.invalid || t.error.is_some() {
-                                    "無法取得 / Unavailable".into()
+                                    lang.text("無法取得", "Unavailable").into()
                                 } else {
-                                    "計算中 / Calculating".into()
+                                    lang.text("計算中", "Calculating").into()
                                 },
                                 dual
                             )
@@ -1850,16 +1983,22 @@ impl App {
                     }
                     text
                 } else {
-                    "空檔 / Empty file · 0 Bytes".into()
+                    lang.text("空檔 · 0 位元組", "Empty file · 0 Bytes").into()
                 };
-                selection.push_str(&format!(
-                    " · 長度 / Length: {} Bytes",
-                    dual(t.position.bounds.len())
+                selection.push_str(&tr!(
+                    lang,
+                    " · 長度：{} {}",
+                    " · Length: {} {}",
+                    dual(t.position.bounds.len()),
+                    lang.bytes(t.position.bounds.len())
                 ));
                 if t.format == Format::IntelHex {
-                    selection.push_str(&format!(
-                        " · 全檔定義 / File defined: {} Bytes",
-                        dual(t.defined_count())
+                    selection.push_str(&tr!(
+                        lang,
+                        " · 全檔定義：{} {}",
+                        " · File defined: {} {}",
+                        dual(t.defined_count()),
+                        lang.bytes(t.defined_count())
                     ));
                 }
                 ui.label(selection);
@@ -1876,13 +2015,14 @@ impl App {
                 {
                     let d = display(byte);
                     let value = match t.status_cell(byte) {
-                        Cell::Unavailable if t.invalid => "失效 / Invalid".into(),
-                        value => value.label(),
+                        Cell::Unavailable if t.invalid => lang.text("失效", "Invalid").into(),
+                        value => value.label(lang),
                     };
                     format!(
-                        "0x{:X} +{} · Byte {} · {value} · {format}",
+                        "0x{:X} +{} · {} {} · {value} · {format}",
                         d.address,
                         d.offset,
+                        lang.text("位元組", "Byte"),
                         dual(byte)
                     )
                 } else {
@@ -1890,24 +2030,24 @@ impl App {
                 };
                 if t.permission == Permission::Editable {
                     position.push_str(match t.mode {
-                        EditMode::Overwrite => " · 覆寫 / Overwrite",
-                        EditMode::Insert => " · 插入 / Insert",
+                        EditMode::Overwrite => lang.text(" · 覆寫", " · Overwrite"),
+                        EditMode::Insert => lang.text(" · 插入", " · Insert"),
                     });
                     position.push_str(if t.modified() {
-                        " · 已修改 / Modified"
+                        lang.text(" · 已修改", " · Modified")
                     } else {
-                        " · 未修改 / Unmodified"
+                        lang.text(" · 未修改", " · Unmodified")
                     });
-                    position.push_str(" · 尚無法儲存 / Save unavailable");
-                    ui.label(position).on_hover_text(MEMORY_NOTICE);
+                    position.push_str(lang.text(" · 尚無法儲存", " · Save unavailable"));
+                    ui.label(position).on_hover_text(memory_notice(lang));
                 } else {
                     position.push_str(" · ");
-                    position.push_str(t.state_label());
+                    position.push_str(t.state_label(lang));
                     ui.label(position);
                 }
             } else {
-                ui.label("無文件 / No document");
-                ui.label("工作區 / Workspace");
+                ui.label(lang.text("無文件", "No document"));
+                ui.label(lang.text("工作區", "Workspace"));
             }
         });
     }
@@ -1931,6 +2071,7 @@ impl App {
             })
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let lang = self.ws.lang;
         // consume_key includes auto-repeat. Only a new Escape press may close
         // a modal; drain repeats too so lower controls cannot see them.
         let escape_pressed = self.fresh_escape(ctx);
@@ -1953,19 +2094,19 @@ impl App {
             egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
                 let screen = ctx.content_rect();
                 ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
-                ui.heading("未儲存 / Unsaved changes");
-                ui.label(MEMORY_NOTICE);
+                ui.heading(lang.text("未儲存的修改", "Unsaved changes"));
+                ui.label(memory_notice(lang));
                 // Keep decisions visible even with many dirty files or a
                 // long background failure. All details remain scrollable.
                 egui::ScrollArea::vertical()
                     .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
                     .show(ui, |ui| {
                         for name in self.ws.dirty_names(which) {
-                            ui.label(name);
+                            ui.label(name.get(lang));
                         }
                         if let Some(error) = &self.ws.exit_failure {
                             ui.spacing_mut().item_spacing.y = 0.0;
-                            let rows = Self::failure_rows(ui, error);
+                            let rows = Self::failure_rows(ui, error.get(lang));
                             if which == Close::Exit && !ctx.will_discard() {
                                 for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
                                     self.ws.exit_errors_presented(
@@ -1975,10 +2116,10 @@ impl App {
                             }
                         }
                     });
-                if ui.button("取消 / Cancel").clicked() {
+                if ui.button(lang.text("取消", "Cancel")).clicked() {
                     answer = Some(false);
                 }
-                if ui.button("捨棄 / Discard").clicked() {
+                if ui.button(lang.text("捨棄", "Discard")).clicked() {
                     answer = Some(true);
                 }
             });
@@ -1992,29 +2133,32 @@ impl App {
         if let Some(which) = self.ws.close_prompt {
             let mut answer = None;
             egui::Modal::new(Id::unique("close-work")).show(ctx, |ui| {
-                ui.heading("工作進行中 / Work in progress");
+                ui.heading(lang.text("工作進行中", "Work in progress"));
                 match which {
                     Close::Page(id) => {
                         if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
-                            ui.label(tab.name());
+                            ui.label(tab.name().get(lang));
                         }
                     }
                     Close::All => {
-                        ui.label("全部關閉 / Close all");
+                        ui.label(lang.text("全部關閉", "Close all"));
                     }
                     Close::Exit => {
-                        ui.label("結束 / Exit");
+                        ui.label(lang.text("結束", "Exit"));
                     }
                 }
-                if ui.button("返回 / Return").clicked() {
+                if ui.button(lang.text("返回", "Return")).clicked() {
                     answer = Some(None)
                 }
-                if ui.button("等待後關閉 / Wait then close").clicked() {
+                if ui
+                    .button(lang.text("等待後關閉", "Wait then close"))
+                    .clicked()
+                {
                     answer = Some(Some(false))
                 }
                 if !(matches!(which, Close::All | Close::Exit) && self.ws.cut_pending())
                     && ui
-                        .button("取消工作並關閉 / Cancel work then close")
+                        .button(lang.text("取消工作並關閉", "Cancel work then close"))
                         .clicked()
                 {
                     answer = Some(Some(true))
@@ -2029,13 +2173,13 @@ impl App {
         if self.ws.closing() && !self.ws.exit_ready {
             egui::Modal::new(Id::unique("closing")).show(ctx, |ui| {
                 ui.spinner();
-                ui.label("等待工作收尾 / Waiting for work to finish");
+                ui.label(lang.text("等待工作收尾", "Waiting for work to finish"));
             });
             return;
         }
         if let Some(mut d) = self.new_dialog.take() {
             let mut action = DialogAction::Keep;
-            egui::Window::new("新增 BIN / New BIN")
+            egui::Window::new(lang.text("新增 BIN", "New BIN"))
                 .id(Id::unique("new-bin"))
                 .collapsible(false)
                 .resizable(false)
@@ -2053,6 +2197,7 @@ impl App {
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::New(d));
                     self.pending_error = None;
+                    self.retry_error = None;
                     self.focus_grid = true;
                 }
             }
@@ -2060,7 +2205,11 @@ impl App {
         }
         if let Some(mut d) = self.transfer.take() {
             let mut action = DialogAction::Keep;
-            let title = if d.path.is_some() { IMPORT } else { PASTE };
+            let title = if d.path.is_some() {
+                import(lang)
+            } else {
+                paste(lang)
+            };
             let width = (ctx.content_rect().width() - 56.).clamp(240., 1000.);
             egui::Window::new(title)
                 .id(Id::unique("transfer-dialog"))
@@ -2083,6 +2232,7 @@ impl App {
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::Transfer(Box::new(d)));
                     self.pending_error = None;
+                    self.retry_error = None;
                     self.focus_grid = true;
                 }
             }
@@ -2091,9 +2241,9 @@ impl App {
         if let Some(mut d) = self.size_dialog.take() {
             let mut action = DialogAction::Keep;
             let title = if d.is_delete() {
-                "範圍刪除 / Delete range"
+                lang.text("範圍刪除", "Delete range")
             } else {
-                "調整檔案大小 / Resize file"
+                lang.text("調整檔案大小", "Resize file")
             };
             egui::Window::new(title)
                 .id(Id::unique("size-dialog"))
@@ -2117,6 +2267,7 @@ impl App {
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::Size(Box::new(d)));
                     self.pending_error = None;
+                    self.retry_error = None;
                     self.focus_grid = true;
                 }
             }
@@ -2125,7 +2276,7 @@ impl App {
         if self.pattern_dialog.as_ref().is_some_and(|d| !d.inline) {
             let mut d = self.pattern_dialog.take().unwrap();
             let mut action = DialogAction::Keep;
-            egui::Window::new("重複寫入 / Repeat write")
+            egui::Window::new(lang.text("重複寫入", "Repeat write"))
                 .id(Id::unique("pattern-dialog"))
                 .collapsible(false)
                 .resizable(false)
@@ -2144,6 +2295,7 @@ impl App {
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::Pattern(Box::new(d)));
                     self.pending_error = None;
+                    self.retry_error = None;
                     self.focus_grid = true;
                 }
             }
@@ -2159,18 +2311,18 @@ impl App {
         if let Some(mut opts) = self.open_options.take() {
             let mut action = None;
             egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
-                ui.heading("開啟選項 / Open options");
+                ui.heading(lang.text("開啟選項", "Open options"));
                 ui.horizontal(|ui| {
-                    for (format, label) in FORMATS {
+                    for (format, label) in formats(lang) {
                         ui.radio_value(&mut opts.format, format, label);
                     }
                 });
-                ui.checkbox(&mut opts.read_only, "指定唯讀 / Read-only");
+                ui.checkbox(&mut opts.read_only, lang.text("指定唯讀", "Read-only"));
                 ui.horizontal(|ui| {
-                    if ui.button("選擇檔案 / Choose file").clicked() {
+                    if ui.button(lang.text("選擇檔案", "Choose file")).clicked() {
                         action = Some(true)
                     }
-                    if ui.button("取消 / Cancel").clicked() {
+                    if ui.button(lang.text("取消", "Cancel")).clicked() {
                         action = Some(false)
                     }
                 });
@@ -2184,11 +2336,11 @@ impl App {
         }
         if self.picker.is_some() {
             egui::Modal::new(Id::unique("file-picker-pending")).show(ctx, |ui| {
-                ui.label("等待原生選檔 / Waiting for native file dialog");
-                if ui.button("撤回結果 / Discard result").clicked() {
+                ui.label(lang.text("等待原生選檔", "Waiting for native file dialog"));
+                if ui.button(lang.text("撤回結果", "Discard result")).clicked() {
                     self.picker.as_mut().unwrap().ignored = true;
                 }
-                ui.label("請關閉原生視窗 / Close the native dialog to continue");
+                ui.label(lang.text("請關閉原生視窗", "Close the native dialog to continue"));
             });
             return;
         }
@@ -2196,23 +2348,26 @@ impl App {
             let mut selected = None;
             egui::Modal::new(Id::unique("pending-open")).show(ctx, |ui| {
                 ui.heading(if self.ws.editing() {
-                    "目前工作進行中 / Current edit in progress"
+                    lang.text("目前工作進行中", "Current edit in progress")
                 } else if self.ws.open_incumbent() {
-                    "另一份正在開啟 / Another file is opening"
+                    lang.text("另一份正在開啟", "Another file is opening")
                 } else {
-                    "目前工作已完成 / Current work finished"
+                    lang.text("目前工作已完成", "Current work finished")
                 });
                 ui.label(r.path.file_name().unwrap_or_default().to_string_lossy());
-                if ui.button("等待後開啟 / Wait then open").clicked() {
+                if ui
+                    .button(lang.text("等待後開啟", "Wait then open"))
+                    .clicked()
+                {
                     selected = Some(1)
                 }
                 if ui
-                    .button("取消目前，再開啟 / Cancel current then open")
+                    .button(lang.text("取消目前，再開啟", "Cancel current then open"))
                     .clicked()
                 {
                     selected = Some(2)
                 }
-                if ui.button("返回 / Return").clicked() {
+                if ui.button(lang.text("返回", "Return")).clicked() {
                     selected = Some(0)
                 }
             });
@@ -2230,7 +2385,7 @@ impl App {
         if let Some(request) = &self.ws.format_prompt {
             let mut result = None;
             egui::Modal::new(Id::unique("unknown-format")).show(ctx, |ui| {
-                ui.heading("請選擇格式 / Choose source format");
+                ui.heading(lang.text("請選擇格式", "Choose source format"));
                 ui.label(
                     request
                         .path
@@ -2238,13 +2393,13 @@ impl App {
                         .unwrap_or_default()
                         .to_string_lossy(),
                 );
-                if ui.button("Binary").clicked() {
+                if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
                 if ui.button("Intel HEX").clicked() {
                     result = Some(Some(Format::IntelHex))
                 }
-                if ui.button("取消 / Cancel").clicked() {
+                if ui.button(lang.text("取消", "Cancel")).clicked() {
                     result = Some(None)
                 }
             });
@@ -2260,9 +2415,9 @@ impl App {
             let mut changed = false;
             egui::Modal::new(Id::unique("number-dialog")).show(ctx, |ui| {
                 ui.heading(if d.range {
-                    "選取範圍 / Select range"
+                    lang.text("選取範圍", "Select range")
                 } else {
-                    "跳至 / Go to"
+                    lang.text("跳至", "Go to")
                 });
                 let before = (d.radix, d.mode, d.span);
                 ui.horizontal(|ui| {
@@ -2273,21 +2428,29 @@ impl App {
                     ui.radio_value(
                         &mut d.mode,
                         AddressMode::Display,
-                        "顯示位址 / Display address",
+                        lang.text("顯示位址", "Display address"),
                     );
-                    ui.radio_value(&mut d.mode, AddressMode::Byte, "Byte 位址 / Byte address");
+                    ui.radio_value(
+                        &mut d.mode,
+                        AddressMode::Byte,
+                        lang.text("位元組位址", "Byte address"),
+                    );
                 });
                 if d.range {
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut d.span, SpanMode::End, "含尾終點 / Inclusive end");
-                        ui.radio_value(&mut d.span, SpanMode::Length, "長度 / Length");
+                        ui.radio_value(
+                            &mut d.span,
+                            SpanMode::End,
+                            lang.text("含尾終點", "Inclusive end"),
+                        );
+                        ui.radio_value(&mut d.span, SpanMode::Length, lang.text("長度", "Length"));
                     });
                 }
                 if before != (d.radix, d.mode, d.span) {
                     d.convert_fields(original, before.1);
                     changed = true;
                 }
-                ui.label("起點 / Start");
+                ui.label(lang.text("起點", "Start"));
                 let field = edit_dialog::singleline(ui, &mut d.start);
                 if !ui.memory(|m| m.focused().is_some()) {
                     field.request_focus();
@@ -2295,11 +2458,11 @@ impl App {
                 changed |= field.changed();
                 if d.range {
                     ui.label(if d.span == SpanMode::End {
-                        "終點 / End"
+                        lang.text("終點", "End")
                     } else if d.mode == AddressMode::Byte {
-                        "長度 / Length (Bytes)"
+                        lang.text("長度（位元組）", "Length (Bytes)")
                     } else {
-                        "長度 / Length (addresses)"
+                        lang.text("長度（位址數）", "Length (addresses)")
                     });
                     changed |= edit_dialog::singleline(ui, &mut d.end).changed();
                 }
@@ -2309,30 +2472,35 @@ impl App {
                 let calculated = d.calculate();
                 if let Ok(r) = calculated {
                     ui.label(format!(
-                        "Byte 0x{:X}～0x{:X}, {} Bytes",
+                        "{} 0x{:X}～0x{:X}, {} {}",
+                        lang.text("位元組", "Byte"),
                         r.start(),
                         r.end() - 1,
-                        r.len()
+                        r.len(),
+                        lang.bytes(r.len())
                     ));
                     if let Some(before) = d.expansion_before(r) {
-                        ui.label(format!(
-                            "原範圍 / Before conversion: 0x{:X}～0x{:X}, {} Bytes",
+                        ui.label(tr!(
+                            lang,
+                            "原範圍：0x{:X}～0x{:X}，{} {}",
+                            "Before conversion: 0x{:X}～0x{:X}, {} {}",
                             before.start(),
                             before.end() - 1,
-                            before.len()
+                            before.len(),
+                            lang.bytes(before.len())
                         ));
                     }
                 } else if let Err(e) = &calculated {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
                 }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
                             calculated.is_ok() && !self.ime && !self.ws.field_submit_blocked,
                             egui::Button::new(if d.confirm.is_some() {
-                                "確認擴大 / Confirm expansion"
+                                lang.text("確認擴大", "Confirm expansion")
                             } else {
-                                "確定 / Apply"
+                                lang.text("確定", "Apply")
                             }),
                         )
                         .clicked()
@@ -2344,7 +2512,7 @@ impl App {
                             action = Some(Some(r))
                         }
                     }
-                    if ui.button("取消 / Cancel").clicked() {
+                    if ui.button(lang.text("取消", "Cancel")).clicked() {
                         action = Some(None)
                     }
                 });
@@ -2365,7 +2533,7 @@ impl App {
                         }
                         t.position.reveal_column = true;
                     } else {
-                        self.ws.record_failure("目標已變更 / Target changed".into())
+                        self.ws.record_failure(msg!("目標已變更", "Target changed"))
                     }
                 }
                 self.focus_grid = true
@@ -2385,6 +2553,7 @@ impl App {
                 Ok(()) => {
                     self.pending_dialog = None;
                     self.pending_error = None;
+                    self.retry_error = None;
                 }
                 Err(e) => self.pending_error = Some(e),
             }
@@ -2403,9 +2572,11 @@ impl App {
         {
             self.pending_dialog = None;
             self.pending_error = None;
+            self.retry_error = None;
         }
     }
     fn pending_edit_window(&mut self, ctx: &egui::Context) {
+        let lang = self.ws.lang;
         if self.pending_dialog.is_none() {
             return;
         }
@@ -2420,42 +2591,48 @@ impl App {
         let mut retry = false;
         let mut dismiss = false;
         let mut shown = false;
-        egui::Window::new("工作進行中 / Edit work")
+        egui::Window::new(lang.text("編輯工作", "Edit work"))
             .id(Id::unique(("pending-edit-dialog", serial)))
             .collapsible(false)
             .default_width(360.)
             .show(ctx, |ui| {
                 if let Some(e) = &self.pending_error {
                     let target = match self.pending_dialog.as_ref() {
-                        Some(PendingDialog::Pattern(d)) => Some((d.target, d.name.as_str())),
+                        Some(PendingDialog::Pattern(d)) => Some((d.target, d.name.get(lang))),
                         Some(PendingDialog::Transfer(d)) => Some((d.target, "")),
-                        Some(PendingDialog::Size(d)) => Some((d.target, d.name.as_str())),
+                        Some(PendingDialog::Size(d)) => Some((d.target, d.name.get(lang))),
                         _ => None,
                     };
                     ui.set_width((ctx.content_rect().width() - 48.).clamp(1., 560.));
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() * 0.45).clamp(1., 220.))
                         .show(ui, |ui| {
-                            let row = ui.colored_label(ui.visuals().error_fg_color, e);
+                            let row = ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
+                            if let Some(retry) = &self.retry_error {
+                                ui.colored_label(ui.visuals().error_fg_color, retry.get(lang));
+                            }
                             shown = ui.is_visible() && ui.clip_rect().contains_rect(row.rect);
                             if let Some((target, name)) = target {
-                                ui.label(format!(
-                                    "目標 / Target: {}",
+                                ui.label(tr!(
+                                    lang,
+                                    "目標：{}",
+                                    "Target: {}",
                                     self.ws
                                         .retry_target_name(target)
-                                        .unwrap_or_else(|| name.to_owned())
+                                        .as_ref()
+                                        .map_or(name, |s| s.get(lang))
                                 ));
                             }
                         });
                     let label = if target.is_some() {
-                        "返回原文件設定 / Return to original settings"
+                        lang.text("返回原文件設定", "Return to original settings")
                     } else {
-                        "返回設定 / Return to settings"
+                        lang.text("返回設定", "Return to settings")
                     };
                     if ui.button(label).clicked() {
                         retry = true;
                     }
-                    if ui.button("清除 / Dismiss").clicked() {
+                    if ui.button(lang.text("清除", "Dismiss")).clicked() {
                         dismiss = true;
                     }
                 } else if let Some(r) = report {
@@ -2465,9 +2642,9 @@ impl App {
                         .add_enabled(
                             !r.cancelling,
                             egui::Button::new(if r.cancelling {
-                                "正在取消 / Cancelling"
+                                lang.text("正在取消", "Cancelling")
                             } else {
-                                "取消 / Cancel"
+                                lang.text("取消", "Cancel")
                             }),
                         )
                         .clicked()
@@ -2482,12 +2659,12 @@ impl App {
                                 (p.processed as f64 / total as f64).clamp(0., 1.) as f32,
                             ));
                         }
-                        ui.label(format!("{} · {}", stage_label(p.stage), p.processed));
+                        ui.label(format!("{} · {}", stage_label(lang, p.stage), p.processed));
                     }
                 }
             });
         if matches!(self.pending_dialog, Some(PendingDialog::Transfer(_)))
-            && (dismiss || retry || shown && !ctx.will_discard())
+            && (dismiss || retry || shown && !ctx.will_discard() && !egui::Popup::is_any_open(ctx))
         {
             self.ws.transfer_error_presented();
         }
@@ -2503,15 +2680,16 @@ impl App {
             {
                 // Keep the original settings/error available for Dismiss or
                 // another attempt; never redirect this document's edit to B.
-                let message = format!("無法返回設定 / Cannot return to settings: {e}");
-                let error = self.pending_error.get_or_insert_default();
-                if !error.contains(&message) {
-                    error.push('\n');
-                    error.push_str(&message);
-                }
+                self.retry_error = Some(msg!(
+                    lang,
+                    "無法返回設定：{}",
+                    "Cannot return to settings: {}",
+                    lang.error(&e)
+                ));
                 ctx.request_repaint();
                 return;
             }
+            self.retry_error = None;
             let error = self.pending_error.take().unwrap_or_default();
             match self.pending_dialog.take() {
                 Some(PendingDialog::New(mut d)) => {
@@ -2538,10 +2716,12 @@ impl App {
             }
         } else if dismiss {
             self.pending_error = None;
+            self.retry_error = None;
             self.pending_dialog = None;
         }
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
         let ctx = ui.ctx().clone();
         if ctx.input(|i| i.viewport().close_requested())
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
@@ -2573,7 +2753,7 @@ impl App {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
                     let screen = ctx.content_rect();
                     ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
-                    ui.heading("工作錯誤 / Work error");
+                    ui.heading(lang.text("工作錯誤", "Work error"));
                     egui::ScrollArea::vertical()
                         .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
                         .show(ui, |ui| {
@@ -2581,11 +2761,12 @@ impl App {
                                 ui.visuals().error_fg_color,
                                 self.ws
                                     .exit_failure
-                                    .as_deref()
-                                    .unwrap_or("工作異常結束 / Work failed"),
+                                    .as_ref()
+                                    .map(|e| e.get(lang))
+                                    .unwrap_or(""),
                             );
                         });
-                    if ui.button("結束 / Exit").clicked() {
+                    if ui.button(lang.text("結束", "Exit")).clicked() {
                         self.ws.exit_failure = None;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -2688,6 +2869,7 @@ impl App {
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::Pattern(Box::new(d)));
                     self.pending_error = None;
+                    self.retry_error = None;
                     self.focus_grid = true;
                 }
             }
@@ -2699,6 +2881,7 @@ impl App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             if let Some(t) = self.ws.active_tab_mut() {
                 let (response, n) = grid::draw(
+                    lang,
                     ui,
                     t,
                     &mut self.grid,
@@ -2708,6 +2891,7 @@ impl App {
                 );
                 rows = n;
                 command = Self::show_context_menu(
+                    lang,
                     &response,
                     &mut self.keyboard_menu,
                     &mut self.keyboard_anchor,
@@ -2719,7 +2903,10 @@ impl App {
                 ui.vertical_centered(|ui| {
                     ui.add_space(24.);
                     if ui
-                        .add_enabled(interactive, egui::Button::new("新增 BIN / New BIN"))
+                        .add_enabled(
+                            interactive,
+                            egui::Button::new(lang.text("新增 BIN", "New BIN")),
+                        )
                         .clicked()
                     {
                         command = Some(Command::New);
@@ -2727,7 +2914,9 @@ impl App {
                     if ui
                         .add_enabled(
                             interactive,
-                            egui::Button::new("開啟 BIN 或 Intel HEX / Open BIN or Intel HEX"),
+                            egui::Button::new(
+                                lang.text("開啟 BIN 或 Intel HEX", "Open BIN or Intel HEX"),
+                            ),
                         )
                         .clicked()
                     {
@@ -2759,9 +2948,11 @@ impl App {
         if self.ws.active_tab().is_some_and(|t| {
             t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
         }) {
-            status_ui.label(format!(
-                "後段位址 +1 / Following addresses +1 · {}",
-                edit_dialog::HEX_SHIFT_WARNING
+            status_ui.label(tr!(
+                lang,
+                "後段位址 +1 · {}",
+                "Following addresses +1 · {}",
+                edit_dialog::hex_shift_warning(lang)
             ));
         }
         self.status(&mut status_ui);
@@ -2789,6 +2980,13 @@ impl App {
         // bar. Process its click before adopting a finished worker result.
         self.pending_edit_window(&ctx);
         self.acknowledge_status(&ctx, status_rows);
+        // Finish acknowledging the old layout before changing its byte offsets.
+        if let Some(pref) = self.next_preference.take() {
+            self.preference = pref;
+            self.ws.set_language(pref.resolve(self.system_language));
+            egui::Popup::close_all(&ctx);
+            ctx.request_repaint();
+        }
         if ctx.output(|o| {
             o.commands
                 .iter()
@@ -2992,7 +3190,7 @@ mod tests {
             }
             // The path/preview and settings belong to the same vertical
             // scroll area. Its settings label initially lies within it.
-            let pos = find_text(&out, "HEX 序列 / HEX pattern")
+            let pos = find_text(&out, "HEX pattern")
                 .unwrap_or_else(|| panic!("pattern scroll anchor not found: {remaining:?}"));
             for _ in 0..24 {
                 self.frame(vec![
@@ -3057,6 +3255,7 @@ mod tests {
     include!("app/sparse_edit_tests.rs");
     include!("app/status_review_tests.rs");
     include!("app/transfer_tests.rs");
+    include!("app/language_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();
@@ -3071,7 +3270,7 @@ mod tests {
         assert_eq!(summary.undo, 1);
         assert!(h.app.history_action(false).1.contains("Cancel draft"));
         let out = h.frame(vec![]);
-        let pos = find_text(&out, "復原 / Undo").unwrap();
+        let pos = find_text(&out, "Undo").unwrap();
         let press = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -3090,7 +3289,7 @@ mod tests {
         assert_eq!(h.tab().cell(1), Cell::Data(1));
         assert_eq!(h.tab().content_version(), version);
         assert_eq!(h.app.ws.history_summary(), summary);
-        h.click("復原 / Undo");
+        h.click("Undo");
         assert_eq!(h.tab().cell(0), Cell::Data(0));
         assert_eq!(h.tab().content_version(), version + 1);
         assert_eq!(h.app.ws.history_summary().redo, 1);
@@ -3115,7 +3314,7 @@ mod tests {
         h.click("00");
         h.typing(Key::A, "a");
         assert!(h.app.history_action(false).0);
-        h.click("復原 / Undo");
+        h.click("Undo");
         assert!(h.app.grid.draft.is_none());
         assert_eq!(h.tab().content_version(), 0);
         assert_eq!(h.app.ws.history_summary().steps, 0);
@@ -3133,7 +3332,7 @@ mod tests {
         assert_eq!((summary.undo, summary.redo), (1, 1));
         let version = h.tab().content_version();
         // A short physical click can be delivered in a single frame.
-        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        let pos = find_text(&h.frame(vec![]), "Undo").unwrap();
         h.frame(vec![
             egui::Event::PointerMoved(pos),
             press(pos, true),
@@ -3147,7 +3346,7 @@ mod tests {
         // cannot swallow the next legitimate Undo click.
         h.typing(Key::C, "c");
         assert!(h.app.grid.draft.is_some());
-        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        let pos = find_text(&h.frame(vec![]), "Undo").unwrap();
         h.frame(vec![egui::Event::PointerMoved(pos), press(pos, true)]);
         let outside = egui::pos2(pos.x, pos.y - 30.0);
         h.frame(vec![egui::Event::PointerMoved(outside)]);
@@ -3155,11 +3354,11 @@ mod tests {
         assert!(h.app.grid.draft.is_none());
         assert_eq!(h.app.ws.history_summary(), summary);
         assert_eq!(h.tab().content_version(), version);
-        h.click("復原 / Undo");
+        h.click("Undo");
         assert_eq!(h.tab().cell(0), Cell::Data(0));
         assert_eq!(h.app.ws.history_summary().redo, 2);
         // Redo is still a normal history move.
-        h.click("重做 / Redo");
+        h.click("Redo");
         assert_eq!(h.tab().cell(0), Cell::Data(0xff));
         assert_eq!(h.app.ws.history_summary().redo, 1);
         assert_eq!(
@@ -3184,7 +3383,7 @@ mod tests {
         h.frame(vec![]);
         h.click("01");
         h.typing(Key::F, "f");
-        let pos = find_text(&h.frame(vec![]), "復原 / Undo").unwrap();
+        let pos = find_text(&h.frame(vec![]), "Undo").unwrap();
         let press = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -3197,7 +3396,7 @@ mod tests {
         h.frame(vec![press(false)]);
         assert_eq!(h.tab().cell(0), Cell::Data(0xcd));
         assert_eq!(h.app.ws.history_summary().undo, 1);
-        h.click("復原 / Undo");
+        h.click("Undo");
         assert_eq!(h.tab().cell(0), Cell::Data(2));
         h.app.ws.switch(a);
         h.app.focus_grid = true;
@@ -3210,7 +3409,7 @@ mod tests {
         h.frame(vec![press(false)]);
         assert_eq!(h.tab().cell(0), Cell::Data(0xab));
         assert_eq!(h.app.ws.history_summary().undo, 1);
-        h.click("復原 / Undo");
+        h.click("Undo");
         assert_eq!(h.tab().cell(0), Cell::Data(0));
         assert_eq!(h.app.ws.history_summary().redo, 1);
     }
@@ -3240,10 +3439,10 @@ mod tests {
         h.typing(Key::D, "d");
         // Opening the Edit menu is an ordinary focus change. Its eventual
         // Undo command (now with no draft) still moves committed history.
-        h.click("編輯 / Edit");
+        h.click("Edit");
         assert!(h.app.grid.draft.is_none());
         assert_eq!(h.app.ws.history_summary(), summary);
-        h.click(EDIT_LABELS[0]);
+        h.click(edit_labels(Lang::En)[0]);
         assert_eq!(h.tab().cell(0), Cell::Data(0));
         assert_eq!(h.app.ws.history_summary().redo, 1);
         assert_eq!(
@@ -3277,10 +3476,10 @@ mod tests {
         h.typing(Key::A, "a");
         check(&h, false, true, "Cancel draft");
         h.typing(Key::B, "b");
-        check(&h, false, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        check(&h, false, true, "Overwrite · 0x0–0x0 · 1 Byte");
         check(&h, true, false, "No history");
         h.key(Key::Z, EditUi::ctrl(), None);
-        check(&h, true, true, "Overwrite · 0x0–0x0 · 1 Bytes");
+        check(&h, true, true, "Overwrite · 0x0–0x0 · 1 Byte");
         let readonly = h.open("readonly.bin", &[0], true);
         for redo in [false, true] {
             check(&h, redo, false, "Requested read-only");
@@ -3297,7 +3496,7 @@ mod tests {
         h.app.ws.active_tab_mut().unwrap().permission =
             bineditor_tool_core::Permission::CapacityReadOnly;
         for redo in [false, true] {
-            check(&h, redo, false, "Capacity read-only");
+            check(&h, redo, false, "Over 256 MiB, read-only");
         }
         // A disabled button must show its tooltip, not just compute a reason.
         fn has_text(out: &egui::FullOutput, needle: &str) -> bool {
@@ -3311,20 +3510,14 @@ mod tests {
             out.shapes.iter().any(|s| find(&s.shape, needle))
         }
         let out = h.frame(vec![]);
-        let pos = find_text(&out, "復原 / Undo").unwrap();
+        let pos = find_text(&out, "Undo").unwrap();
         h.frame(vec![egui::Event::PointerMoved(pos)]);
-        assert!((0..60).any(|_| has_text(
-            &h.frame(vec![]),
-            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
-        )));
-        h.click("編輯 / Edit");
+        assert!((0..60).any(|_| has_text(&h.frame(vec![]), "Undo: Over 256 MiB, read-only")));
+        h.click("Edit");
         let out = h.frame(vec![]);
-        let pos = find_text(&out, EDIT_LABELS[0]).unwrap();
+        let pos = find_text(&out, edit_labels(Lang::En)[0]).unwrap();
         h.frame(vec![egui::Event::PointerMoved(pos)]);
-        assert!((0..60).any(|_| has_text(
-            &h.frame(vec![]),
-            "Undo: 超過 256 MiB，唯讀 / Capacity read-only"
-        )));
+        assert!((0..60).any(|_| has_text(&h.frame(vec![]), "Undo: Over 256 MiB, read-only")));
         h.key(Key::Escape, Modifiers::NONE, None);
         h.app.ws.switch(a);
         check(&h, true, true, "Overwrite");
@@ -3606,22 +3799,25 @@ mod tests {
             h.screen = screen;
             h.app.ws.request_close(Close::Exit);
             let failure = "Long failure: ".repeat(150);
-            h.app.ws.exit_failure = Some(failure.clone());
-            h.app.ws.failure = Some(failure.clone());
+            h.app.ws.exit_failure = Some(failure.clone().into());
+            h.app.ws.failure = Some(failure.clone().into());
             h.app.ws.request_close(Close::Exit);
             for _ in 0..3 {
                 h.frame(vec![]);
             }
             let out = h.frame(vec![]);
-            for label in ["取消 / Cancel", "捨棄 / Discard"] {
+            for label in ["Cancel", "Discard"] {
                 let pos = find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"));
                 assert!(pos.x >= 0. && pos.x <= screen.x && pos.y >= 0. && pos.y <= screen.y);
             }
-            h.click("取消 / Cancel");
+            h.click("Cancel");
             assert!(h.app.ws.discard_prompt.is_none());
             assert_eq!(h.app.ws.tabs.len(), 25);
             // The ordinary error remains available after cancelling exit.
-            assert_eq!(h.app.ws.failure.as_deref(), Some(failure.as_str()));
+            assert_eq!(
+                h.app.ws.failure.as_ref().map(|m| m.get(Lang::En)),
+                Some(failure.as_str())
+            );
             assert_eq!(h.app.ws.history_summary().steps, 25);
         }
         h.screen = egui::vec2(680., 440.);
@@ -3630,7 +3826,7 @@ mod tests {
         for _ in 0..3 {
             h.frame(vec![]);
         }
-        h.click("捨棄 / Discard");
+        h.click("Discard");
         assert!(h.app.ws.tabs.is_empty());
         assert_eq!(h.app.ws.history_summary().steps, 0);
         for file in std::fs::read_dir(&h.temp.0).unwrap() {
@@ -3643,20 +3839,23 @@ mod tests {
         assert!(h.app.ws.overwrite(0, 0xff, 0));
         h.app.ws.request_close(Close::Exit);
         let failure = "Long unbroken error: ".repeat(150);
-        h.app.ws.exit_failure = Some(failure.clone());
+        h.app.ws.exit_failure = Some(failure.clone().into());
         for _ in 0..3 {
             h.frame(vec![]);
         }
-        h.click("捨棄 / Discard");
+        h.click("Discard");
         assert!(h.app.ws.exit_ready);
-        assert_eq!(h.app.ws.exit_failure.as_deref(), Some(failure.as_str()));
+        assert_eq!(
+            h.app.ws.exit_failure.as_ref().map(|m| m.get(Lang::En)),
+            Some(failure.as_str())
+        );
         for _ in 0..3 {
             h.frame(vec![]);
         }
         let out = h.frame(vec![]);
-        let pos = find_text(&out, "結束 / Exit").expect("visible error acknowledgement");
+        let pos = find_text(&out, "Exit").expect("visible error acknowledgement");
         assert!(pos.x >= 0. && pos.x <= h.screen.x && pos.y >= 0. && pos.y <= h.screen.y);
-        h.click("結束 / Exit");
+        h.click("Exit");
         assert!(h.app.ws.exit_failure.is_none());
         assert_eq!(std::fs::read(h.temp.0.join("exit-error.bin")).unwrap(), [0]);
     }
@@ -3838,17 +4037,17 @@ mod tests {
         h.app.ws.request_close(Close::Page(a));
         assert_eq!(h.app.ws.discard_prompt, Some(Close::Page(a)));
         h.frame(vec![]);
-        h.click("取消 / Cancel");
+        h.click("Cancel");
         assert!(h.app.ws.discard_prompt.is_none());
         assert_eq!(h.app.ws.tabs.len(), 2);
         assert_eq!(h.tab().id, b);
         h.app.ws.request_close(Close::All);
         h.frame(vec![]);
-        h.click("取消 / Cancel");
+        h.click("Cancel");
         assert_eq!(h.app.ws.tabs.len(), 2);
         h.app.ws.request_close(Close::Page(a));
         h.frame(vec![]);
-        h.click("捨棄 / Discard");
+        h.click("Discard");
         assert_eq!(h.app.ws.tabs.len(), 1);
         assert_eq!(h.tab().id, b);
         assert_eq!(h.app.ws.history_summary().steps, 1);
@@ -3869,18 +4068,19 @@ mod tests {
         configure_fonts(&ctx);
         ctx.fonts_mut(|f| {
             let ui=FontId::proportional(14.0);
-            for label in COMMAND_LABELS.into_iter()
-                .chain([stage_label(Stage::ValidateHexText), stage_label(Stage::DecodeHexText)])
-                .chain(GRID_LABELS)
-                .chain(EDIT_LABELS)
-                .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
-                .chain([edit_dialog::HEX_SHIFT_WARNING, "後段位址 +1 / Following addresses +1", "處理長度 / Operation length", "無搬移 / No movement", "位移後檔尾超界 / Shifted last address"])
-                .chain(UNIT_OPTIONS.map(|(_, text)|text))
-                .chain(THEME_OPTIONS.map(|(_, text)|text))
-                .chain(["開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+            for lang in [Lang::En,Lang::Zh]{ for label in command_labels(lang).into_iter()
+                .chain([stage_label(lang,Stage::ValidateHexText), stage_label(lang,Stage::DecodeHexText)])
+                .chain(grid_labels(lang))
+                .chain(edit_labels(lang))
+                .chain([memory_notice(lang),"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
+                .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
+                .chain(unit_options(lang).map(|(_, text)|text))
+                .chain(theme_options(lang).map(|(_, text)|text))
+                .chain(["語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
-            let mono=FontId::monospace(14.0);
+            }
+let mono=FontId::monospace(14.0);
             let width=f.glyph_width(&mono,'0');
             for byte in b' '..=b'~' {
                 let ch=char::from(byte);
@@ -4073,6 +4273,7 @@ mod tests {
                         response.request_focus();
                     }
                     shown = App::show_context_menu(
+                        Lang::En,
                         &response,
                         &mut app.keyboard_menu,
                         &mut app.keyboard_anchor,
@@ -4170,7 +4371,7 @@ mod tests {
                 recv.recv().unwrap();
                 Some(
                     OpenRequest::selected(chosen, OpenOptions::default())
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| Message::error(&e)),
                 )
             }),
             ignored: false,
@@ -4235,6 +4436,7 @@ mod tests {
                         response.request_focus();
                     }
                     App::show_context_menu(
+                        Lang::En,
                         &response,
                         &mut app.keyboard_menu,
                         &mut app.keyboard_anchor,
@@ -4587,7 +4789,10 @@ mod tests {
         }
         app.picker = Some(Picker {
             join: thread::spawn(move || {
-                Some(OpenRequest::selected(good, OpenOptions::default()).map_err(|e| e.to_string()))
+                Some(
+                    OpenRequest::selected(good, OpenOptions::default())
+                        .map_err(|e| Message::error(&e)),
+                )
             }),
             ignored: false,
         });
@@ -4616,12 +4821,22 @@ mod tests {
         };
         run(&mut app, false);
         assert!(app.picker.is_none());
-        assert!(app.ws.failure.as_ref().unwrap().contains("bad.hex"));
+        assert!(
+            app.ws
+                .failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("bad.hex")
+        );
         while app.ws.opening() {
             run(&mut app, false);
             assert!(std::time::Instant::now() < deadline);
         }
-        assert_eq!(app.ws.active_tab().unwrap().name(), "next.bin");
+        assert_eq!(
+            app.ws.active_tab().unwrap().name().get(Lang::En),
+            "next.bin"
+        );
         let out = run(&mut app, false);
         assert!(out.shapes.iter().any(
             |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("bad.hex"))
@@ -4741,11 +4956,7 @@ mod tests {
             for _ in 0..3 {
                 out = frame(&mut a, vec![]);
             }
-            let label = if apply {
-                "確定 / Apply"
-            } else {
-                "取消 / Cancel"
-            };
+            let label = if apply { "Apply" } else { "Cancel" };
             let matches = find_texts(&out, label);
             if !apply {
                 // Force the progress Cancel and modal Cancel to coexist,
@@ -4864,14 +5075,14 @@ mod tests {
                 frame(app, vec![Event::PointerMoved(pos), event(true)]);
                 frame(app, vec![event(false)])
             };
-            click(&mut app, "顯示位址 / Display address");
+            click(&mut app, "Display address");
             let d = app.number.as_ref().unwrap();
             assert_eq!(d.calculate().unwrap(), expected);
             assert_eq!(
                 d.expansion_before(expected),
                 confirm.then(|| ByteRange::inclusive(start, end).unwrap())
             );
-            click(&mut app, "確定 / Apply");
+            click(&mut app, "Apply");
             if confirm {
                 assert_eq!(
                     app.ws
@@ -4888,13 +5099,13 @@ mod tests {
                 click(&mut app, "DEC");
                 assert!(app.number.as_ref().unwrap().confirm.is_none());
                 assert_eq!(app.number.as_ref().unwrap().calculate().unwrap(), expected);
-                click(&mut app, "確定 / Apply");
+                click(&mut app, "Apply");
                 click(
                     &mut app,
                     if cancel {
-                        "取消 / Cancel"
+                        "Cancel"
                     } else {
-                        "確認擴大 / Confirm expansion"
+                        "Confirm expansion"
                     },
                 );
             }
@@ -5038,7 +5249,7 @@ mod tests {
                 join: thread::spawn(move || match picker_result {
                     0 => Some(
                         OpenRequest::selected(good, OpenOptions::default())
-                            .map_err(|e| e.to_string()),
+                            .map_err(|e| Message::error(&e)),
                     ),
                     1 => None,
                     _ => Some(Err("picker failure".into())),
@@ -5066,7 +5277,12 @@ mod tests {
                 should_ack
             );
             if should_ack {
-                let errors = app.ws.exit_failure.as_deref().unwrap();
+                let errors = app
+                    .ws
+                    .exit_failure
+                    .as_ref()
+                    .map(|m| m.get(Lang::En))
+                    .unwrap();
                 assert!(errors.contains(if read { "Read failed" } else { "bad.hex" }));
                 assert!(!errors.contains("historical message"));
                 assert_eq!(errors.contains("picker failure"), picker_result == 2);
@@ -5074,7 +5290,7 @@ mod tests {
                 for _ in 0..3 {
                     out = frame(&mut app, false, vec![]);
                 }
-                let pos = find_text(&out, "結束 / Exit").unwrap();
+                let pos = find_text(&out, "Exit").unwrap();
                 let event = |pressed| Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
@@ -5091,7 +5307,10 @@ mod tests {
                 assert!(app.ws.exit_failure.is_none());
             } else {
                 assert!(app.ws.exit_failure.is_none());
-                assert_eq!(app.ws.failure.as_deref(), Some("historical message"));
+                assert_eq!(
+                    app.ws.failure.as_ref().map(|m| m.get(Lang::En)),
+                    Some("historical message")
+                );
             }
         }
     }
@@ -5155,8 +5374,8 @@ mod tests {
         );
         let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
         assert!(egui::Popup::is_any_open(&ctx));
-        let menu = find_text(&out, COMMAND_LABELS[6])
-            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+        let menu = find_text(&out, command_labels(Lang::En)[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), command_labels(Lang::En)[6]))
             .unwrap();
         frame(
             &mut app,
@@ -5187,7 +5406,7 @@ mod tests {
             let selected: usize = out.shapes.iter().map(|s| highlights(&s.shape)).sum();
             // 3B also displays total document length. Only the actual selection
             // status must match the painted selection cells.
-            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("選取 / Selection") && t.galley.text().contains("0x200 (512) 位址 / addresses · 0x200 (512) Bytes")));
+            let all=out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Selection") && t.galley.text().contains("0x200 (512) addresses · 0x200 (512) Bytes")));
             assert_eq!(all, selected > 2, "grid/status mismatch: {selected}");
             all
         }
@@ -5227,8 +5446,8 @@ mod tests {
             ],
         );
         let out = frame(&mut app, vec![button(p, PointerButton::Secondary, false)]);
-        let menu = find_text(&out, COMMAND_LABELS[6])
-            .or_else(|| find_text(&frame(&mut app, vec![]), COMMAND_LABELS[6]))
+        let menu = find_text(&out, command_labels(Lang::En)[6])
+            .or_else(|| find_text(&frame(&mut app, vec![]), command_labels(Lang::En)[6]))
             .unwrap();
         frame(
             &mut app,
@@ -5289,7 +5508,7 @@ mod tests {
 
         // A long failure history must not hide the Cancel button. Its painted
         // position is above the status row at wide and narrow widths.
-        app.ws.failure = Some("synthetic error history\n".repeat(25));
+        app.ws.failure = Some("synthetic error history\n".repeat(25).into());
         let rows = app.ws.active_tab().unwrap().visible_rows;
         let (release_read, cancelled) = app.ws.hold_visible_read_for_test(&ctx);
         // Keep the current layout so no genuine demand change occurs.
@@ -5297,7 +5516,7 @@ mod tests {
         for _ in 0..3 {
             out = frame(&mut app, vec![]);
         }
-        let cancel = find_text(&out, "取消 / Cancel").unwrap();
+        let cancel = find_text(&out, "Cancel").unwrap();
         let selection = out
             .shapes
             .iter()

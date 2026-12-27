@@ -91,7 +91,7 @@ fn sparse_frames_shift_delete_clear_anchor_and_append() {
     c_delete(&mut h);
     let labels = c_texts(&h.frame(vec![]));
     assert!(labels.iter().any(|l| l.contains("Removed: 0x0 (0) Bytes")));
-    h.click("刪除 / Delete 2 Bytes");
+    h.click("Delete 2 Bytes");
     c_settle(&mut h);
     hex_values(&h, 0x1000..0x1002, &[Some(0xaa), Some(0xbb)]);
     assert_eq!(h.tab().defined_count(), 2);
@@ -99,10 +99,10 @@ fn sparse_frames_shift_delete_clear_anchor_and_append() {
     hex_values(&h, 0x1000..0x1004, &[Some(0xaa), None, None, Some(0xbb)]);
     hex_select(&mut h, 0x1000, 0x1003);
     c_delete(&mut h);
-    h.click("刪除 / Delete 4 Bytes");
+    h.click("Delete 4 Bytes");
     assert!(h.app.size_dialog.is_some());
-    h.click("確認清空整份文件 / Confirm clearing the entire document");
-    h.click("刪除 / Delete 4 Bytes");
+    h.click("Confirm clearing the entire document");
+    h.click("Delete 4 Bytes");
     c_settle(&mut h);
     assert_eq!(h.tab().id, id);
     assert!(h.tab().position.bounds.is_empty());
@@ -110,11 +110,11 @@ fn sparse_frames_shift_delete_clear_anchor_and_append() {
     assert!(h.tab().position.selection.is_none());
     h.app.open_size(false);
     assert!(h.app.size_dialog.is_none());
-    h.click("編輯 / Edit");
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Edit");
+    h.click("Append at EOF");
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("33".into())]);
-    h.click("插入 / Insert 1 Bytes");
+    h.click("Insert 1 Byte");
     phase3b_wait(&mut h, |h| {
         h.app.pattern_dialog.is_none() && !h.app.ws.busy()
     });
@@ -140,13 +140,13 @@ fn sparse_frames_fill_reverse_batches_and_narrow_preview() {
     h.app
         .open_pattern(EditKind::Fill, false, false, "AA 55".into());
     h.frame(vec![]);
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     h.frame(vec![]);
     assert_eq!(orig, h.tab().position.selection);
     h.app
         .open_pattern(EditKind::Fill, false, false, "AA 55".into());
     h.app.pattern_dialog.as_mut().unwrap().name =
-        format!("C:/{}fill.hex", "long source folder/".repeat(16));
+        format!("C:/{}fill.hex", "long source folder/".repeat(16)).into();
     h.frame(vec![]);
     let p = h
         .app
@@ -161,7 +161,7 @@ fn sparse_frames_fill_reverse_batches_and_narrow_preview() {
     );
     assert_eq!(p.first, [0xaa, 0x55, 0xaa, 0x55]);
     h.scroll_pattern_labels(&["AA — — BB"]);
-    h.click("填滿選區 / Fill selection 4 Bytes");
+    h.click("Fill selection 4 Bytes");
     phase3b_wait(&mut h, |h| {
         h.app.pattern_dialog.is_none() && !h.app.ws.busy()
     });
@@ -178,9 +178,9 @@ fn sparse_frames_fill_reverse_batches_and_narrow_preview() {
     h.app
         .open_pattern(EditKind::Fill, false, false, "FF".into());
     let out = h.frame(vec![]);
-    let pos = find_text(&out, "取消 / Cancel").expect("cancel");
+    let pos = find_text(&out, "Cancel").expect("cancel");
     assert!(pos.y < h.screen.y);
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     assert!(h.app.pattern_dialog.is_none());
     assert_eq!(h.tab().defined_count(), 2);
 }
@@ -192,8 +192,8 @@ fn sparse_empty_append_requires_explicit_eof_after_dialog_changes() {
     let id = h.open("high-empty.hex", source, false);
     hex_select(&mut h, 0xffff_ffff, 0xffff_ffff);
     c_delete(&mut h);
-    h.click("確認清空整份文件 / Confirm clearing the entire document");
-    h.click("刪除 / Delete 1 Bytes");
+    h.click("Confirm clearing the entire document");
+    h.click("Delete 1 Byte");
     c_settle(&mut h);
     let summary = h.app.ws.history_summary();
     let version = h.tab().content_version();
@@ -202,51 +202,51 @@ fn sparse_empty_append_requires_explicit_eof_after_dialog_changes() {
     assert_eq!(h.app.ws.edit_target().unwrap().append, 0xffff_ffff);
     assert_eq!(
         h.app.edit_menu_disabled_hint(Command::Sequence, true),
-        "無選區 / No selection"
+        "No selection"
     );
     assert_eq!(
         h.app.edit_menu_disabled_hint(Command::Resize, false),
-        "Intel HEX · 調整大小不可用 / Resize unavailable"
+        "Intel HEX · Resize unavailable"
     );
-    h.click("編輯 / Edit");
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Edit");
+    h.click("Append at EOF");
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("FF".into())]);
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Append at EOF");
     let out = h.frame(vec![]);
     assert!(
-        find_text(&out, "無選區 / No selection").is_some(),
+        find_text(&out, "No selection").is_some(),
         "unchecked append still permits an implicit no-cursor insertion"
     );
-    assert!(find_text(&out, "游標起點 / Starting at cursor").is_none());
+    assert!(find_text(&out, "Starting at cursor").is_none());
     h.key(Key::Enter, Modifiers::NONE, None);
-    h.click("套用 / Apply");
+    h.click("Apply");
     assert!(h.app.pattern_dialog.is_some());
     assert_eq!(h.tab().content_version(), version);
     assert_eq!(h.app.ws.history_summary(), summary);
     assert!(h.tab().position.bounds.is_empty());
-    h.click("覆寫 / Overwrite");
-    h.click("插入 / Insert");
-    assert!(find_text(&h.frame(vec![]), "無選區 / No selection").is_some());
-    h.click("檔尾追加 / Append at EOF");
-    h.click("取消 / Cancel");
+    h.click("Overwrite");
+    h.click("Insert");
+    assert!(find_text(&h.frame(vec![]), "No selection").is_some());
+    h.click("Append at EOF");
+    h.click("Cancel");
     assert_eq!(h.app.ws.history_summary(), summary);
     assert!(h.tab().position.bounds.is_empty());
 
-    h.click("編輯 / Edit");
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Edit");
+    h.click("Append at EOF");
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("FF FF".into())]);
-    assert!(find_text(&h.frame(vec![]), "套用 / Apply").is_some());
+    assert!(find_text(&h.frame(vec![]), "Apply").is_some());
     assert_eq!(h.app.ws.history_summary(), summary);
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     assert_eq!(h.tab().content_version(), version);
 
-    h.click("編輯 / Edit");
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Edit");
+    h.click("Append at EOF");
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("FF".into())]);
-    h.click("插入 / Insert 1 Bytes");
+    h.click("Insert 1 Byte");
     phase3b_wait(&mut h, |h| {
         h.app.pattern_dialog.is_none() && !h.app.ws.busy()
     });
@@ -277,14 +277,14 @@ fn sparse_empty_append_requires_explicit_eof_after_dialog_changes() {
     h.key(Key::Insert, Modifiers::NONE, None);
     h.key(Key::Enter, Modifiers::NONE, None);
     assert!(h.app.pattern_dialog.is_none());
-    h.click("編輯 / Edit");
-    h.click("檔尾追加 / Append at EOF");
+    h.click("Edit");
+    h.click("Append at EOF");
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("11".into())]);
-    h.click("檔尾追加 / Append at EOF");
-    assert!(find_text(&h.frame(vec![]), "無選區 / No selection").is_some());
-    h.click("檔尾追加 / Append at EOF");
-    h.click("插入 / Insert 1 Bytes");
+    h.click("Append at EOF");
+    assert!(find_text(&h.frame(vec![]), "No selection").is_some());
+    h.click("Append at EOF");
+    h.click("Insert 1 Byte");
     phase3b_wait(&mut h, |h| {
         h.app.pattern_dialog.is_none() && !h.app.ws.busy()
     });
@@ -300,7 +300,7 @@ fn sparse_empty_append_requires_explicit_eof_after_dialog_changes() {
     h.key(Key::Enter, Modifiers::NONE, None);
     h.frame(vec![]);
     h.frame(vec![egui::Event::Text("22".into())]);
-    h.click("插入 / Insert 1 Bytes");
+    h.click("Insert 1 Byte");
     phase3b_wait(&mut h, |h| {
         h.app.pattern_dialog.is_none() && !h.app.ws.busy()
     });
@@ -428,15 +428,15 @@ fn review_visible_dialog_labels(h: &mut EditUi, required: &[&str]) -> Vec<String
     let anchor = texts
         .iter()
         .find(|(s, _)| {
-            s == "起點 (Byte) / Start"
-                || s == "HEX 序列 / HEX pattern"
+            s == "Start (Byte)"
+                || s == "HEX pattern"
                 || s == "HEX"
                 || s == "DEC"
                 || s.starts_with("Before: ")
                 || s.starts_with("After: ")
-                || s == "修改前 / Before"
-                || s == "修改後 / After"
-                || s.starts_with("保留前段 / Retained prefix:")
+                || s == "Before"
+                || s == "After"
+                || s.starts_with("Retained prefix:")
         })
         .map(|(_, p)| *p)
         .expect("visible scroll area anchor");
@@ -475,7 +475,7 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
     c_delete(&mut h);
     // Force wrapping/clipping in Linux too, without changing actual target.
     h.app.size_dialog.as_mut().unwrap().name =
-        format!("C:/{}review.hex", "long fixture folder/".repeat(18));
+        format!("C:/{}review.hex", "long fixture folder/".repeat(18)).into();
     h.frame(vec![]);
     let preview = h.app.size_dialog.as_ref().unwrap().ready_preview().unwrap();
     let sparse = preview.sparse.as_ref().unwrap();
@@ -486,14 +486,14 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
     assert_eq!(sparse.moved_segments, 1);
     let labels = review_visible_dialog_labels(
         &mut h,
-        &[edit_dialog::HEX_SHIFT_WARNING, "After: 0x1002–0x1002"],
+        &[edit_dialog::hex_shift_warning(Lang::En), "After: 0x1002–0x1002"],
     );
     assert!(!labels.iter().any(|s| s == "— — BB"));
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     hex_select(&mut h, 0x1003, 0x1003);
     c_delete(&mut h);
     h.app.size_dialog.as_mut().unwrap().name =
-        format!("C:/{}review.hex", "long fixture folder/".repeat(18));
+        format!("C:/{}review.hex", "long fixture folder/".repeat(18)).into();
     h.frame(vec![]);
     let preview = h.app.size_dialog.as_ref().unwrap().ready_preview().unwrap();
     let sparse = preview.sparse.as_ref().unwrap();
@@ -503,12 +503,12 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
     let labels = review_visible_dialog_labels(
         &mut h,
         &[
-            "處理長度 / Operation length: 0x1 (1) Bytes · 無搬移 / No movement",
-            "保留前段 / Retained prefix: 0x1000～0x1000",
+            "Operation length: 0x1 (1) Byte · No movement",
+            "Retained prefix: 0x1000～0x1000",
         ],
     );
-    assert!(!labels.iter().any(|s| s == edit_dialog::HEX_SHIFT_WARNING));
-    h.click("取消 / Cancel");
+    assert!(!labels.iter().any(|s| s == edit_dialog::hex_shift_warning(Lang::En)));
+    h.click("Cancel");
     h.open(
         "review-high.hex",
         b":02000004FFFFFC\n:01FFFC0012F2\n:01FFFF00FF02\n:00000001FF\n",
@@ -521,8 +521,8 @@ fn sparse_review_previews_show_clipped_bounds_and_shift_warnings() {
     h.frame(vec![]);
     assert!(h.app.pattern_dialog.is_some());
     let expected =
-        "位移後檔尾超界 / Shifted last address 0x100000000 exceeds 0xFFFFFFFF (shift 1 Bytes)";
+        "Shifted last address 0x100000000 exceeds 0xFFFFFFFF (shift 1 B)";
     review_visible_dialog_labels(&mut h, &[expected]);
-    h.click("取消 / Cancel");
+    h.click("Cancel");
     assert_eq!(h.tab().content_version(), 0);
 }

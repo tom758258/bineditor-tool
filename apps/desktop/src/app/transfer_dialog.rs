@@ -82,9 +82,10 @@ impl App {
             return None;
         }
         if self.ws.open_incumbent() || self.ws.queued.is_some() {
-            self.ws.record_failure(
-                "工作進行中，請稍後再試 / Work in progress. Retry when complete.".into(),
-            );
+            self.ws.record_failure(msg!(
+                "工作進行中，請稍後再試",
+                "Work in progress. Retry when complete."
+            ));
             return None;
         }
         self.ws.edit_target()
@@ -342,7 +343,7 @@ pub(super) struct TransferDialog {
     evictions: usize,
     outside: bool,
     same: bool,
-    error: Option<String>,
+    error: Option<Message>,
     unseen_preview_error: bool,
 }
 impl TransferDialog {
@@ -421,7 +422,7 @@ impl TransferDialog {
     fn observe(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
         if !ws.target_valid(self.target) {
             self.cancel(ws);
-            self.error = Some("目標已變更 / Target changed".into());
+            self.error = Some(msg!("目標已變更", "Target changed"));
             return;
         }
         if let Some(serial) = self.pending
@@ -470,14 +471,14 @@ impl TransferDialog {
         let start = match model::parse(&self.start, Radix::Hex) {
             Ok(a) => a,
             Err(e) => {
-                self.error = Some(e.into());
+                self.error = Some(e);
                 return;
             }
         };
         let fill = if self.has_gaps() && (self.fill_gaps || self.mode == EditMode::Insert) {
             let value = self.fill.trim();
             if value.len() != 2 || !value.as_bytes().iter().all(u8::is_ascii_hexdigit) {
-                self.error = Some("填值須為一個 HEX Byte / Enter 00–FF".into());
+                self.error = Some(msg!("填值須為一個 HEX 位元組（00–FF）", "Enter 00–FF"));
                 return;
             }
             Some(u8::from_str_radix(value, 16).expect("two HEX digits"))
@@ -491,13 +492,17 @@ impl TransferDialog {
         );
     }
     fn controls(&mut self, ui: &mut egui::Ui, ws: &mut Workspace, enter: bool) -> bool {
+        let lang = ws.lang;
         let mut changed = false;
         if let Some(path) = &self.path {
-            ui.label(format!("來源 / Source · {}", path.display()));
-            ui.label("磁碟版本，不含分頁未儲存的修改 / Disk version, excludes unsaved tab edits");
+            ui.label(tr!(lang, "來源 · {}", "Source · {}", path.display()));
+            ui.label(lang.text(
+                "磁碟版本，不含分頁未儲存的修改",
+                "Disk version, excludes unsaved tab edits",
+            ));
             let old = self.format;
             ui.horizontal_wrapped(|ui| {
-                for (choice, label) in FORMATS {
+                for (choice, label) in formats(lang) {
                     ui.radio_value(&mut self.format, choice, label);
                 }
             });
@@ -506,7 +511,7 @@ impl TransferDialog {
                 self.source = None;
             }
         } else {
-            ui.label("剪貼簿 / Clipboard · HEX");
+            ui.label(lang.text("剪貼簿 · HEX", "Clipboard · HEX"));
         }
         let Some(src) = self.source.as_ref() else {
             return false;
@@ -524,20 +529,36 @@ impl TransferDialog {
             origin.start(),
             origin.end() - 1
         ));
-        ui.label(format!(
-            "有效資料 / Defined {} · 跨度 / Span {} Bytes",
+        ui.label(tr!(
+            lang,
+            "有效資料 {} · 跨度 {} {}",
+            "Defined {} · Span {} {}",
             src.defined(),
-            origin.len()
+            origin.len(),
+            lang.bytes(origin.len())
         ));
         ui.horizontal_wrapped(|ui| {
             changed |= ui
-                .radio_value(&mut self.mode, EditMode::Overwrite, "覆寫 / Overwrite")
+                .radio_value(
+                    &mut self.mode,
+                    EditMode::Overwrite,
+                    lang.text("覆寫", "Overwrite"),
+                )
                 .changed();
             changed |= ui
-                .radio_value(&mut self.mode, EditMode::Insert, "插入資料 / Insert data")
+                .radio_value(
+                    &mut self.mode,
+                    EditMode::Insert,
+                    lang.text("插入資料", "Insert data"),
+                )
                 .changed();
             if ui
-                .button(format!("追加 / Append 0x{:X}", self.target.append))
+                .button(tr!(
+                    lang,
+                    "追加 0x{:X}",
+                    "Append 0x{:X}",
+                    self.target.append
+                ))
                 .clicked()
             {
                 self.mode = EditMode::Insert;
@@ -545,22 +566,25 @@ impl TransferDialog {
                 changed = true;
             }
         });
-        ui.label("起點 / Absolute Byte address (HEX)");
+        ui.label(lang.text("起點（絕對位元組位址，HEX）", "Absolute Byte address (HEX)"));
         let (mut focus, edited) = input(ui, &mut self.start, enter);
         changed |= edited;
         if self.has_gaps() {
             if self.mode == EditMode::Overwrite {
                 changed |= ui
-                    .checkbox(&mut self.fill_gaps, "填補來源空缺 / Fill source gaps")
+                    .checkbox(
+                        &mut self.fill_gaps,
+                        lang.text("填補來源空缺", "Fill source gaps"),
+                    )
                     .changed();
             }
             if self.fill_gaps || self.mode == EditMode::Insert {
-                ui.label("空缺填值 / Gap fill (00–FF)");
+                ui.label(lang.text("空缺填值 (00–FF)", "Gap fill (00–FF)"));
                 let (move_focus, edited) = input(ui, &mut self.fill, enter);
                 focus |= move_focus;
                 changed |= edited;
             } else {
-                ui.label("保留空缺位置的原值 / Keep destination at gaps");
+                ui.label(lang.text("保留空缺位置的原值", "Keep destination at gaps"));
             }
         }
         if changed {
@@ -569,10 +593,13 @@ impl TransferDialog {
         focus
     }
     fn preview(&mut self, ui: &mut egui::Ui, ws: &Workspace) {
+        let lang = ws.lang;
         if let Some(t) = ws.active_tab() {
-            ui.label(format!(
-                "目標 / Target · {} · {}",
-                t.source_label(),
+            ui.label(tr!(
+                lang,
+                "目標 · {} · {}",
+                "Target · {} · {}",
+                t.source_label().get(lang),
                 if t.format == Format::IntelHex {
                     "Intel HEX"
                 } else {
@@ -581,75 +608,95 @@ impl TransferDialog {
             ));
         }
         if let Some(error) = &self.error {
-            let row = ui.colored_label(ui.visuals().error_fg_color, error);
+            let row = ui.colored_label(ui.visuals().error_fg_color, error.get(lang));
             if ui.is_visible() && !ui.ctx().will_discard() && ui.clip_rect().contains_rect(row.rect)
             {
                 self.unseen_preview_error = false;
             }
             if self.target.bounds.is_empty() {
-                ui.label("空檔請明確追加 / Choose Append for an empty file");
+                ui.label(lang.text("空檔請明確追加", "Choose Append for an empty file"));
             }
             return;
         }
         let Some(plan) = &self.plan else {
-            ui.label("等待預覽 / Waiting for preview");
+            ui.label(lang.text("等待預覽", "Waiting for preview"));
             return;
         };
         let p = plan.preview();
         let addr = self.target.unit.display_address(p.range.start());
         ui.strong(format!(
-            "Byte 0x{:X}–0x{:X} · 0x{:X} + {} ({} B)",
+            "{} 0x{:X}–0x{:X} · 0x{:X} + {} ({} B)",
+            lang.text("位元組", "Byte"),
             p.range.start(),
             p.range.end() - 1,
             addr.address,
             addr.offset,
             self.target.unit.bytes()
         ));
-        ui.label(format!(
-            "寫入 / Write {} · 填補 / Fill {} · 區段 / Runs {}",
-            p.written, p.filled, p.segments
+        ui.label(tr!(
+            lang,
+            "寫入 {} · 填補 {} · 區段 {}",
+            "Write {} · Fill {} · Runs {}",
+            p.written,
+            p.filled,
+            p.segments
         ));
-        ui.label(format!(
-            "相異或新增 / Changed or added {} · 選區外 / Outside {}",
-            p.changed, p.outside
+        ui.label(tr!(
+            lang,
+            "相異或新增 {} · 選區外 {}",
+            "Changed or added {} · Outside {}",
+            p.changed,
+            p.outside
         ));
-        ui.label(format!(
-            "有效資料 / Defined {} → {} Bytes",
-            p.old_defined, p.new_defined
+        ui.label(tr!(
+            lang,
+            "有效資料 {} → {} {}",
+            "Defined {} → {} {}",
+            p.old_defined,
+            p.new_defined,
+            lang.bytes(p.new_defined)
         ));
-        ui.label(format!(
-            "歷史 / History {} Bytes · 淘汰 / Removed {}",
-            p.history_bytes, self.evictions
+        ui.label(tr!(
+            lang,
+            "歷史 {} {} · 淘汰 {}",
+            "History {} {} · Removed {}",
+            p.history_bytes,
+            lang.bytes(p.history_bytes),
+            self.evictions
         ));
         if let Some(r) = p.moved_range {
             ui.colored_label(
                 ui.visuals().hyperlink_color,
-                format!(
-                    "位移 / Shift 0x{:X}–0x{:X} +{} · {} Bytes / {} runs",
+                tr!(
+                    lang,
+                    "位移 0x{:X}–0x{:X} +{} · {} {} / {} {}",
+                    "Shift 0x{:X}–0x{:X} +{} · {} {} / {} {}",
                     r.start(),
                     r.end() - 1,
                     p.range.len(),
                     p.moved,
-                    p.moved_segments
+                    lang.bytes(p.moved),
+                    p.moved_segments,
+                    lang.text("段", if p.moved_segments == 1 { "run" } else { "runs" })
                 ),
             );
-            ui.label(edit_dialog::HEX_SHIFT_WARNING);
+            ui.label(edit_dialog::hex_shift_warning(lang));
         } else if p.mode == EditMode::Insert {
-            ui.label("無搬移 / No movement");
+            ui.label(lang.text("無搬移", "No movement"));
         }
         let cell = |b: Option<u8>| b.map_or_else(|| "—".into(), |b| format!("{b:02X}"));
         let mut previous = p.range.start();
         for &(a, before, after, write) in &p.samples {
             if a > previous {
-                ui.label(format!("… {} Bytes", a - previous));
+                ui.label(format!("… {} {}", a - previous, lang.bytes(a - previous)));
             }
             let insert = p.mode == EditMode::Insert;
             let (color, label) = if !write {
-                (ui.visuals().weak_text_color(), "保留 / Keep")
+                (ui.visuals().weak_text_color(), lang.text("保留", "Keep"))
             } else if insert || before.is_none() {
-                (edit_color(ui, true), "新增 / Add")
+                (edit_color(ui, true), lang.text("新增", "Add"))
             } else {
-                (edit_color(ui, false), "覆寫 / Write")
+                (edit_color(ui, false), lang.text("覆寫", "Write"))
             };
             ui.colored_label(
                 color,
@@ -669,6 +716,7 @@ impl TransferDialog {
         ime: bool,
         allow: bool,
     ) -> DialogAction {
+        let lang = ws.lang;
         let ctx = ui.ctx().clone();
         let was_pending = self.pending.is_some();
         let mut focus = false;
@@ -701,8 +749,10 @@ impl TransferDialog {
             && let Some(progress) = ws.progress()
         {
             let stage = progress.value.map_or_else(String::new, |p| match p.total {
-                Some(total) => format!("{} · {} / {total}", stage_label(p.stage), p.processed),
-                None => format!("{} · {}", stage_label(p.stage), p.processed),
+                Some(total) => {
+                    format!("{} · {} / {total}", stage_label(lang, p.stage), p.processed)
+                }
+                None => format!("{} · {}", stage_label(lang, p.stage), p.processed),
             });
             ui.label(format!("{stage} · {:.1}s", progress.elapsed.as_secs_f64()));
         }
@@ -716,7 +766,10 @@ impl TransferDialog {
                 !ws.field_submit_blocked,
                 egui::Checkbox::new(
                     &mut self.same,
-                    "確認由目前文件的磁碟原檔匯入 / Import from this document's disk file",
+                    lang.text(
+                        "確認由目前文件的磁碟原檔匯入",
+                        "Import from this document's disk file",
+                    ),
                 ),
             );
         }
@@ -726,7 +779,12 @@ impl TransferDialog {
                 !ws.field_submit_blocked,
                 egui::Checkbox::new(
                     &mut self.outside,
-                    format!("確認選區外寫入 / Confirm outside selection · {outside} Bytes"),
+                    tr!(
+                        lang,
+                        "確認選區外寫入 · {outside} {}",
+                        "Confirm outside selection · {outside} {}",
+                        lang.bytes(outside)
+                    ),
                 ),
             );
         }
@@ -740,17 +798,17 @@ impl TransferDialog {
                 && (!same || self.same)
                 && (outside == 0 || self.outside);
             let label = self.plan.as_ref().map_or_else(
-                || "套用 / Apply".into(),
+                || lang.text("套用", "Apply").into(),
                 |p| {
                     let p = p.preview();
                     let mode = match p.mode {
-                        EditMode::Overwrite => "覆寫 / Overwrite",
+                        EditMode::Overwrite => lang.text("覆寫", "Overwrite"),
                         EditMode::Insert if p.range.start() == self.target.append => {
-                            "追加 / Append"
+                            lang.text("追加", "Append")
                         }
-                        EditMode::Insert => "插入 / Insert",
+                        EditMode::Insert => lang.text("插入", "Insert"),
                     };
-                    format!("{mode} {} Bytes", p.written)
+                    format!("{mode} {} {}", p.written, lang.bytes(p.written))
                 },
             );
             let response = ui.add_enabled(enabled, egui::Button::new(label));
@@ -773,12 +831,12 @@ impl TransferDialog {
                     }
                 }
             }
-            if ui.button("取消 / Cancel").clicked() {
+            if ui.button(lang.text("取消", "Cancel")).clicked() {
                 action = DialogAction::Close;
             }
             if self.error.is_some()
                 && (self.path.is_some() || self.source.is_some())
-                && ui.button("重新預覽 / Retry").clicked()
+                && ui.button(lang.text("重新預覽", "Retry")).clicked()
             {
                 self.retry(ws);
                 ctx.request_repaint();

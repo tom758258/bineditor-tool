@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+sys-locale = "0.3.2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 bineditor-tool-core = { path = "../../crates/bineditor-tool-core" }
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "x11", "wayland", "system_fonts", "clipboard"] }
