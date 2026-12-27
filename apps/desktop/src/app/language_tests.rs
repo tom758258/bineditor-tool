@@ -245,6 +245,36 @@ fn language_stage_and_error_details() {
 }
 
 #[test]
+fn language_non_regular_source_and_os_diagnostics() {
+    use bineditor_tool_core::SourceInfo;
+    let temp = crate::workspace::tests::Temp::new();
+    let path = temp.0.join("source.bin");
+    std::fs::write(&path, [0xa5]).unwrap();
+    let source = SourceInfo::probe(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    let errors = || {
+        [
+            SourceInfo::probe(&path).unwrap_err(),
+            source.verify_snapshot().unwrap_err(),
+        ]
+    };
+    let os = std::fs::metadata(&path).unwrap_err().to_string();
+    for error in errors() {
+        let message = Message::error(&error);
+        assert!(message.zh.contains(&os) && message.en.contains(&os));
+    }
+
+    std::fs::create_dir(&path).unwrap();
+    for error in errors() {
+        let message = Message::error(&error);
+        assert!(message.zh.contains("一般檔案") && !message.zh.contains("系統"));
+        assert!(!message.zh.chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(message.en.contains("regular file") && !message.en.contains("OS:"));
+    }
+}
+
+#[test]
 fn language_background_copy_across_unrelated_close_and_paste() {
     for discard in [None, Some(false), Some(true)] {
         let mut h = EditUi::new();

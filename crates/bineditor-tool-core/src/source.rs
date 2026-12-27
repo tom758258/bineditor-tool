@@ -57,14 +57,43 @@ fn identity(file: &File) -> std::io::Result<FileIdentity> {
     })
 }
 
+#[derive(Debug)]
+struct NotRegularFile;
+
+impl std::fmt::Display for NotRegularFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("source is not a regular file")
+    }
+}
+
+impl std::error::Error for NotRegularFile {}
+
+impl Error {
+    /// Distinguish our file-type check from OS errors with the same I/O kind.
+    pub fn is_non_regular_source(&self) -> bool {
+        match self {
+            Self::Io { source, .. } | Self::SourceCheck(source) => {
+                source.get_ref().is_some_and(|e| e.is::<NotRegularFile>())
+            }
+            _ => false,
+        }
+    }
+}
+
+fn require_regular(metadata: &fs::Metadata) -> std::io::Result<()> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            NotRegularFile,
+        ))
+    }
+}
+
 fn snapshot(file: &File) -> std::io::Result<Snapshot> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "source is not a regular file",
-        ));
-    }
+    require_regular(&metadata)?;
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     Ok(Snapshot {
@@ -79,12 +108,7 @@ fn snapshot(file: &File) -> std::io::Result<Snapshot> {
 fn open_regular(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     // Reject e.g. directories and FIFOs before opening. O_NONBLOCK also protects
     // the Unix race between this check and opening a newly substituted FIFO.
-    if !fs::metadata(path)?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "source is not a regular file",
-        ));
-    }
+    require_regular(&fs::metadata(path)?)?;
     options.read(true);
     #[cfg(unix)]
     {
@@ -92,12 +116,7 @@ fn open_regular(path: &Path, options: &mut OpenOptions) -> std::io::Result<File>
         options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "source is not a regular file",
-        ));
-    }
+    require_regular(&file.metadata()?)?;
     Ok(file)
 }
 

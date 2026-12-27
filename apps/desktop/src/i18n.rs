@@ -108,6 +108,12 @@ impl Lang {
             SourceChanged => self
                 .text("來源已變更，請重新選取", "Source changed. Select it again.")
                 .into(),
+            SourceCheck(_) if e.is_non_regular_source() => self
+                .text(
+                    "來源並非一般檔案，請重新選取後再查驗",
+                    "Cannot verify source: not a regular file. Select another file.",
+                )
+                .into(),
             SourceCheck(source) => tr!(
                 self,
                 "無法查驗來源，請重新選取（系統：{source}）",
@@ -142,6 +148,12 @@ impl Lang {
                     range(bounds)
                 )
             }
+            Io { .. } if e.is_non_regular_source() => self
+                .text(
+                    "來源並非一般檔案，請重新選取",
+                    "Source is not a regular file. Select another file.",
+                )
+                .into(),
             Io { operation, source } => {
                 let zh = match *operation {
                     "resolve path" => "解析路徑",
