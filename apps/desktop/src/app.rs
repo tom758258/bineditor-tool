@@ -10,6 +10,12 @@ use bineditor_tool_core::{
 };
 mod edit_dialog;
 mod size_dialog;
+mod transfer_dialog;
+use crate::workspace::EditTarget;
+use transfer_dialog::TransferDialog;
+const IMPORT: &str = "匯入檔案 / Import file (Ctrl+I)";
+const COPY: &str = "複製 HEX / Copy HEX (Ctrl+C)";
+const PASTE: &str = "貼上 HEX / Paste HEX (Ctrl+V)";
 use edit_dialog::{DialogAction, EditKind, NewDialog, PatternDialog};
 use eframe::egui::{
     self, FontData, FontDefinitions, FontFamily, Id, Key, Modifiers, ThemePreference,
@@ -30,6 +36,8 @@ fn stage_label(stage: Stage) -> &'static str {
         Stage::PrepareEdit => "準備修改 / Preparing edit",
         Stage::CreateDocument => "建立文件 / Creating document",
         Stage::PreviewEdit => "準備預覽 / Preparing preview",
+        Stage::ValidateHexText => "查驗 HEX 文字 / Validate text bytes",
+        Stage::DecodeHexText => "讀取 HEX 文字 / Decode text bytes",
     }
 }
 
@@ -95,6 +103,9 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Open(bool),
+    Import,
+    Copy,
+    Paste,
     Close(Close),
     Cycle(bool),
     Jump,
@@ -230,6 +241,7 @@ enum PendingDialog {
     New(NewDialog),
     Pattern(Box<PatternDialog>),
     Size(Box<SizeDialog>),
+    Transfer(Box<TransferDialog>),
 }
 struct Picker {
     join: JoinHandle<Option<Result<OpenRequest, String>>>,
@@ -245,6 +257,8 @@ pub(crate) struct App {
     system_theme: crate::linux_theme::SystemTheme,
     open_options: Option<OpenOptions>,
     picker: Option<Picker>,
+    import_target: Option<EditTarget>,
+    transfer: Option<TransferDialog>,
     pending_open: Option<OpenRequest>,
     number: Option<NumberDialog>,
     new_dialog: Option<NewDialog>,
@@ -252,6 +266,8 @@ pub(crate) struct App {
     size_dialog: Option<SizeDialog>,
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
+    paste_after_write: Option<(Id, usize)>,
+    paste_selection: Option<(Id, Option<egui::text::CCursorRange>)>,
     focus_grid: bool,
     was_focused: bool,
     ime: bool,
@@ -311,6 +327,8 @@ impl App {
             system_theme: crate::linux_theme::SystemTheme::new(_ctx),
             open_options: None,
             picker: None,
+            import_target: None,
+            transfer: None,
             pending_open: None,
             number: None,
             new_dialog: None,
@@ -318,6 +336,8 @@ impl App {
             size_dialog: None,
             pending_dialog: None,
             pending_error: None,
+            paste_after_write: None,
+            paste_selection: None,
             focus_grid: false,
             was_focused: true,
             ime: false,
@@ -334,6 +354,7 @@ impl App {
             || self.number.is_some()
             || self.new_dialog.is_some()
             || self.pattern_dialog.is_some()
+            || self.transfer.is_some()
             || self.size_dialog.is_some()
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
@@ -513,6 +534,26 @@ impl App {
             Command::Append => self.open_pattern(EditKind::Insert, false, true, String::new()),
             Command::Delete => self.open_size(true),
             Command::Resize => self.open_size(false),
+            Command::Copy => {
+                self.ws.copy(ctx);
+                self.focus_grid = true;
+            }
+            Command::Import | Command::Paste => {
+                if let Some(target) = self.transfer_target() {
+                    if command == Command::Import {
+                        self.import_target = Some(target);
+                        self.open_picker(
+                            OpenOptions {
+                                read_only: true,
+                                ..Default::default()
+                            },
+                            ctx,
+                        );
+                    } else {
+                        self.open_paste(target, None, ctx);
+                    }
+                }
+            }
             Command::Open(read_only) => {
                 if self.ws.queued.is_some() {
                     self.ws.record_failure(
@@ -593,7 +634,15 @@ impl App {
         ctx.request_repaint();
     }
     fn keys(&mut self, ctx: &egui::Context) {
-        let events = ctx.input(|i| i.events.clone());
+        // A paste can contain millions of characters. Move it only when the
+        // grid owns the command, leaving text widgets' events untouched.
+        let events = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter(|e| !matches!(e, egui::Event::Paste(_) | egui::Event::PasteImage(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         for event in &events {
             if let egui::Event::Ime(e) = event {
                 match e {
@@ -613,6 +662,34 @@ impl App {
             // This frame belonged to the open menu. Do not replay the
             // consumed Escape (or other captured menu keys) against the grid.
             return;
+        }
+        if self.modal() && ctx.input(|i| i.focused) && !self.ime && !egui::Popup::is_any_open(ctx) {
+            if self.transfer.is_some()
+                && self.ws.tabs.len() > 1
+                && !events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                && let Some(back) = events.iter().find_map(|e| match e {
+                    egui::Event::Key {
+                        key: Key::Tab,
+                        modifiers,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } if modifiers.ctrl => Some(modifiers.shift),
+                    _ => None,
+                })
+            {
+                self.transfer.take().unwrap().cancel(&mut self.ws);
+                self.execute(Command::Cycle(back), ctx);
+                return;
+            }
+            if self.number.is_some()
+                || self.new_dialog.is_some()
+                || self.pattern_dialog.is_some()
+                || self.size_dialog.is_some()
+                || self.transfer.is_some()
+            {
+                self.route_text_clipboard(ctx);
+            }
         }
         if self.modal() || self.ime || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
             self.cancel_edit();
@@ -638,11 +715,73 @@ impl App {
             self.cancel_edit();
             return;
         }
-        let non_typing_text = events.iter().any(|e| match e {
-            egui::Event::Paste(_) | egui::Event::PasteImage(_) => true,
-            egui::Event::Text(text) => text.len() != 1,
-            _ => false,
+        let tab_command = events.iter().any(|event| {
+            matches!(event,
+                egui::Event::Key { key: Key::Tab | Key::W, pressed: true, modifiers, .. }
+                    if modifiers.ctrl
+            )
         });
+        let shortcut = !pointer_pressed && !has_plain_tab && !tab_command;
+        if grid && shortcut {
+            let clipboard = ctx.input_mut(|i| {
+                let at = i.events.iter().position(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Paste(_) | egui::Event::PasteImage(_) | egui::Event::Copy
+                    )
+                })?;
+                // A supplied paste can predate a Copy earlier in this batch.
+                // Let the keyboard path handle those commands in order.
+                if matches!(i.events[at], egui::Event::Paste(_)) {
+                    let first = i.events[..at].iter().find_map(|e| match e {
+                        egui::Event::Key {
+                            key: key @ (Key::C | Key::V),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: m,
+                            ..
+                        } if m.ctrl && !m.shift && !m.alt && !m.mac_cmd => Some(*key),
+                        _ => None,
+                    });
+                    if first == Some(Key::C) {
+                        return None;
+                    }
+                }
+                let event = i.events.remove(at);
+                i.events.retain(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::Copy
+                            | egui::Event::Paste(_)
+                            | egui::Event::PasteImage(_)
+                            | egui::Event::Key {
+                                key: Key::C | Key::V,
+                                pressed: true,
+                                ..
+                            }
+                    )
+                });
+                Some(event)
+            });
+            if let Some(event) = clipboard {
+                self.cancel_edit();
+                match event {
+                    egui::Event::Copy => self.execute(Command::Copy, ctx),
+                    egui::Event::Paste(text) => {
+                        if let Some(target) = self.transfer_target() {
+                            self.open_paste(target, Some(text), ctx);
+                        }
+                    }
+                    _ => self
+                        .ws
+                        .record_failure("請貼上 HEX 文字 / Paste HEX text only".into()),
+                }
+                return;
+            }
+        }
+        let non_typing_text = events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(text) if text.len() != 1));
         if pointer_pressed || ime_frame || (!grid && !grid_escape) {
             self.cancel_edit();
         }
@@ -685,6 +824,9 @@ impl App {
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
+                        (Key::I, false) if shortcut => Some(Command::Import),
+                        (Key::C, false) if grid && shortcut => Some(Command::Copy),
+                        (Key::V, false) if grid && shortcut => Some(Command::Paste),
                         (Key::N, false) => Some(Command::New),
                         (Key::R, false) => Some(Command::Repeat(EditKind::Overwrite)),
                         (Key::S, _) => {
@@ -874,9 +1016,14 @@ impl App {
                         ui.close()
                     }
                 }
+                if ui.add_enabled(enabled, egui::Button::new(COPY)).clicked() {
+                    command = Some(Command::Copy);
+                    ui.close();
+                }
                 if editable && enabled {
                     ui.separator();
                     for (label, c) in [
+                        (PASTE, Command::Paste),
                         (
                             "重複寫入 / Repeat write",
                             Command::Repeat(EditKind::Overwrite),
@@ -903,12 +1050,17 @@ impl App {
         (command, shown)
     }
     fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
+        let import = self.import_target.is_some();
         let repaint = ctx.clone();
         match thread::Builder::new()
             .name("native-file-picker".into())
             .spawn(move || {
                 let selected = rfd::FileDialog::new()
-                    .set_title("Open BIN or Intel HEX / 開啟檔案")
+                    .set_title(if import {
+                        "Import BIN or Intel HEX / 匯入檔案"
+                    } else {
+                        "Open BIN or Intel HEX / 開啟檔案"
+                    })
                     .pick_file()
                     .map(|path| {
                         let name = path
@@ -928,15 +1080,19 @@ impl App {
                     ignored: false,
                 })
             }
-            Err(e) => self
-                .ws
-                .record_failure(format!("無法啟動選檔 / Cannot start file picker: {e}")),
+            Err(e) => {
+                self.import_target = None;
+                self.ws.unseen_transfer_failure(format!(
+                    "無法啟動選檔 / Cannot start file picker: {e}"
+                ));
+            }
         }
     }
     fn poll_picker(&mut self, ctx: &egui::Context) {
         if self.picker.as_ref().is_some_and(|p| p.join.is_finished()) {
             let picker = self.picker.take().unwrap();
             let result = picker.join.join();
+            let import = self.import_target.take();
             self.focus_grid = true;
             if self.ws.picker_exit_pending() {
                 let failure = match result {
@@ -945,16 +1101,26 @@ impl App {
                     _ => None,
                 };
                 if let Some(error) = failure {
-                    self.ws.record_failure(error);
+                    self.ws.unseen_transfer_failure(error);
                 }
             } else if !picker.ignored {
                 match result {
+                    Ok(Some(Ok(r))) if import.is_some() => {
+                        let target = import.unwrap();
+                        if self.ws.target_valid(target) {
+                            self.transfer = Some(TransferDialog::file(target, r));
+                            ctx.request_repaint();
+                        } else {
+                            self.ws
+                                .unseen_transfer_failure("目標已變更 / Target changed".into());
+                        }
+                    }
                     Ok(Some(Ok(r))) => {
                         if self.ws.queued.is_some()
                             || self.pending_open.is_some()
                             || self.ws.closing()
                         {
-                            self.ws.record_failure(
+                            self.ws.unseen_transfer_failure(
                                 "已有等候開啟或正在關閉 / A request is waiting or closing".into(),
                             );
                         } else if self.ws.open_incumbent() {
@@ -963,13 +1129,13 @@ impl App {
                             self.ws.launch_open(r, ctx)
                         }
                     }
-                    Ok(Some(Err(e))) => self.ws.record_failure(e),
+                    Ok(Some(Err(e))) => self.ws.unseen_transfer_failure(e),
                     Ok(None) => self
                         .ws
                         .success("未選取檔案；可再試 / No file selected; retry available"),
                     Err(_) => self
                         .ws
-                        .record_failure("選檔工作異常結束 / File picker failed".into()),
+                        .unseen_transfer_failure("選檔工作異常結束 / File picker failed".into()),
                 }
             }
             if self.ws.picker_exit_pending() {
@@ -1094,6 +1260,16 @@ impl App {
                         command = Some(Command::New);
                         ui.close();
                     }
+                    if ui
+                        .add_enabled(
+                            editable && settings && !self.ws.open_incumbent(),
+                            egui::Button::new(IMPORT),
+                        )
+                        .clicked()
+                    {
+                        command = Some(Command::Import);
+                        ui.close();
+                    }
                     for (i, c, available) in [
                         (0, Command::Open(false), true),
                         (1, Command::Open(true), true),
@@ -1116,6 +1292,16 @@ impl App {
                 });
                 ui.menu_button("編輯 / Edit", |ui| {
                     for (label, c, allowed) in [
+                        (
+                            COPY,
+                            Command::Copy,
+                            self.ws.copy_target().is_some() && !self.ws.open_incumbent(),
+                        ),
+                        (
+                            PASTE,
+                            Command::Paste,
+                            editable && settings && !self.ws.open_incumbent(),
+                        ),
                         (
                             "覆寫／插入 / Toggle mode (Insert)",
                             Command::ToggleMode,
@@ -1361,7 +1547,7 @@ impl App {
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let mut select = None;
         let mut close = None;
-        let enabled = !self.modal();
+        let enabled = !self.modal() || self.transfer.is_some() && !self.ime;
         ui.add_enabled_ui(enabled, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt("tab-strip")
@@ -1409,6 +1595,11 @@ impl App {
                     })
                 })
         });
+        if (select.is_some() && select != self.ws.active || close.is_some())
+            && let Some(mut dialog) = self.transfer.take()
+        {
+            dialog.cancel(&mut self.ws);
+        }
         if let Some(id) = select {
             self.ws.switch(id);
             self.grid.reset();
@@ -1427,7 +1618,7 @@ impl App {
                 .inner
                 .clicked()
         {
-            self.ws.failure = None;
+            self.ws.dismiss_failures();
         }
         if self
             .ws
@@ -1451,9 +1642,39 @@ impl App {
             self.ws.queued = None;
         }
     }
-    fn work_status(&self, ui: &mut egui::Ui) {
+    fn failure_rows(ui: &mut egui::Ui, error: &str) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        for line in error.split_inclusive('\n') {
+            let text =
+                egui::RichText::new(line.trim_end_matches('\n')).color(ui.visuals().error_fg_color);
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui,
+                None,
+                ui.available_width(),
+                egui::FontSelection::Default,
+            );
+            let origin = ui.label(galley.clone()).rect.min;
+            let end = offset + line.len();
+            for (i, row) in galley.rows.iter().enumerate() {
+                let next = if i + 1 == galley.rows.len() {
+                    end
+                } else {
+                    offset + row.glyphs.iter().map(|g| g.chr.len_utf8()).sum::<usize>()
+                };
+                let rect = row.rect().translate(origin.to_vec2());
+                if ui.is_visible() && ui.clip_rect().contains_rect(rect) {
+                    rows.push((offset..next, rect));
+                }
+                offset = next;
+            }
+        }
+        rows
+    }
+    fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+        let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            rows = Self::failure_rows(ui, error);
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice);
         }
@@ -1470,6 +1691,38 @@ impl App {
                 .to_string_lossy();
             ui.label(format!("一件等候 / One waiting · {name}"));
         }
+        rows
+    }
+    fn acknowledge_status(
+        &mut self,
+        ctx: &egui::Context,
+        mut rows: Vec<(std::ops::Range<usize>, egui::Rect)>,
+    ) {
+        if rows.is_empty() || ctx.will_discard() {
+            return;
+        }
+        // Use the current layout and paint list. Area memory also contains
+        // windows that closed since the previous frame.
+        let windows = ctx.memory(|m| {
+            m.layer_ids()
+                .filter(|layer| {
+                    layer.order > egui::Order::Background && m.areas().is_visible(layer)
+                })
+                .filter_map(|layer| m.area_rect(layer.id).map(|rect| (layer, rect)))
+                .collect::<Vec<_>>()
+        });
+        ctx.graphics(|g| {
+            for (layer, rect) in windows {
+                if g.get(layer).is_some_and(|paint| !paint.is_empty()) {
+                    rows.retain(|(_, row)| !rect.intersects(*row));
+                }
+            }
+        });
+        // A hidden line can split a run of visible messages.
+        for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
+            self.ws
+                .status_presented(run[0].0.start..run.last().unwrap().0.end);
+        }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
         // Stable, non-scrolling row: long filenames and accumulated errors
@@ -1484,6 +1737,7 @@ impl App {
                         && ((self.pending_dialog.is_some()
                             && self.pending_error.is_none()
                             && !self.modal())
+                            || self.transfer.is_some()
                             || self
                                 .pattern_dialog
                                 .as_ref()
@@ -1687,6 +1941,7 @@ impl App {
         let popup_escape = escape_pressed
             && (self.new_dialog.is_some()
                 || self.pattern_dialog.is_some()
+                || self.transfer.is_some()
                 || self.size_dialog.is_some())
             && egui::Popup::is_any_open(ctx);
         if popup_escape {
@@ -1709,7 +1964,15 @@ impl App {
                             ui.label(name);
                         }
                         if let Some(error) = &self.ws.exit_failure {
-                            ui.colored_label(ui.visuals().error_fg_color, error);
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let rows = Self::failure_rows(ui, error);
+                            if which == Close::Exit && !ctx.will_discard() {
+                                for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
+                                    self.ws.exit_errors_presented(
+                                        run[0].0.start..run.last().unwrap().0.end,
+                                    );
+                                }
+                            }
                         }
                     });
                 if ui.button("取消 / Cancel").clicked() {
@@ -1749,9 +2012,10 @@ impl App {
                 if ui.button("等待後關閉 / Wait then close").clicked() {
                     answer = Some(Some(false))
                 }
-                if ui
-                    .button("取消工作並關閉 / Cancel work then close")
-                    .clicked()
+                if !(matches!(which, Close::All | Close::Exit) && self.ws.cut_pending())
+                    && ui
+                        .button("取消工作並關閉 / Cancel work then close")
+                        .clicked()
                 {
                     answer = Some(Some(true))
                 }
@@ -1788,6 +2052,36 @@ impl App {
                 DialogAction::Close => self.focus_grid = true,
                 DialogAction::Pending => {
                     self.pending_dialog = Some(PendingDialog::New(d));
+                    self.pending_error = None;
+                    self.focus_grid = true;
+                }
+            }
+            return;
+        }
+        if let Some(mut d) = self.transfer.take() {
+            let mut action = DialogAction::Keep;
+            let title = if d.path.is_some() { IMPORT } else { PASTE };
+            let width = (ctx.content_rect().width() - 56.).clamp(240., 1000.);
+            egui::Window::new(title)
+                .id(Id::unique("transfer-dialog"))
+                .collapsible(false)
+                .resizable(false)
+                .default_width(width)
+                .show(ctx, |ui| {
+                    ui.set_width(width);
+                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                });
+            if escape && !matches!(action, DialogAction::Pending) {
+                action = DialogAction::Close;
+            }
+            match action {
+                DialogAction::Keep => self.transfer = Some(d),
+                DialogAction::Close => {
+                    d.cancel(&mut self.ws);
+                    self.focus_grid = true;
+                }
+                DialogAction::Pending => {
+                    self.pending_dialog = Some(PendingDialog::Transfer(Box::new(d)));
                     self.pending_error = None;
                     self.focus_grid = true;
                 }
@@ -1994,7 +2288,7 @@ impl App {
                     changed = true;
                 }
                 ui.label("起點 / Start");
-                let field = ui.text_edit_singleline(&mut d.start);
+                let field = edit_dialog::singleline(ui, &mut d.start);
                 if !ui.memory(|m| m.focused().is_some()) {
                     field.request_focus();
                 }
@@ -2007,9 +2301,9 @@ impl App {
                     } else {
                         "長度 / Length (addresses)"
                     });
-                    changed |= ui.text_edit_singleline(&mut d.end).changed();
+                    changed |= edit_dialog::singleline(ui, &mut d.end).changed();
                 }
-                if changed {
+                if changed || self.ws.field_submit_blocked {
                     d.reset_confirmation();
                 }
                 let calculated = d.calculate();
@@ -2034,7 +2328,7 @@ impl App {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            calculated.is_ok() && !self.ime,
+                            calculated.is_ok() && !self.ime && !self.ws.field_submit_blocked,
                             egui::Button::new(if d.confirm.is_some() {
                                 "確認擴大 / Confirm expansion"
                             } else {
@@ -2101,6 +2395,7 @@ impl App {
         if self.pending_error.is_some()
             && (match self.pending_dialog.as_ref() {
                 Some(PendingDialog::Pattern(d)) => Some(d.target.id),
+                Some(PendingDialog::Transfer(d)) => Some(d.target.id),
                 Some(PendingDialog::Size(d)) => Some(d.target.id),
                 _ => None,
             })
@@ -2124,6 +2419,7 @@ impl App {
         }
         let mut retry = false;
         let mut dismiss = false;
+        let mut shown = false;
         egui::Window::new("工作進行中 / Edit work")
             .id(Id::unique(("pending-edit-dialog", serial)))
             .collapsible(false)
@@ -2132,6 +2428,7 @@ impl App {
                 if let Some(e) = &self.pending_error {
                     let target = match self.pending_dialog.as_ref() {
                         Some(PendingDialog::Pattern(d)) => Some((d.target, d.name.as_str())),
+                        Some(PendingDialog::Transfer(d)) => Some((d.target, "")),
                         Some(PendingDialog::Size(d)) => Some((d.target, d.name.as_str())),
                         _ => None,
                     };
@@ -2139,7 +2436,8 @@ impl App {
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() * 0.45).clamp(1., 220.))
                         .show(ui, |ui| {
-                            ui.colored_label(ui.visuals().error_fg_color, e);
+                            let row = ui.colored_label(ui.visuals().error_fg_color, e);
+                            shown = ui.is_visible() && ui.clip_rect().contains_rect(row.rect);
                             if let Some((target, name)) = target {
                                 ui.label(format!(
                                     "目標 / Target: {}",
@@ -2188,9 +2486,15 @@ impl App {
                     }
                 }
             });
+        if matches!(self.pending_dialog, Some(PendingDialog::Transfer(_)))
+            && (dismiss || retry || shown && !ctx.will_discard())
+        {
+            self.ws.transfer_error_presented();
+        }
         if retry {
             let target = match self.pending_dialog.as_ref() {
                 Some(PendingDialog::Pattern(d)) => Some(d.target),
+                Some(PendingDialog::Transfer(d)) => Some(d.target),
                 Some(PendingDialog::Size(d)) => Some(d.target),
                 _ => None,
             };
@@ -2220,6 +2524,10 @@ impl App {
                     self.grid.reset();
                     self.focus_grid = true;
                 }
+                Some(PendingDialog::Transfer(mut d)) => {
+                    d.retry(&mut self.ws);
+                    self.transfer = Some(*d);
+                }
                 Some(PendingDialog::Size(mut d)) => {
                     d.retry(error);
                     self.size_dialog = Some(*d);
@@ -2245,6 +2553,9 @@ impl App {
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
                 self.open_options = None;
+                if let Some(mut d) = self.transfer.take() {
+                    d.cancel(&mut self.ws);
+                }
                 self.number = None;
                 self.new_dialog = None;
                 if let Some(mut d) = self.pattern_dialog.take() {
@@ -2319,6 +2630,7 @@ impl App {
         } else {
             None
         };
+        self.check_field_focus(&ctx);
         self.keys(&ctx);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
@@ -2456,14 +2768,16 @@ impl App {
         // Summary, warning and actions are outside the message viewport.
         // A full-width message can wrap and scroll without obscuring them.
         let body_height = status_ui.available_height().max(1.0);
-        egui::ScrollArea::vertical()
+        let status_rows = egui::ScrollArea::vertical()
             .id_salt("status-messages")
             .max_height(body_height)
             .auto_shrink([false, false])
-            .show(&mut status_ui, |ui| self.work_status(ui));
+            .show(&mut status_ui, |ui| self.work_status(ui))
+            .inner;
         if self.modal() {
             self.dialogs(&ctx)
         }
+        self.check_paste_selection(&ctx);
         // First route current input and retire stale demands, then collect
         // workers. This avoids a late count/error taking precedence over a
         // selection change delivered in the same frame. Both grid and status
@@ -2474,6 +2788,18 @@ impl App {
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
         self.pending_edit_window(&ctx);
+        self.acknowledge_status(&ctx, status_rows);
+        if ctx.output(|o| {
+            o.commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+        }) {
+            self.ws.supersede_copy();
+        } else if let Some((id, count)) = self.paste_after_write.take() {
+            // No selection produced a write. Queue the paste before polling
+            // so a failed earlier write can still cancel its dependent read.
+            self.read_field_pastes(id, count, &ctx);
+        }
         self.ws.poll(&ctx);
         self.poll_picker(&ctx);
         self.collect_edit_completion();
@@ -2496,6 +2822,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame(ui);
+        self.send_text_output(ui.ctx());
     }
 }
 
@@ -2729,6 +3056,7 @@ mod tests {
     include!("app/phase3c_tests.rs");
     include!("app/sparse_edit_tests.rs");
     include!("app/status_review_tests.rs");
+    include!("app/transfer_tests.rs");
     #[test]
     fn toolbar_undo_click_cancels_draft_before_committed_history() {
         let mut h = EditUi::new();
@@ -3542,6 +3870,7 @@ mod tests {
         ctx.fonts_mut(|f| {
             let ui=FontId::proportional(14.0);
             for label in COMMAND_LABELS.into_iter()
+                .chain([stage_label(Stage::ValidateHexText), stage_label(Stage::DecodeHexText)])
                 .chain(GRID_LABELS)
                 .chain(EDIT_LABELS)
                 .chain([MEMORY_NOTICE,"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])

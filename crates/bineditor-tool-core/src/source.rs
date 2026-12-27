@@ -76,7 +76,7 @@ fn snapshot(file: &File) -> std::io::Result<Snapshot> {
     })
 }
 
-fn open_regular(path: &Path) -> std::io::Result<File> {
+fn open_regular(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     // Reject e.g. directories and FIFOs before opening. O_NONBLOCK also protects
     // the Unix race between this check and opening a newly substituted FIFO.
     if !fs::metadata(path)?.is_file() {
@@ -85,7 +85,6 @@ fn open_regular(path: &Path) -> std::io::Result<File> {
             "source is not a regular file",
         ));
     }
-    let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
@@ -124,7 +123,8 @@ impl SourceInfo {
 
     pub(crate) fn open(path: &Path) -> Result<(File, Self), Error> {
         let path = std::path::absolute(path).map_err(|e| Error::io("resolve path", e))?;
-        let file = open_regular(&path).map_err(|e| Error::io("open source", e))?;
+        let file = open_regular(&path, &mut OpenOptions::new())
+            .map_err(|e| Error::io("open source", e))?;
         let baseline = snapshot(&file).map_err(|e| Error::io("identify source", e))?;
         let canonical_path = fs::canonicalize(&path).map_err(|e| Error::io("resolve source", e))?;
         let info = Self {
@@ -146,12 +146,60 @@ impl SourceInfo {
             (self.path.as_os_str() != self.canonical_path.as_os_str())
                 .then_some(&self.canonical_path),
         ) {
-            let named = open_regular(path).map_err(Error::SourceCheck)?;
+            let named = open_regular(path, &mut OpenOptions::new()).map_err(Error::SourceCheck)?;
             if query(&named)? != self.baseline {
                 return Err(Error::SourceChanged);
             }
         }
         Ok(())
+    }
+
+    /// Recheck the original file identity and change metadata without reading its contents.
+    pub fn verify_snapshot(&self) -> Result<(), Error> {
+        let file =
+            open_regular(self.path(), &mut OpenOptions::new()).map_err(Error::SourceCheck)?;
+        self.verify(&file)
+    }
+
+    pub(crate) fn open_verified(&self) -> Result<File, Error> {
+        let mut options = OpenOptions::new();
+        #[cfg(windows)]
+        {
+            // A writer can restore LastWriteTime after changing a chunk already checked.
+            // Exclude writes and replacement until the final identity check completes.
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        let file = open_regular(self.path(), &mut options).map_err(Error::SourceCheck)?;
+        self.verify(&file)?;
+        Ok(file)
+    }
+
+    pub(crate) fn verify_content(&self, c: &mut dyn crate::Control) -> Result<(), Error> {
+        use crate::document::{Stage, check_cancel, progress};
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        let mut file = self.open_verified()?;
+        let mut hash = Sha256::new();
+        let mut buf = [0u8; 65536];
+        let mut done = 0;
+        loop {
+            progress(c, Stage::VerifySource, done, Some(self.original_len()));
+            check_cancel(c)?;
+            let n = file.read(&mut buf).map_err(Error::SourceCheck)?;
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            if done > self.original_len() {
+                return Err(Error::SourceChanged);
+            }
+            hash.update(&buf[..n]);
+        }
+        if Some(hash.finalize().into()) != self.fingerprint {
+            return Err(Error::SourceChanged);
+        }
+        self.verify(&file)
     }
 
     pub fn path(&self) -> &Path {

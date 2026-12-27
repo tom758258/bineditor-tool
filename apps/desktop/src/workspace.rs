@@ -5,6 +5,7 @@ use bineditor_tool_core::{
     AddressUnit, ByteRange, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview,
     EditRequest, EditResult, Error, Format, FormatChoice, Fragment, History, HistorySummary,
     NoControl, OpenOptions, Permission, PreparedEdit, Progress, ReadMode, SourceInfo, StorageKind,
+    TransferPlan, TransferSource,
 };
 use eframe::egui;
 use std::{
@@ -239,7 +240,7 @@ impl Tab {
                 }
                 self.tail_stop = result.mode == EditMode::Overwrite && byte + 1 == end;
             }
-            Placement::Batch(selection) if result.changed => {
+            Placement::Batch(selection) | Placement::Transfer(selection, _) if result.changed => {
                 let moved_selection = selection.filter(|s| {
                     result.mode == EditMode::Insert
                         && s.range().len() > 1
@@ -251,6 +252,15 @@ impl Tab {
                         Selection {
                             anchor: s.anchor + len,
                             cursor: s.cursor + len,
+                        },
+                        self.visible_rows,
+                    );
+                } else if matches!(placement, Placement::Transfer(Some(s), _) if s.anchor > s.cursor)
+                {
+                    self.position.choose_selection(
+                        Selection {
+                            anchor: result.range.end() - 1,
+                            cursor: result.range.start(),
                         },
                         self.visible_rows,
                     );
@@ -334,6 +344,13 @@ impl Signal {
 }
 pub(crate) fn localized_edit_error(e: &Error) -> String {
     match e {
+        Error::SourceChanged | Error::SourceCheck(_) => {
+            "來源已變更或無法查驗，請重新選取 / Source changed or unavailable. Select it again."
+                .into()
+        }
+        Error::StaleEdit => {
+            "目標或歷史已變更，請重新預覽 / Target or history changed. Preview again.".into()
+        }
         Error::HexShiftOverflow { last, shift } => format!(
             "位移後檔尾超界 / Shifted last address 0x{last:X} exceeds 0xFFFFFFFF (shift {shift} Bytes)"
         ),
@@ -416,7 +433,7 @@ fn task_with_signal<T: Send + 'static>(
 pub(crate) struct OpenRequest {
     pub path: PathBuf,
     pub options: OpenOptions,
-    expected: Option<SourceInfo>,
+    pub expected: Option<SourceInfo>,
     epoch: Option<u64>,
 }
 impl OpenRequest {
@@ -552,9 +569,23 @@ enum Placement {
     Typed(Option<u64>),
     Batch(Option<Selection>),
     Resize,
+    Transfer(Option<Selection>, u64),
     History,
 }
+mod transfer;
+pub(crate) use transfer::{TransferInput, TransferReady, message as transfer_error};
+
 enum EditWorkKind {
+    Transfer {
+        target: EditTarget,
+    },
+    Publish {
+        target: EditTarget,
+    },
+    Copy {
+        target: EditTarget,
+        slot: Arc<Mutex<Option<Document>>>,
+    },
     Create {
         unit: AddressUnit,
         epoch: u64,
@@ -569,6 +600,10 @@ enum EditWorkKind {
     },
 }
 enum EditWorkResult {
+    Transfer(Result<TransferReady, Error>),
+    Copy(Result<String, Error>),
+    Published(Result<(), Error>),
+    ClipboardReadFailed,
     Created(Result<Document, Error>),
     Preview(Result<EditPreview, Error>),
     Prepared(Result<PreparedEdit, Error>),
@@ -582,9 +617,11 @@ impl EditWork {
     fn target(&self) -> Option<DocumentId> {
         match self.kind {
             EditWorkKind::Create { .. } => None,
-            EditWorkKind::Preview { target } | EditWorkKind::Commit { target, .. } => {
-                Some(target.id)
-            }
+            EditWorkKind::Publish { target }
+            | EditWorkKind::Copy { target, .. }
+            | EditWorkKind::Transfer { target }
+            | EditWorkKind::Preview { target }
+            | EditWorkKind::Commit { target, .. } => Some(target.id),
         }
     }
 }
@@ -594,6 +631,45 @@ pub(crate) enum Close {
     Page(DocumentId),
     All,
     Exit,
+}
+
+struct UnseenTransferError {
+    status: std::ops::Range<usize>,
+    exit: Option<std::ops::Range<usize>>,
+    seen: Vec<std::ops::Range<usize>>,
+}
+
+impl UnseenTransferError {
+    // Relative byte ranges survive scrolling, wrapping and rebuilding the exit list.
+    fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool) -> bool {
+        let range = if exit {
+            let Some(range) = &self.exit else {
+                return false;
+            };
+            range
+        } else {
+            &self.status
+        };
+        if visible.start <= range.start && visible.end >= range.end {
+            return true;
+        }
+        if visible.end <= range.start || visible.start >= range.end {
+            return false;
+        }
+        let mut part =
+            visible.start.saturating_sub(range.start)..visible.end.min(range.end) - range.start;
+        self.seen.retain(|old| {
+            if old.end < part.start || old.start > part.end {
+                return true;
+            }
+            part.start = part.start.min(old.start);
+            part.end = part.end.max(old.end);
+            false
+        });
+        let complete = part.len() == range.len();
+        self.seen.push(part);
+        complete
+    }
 }
 
 #[derive(Default)]
@@ -607,6 +683,18 @@ pub(crate) struct Workspace {
     opening: Option<Opening>,
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
+    transfer_result: Option<(u64, EditTarget, Result<TransferReady, Error>)>,
+    unseen_transfer_errors: Vec<UnseenTransferError>,
+    pending_transfer_error: Option<std::ops::Range<usize>>,
+    field_read_failed: bool,
+    clipboard_write_failed: bool,
+    pending_copy: Option<EditTarget>,
+    paste_after_grid_copy: Option<egui::Id>,
+    clipboard: Arc<Mutex<transfer::Clipboard>>,
+    field_work: Option<transfer::FieldWork>,
+    pub(crate) field_submit_blocked: bool,
+    field_pending: Option<transfer::FieldRequest>,
+    field_paste: Option<(egui::Id, String)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), String>>,
     pub queued: Option<OpenRequest>,
@@ -649,6 +737,12 @@ impl Workspace {
     pub fn switch(&mut self, id: DocumentId) {
         if self.active == Some(id) || !self.tabs.iter().any(|t| t.id == id) {
             return;
+        }
+        self.supersede_copy();
+        if let Some(w) = &self.edit_work
+            && matches!(w.kind, EditWorkKind::Transfer { .. })
+        {
+            w.job.cancel();
         }
         self.epoch = self.epoch.wrapping_add(1);
         self.break_group();
@@ -703,7 +797,10 @@ impl Workspace {
         self.opening() || self.format_prompt.is_some() || self.editing()
     }
     pub fn busy(&self) -> bool {
-        self.opening.is_some() || self.reading.is_some() || self.editing()
+        self.opening.is_some()
+            || self.reading.is_some()
+            || self.editing()
+            || self.field_work.is_some()
     }
     pub fn editing(&self) -> bool {
         self.edit_work.is_some()
@@ -861,20 +958,20 @@ impl Workspace {
             || self.closing == Some(Close::Exit)
             || self.discard_prompt == Some(Close::Exit)
     }
+    fn append_failure(slot: &mut Option<String>, error: &str) -> std::ops::Range<usize> {
+        if let Some(primary) = slot {
+            primary.push('\n');
+        }
+        let list = slot.get_or_insert_with(String::new);
+        let start = list.len();
+        list.push_str(error);
+        start..list.len()
+    }
     pub(crate) fn record_failure(&mut self, error: String) {
-        fn append(slot: &mut Option<String>, error: &str) {
-            match slot {
-                Some(primary) => {
-                    primary.push('\n');
-                    primary.push_str(error);
-                }
-                None => *slot = Some(error.into()),
-            }
-        }
         if self.exit_pending() {
-            append(&mut self.exit_failure, &error);
+            Self::append_failure(&mut self.exit_failure, &error);
         }
-        append(&mut self.failure, &error);
+        Self::append_failure(&mut self.failure, &error);
     }
     // The UI observes a completed parse/probe and authorizes a fresh lightweight
     // path identity check. No content read or filesystem wait on the UI thread.
@@ -1282,6 +1379,18 @@ impl Workspace {
     fn commit_result(&mut self, id: DocumentId, result: EditResult, placement: Placement) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
             t.edit_committed(result, placement);
+            if let Placement::Transfer(_, written) = placement {
+                let status = if result.changed {
+                    "完成 / Complete"
+                } else {
+                    "無變更 / No change"
+                };
+                self.success(&format!(
+                    "{status} · 寫入 / Written {written} Bytes · 淘汰 / Removed {}",
+                    result.evicted
+                ));
+                return;
+            }
             let tail = t.tail_stop && matches!(placement, Placement::Typed(_));
             self.retain_edit_focus();
             match (result.evicted > 0, tail) {
@@ -1655,8 +1764,33 @@ impl Workspace {
             self.record_failure(format!("歷史失敗 / History failed: {e}"));
         }
     }
-    fn poll_edit(&mut self) {
-        if !self.edit_work.as_ref().is_some_and(|w| w.job.finished()) {
+
+    // Keep an accepted copy until the other tab's close decision, then recheck its target.
+    fn copy_waits_for_close(&self, source: DocumentId) -> bool {
+        matches!(
+            self.close_prompt.or(self.closing).or(self.discard_prompt),
+            Some(Close::Page(other)) if other != source
+        )
+    }
+
+    fn poll_edit(&mut self, ctx: &egui::Context) {
+        if let Some(EditWork {
+            kind: EditWorkKind::Publish { target },
+            job,
+            ..
+        }) = &self.edit_work
+            && self
+                .active_tab()
+                .is_none_or(|t| t.invalid || t.error.is_some() || Self::target_of(t) != *target)
+        {
+            job.cancel();
+        }
+        let Some(work) = &self.edit_work else {
+            return;
+        };
+        if !work.job.finished()
+            || matches!(work.kind, EditWorkKind::Copy { target, .. } if self.copy_waits_for_close(target.id))
+        {
             return;
         }
         let work = self.edit_work.take().unwrap();
@@ -1674,7 +1808,48 @@ impl Workspace {
         };
         // A genuine failure remains reportable even if cancellation raced it.
         let completion;
+        let mut transfer = false;
         let result: Result<(), Error> = match work.kind {
+            EditWorkKind::Copy { target, slot } => {
+                let result = match joined {
+                    Ok(EditWorkResult::Copy(r)) => r,
+                    _ => Err(panic_error()),
+                };
+                self.finish_copy(target, slot, result, work.job.signal, ctx);
+                return;
+            }
+            EditWorkKind::Publish { target } => {
+                match joined {
+                    Ok(EditWorkResult::Published(Ok(()))) => {
+                        self.success("已複製 HEX / Copied HEX");
+                        if !cancelled && let Some(id) = self.paste_after_grid_copy.take() {
+                            self.read_field(id, ctx);
+                        }
+                    }
+                    Ok(EditWorkResult::Published(Err(Error::Cancelled))) => {
+                        self.success("已取消 / Cancelled")
+                    }
+                    Ok(EditWorkResult::Published(Err(e))) => self.copy_failure(target, e),
+                    _ => self.report_copy_failure(transfer::WRITE_FAILED.into()),
+                }
+                return;
+            }
+            EditWorkKind::Transfer { target } => {
+                let result = match joined {
+                    Ok(EditWorkResult::ClipboardReadFailed) => {
+                        self.unseen_transfer_failure(transfer::READ_FAILED.into());
+                        return;
+                    }
+                    Ok(EditWorkResult::Transfer(r)) => r,
+                    _ => Err(panic_error()),
+                };
+                if cancelled || !self.target_valid(target) {
+                    self.report_discarded_transfer(result);
+                } else {
+                    self.transfer_result = Some((work.serial, target, result));
+                }
+                return;
+            }
             EditWorkKind::Create { unit, epoch } => {
                 completion = true;
                 match joined {
@@ -1722,6 +1897,7 @@ impl Workspace {
                 completion: report,
             } => {
                 completion = report;
+                transfer = matches!(placement, Placement::Transfer(..));
                 match joined {
                     Ok(EditWorkResult::Prepared(Ok(_))) if cancelled => Err(Error::Cancelled),
                     Ok(EditWorkResult::Prepared(Err(e))) => Err(e),
@@ -1763,10 +1939,14 @@ impl Workspace {
             if matches!(e, Error::Cancelled) {
                 self.success("已取消 / Cancelled");
             } else {
-                self.record_failure(format!(
-                    "修改失敗 / Edit failed: {}",
-                    localized_edit_error(e)
-                ));
+                let error = format!("修改失敗 / Edit failed: {}", localized_edit_error(e));
+                if transfer {
+                    self.unseen_transfer_failure(error);
+                    self.pending_transfer_error =
+                        self.unseen_transfer_errors.last().map(|e| e.status.clone());
+                } else {
+                    self.record_failure(error);
+                }
             }
         }
         if completion {
@@ -1811,6 +1991,27 @@ impl Workspace {
             return;
         }
         self.break_group();
+        if let Some((serial, target, _)) = &self.transfer_result
+            && !matches!(which, Close::Page(id) if id != target.id)
+        {
+            self.cancel_transfer(*serial);
+        }
+        if which == Close::Exit {
+            for unseen in &mut self.unseen_transfer_errors {
+                if let Some(error) = self
+                    .failure
+                    .as_deref()
+                    .and_then(|s| s.get(unseen.status.clone()))
+                {
+                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, error));
+                }
+            }
+        }
+        // Switching tabs already retires the active tab's clipboard requests.
+        if !matches!(which, Close::Page(id) if self.active != Some(id)) {
+            self.pending_copy = None;
+            self.paste_after_grid_copy = None;
+        }
         let blocked = match which {
             Close::Page(id) => {
                 self.reading.as_ref().is_some_and(|r| r.key.id == id)
@@ -1865,6 +2066,7 @@ impl Workspace {
             self.queued = None;
             self.format_prompt = None;
             if cancel {
+                self.cancel_field_work();
                 self.cancel_open()
             }
         }
@@ -2060,7 +2262,24 @@ impl Workspace {
                 self.record_failure(error);
             }
         }
-        self.poll_edit();
+        // The UI has now routed the input collected before the last error
+        // could be drawn. Later paste commands are explicit retries.
+        self.clipboard_write_failed = false;
+        self.poll_edit(ctx);
+        self.poll_field(ctx);
+        if let Some(target) = self.pending_copy
+            && !self.copy_waits_for_close(target.id)
+            && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
+        {
+            self.pending_copy = None;
+            if self.copy_target() == Some(target) {
+                self.copy(ctx);
+            }
+        }
+        // Only a successful publication above can release a dependent paste.
+        if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
+            self.field_read_failed = true;
+        }
         if let Some(which) = self.closing {
             let ready = match which {
                 Close::Page(id) => {
@@ -2371,6 +2590,10 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
+        if let Some(w) = self.field_work.take() {
+            w.job.cancel();
+            let _ = w.job.join.join();
+        }
         if let Some(w) = self.edit_work.take() {
             w.job.cancel();
             let _ = w.job.join.join();
@@ -4752,6 +4975,186 @@ pub(crate) mod tests {
         assert_eq!(fs::read(path).unwrap(), source);
         assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
     }
+
+    #[test]
+    fn transfer_copy_survives_closing_another_tab() {
+        let ctx = egui::Context::default();
+        for (dirty, reading) in [(false, true), (true, true), (true, false)] {
+            let t = Temp::new();
+            let mut w = Workspace::default();
+            open(
+                &mut w,
+                t.file("other.bin", &[0]),
+                OpenOptions::default(),
+                &ctx,
+            );
+            let other = w.active.unwrap();
+            if dirty {
+                assert!(w.overwrite(0, 1, 0));
+            }
+            open(
+                &mut w,
+                t.file("source.bin", &[0xa5]),
+                OpenOptions {
+                    read_only: true,
+                    ..Default::default()
+                },
+                &ctx,
+            );
+            view(&mut w, &ctx, 8);
+            w.test_clipboard(Some("CD"), false);
+            let release = reading.then(|| w.hold_visible_read_for_test(&ctx).0);
+            w.copy(&ctx);
+            w.request_close(Close::Page(other));
+            if let Some(release) = release {
+                release.send(()).unwrap();
+                pump(&mut w, &ctx, |w| w.reading.is_none());
+            } else {
+                wait_for_edit_finished(&w);
+                w.poll(&ctx);
+            }
+            if dirty {
+                assert_eq!(w.discard_prompt, Some(Close::Page(other)));
+                w.answer_discard(false);
+            }
+            pump(&mut w, &ctx, |w| !w.grid_copy_pending());
+            assert_eq!(w.clipboard_text().as_deref(), Some("A5"));
+            assert_eq!(w.history_summary().steps, usize::from(dirty));
+        }
+    }
+
+    #[test]
+    fn transfer_close_cancels_unstarted_copies_or_waits_for_delivery() {
+        let ctx = egui::Context::default();
+        for cancel in [true, false] {
+            let mut w = Workspace::default();
+            w.test_clipboard(Some("original"), false);
+            let clipboard = w.clipboard.clone();
+            let hold = clipboard.lock().unwrap();
+            w.write_field("first".into(), &ctx);
+            w.write_field("second".into(), &ctx);
+            w.request_close(Close::Exit);
+            w.answer_close(Some(cancel));
+            assert!(!w.exit_ready);
+            drop(hold);
+            pump(&mut w, &ctx, |w| w.exit_ready);
+            let expected = if cancel { "original" } else { "second" };
+            assert_eq!(w.clipboard_text().as_deref(), Some(expected));
+            assert!(w.exit_failure.is_none());
+        }
+    }
+
+    #[test]
+    fn transfer_close_reports_clipboard_failure_only_until_presented() {
+        let ctx = egui::Context::default();
+        for shown in [true, false] {
+            let mut w = Workspace::default();
+            w.test_clipboard(Some("original"), true);
+            w.write_field("new".into(), &ctx);
+            pump(&mut w, &ctx, |w| !w.busy());
+            let failure = w.failure.clone().unwrap();
+            if shown {
+                w.status_presented(0..failure.len());
+            }
+            w.request_close(Close::Exit);
+            assert_eq!(w.exit_failure, (!shown).then_some(failure));
+            assert_eq!(w.clipboard_text().as_deref(), Some("original"));
+        }
+    }
+
+    #[test]
+    fn transfer_exit_tracks_visible_parts_across_cancel_and_reopen() {
+        let ctx = egui::Context::default();
+        let t = Temp::new();
+        let mut w = Workspace::default();
+        open(
+            &mut w,
+            t.file("dst.bin", &[0]),
+            OpenOptions::default(),
+            &ctx,
+        );
+        assert!(w.overwrite(0, 0xaa, 0));
+        let message = "alpha\n中\nomega";
+        w.unseen_transfer_failure("earlier".into());
+        w.unseen_transfer_failure(message.into());
+        w.request_close(Close::Exit);
+        let joined = w.exit_failure.clone().unwrap();
+        w.exit_errors_presented(joined.find("omega").unwrap()..joined.len());
+        w.exit_errors_presented(0..joined.find('中').unwrap());
+        w.answer_discard(false);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure.as_deref(), Some(message));
+        w.exit_errors_presented("alpha\n".len().."alpha\n中\n".len());
+        w.answer_discard(false);
+        w.request_close(Close::Exit);
+        assert!(w.exit_failure.is_none());
+    }
+
+    #[test]
+    fn transfer_cancel_preserves_unseen_error_once_on_exit() {
+        let ctx = egui::Context::default();
+        for collected in [false, true] {
+            let t = Temp::new();
+            let mut w = Workspace::default();
+            open(
+                &mut w,
+                t.file("dst.bin", &[0; 4]),
+                OpenOptions::default(),
+                &ctx,
+            );
+            let target = w.edit_target().unwrap();
+            let path = t.file("bad.hex", b":01100000AA45\n:01100300BB30\n:00000001FF\n");
+            let serial = w
+                .request_transfer(
+                    target,
+                    TransferInput::File(path, FormatChoice::Auto, None),
+                    &ctx,
+                )
+                .unwrap();
+            wait_for_edit_finished(&w);
+            if collected {
+                w.poll(&ctx);
+            }
+            w.cancel_transfer(serial);
+            w.poll(&ctx);
+            w.cancel_transfer(serial);
+            assert_eq!(w.edit_target(), Some(target));
+            assert_eq!(w.history_summary().steps, 0);
+            assert_eq!(data(w.active_tab().unwrap()), [0; 4]);
+            let failure = w.failure.clone().unwrap();
+            assert_eq!(failure.lines().count(), 1);
+            w.request_close(Close::Exit);
+            assert_eq!(w.exit_failure, Some(failure));
+        }
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn transfer_paged_copy_rechecks_before_publication() {
+        let t = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let path = t.file("paged.bin", &[0xaa]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        open(&mut w, path.clone(), OpenOptions::default(), &ctx);
+        view(&mut w, &ctx, 8);
+        w.test_clipboard(Some("sentinel"), false);
+        w.copy(&ctx);
+        wait_for_edit_finished(&w);
+        fs::write(&path, [0xbb]).unwrap();
+        pump(&mut w, &ctx, |w| !w.busy());
+        let tab = w.active_tab().unwrap();
+        assert!(tab.invalid && tab.doc.is_some() && tab.view.is_none());
+        assert!(w.failure.is_some());
+        assert_eq!(w.clipboard_text().as_deref(), Some("sentinel"));
+        assert_eq!(fs::read(&path).unwrap(), [0xbb]);
+    }
+
     #[test]
     fn sparse_review_reporter_resets_completed_previous_stage() {
         use bineditor_tool_core::Stage;

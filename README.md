@@ -10,7 +10,9 @@ BIN supports new unnamed documents, single-Byte HEX overwrite/insertion,
 pattern writes, repetition, filling a selection, range deletion, expansion and
 cropping (including clearing). Editable Intel HEX supports sparse overwrite,
 insertion, repetition, selection fill and absolute range deletion (including
-clearing), but not expansion/cropping. Undo/Redo is per document
+clearing), but not expansion/cropping. Import BIN or Intel HEX from disk into
+either format, relocate data and preserve or fill source gaps. The grid supports
+HEX copy and previewed paste up to 4 MiB of raw bytes. Undo/Redo is per document
 with global limits. All changes are in memory: saving and writing sources
 remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
@@ -170,8 +172,7 @@ the working-allocation ceiling.
 
 ## Limitations
 
-Import, grid clipboard operations,
-search/replacement, comparison, saving and exporting, persistent settings,
+Grid cut, search/replacement, comparison, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the
 platform; the embedded UI font covers shipped labels, while arbitrary path

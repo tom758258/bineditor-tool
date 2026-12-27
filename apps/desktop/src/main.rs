@@ -16,6 +16,8 @@ fn main() -> ExitCode {
             .with_app_id(APP_ID)
             .with_inner_size([1060.0, 640.0]),
         renderer: eframe::Renderer::Wgpu,
+        // Keep repeat and read errors observable for grid shortcuts.
+        clipboard_shortcuts: false,
         persist_window: false,
         system_font_fallback: true,
         ..Default::default()

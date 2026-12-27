@@ -108,6 +108,13 @@ fn actual_sparse_bin_32() {
     assert_eq!(doc.read_stats().page_reads, 2);
     assert_eq!(doc.read_stats().cached_pages, 2);
     assert_eq!(doc.read_stats().cached_bytes, PAGE_SIZE + 17);
+    assert_eq!(
+        doc.copy_hex(ByteRange::from_len(g - 2, 4).unwrap(), &mut NoControl)
+            .unwrap(),
+        "00 AA 55 00"
+    );
+    assert_eq!(doc.read_stats().cached_pages, 2);
+    assert_eq!(doc.read_stats().sequential_bytes, 4);
     report("32", started, &path, &doc);
 }
 fn generate(
@@ -554,6 +561,42 @@ fn actual_sparse_edit_threshold() {
             assert!(matches!(
                 h.overwrite(&mut d, id, 0, 0xfff, 0x22, 0),
                 Err(Error::EditUnavailable)
+            ));
+        }
+        let source = TransferSource::open(
+            t.write("one.bin", [0xab]),
+            FormatChoice::Auto,
+            &mut NoControl,
+        )
+        .unwrap();
+        if d.can_edit() {
+            let snapshot = d.edit_snapshot().unwrap();
+            let check = |at, mode| {
+                snapshot.plan_transfer(
+                    &source,
+                    at,
+                    mode,
+                    None,
+                    Some(ByteRange::from_len(at, 1).unwrap()),
+                    &mut NoControl,
+                )
+            };
+            assert_eq!(
+                check(0xfff, EditMode::Overwrite)
+                    .unwrap()
+                    .preview()
+                    .new_defined,
+                n
+            );
+            assert_eq!(check(0x1000, EditMode::Overwrite).is_ok(), n < q);
+            assert_eq!(check(0, EditMode::Insert).is_ok(), n < q);
+        } else {
+            assert!(matches!(
+                TransferSource::open(&path, FormatChoice::Auto, &mut NoControl),
+                Err(Error::ResourceLimit {
+                    limit: EDIT_LIMIT,
+                    ..
+                })
             ));
         }
         verify_text_hash(&path, &d);

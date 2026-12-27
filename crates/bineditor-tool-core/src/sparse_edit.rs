@@ -326,7 +326,11 @@ impl HexState {
             r.len() - n - m,
         )
     }
-    fn moved(&self, at: u64, c: &mut dyn Control) -> Result<(u64, u64, Option<ByteRange>), Error> {
+    pub(super) fn moved(
+        &self,
+        at: u64,
+        c: &mut dyn Control,
+    ) -> Result<(u64, u64, Option<ByteRange>), Error> {
         let mut first = None;
         let mut last = 0;
         let mut count = 0;
@@ -350,6 +354,17 @@ impl HexState {
             count,
             first.map(|a| ByteRange::new(a, last).expect("ordered")),
         ))
+    }
+    pub(super) fn chunk_or_gap(&self, a: u64, end: u64) -> (Option<&[u8]>, usize) {
+        let Some(run) = self.runs.get(self.runs.partition_point(|r| r.end <= a)) else {
+            return (None, (end - a) as usize);
+        };
+        if run.start > a {
+            return (None, (run.start.min(end) - a) as usize);
+        }
+        let chunk = run.chunk(&self.base, a);
+        let n = chunk.len().min((end - a) as usize);
+        (Some(&chunk[..n]), n)
     }
     fn changed(&self, r: ByteRange, pattern: &[u8], c: &mut dyn Control) -> Result<u64, Error> {
         let mut changed = r.len() - self.count(r);
@@ -716,6 +731,189 @@ impl HexState {
             let dest = a - removed + inserted;
             push_run(&mut runs, old.slice(a, old.end, dest));
         }
+        self.finish_runs(runs, anchor, c)
+    }
+    pub(super) fn prepare_overlay(
+        &self,
+        snapshot: &EditSnapshot,
+        mask: &WriteMask,
+        bytes: Arc<Vec<u8>>,
+        c: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        let mut runs = allocate(mask.len())?;
+        let mut at = 0;
+        for r in mask.iter() {
+            check_cancel(c)?;
+            runs.push(Relative {
+                offset: r.start - mask[0].start,
+                len: r.len(),
+                at,
+            });
+            at += r.len() as usize;
+        }
+        self.overlay(snapshot, mask, &Payload { bytes, runs }, None, c)
+    }
+    pub(super) fn replay_overlay(
+        &self,
+        snapshot: &EditSnapshot,
+        mask: &WriteMask,
+        e: &Exchange,
+        redo: bool,
+        c: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        self.overlay(snapshot, mask, &e.payload, Some((e, redo)), c)
+    }
+
+    // Sweep the live runs and the disjoint write ranges once. The mask also
+    // identifies holes to restore when the inverse payload has fewer bytes.
+    fn overlay(
+        &self,
+        snapshot: &EditSnapshot,
+        mask: &WriteMask,
+        write: &Payload,
+        replay: Option<(&Exchange, bool)>,
+        c: &mut dyn Control,
+    ) -> Result<PreparedEdit, Error> {
+        let range = ByteRange::new(mask[0].start, mask.last().unwrap().end)?;
+        range.within(self.geom.bounds)?;
+        let c = &mut WorkProgress::new(c, Stage::PrepareEdit);
+        let width = write.bytes.capacity() as u64;
+        let mut count = 0usize;
+        let mut last = None;
+        for r in mask.iter() {
+            check_cancel(c)?;
+            for old in &self.runs[self.runs.partition_point(|s| s.end <= r.start)..] {
+                if old.start >= r.end {
+                    break;
+                }
+                check_cancel(c)?;
+                if last != Some(old.start.max(r.start)) {
+                    count += 1;
+                }
+                last = Some(old.end.min(r.end));
+            }
+        }
+        let slots = replay.map_or(count.max(mask.len()), |_| write.runs.capacity());
+        if slots < count {
+            return Err(Error::StaleEdit);
+        }
+        let requested = checked_exchange_cost(width, slots)? + mask_cost(&Some(mask.clone()));
+        if requested > HISTORY_BYTES {
+            return Err(Error::ResourceLimit {
+                requested,
+                limit: HISTORY_BYTES,
+            });
+        }
+        let cap = self
+            .runs
+            .len()
+            .checked_add(mask.len())
+            .and_then(|n| n.checked_add(write.runs.len()))
+            .ok_or(Error::Overflow)?;
+        let requested = cap.checked_mul(size_of::<Run>()).ok_or(Error::Overflow)?;
+        if requested > HEX_WORK_BUDGET {
+            return Err(Error::ResourceLimit {
+                requested: requested as u64,
+                limit: HEX_WORK_BUDGET as u64,
+            });
+        }
+        let mut runs = allocate(cap)?;
+        let mut prior: Vec<Relative> = allocate(slots)?;
+        let mut values = allocate_bytes(width as usize)?;
+        let mut i = 0;
+        let mut pos = 0;
+        let mut writes = write.runs.iter().peekable();
+        for r in mask.iter() {
+            check_cancel(c)?;
+            while let Some(old) = self.runs.get(i).filter(|old| old.start < r.end) {
+                check_cancel(c)?;
+                let a = old.start.max(pos);
+                if a < r.start {
+                    push_run(&mut runs, old.slice(a, old.end.min(r.start), a));
+                }
+                let lo = a.max(r.start);
+                let hi = old.end.min(r.end);
+                if lo < hi {
+                    let offset = lo - range.start;
+                    if let Some(prev) = prior.last_mut().filter(|p| p.offset + p.len == offset) {
+                        prev.len += hi - lo;
+                    } else {
+                        prior.push(Relative {
+                            offset,
+                            len: hi - lo,
+                            at: values.len(),
+                        });
+                    }
+                    if values.len() as u64 + hi - lo > width {
+                        return Err(Error::StaleEdit);
+                    }
+                    self.copy_run(old, lo, hi, &mut values, c)?;
+                }
+                if old.end > r.end {
+                    break;
+                }
+                i += 1;
+            }
+            while let Some(w) = writes.next_if(|w| range.start + w.offset < r.end) {
+                check_cancel(c)?;
+                let start = range.start + w.offset;
+                push_run(
+                    &mut runs,
+                    Run {
+                        start,
+                        end: start + w.len,
+                        prefix: 0,
+                        data: Data::Owned(write.bytes.clone(), w.at),
+                    },
+                );
+            }
+            pos = r.end;
+        }
+        for old in &self.runs[i..] {
+            check_cancel(c)?;
+            let a = old.start.max(pos);
+            push_run(&mut runs, old.slice(a, old.end, a));
+        }
+        let state = self.finish_runs(runs, self.geom.anchor, c)?;
+        let now = state.geom;
+        let (before, after) = if let Some((e, redo)) = replay {
+            if (self.geom, now)
+                != if redo {
+                    (e.before, e.after)
+                } else {
+                    (e.after, e.before)
+                }
+            {
+                return Err(Error::StaleEdit);
+            }
+            (e.before, e.after)
+        } else {
+            (self.geom, now)
+        };
+        let exchange = Arc::new(Exchange {
+            range,
+            before,
+            after,
+            payload: Payload {
+                bytes: Arc::new(values),
+                runs: prior,
+            },
+        });
+        let mut p = prepared(
+            snapshot.id,
+            snapshot.version,
+            range,
+            EditOperation::Overwrite,
+            self.geom,
+            now,
+            Some(state),
+            Some(exchange),
+            None,
+        );
+        p.mask = Some(mask.clone());
+        Ok(p)
+    }
+    fn finish_runs(&self, runs: Vec<Run>, anchor: u64, c: &mut dyn Control) -> Result<Self, Error> {
         let geom = Geometry {
             bounds: ByteRange::new(
                 runs.first().map_or(0, |r| r.start),
@@ -1197,6 +1395,8 @@ fn prepared(
         entry: None,
         move_token,
         typing: None,
+        mask: None,
+        expected_evictions: None,
         sparse: state
             .zip(exchange)
             .map(|(state, exchange)| (Arc::new(state), exchange)),
