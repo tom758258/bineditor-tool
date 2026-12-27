@@ -138,16 +138,22 @@ pub(super) fn repeated_confirmation(ctx: &egui::Context) -> bool {
         })
     })
 }
+pub(super) fn singleline(ui: &mut egui::Ui, value: &mut String) -> egui::WidgetAtomResponse {
+    super::transfer_dialog::show_field(ui, egui::TextEdit::singleline(value)).response
+}
+
 pub(super) fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool, bool) {
-    let r = ui.text_edit_singleline(value);
+    let r = singleline(ui, value);
     (enter && (r.has_focus() || r.lost_focus()), r.changed())
 }
-fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: &mut bool) -> bool {
-    let mut output = egui::TextEdit::multiline(text)
-        .desired_rows(2)
-        .desired_width(f32::INFINITY)
-        .show(ui);
-    if std::mem::take(fresh) {
+fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: bool) -> bool {
+    let mut output = super::transfer_dialog::show_field(
+        ui,
+        egui::TextEdit::multiline(text)
+            .desired_rows(2)
+            .desired_width(f32::INFINITY),
+    );
+    if fresh {
         output.response.request_focus();
         // The first grid nibble is already in the field, not a replayed
         // Text event. Place the caret after it.
@@ -363,19 +369,13 @@ impl NewDialog {
                             v.to_string()
                         };
                     }
-                    let r = ui.text_edit_singleline(&mut d.size);
+                    let r = singleline(ui, &mut d.size);
                     if std::mem::take(&mut d.fresh) {
                         r.request_focus();
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
                     ui.label("初始填值 (HEX) / Initial pattern");
-                    let pattern_changed = ui
-                        .add(
-                            egui::TextEdit::multiline(&mut d.pattern)
-                                .desired_rows(2)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed();
+                    let pattern_changed = pattern_field(ui, &mut d.pattern, false);
                     if pattern_changed {
                         d.parsed.invalidate();
                     }
@@ -665,7 +665,11 @@ impl PatternDialog {
             self.params.append = false;
         }
         ui.label("HEX 序列 / HEX pattern");
-        let pattern_changed = pattern_field(ui, &mut self.params.pattern, &mut self.fresh);
+        let pattern_changed = pattern_field(
+            ui,
+            &mut self.params.pattern,
+            std::mem::take(&mut self.fresh),
+        );
         if pattern_changed {
             self.rounding = None;
             self.parsed.invalidate();

@@ -253,6 +253,16 @@ impl Workspace {
         }
     }
 
+    pub fn hold_field_paste(&mut self, id: egui::Id, text: String) {
+        if let Some((owner, held)) = &mut self.field_paste
+            && *owner == id
+        {
+            held.push_str(&text);
+        } else {
+            self.field_paste = Some((id, text));
+        }
+    }
+
     pub fn take_field_paste(&mut self, id: egui::Id) -> Option<String> {
         self.field_paste
             .take()

@@ -136,8 +136,9 @@ clears prior confirmations. A click that interrupts the read cannot apply
 the old value. Typing, moving the caret or changing the selection cancels
 the pending paste, including when a long field scrolls during a drag.
 If the caret and selection stay put, a slight mouse movement still lets the
-paste finish when you release the button. If the read fails, check the field
-before trying again.
+paste finish when you release the button. If you change the selection,
+type or cut and then press Paste, the new paste uses the updated field.
+If the read fails, check the field before trying again.
 
 In a text field, release the copy, cut or paste shortcut before using it
 again. Two quick paste presses count separately. A paste immediately after

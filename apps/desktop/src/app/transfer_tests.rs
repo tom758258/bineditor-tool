@@ -547,6 +547,80 @@ fn transfer_field_paste_follows_selection_changes_during_a_hold() {
 }
 
 #[test]
+fn transfer_held_paste_respects_event_order() {
+    let chord = |key| {
+        [true, false].map(|pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: EditUi::ctrl(),
+        })
+    };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    for (action, expected) in [
+        ("select", "9"),
+        ("type", "29"),
+        ("drag after paste", "12"),
+        ("reissue", "9"),
+        ("supplied", "1234"),
+    ] {
+        let mut h = EditUi::new();
+        h.open("data.bin", &[0; 64], false);
+        focus_go_to(&mut h);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("12".into())]);
+        h.time += 1.;
+        let rect = status_texts(&h.frame(vec![]))
+            .into_iter()
+            .rfind(|(s, _, _)| s == "12")
+            .unwrap()
+            .1;
+        let right = rect.right_center() + egui::vec2(1., 0.);
+        let left = rect.left_center();
+        h.frame(vec![egui::Event::PointerMoved(right), button(right, true)]);
+        if matches!(action, "reissue" | "supplied") {
+            h.app.ws.test_clipboard(Some("3"), false);
+            h.frame(chord(Key::V).to_vec());
+            phase3b_wait(&mut h, |h| !h.app.ws.field_clipboard_busy());
+        }
+        h.app.ws.test_clipboard(Some("9"), false);
+        let mut events = vec![];
+        if matches!(action, "select" | "type") {
+            events.extend(chord(Key::A));
+        }
+        if action == "type" {
+            events.push(egui::Event::Text("2".into()));
+        }
+        if action == "reissue" {
+            events.push(egui::Event::PointerMoved(left));
+        }
+        events.extend(chord(Key::V));
+        if action == "supplied" {
+            events.push(egui::Event::Paste("4".into()));
+        }
+        let end = if matches!(action, "drag after paste" | "reissue") {
+            left - egui::vec2(1., 0.)
+        } else {
+            right + egui::vec2(1., 0.)
+        };
+        events.push(egui::Event::PointerMoved(end));
+        h.frame(events);
+        h.frame(vec![button(end, false)]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(h.app.number.as_ref().unwrap().start, expected, "{action}");
+        assert!(h.app.ws.failure.is_none());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+}
+
+#[test]
 fn transfer_empty_copy_or_cut_cannot_bypass_a_failed_write() {
     for key in [Key::C, Key::X] {
         let mut h = EditUi::new();

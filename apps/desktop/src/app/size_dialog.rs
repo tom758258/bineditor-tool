@@ -259,7 +259,7 @@ impl SizeDialog {
         let mut field_changed = false;
         let mut mode_changed = before_radix != self.radix;
         let mut field = |ui: &mut egui::Ui, value: &mut String, fresh: bool| {
-            let r = ui.text_edit_singleline(value);
+            let r = super::edit_dialog::singleline(ui, value);
             if fresh {
                 r.request_focus();
             }

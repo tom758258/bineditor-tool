@@ -27,6 +27,49 @@ fn field_shortcut(event: &egui::Event) -> Option<Key> {
     }
 }
 
+fn endpoints(range: egui::text::CCursorRange) -> (egui::text::CCursor, egui::text::CCursor) {
+    (range.primary, range.secondary)
+}
+
+// Only lives between routing input and drawing this field in the same pass.
+#[derive(Clone)]
+struct HeldPaste {
+    text: Option<String>,
+    pointer: Option<egui::Pos2>,
+    followed_by_motion: bool,
+}
+
+pub(super) fn show_field(
+    ui: &mut egui::Ui,
+    field: egui::TextEdit<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let out = field.show(ui);
+    let id = out.response.id;
+    if let Some(pos) = out.response.interact_pointer_pos()
+        && (ui.is_being_dragged(id) || ui.input(|i| i.pointer.primary_pressed()))
+    {
+        // TextEdit applies keyboard input before pointer selection. Compare
+        // with the caret at the request, not the start of the frame.
+        let cursor = |p| out.galley.cursor_from_pos(p - out.galley_pos);
+        ui.data_mut(|data| {
+            if let Some(mut pastes) = data.remove_temp::<Vec<HeldPaste>>(id) {
+                pastes.retain(|paste| {
+                    !paste.followed_by_motion
+                        || match paste.pointer {
+                            Some(from) => cursor(from) == cursor(pos),
+                            None => {
+                                out.cursor_range.map(endpoints)
+                                    == out.state.cursor.char_range().map(endpoints)
+                            }
+                        }
+                });
+                data.insert_temp(id, pastes);
+            }
+        });
+    }
+    out
+}
+
 impl App {
     pub(super) fn transfer_target(&mut self) -> Option<EditTarget> {
         if !self.settings_available() {
@@ -99,7 +142,7 @@ impl App {
         // TextEdit updates drag selections after processing keyboard input.
         // Hold the result until the selection gesture has finished.
         let selecting = ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
-        let mut check_selection = self.ws.field_read_pending();
+        let mut held = Vec::new();
         let ready = if selecting {
             None
         } else {
@@ -112,31 +155,50 @@ impl App {
                 .iter()
                 .filter(|e| matches!(e, egui::Event::Paste(_)))
                 .count();
+            let mut pointer = None;
+            let mut moves_left = i
+                .events
+                .iter()
+                .filter(|e| matches!(e, egui::Event::PointerMoved(_)))
+                .count();
             i.events.retain_mut(|event| {
-                match field_shortcut(event) {
+                let shortcut = field_shortcut(event);
+                match shortcut {
                     Some(Key::Copy) => *event = egui::Event::Copy,
                     Some(Key::Cut) => *event = egui::Event::Cut,
-                    Some(Key::Paste) => {
-                        if supplied > 0 {
-                            supplied -= 1;
-                        } else {
-                            pastes += 1;
-                        }
+                    Some(Key::Paste) if supplied > 0 => {
+                        supplied -= 1;
                         return false;
                     }
                     _ => {}
                 }
-                if matches!(event, egui::Event::Paste(_)) {
-                    if writes || grid_copy {
-                        // A supplied payload can predate this frame's write.
+                if shortcut == Some(Key::Paste) || matches!(event, egui::Event::Paste(_)) {
+                    // A supplied payload can predate this frame's write.
+                    let text = if !writes
+                        && !grid_copy
+                        && let egui::Event::Paste(text) = event
+                    {
+                        if busy {
+                            conflict = true;
+                            return false;
+                        }
+                        if !selecting {
+                            return true;
+                        }
+                        Some(std::mem::take(text))
+                    } else {
+                        None
+                    };
+                    if selecting {
+                        held.push(HeldPaste {
+                            text,
+                            pointer,
+                            followed_by_motion: moves_left > 0,
+                        });
+                    } else {
                         pastes += 1;
-                        return false;
                     }
-                    if busy {
-                        // Never replace a supplied sample with an unrelated later read.
-                        conflict = true;
-                        return false;
-                    }
+                    return false;
                 }
                 if matches!(event, egui::Event::Copy | egui::Event::Cut) {
                     // Refuse before egui removes the selection.
@@ -144,19 +206,25 @@ impl App {
                         rejected = true;
                         return false;
                     }
-                    if pastes > 0 {
+                    if pastes > 0 || !held.is_empty() {
                         conflict = true;
                         return false;
                     }
                     writes = true;
                     cut_queued |= matches!(event, egui::Event::Cut);
-                } else if pastes > 0 && matches!(event, egui::Event::PointerMoved(_)) {
-                    check_selection = true;
-                } else if pastes > 0 && Workspace::interrupts_field_paste(event) {
-                    // Match the next-frame rule. Never deliver an earlier
-                    // read into a newer selection or after newly typed text.
-                    pastes = 0;
-                    self.ws.field_submit_blocked = true;
+                } else if let egui::Event::PointerMoved(pos) = event {
+                    pointer = Some(*pos);
+                    moves_left -= 1;
+                } else if Workspace::interrupts_field_paste(event) {
+                    pointer = match event {
+                        egui::Event::PointerButton { pos, .. } => Some(*pos),
+                        _ => None,
+                    };
+                    if pastes > 0 || !held.is_empty() {
+                        held.clear();
+                        pastes = 0;
+                        self.ws.field_submit_blocked = true;
+                    }
                 }
                 true
             });
@@ -164,10 +232,13 @@ impl App {
                 i.events.insert(0, egui::Event::Paste(text));
             }
         });
-        if selecting && check_selection {
-            self.paste_selection = egui::TextEdit::load_state(ctx, id)
-                .and_then(|s| s.cursor.char_range())
-                .map(|range| (id, range));
+        if selecting && (self.ws.field_read_pending() || !held.is_empty()) {
+            let before = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
+            self.paste_selection = Some((id, before));
+            if !held.is_empty() {
+                self.ws.field_submit_blocked = true;
+                ctx.data_mut(|d| d.insert_temp(id, held));
+            }
             if ctx.input(|i| i.pointer.primary_released()) {
                 ctx.request_repaint();
             }
@@ -188,15 +259,32 @@ impl App {
     }
 
     pub(super) fn check_paste_selection(&mut self, ctx: &egui::Context) {
-        if let Some((id, before)) = self.paste_selection.take()
-            && egui::TextEdit::load_state(ctx, id)
-                .and_then(|s| s.cursor.char_range())
-                .is_none_or(|after| {
-                    after.primary != before.primary || after.secondary != before.secondary
-                })
-        {
-            self.paste_after_write = None;
+        let Some((id, before)) = self.paste_selection.take() else {
+            return;
+        };
+        let held = ctx
+            .data_mut(|d| d.remove_temp::<Vec<HeldPaste>>(id))
+            .unwrap_or_default();
+        if !ctx.memory(|m| m.has_focus(id)) {
             self.ws.cancel_field_paste();
+            return;
+        }
+        let after = egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range());
+        // A changed selection invalidates earlier reads, not fresh requests
+        // made after the change. The field has already filtered those.
+        if before.map(endpoints) != after.map(endpoints) {
+            self.ws.cancel_field_paste();
+        }
+        let mut reads = 0;
+        for paste in held {
+            if let Some(text) = paste.text {
+                self.ws.hold_field_paste(id, text);
+            } else {
+                reads += 1;
+            }
+        }
+        if reads > 0 {
+            self.paste_after_write = Some((id, reads));
         }
     }
 

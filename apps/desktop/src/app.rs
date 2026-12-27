@@ -267,7 +267,7 @@ pub(crate) struct App {
     pending_dialog: Option<PendingDialog>,
     pending_error: Option<String>,
     paste_after_write: Option<(Id, usize)>,
-    paste_selection: Option<(Id, egui::text::CCursorRange)>,
+    paste_selection: Option<(Id, Option<egui::text::CCursorRange>)>,
     focus_grid: bool,
     was_focused: bool,
     ime: bool,
@@ -2271,7 +2271,7 @@ impl App {
                     changed = true;
                 }
                 ui.label("起點 / Start");
-                let field = ui.text_edit_singleline(&mut d.start);
+                let field = edit_dialog::singleline(ui, &mut d.start);
                 if !ui.memory(|m| m.focused().is_some()) {
                     field.request_focus();
                 }
@@ -2284,7 +2284,7 @@ impl App {
                     } else {
                         "長度 / Length (addresses)"
                     });
-                    changed |= ui.text_edit_singleline(&mut d.end).changed();
+                    changed |= edit_dialog::singleline(ui, &mut d.end).changed();
                 }
                 if changed || self.ws.field_submit_blocked {
                     d.reset_confirmation();
