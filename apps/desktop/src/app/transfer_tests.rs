@@ -82,7 +82,13 @@ fn transfer_copy_readonly_gaps_busy_and_retry() {
     h.open("G.hex", HEX_A, false);
     hex_select(&mut h, 0x1003, 0x1000);
     h.key(Key::C, EditUi::ctrl(), None);
-    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    if h.app.ws.failure.is_none() {
+        phase3b_wait(&mut h, |h| h.app.ws.failure.is_some());
+    }
+    // This paste arrived before the failed copy could be shown.
+    h.key(Key::V, EditUi::ctrl(), None);
+    assert!(h.app.transfer.is_none());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
     assert!(h.app.ws.failure.take().is_some());
     assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("00 35 46 F7"));
     hex_select(&mut h, 0x1000, 0x1000);
@@ -98,6 +104,22 @@ fn transfer_copy_readonly_gaps_busy_and_retry() {
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA"));
     assert_eq!(h.app.ws.history_summary().steps, 0);
+
+    // A supplied sample in the same batch must not displace an earlier Copy.
+    h.app.ws.test_clipboard(Some("CD"), false);
+    h.frame(vec![
+        egui::Event::Key {
+            key: Key::C,
+            physical_key: Some(Key::C),
+            pressed: true,
+            repeat: false,
+            modifiers: EditUi::ctrl(),
+        },
+        egui::Event::Paste("CD".into()),
+    ]);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert!(h.app.transfer.is_none());
+    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("AA"));
 }
 
 fn transfer_picker(h: &mut EditUi, name: &str) {

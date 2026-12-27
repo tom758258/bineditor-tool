@@ -488,9 +488,13 @@ impl Workspace {
         input: TransferInput,
         ctx: &egui::Context,
     ) -> Result<u64, Error> {
-        if !self.large_available()
-            || (matches!(input, TransferInput::Clipboard) && self.field_work.is_some())
-        {
+        let paste = matches!(input, TransferInput::Clipboard | TransferInput::Text(_));
+        // The previous write failed after input dispatch. Keep that error
+        // and discard both a dependent read and any pre-sampled payload.
+        if paste && self.clipboard_write_failed {
+            return Err(Error::Cancelled);
+        }
+        if !self.large_available() || (paste && self.field_work.is_some()) {
             return Err(Self::busy_error());
         }
         let snapshot = self

@@ -96,11 +96,12 @@ impl App {
         ctx: &egui::Context,
     ) {
         let mut dialog = TransferDialog::new(target);
-        dialog.request(
-            &mut self.ws,
-            text.map_or(TransferInput::Clipboard, TransferInput::Text),
-            ctx,
-        );
+        let input = text.map_or(TransferInput::Clipboard, TransferInput::Text);
+        match self.ws.request_transfer(target, input, ctx) {
+            Ok(serial) => dialog.pending = Some(serial),
+            Err(Error::Cancelled) => return,
+            Err(error) => dialog.work_error(&error),
+        }
         self.transfer = Some(dialog);
         ctx.request_repaint();
     }

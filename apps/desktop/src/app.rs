@@ -730,6 +730,23 @@ impl App {
                         egui::Event::Paste(_) | egui::Event::PasteImage(_) | egui::Event::Copy
                     )
                 })?;
+                // A supplied paste can predate a Copy earlier in this batch.
+                // Let the keyboard path handle those commands in order.
+                if matches!(i.events[at], egui::Event::Paste(_)) {
+                    let first = i.events[..at].iter().find_map(|e| match e {
+                        egui::Event::Key {
+                            key: key @ (Key::C | Key::V),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: m,
+                            ..
+                        } if m.ctrl && !m.shift && !m.alt && !m.mac_cmd => Some(*key),
+                        _ => None,
+                    });
+                    if first == Some(Key::C) {
+                        return None;
+                    }
+                }
                 let event = i.events.remove(at);
                 i.events.retain(|e| {
                     !matches!(

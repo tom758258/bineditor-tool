@@ -130,6 +130,9 @@ accepts complete hexadecimal bytes in either case, joined or separated by
 spaces, tabs or newlines. `aaBB` and `AA BB` are equivalent. `A A`, `0xAA`
 and half bytes are rejected. Copy and paste each accept up to 4 MiB of
 raw data (4,194,304 bytes). For larger inputs use file import.
+If a copy or cut fails, a grid paste requested before the error appears
+will not open a preview. Check the clipboard and paste again.
+
 Clipboard access runs in the background. Keep a text field focused while
 pasting into it. Wait for the new value and preview before applying. Pasting
 clears prior confirmations. A click that interrupts the read cannot apply
