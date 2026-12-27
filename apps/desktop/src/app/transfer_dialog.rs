@@ -751,7 +751,7 @@ impl TransferDialog {
         if let Some(id) = self.pending
             && let Some(r) = ws.progress().filter(|r| r.serial == Some(id))
         {
-            ui.label(super::progress_text(lang, &r));
+            super::progress_label(ui, lang, r);
         }
         let same = self.plan.as_ref().is_some_and(|p| ws.same_file(p.file()));
         if ws.field_submit_blocked {

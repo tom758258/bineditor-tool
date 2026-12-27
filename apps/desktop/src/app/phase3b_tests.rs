@@ -1181,7 +1181,10 @@ fn status_gestures_bind_to_one_open_wait_read_and_retry() {
     h.open("read.bin", &[7; 64], true);
     let path = h.temp.0.join("same.bin");
     std::fs::write(&path, [8]).unwrap();
-    let request = || OpenRequest::new(path.clone(), OpenOptions::default());
+    let waiting = h.temp.0.join("other/same.bin");
+    std::fs::create_dir(waiting.parent().unwrap()).unwrap();
+    std::fs::write(&waiting, [9]).unwrap();
+    let request = || OpenRequest::new(waiting.clone(), OpenOptions::default());
     let (release, _) = hold_actual_open(&mut h.app.ws, path.clone(), &h.ctx);
     h.frame(vec![]);
     let pos = r3_press(&mut h, "Cancel");
@@ -1193,7 +1196,10 @@ fn status_gestures_bind_to_one_open_wait_read_and_retry() {
     h.frame(vec![r3_release(pos)]);
     assert!(!cancelled());
     h.app.ws.launch_open(request(), &h.ctx);
-    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    let name = std::path::Path::new("other").join("same.bin");
+    assert!(status_readable(&out, &format!("One waiting · {}", name.display())).is_some());
+    assert!(status_readable(&out, &format!("Opening · {}", h.temp.0.file_name().unwrap().to_string_lossy())).is_some());
     let pos = r3_press(&mut h, "Withdraw");
     let old = h.app.ws.queued.as_ref().unwrap().serial;
     h.app.ws.withdraw(old);
@@ -1251,6 +1257,7 @@ fn progress_labels_are_localized_and_reset_totals() {
         opening: true,
         editing: false,
         source: "A.bin".into(),
+        full_path: None,
         elapsed: Duration::from_secs(2),
         cancelling: false,
         value: None,

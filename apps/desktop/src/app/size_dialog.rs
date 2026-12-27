@@ -487,7 +487,7 @@ impl SizeDialog {
         if let Some(id) = self.work()
             && let Some(r) = ws.progress().filter(|r| r.serial == Some(id))
         {
-            ui.label(super::progress_text(lang, &r));
+            super::progress_label(ui, lang, r);
         }
         ui.label(tr!(lang, "目標：{}", "Target: {}", self.name.get(lang)));
         ui.label(tr!(

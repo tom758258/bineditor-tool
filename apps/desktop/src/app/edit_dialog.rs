@@ -875,7 +875,7 @@ impl PatternDialog {
             State::Pending(_) => {
                 ui.label(lang.text("等待預覽", "Waiting for preview"));
                 if let Some(report) = ws.progress().filter(|r| r.serial == self.work()) {
-                    ui.label(super::progress_text(lang, &report));
+                    super::progress_label(ui, lang, report);
                 }
             }
             State::Error(e) => {

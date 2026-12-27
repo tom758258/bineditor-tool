@@ -10,7 +10,7 @@ use bineditor_tool_core::{
 };
 use eframe::egui;
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -1003,21 +1003,13 @@ impl Workspace {
             OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(msg!(
                 "{} · 開啟失敗，來源變更，請再次選檔，已開啟請先關閉舊頁",
                 "{} · Open failed: source changed. Select again, close existing tab first.",
-                request
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
+                request.path.display()
             )),
             OpenOutcome::Failed(e) => self.record_failure(msg!(
                 lang,
                 "{} · 開啟失敗：{}",
                 "{} · Open failed: {}",
-                request
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy(),
+                request.path.display(),
                 lang.error(&e)
             )),
             OpenOutcome::Format(probe) => {
@@ -1041,8 +1033,9 @@ impl Workspace {
                 }
                 Err(e) => self.record_failure(msg!(
                     lang,
-                    "來源變更，請關閉舊頁再開：{}",
-                    "Source changed. Close old tab and reopen: {}",
+                    "{} · 來源變更，請關閉舊頁再開：{}",
+                    "{} · Source changed. Close old tab and reopen: {}",
+                    request.path.display(),
                     lang.error(&e)
                 )),
             },
@@ -1070,8 +1063,9 @@ impl Workspace {
                 }
                 Err(e) => self.record_failure(msg!(
                     lang,
-                    "來源變更，請關閉舊頁再開：{}",
-                    "Source changed. Close old tab and reopen: {}",
+                    "{} · 來源變更，請關閉舊頁再開：{}",
+                    "{} · Source changed. Close old tab and reopen: {}",
+                    request.path.display(),
                     lang.error(&e)
                 )),
             },
@@ -1262,6 +1256,12 @@ impl Workspace {
             .iter()
             .find(|t| t.id == target.id)
             .map(Tab::source_label)
+    }
+    fn target_failure(&self, target: EditTarget, error: Message) -> Message {
+        match self.retry_target_name(target) {
+            Some(name) => Message::new(|lang| format!("{} · {}", name.get(lang), error.get(lang))),
+            None => error,
+        }
     }
     fn target_tab(&self, target: EditTarget) -> Result<&Tab, Error> {
         if !self.target_valid(target) {
@@ -2079,11 +2079,9 @@ impl Workspace {
                     && let Err(ref e) = result
                     && !matches!(e, Error::Cancelled | Error::StaleEdit)
                 {
-                    self.record_failure(msg!(
-                        lang,
-                        "預覽失敗：{}",
-                        "Preview failed: {}",
-                        lang.error(e)
+                    self.record_failure(self.target_failure(
+                        target,
+                        msg!(lang, "預覽失敗：{}", "Preview failed: {}", lang.error(e)),
                     ));
                 }
                 if self.active == Some(target.id) {
@@ -2153,7 +2151,7 @@ impl Workspace {
                         .and_then(|id| self.tabs.iter().find(|t| t.id == id))
                         .map_or_else(
                             || lang.text("未命名", "Untitled").into(),
-                            |t| t.name().get(lang).to_owned()
+                            |t| t.source_label().get(lang).to_owned()
                         ),
                     lang.error(e)
                 );
@@ -2271,7 +2269,9 @@ impl Workspace {
                     .as_ref()
                     .filter(|e| matches!(e, ReadFailure::Failed(_)))
                     .map(|e| {
-                        Message::new(|lang| format!("{} · {}", t.name().get(lang), e.get(lang)))
+                        Message::new(|lang| {
+                            format!("{} · {}", t.source_label().get(lang), e.get(lang))
+                        })
                     })
             })
             .collect();
@@ -2430,7 +2430,7 @@ impl Workspace {
                                 lang,
                                 "{} · 讀取失敗：{}",
                                 "{} · Read failed: {}",
-                                t.name().get(lang),
+                                t.source_label().get(lang),
                                 lang.error(e)
                             ));
                         }
@@ -2494,7 +2494,7 @@ impl Workspace {
                                 lang,
                                 "{} · 目標已變更",
                                 "{} · Target changed",
-                                t.name().get(lang)
+                                t.source_label().get(lang)
                             ));
                         }
                     }
@@ -2504,7 +2504,7 @@ impl Workspace {
                                 lang,
                                 "{} · 讀取工作異常結束",
                                 "{} · Read worker ended unexpectedly",
-                                t.name().get(lang)
+                                t.source_label().get(lang)
                             ));
                         }
                         if t.doc.is_none() {
@@ -2813,19 +2813,46 @@ impl Workspace {
         self.reading = Some(Reading { job, key });
         (release, move || signal.cancelled())
     }
-    fn tab_label(&self, id: DocumentId) -> String {
-        let Some(t) = self.tabs.iter().find(|t| t.id == id) else {
-            return String::new();
-        };
-        let name = t.name();
-        if self
+    // Use the shortest distinct suffix for live labels. Errors outlive the
+    // competing request, so they always retain the full selected path.
+    pub fn work_path(&self, path: &Path) -> String {
+        let others = self
             .tabs
             .iter()
-            .any(|other| other.id != id && other.name().get(self.lang) == name.get(self.lang))
-        {
-            return t.source_label().get(self.lang).to_owned();
+            .filter_map(|t| t.path.as_deref())
+            .chain(self.opening.iter().map(|o| o.path.as_path()))
+            .chain(
+                self.queued
+                    .iter()
+                    .chain(&self.format_prompt)
+                    .map(|r| r.path.as_path()),
+            );
+        let shared = others
+            .filter(|other| *other != path)
+            .map(|other| {
+                path.components()
+                    .rev()
+                    .zip(other.components().rev())
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+            .max()
+            .unwrap_or(0);
+        let mut parts = path.components();
+        for _ in 0..=shared {
+            parts.next_back();
         }
-        name.get(self.lang).to_owned()
+        path.strip_prefix(parts.as_path())
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+    fn tab_label(&self, id: DocumentId) -> String {
+        self.tabs
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.source_label().get(self.lang).to_owned())
+            .unwrap_or_default()
     }
     fn edit_name(&self, w: &EditWork) -> &'static str {
         let l = self.lang;
@@ -2962,29 +2989,16 @@ impl Workspace {
     }
     fn progress_at(&self, now: Instant) -> Option<ProgressReport> {
         let lang = self.lang;
-        let (opening, editing, source, signal) = if let Some(w) = &self.edit_work {
-            let name = w
+        let (opening, editing, tab, signal) = if let Some(w) = &self.edit_work {
+            let tab = w
                 .target()
-                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
-                .map_or_else(
-                    || lang.text("未命名", "Untitled").into(),
-                    |t| self.tab_label(t.id),
-                );
-            (false, true, name, &w.job.signal)
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id));
+            (false, true, tab, &w.job.signal)
         } else if let Some(o) = &self.opening {
-            (
-                true,
-                false,
-                o.path
-                    .file_name()
-                    .unwrap_or(o.path.as_os_str())
-                    .to_string_lossy()
-                    .into_owned(),
-                &o.job.signal,
-            )
+            (true, false, None, &o.job.signal)
         } else if let Some(r) = &self.reading {
             let tab = self.active_tab().filter(|t| t.demand == Some(r.key))?;
-            (false, false, self.tab_label(tab.id), &r.job.signal)
+            (false, false, Some(tab), &r.job.signal)
         } else {
             return None;
         };
@@ -2992,6 +3006,11 @@ impl Workspace {
         if elapsed < Duration::from_millis(300) && !signal.cancelled() {
             return None;
         }
+        let path = if opening {
+            self.opening.as_ref().map(|o| o.path.as_path())
+        } else {
+            tab.and_then(|t| t.path.as_deref())
+        };
         Some(ProgressReport {
             id: signal.id,
             serial: self.edit_work_serial(),
@@ -3011,7 +3030,12 @@ impl Workspace {
                 .is_some_and(|w| matches!(w.kind, EditWorkKind::Publish { .. })),
             opening,
             editing,
-            source,
+            source: match (path, tab) {
+                (Some(p), _) => self.work_path(p),
+                (_, Some(t)) => t.name().get(lang).to_owned(),
+                _ => lang.text("未命名", "Untitled").into(),
+            },
+            full_path: path.map(|p| p.display().to_string()),
             value: signal.progress.try_lock().ok().and_then(|p| *p),
             elapsed,
             cancelling: signal.cancelled(),
@@ -3026,6 +3050,7 @@ pub(crate) struct ProgressReport {
     pub opening: bool,
     pub editing: bool,
     pub source: String,
+    pub full_path: Option<String>,
     pub value: Option<Progress>,
     pub elapsed: Duration,
     pub cancelling: bool,
@@ -3291,6 +3316,34 @@ pub(crate) mod tests {
         w.history_move_with_context(false, &c);
         assert_eq!(w.active_tab().unwrap().position.selection, None);
         assert_eq!(fs::read(source).unwrap(), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn same_name_edit_failure_keeps_the_background_target() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        let temp = Temp::new();
+        fs::create_dir(temp.0.join("other")).unwrap();
+        let a = temp.file("same.bin", &[1; 270_000]);
+        let b = temp.file("other/same.bin", b"B");
+        open(&mut w, b, OpenOptions::default(), &c);
+        let other = w.active.unwrap();
+        open(&mut w, a.clone(), OpenOptions::default(), &c);
+        let release = hold_resize_edit(&mut w, &c, EditRequest::Crop { target: 0 }, true);
+        w.switch(other);
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        for lang in [Lang::Zh, Lang::En] {
+            assert!(
+                w.failure
+                    .as_ref()
+                    .unwrap()
+                    .get(lang)
+                    .contains(a.to_string_lossy().as_ref())
+            );
+        }
+        assert_eq!(w.active, Some(other));
+        assert_eq!(data(w.active_tab().unwrap()), b"B");
     }
 
     #[test]
@@ -4881,6 +4934,7 @@ pub(crate) mod tests {
         let mut w = Workspace::default();
         let temp = Temp::new();
         let p = temp.file("actual.bin", b"1234");
+        let t_path = p.display().to_string();
         open(&mut w, p, OpenOptions::default(), &c);
         let id = w.active.unwrap();
         let key = Demand {
@@ -4913,6 +4967,7 @@ pub(crate) mod tests {
         assert!(w.progress_at(since + Duration::from_millis(299)).is_none());
         let p = w.progress_at(since + Duration::from_millis(300)).unwrap();
         assert_eq!(p.source, "actual.bin");
+        assert_eq!(p.full_path, Some(t_path));
         assert!(w.progress_at(since + Duration::from_millis(301)).is_some());
         w.cancel_read();
         assert!(w.progress_at(since).unwrap().cancelling);
@@ -4980,6 +5035,53 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn same_name_open_and_final_check_keep_distinct_sources_after_withdrawal() {
+        let temp = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let make = |dir: &str, bytes: &[u8]| {
+            let parent = temp.0.join(dir).join("shared");
+            fs::create_dir_all(&parent).unwrap();
+            let path = parent.join("same.bin");
+            fs::write(&path, bytes).unwrap();
+            path
+        };
+        let a = make("first", b"A");
+        let b = make("second", b"B");
+        open(&mut w, a.clone(), OpenOptions::default(), &ctx);
+        w.launch_open(OpenRequest::new(b.clone(), OpenOptions::default()), &ctx);
+        wait_open_worker(&w);
+        w.launch_open(OpenRequest::new(a.clone(), OpenOptions::default()), &ctx);
+        let report = w
+            .progress_at(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            w.work_path(&a),
+            a.strip_prefix(&temp.0).unwrap().display().to_string()
+        );
+        assert_eq!(
+            report.source,
+            b.strip_prefix(&temp.0).unwrap().display().to_string()
+        );
+        assert_eq!(report.full_path, Some(b.display().to_string()));
+        w.withdraw(w.queued.as_ref().unwrap().serial);
+        fs::remove_file(&b).unwrap();
+        let os = fs::File::open(&b).unwrap_err().to_string();
+        pump(&mut w, &ctx, |w| !w.opening());
+        let failure = w.failure.as_ref().unwrap();
+        for lang in [Lang::Zh, Lang::En] {
+            let text = failure.get(lang);
+            assert!(
+                text.contains(b.to_string_lossy().as_ref()) && text.contains(&os),
+                "{text}"
+            );
+        }
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(w.active_tab().unwrap().path.as_ref(), Some(&a));
+        assert_eq!(data(w.active_tab().unwrap()), b"A");
     }
 
     #[test]
@@ -5148,6 +5250,13 @@ pub(crate) mod tests {
             pump(&mut w, &ctx, |w| !w.closing() && !w.busy());
             assert!(w.tabs.is_empty());
             let failure = w.failure.as_ref().unwrap();
+            for lang in [Lang::En, Lang::Zh] {
+                assert!(
+                    failure
+                        .get(lang)
+                        .contains(temp.0.join("a.bin").to_string_lossy().as_ref())
+                );
+            }
             assert!(
                 (failure.get(Lang::En).contains("Read failed")
                     || failure.get(Lang::En).contains("Source invalid"))

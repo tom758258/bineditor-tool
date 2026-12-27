@@ -481,7 +481,7 @@ impl Workspace {
             t.refresh();
             t.error = Some(ReadFailure::Failed(message(&e)));
         }
-        self.report_copy_failure(message(&e));
+        self.report_copy_failure(self.target_failure(target, message(&e)));
     }
 
     pub(super) fn report_copy_failure(&mut self, error: Message) {

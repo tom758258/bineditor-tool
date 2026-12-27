@@ -80,6 +80,24 @@ fn progress_text(lang: Lang, r: &crate::workspace::ProgressReport) -> String {
     text
 }
 
+// Each work label has its own detailed tooltip, including the full path.
+fn work_label(text: impl Into<egui::WidgetText>) -> egui::Label {
+    egui::Label::new(text)
+        .truncate()
+        .show_tooltip_when_elided(false)
+}
+
+fn progress_label(ui: &mut egui::Ui, lang: Lang, report: crate::workspace::ProgressReport) {
+    let text = progress_text(lang, &report);
+    let response = ui.add(work_label(&text));
+    response.on_hover_ui(|ui| {
+        ui.label(text);
+        if let Some(path) = report.full_path {
+            ui.label(path);
+        }
+    });
+}
+
 fn unit_options(lang: Lang) -> [(AddressUnit, &'static str); 3] {
     [
         (AddressUnit::Byte, lang.text("1 位元組", "1 Byte")),
@@ -1148,11 +1166,7 @@ impl App {
                     .set_title(title)
                     .pick_file()
                     .map(|path| {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
+                        let name = path.display().to_string();
                         OpenRequest::selected(path, options).map_err(|e| {
                             msg!(
                                 lang,
@@ -1806,15 +1820,19 @@ impl App {
         {
             self.ws.retry_read(key);
         }
-        if let Some(serial) = self.ws.queued.as_ref().map(|r| r.serial)
+        if let Some(queued) = &self.ws.queued
             && ui
-                .push_id(("status-withdraw", self.gesture_epoch, serial), |ui| {
-                    ui.small_button(lang.text("撤回", "Withdraw"))
-                })
+                .push_id(
+                    ("status-withdraw", self.gesture_epoch, queued.serial),
+                    |ui| {
+                        ui.small_button(lang.text("撤回", "Withdraw"))
+                            .on_hover_text(queued.path.display().to_string())
+                    },
+                )
                 .inner
                 .clicked()
         {
-            self.ws.withdraw(serial);
+            self.ws.withdraw(queued.serial);
         }
     }
     fn failure_rows(ui: &mut egui::Ui, error: &str) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
@@ -1860,12 +1878,13 @@ impl App {
             ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
         }
         if let Some(queued) = &self.ws.queued {
-            let name = queued
-                .path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy();
-            ui.label(tr!(lang, "一件等候 · {name}", "One waiting · {name}"));
+            let name = self.ws.work_path(&queued.path);
+            ui.add(work_label(tr!(
+                lang,
+                "一件等候 · {name}",
+                "One waiting · {name}"
+            )))
+            .on_hover_text(queued.path.display().to_string());
         }
         rows
     }
@@ -1940,9 +1959,7 @@ impl App {
                 }
                 self.work_status_actions(ui);
                 if let Some(r) = report {
-                    let text = progress_text(lang, &r);
-                    ui.add(egui::Label::new(&text).truncate())
-                        .on_hover_text(text);
+                    progress_label(ui, lang, r);
                 }
             },
         );
@@ -2168,8 +2185,7 @@ impl App {
                     }
                     ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                     for (_, label) in &labels {
-                        ui.add(egui::Label::new(label).truncate())
-                            .on_hover_text(label);
+                        ui.add(work_label(label)).on_hover_text(label);
                     }
                     if ui.button(lang.text("返回", "Return")).clicked() {
                         answer = Some(None)
@@ -2208,8 +2224,7 @@ impl App {
                 ui.label(lang.text("等待工作收尾", "Waiting for work to finish"));
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 for (_, label) in self.ws.closing_labels() {
-                    ui.add(egui::Label::new(&label).truncate())
-                        .on_hover_text(label);
+                    ui.add(work_label(&label)).on_hover_text(label);
                 }
             });
             return;
@@ -2387,8 +2402,7 @@ impl App {
             egui::Modal::new(Id::unique(("pending-open", r.serial))).show(ctx, |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 for (_, label) in self.ws.work_labels(None).0 {
-                    ui.add(egui::Label::new(&label).truncate())
-                        .on_hover_text(label);
+                    ui.add(work_label(&label)).on_hover_text(label);
                 }
                 ui.heading(if self.ws.editing() || self.ws.grid_copy_pending() {
                     lang.text("目前工作進行中", "Current edit in progress")
@@ -2397,11 +2411,8 @@ impl App {
                 } else {
                     lang.text("目前工作已完成", "Current work finished")
                 });
-                ui.add(
-                    egui::Label::new(r.path.file_name().unwrap_or_default().to_string_lossy())
-                        .truncate(),
-                )
-                .on_hover_text(r.path.display().to_string());
+                ui.add(work_label(self.ws.work_path(&r.path)))
+                    .on_hover_text(r.path.display().to_string());
                 ui.push_id((incumbent, self.gesture_epoch), |ui| {
                     if ui
                         .button(if incumbent.is_some() {
@@ -2445,17 +2456,8 @@ impl App {
             .show(ctx, |ui| {
                 ui.heading(lang.text("請選擇格式", "Choose source format"));
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
-                ui.add(
-                    egui::Label::new(
-                        request
-                            .path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(request.path.display().to_string());
+                ui.add(work_label(self.ws.work_path(&request.path)))
+                    .on_hover_text(request.path.display().to_string());
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
@@ -2722,7 +2724,7 @@ impl App {
                     {
                         self.ws.cancel_dialog_work(serial);
                     }
-                    ui.label(progress_text(lang, &r));
+                    progress_label(ui, lang, r);
                 }
             });
         if matches!(self.pending_dialog, Some(PendingDialog::Transfer(_)))

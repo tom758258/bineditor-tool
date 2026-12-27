@@ -319,6 +319,8 @@ that request. A format question keeps its place until answered. If the selected
 file changes or disappears while waiting, select it again. Moving to another
 tab or editing there keeps the new file from taking focus.
 
+For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Withdraw** to see the full path.
+
 After 300 ms, check the operation, source, stage and elapsed time above the
 status summary or in the operation window. A percentage applies to the current
 stage. **Cancel** takes effect before commit and cleanup must finish before
