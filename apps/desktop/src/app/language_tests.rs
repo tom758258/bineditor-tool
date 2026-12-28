@@ -876,3 +876,121 @@ fn search_row_selection_keeps_the_visible_batch() {
         assert!(status_readable_line(&h.frame(vec![]), "0x16   (").is_some());
     }
 }
+
+#[test]
+fn replace_preview_confirm_once_and_preserve_draft() {
+    let mut h = EditUi::new();
+    h.open("replace.bin",&[0xaa;6],false);
+    h.key(Key::H,EditUi::ctrl(),None);
+    h.frame(vec![]);
+    assert!(h.app.owns_search(&h.ctx));
+    h.frame(vec![egui::Event::Text("AA AA".into())]);
+    h.key(Key::H,EditUi::ctrl(),None);
+    h.frame(vec![]);
+    assert!(h.app.owns_replacement(&h.ctx));
+    h.frame(vec![egui::Event::Text("11 22".into())]);
+    h.click("Preview replace all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    phase3b_data(&h,&[0xaa;6]);
+    assert!(h.app.search.replace_plan.is_some(),"pending={:?} q={:?} p={:?} notice={:?} failure={:?}",h.app.search.replace_pending,h.app.search.replacement,h.tab().search.text,h.app.ws.notice.as_ref().map(|m|m.get(Lang::En)),h.app.ws.failure.as_ref().map(|m|m.get(Lang::En)));
+    for _ in 0..20 {
+        let out=h.frame(vec![]);
+        if find_text(&out, "Replace all 3").is_some() {break;}
+        let pos=find_text(&out,"Preview replace all").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,-80.),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:Modifiers::NONE}]);
+    }
+    h.click("Replace all 3");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    phase3b_data(&h,&[0x11,0x22,0x11,0x22,0x11,0x22]);
+    assert_eq!(h.app.ws.history_summary().steps,1);
+    h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    assert!(h.app.owns_replacement(&h.ctx));
+    assert_eq!(h.app.search.replacement,"11 22");
+    assert!(h.tab().search.hit.is_none());
+    h.app.execute(Command::Undo,&h.ctx);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    phase3b_data(&h,&[0xaa;6]);
+    assert_eq!(h.app.search.replacement,"11 22");
+    assert_eq!(std::fs::read(h.temp.0.join("replace.bin")).unwrap(),[0xaa;6]);
+}
+
+#[test]
+fn replace_current_requires_real_match_and_clears_draft_on_switch() {
+    let mut h=EditUi::new();
+    let a=h.open("a-replace.bin",&[0xaa;3],false);
+    h.key(Key::F,EditUi::ctrl(),None);h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA AA".into())]);
+    h.key(Key::F3,Modifiers::NONE,None);
+    phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    h.key(Key::F3,Modifiers::NONE,None);
+    phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    assert_eq!(h.tab().search.hit,Some(ByteRange::new(1,3).unwrap()));
+    h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("11 22".into())]);
+    h.click("Replace current match");
+    phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    phase3b_data(&h,&[0xaa,0x11,0x22]);
+    assert_eq!(h.app.ws.history_summary().steps,1);
+    assert_eq!(h.app.search.replacement,"11 22");
+    assert!(h.tab().search.hit.is_none());
+    h.click("Replace current match");h.frame(vec![]);
+    phase3b_data(&h,&[0xaa,0x11,0x22]);
+    let b=h.open("b-replace.bin",&[0x33],false);
+    assert_ne!(a,b);
+    h.frame(vec![]);assert!(h.app.search.replacement.is_empty());
+    h.app.ws.switch(a);h.frame(vec![]);assert!(h.app.search.replacement.is_empty());
+    phase3b_data(&h,&[0xaa,0x11,0x22]);
+}
+
+#[test]
+fn replace_fixed_scope_and_interrupted_confirmation_gesture() {
+    let mut h=EditUi::new();h.screen=egui::vec2(1200.,900.);
+    h.open("fixed-replace.bin",&[0xaa;6],false);
+    h.app.ws.active_tab_mut().unwrap().position.choose_selection(crate::model::Selection{anchor:4,cursor:1},20);
+    h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA AA".into())]);h.click("Use current selection");
+    h.key(Key::F3,Modifiers::NONE,None);phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);h.frame(vec![egui::Event::Text("11 22".into())]);
+    h.click("Preview replace all");phase3b_wait(&mut h,|h|!h.app.ws.busy());h.frame(vec![]);
+    assert_eq!(h.app.search.replace_plan.as_ref().unwrap().0.preview().hits,2);
+    h.key(Key::Escape,Modifiers::NONE,None);phase3b_data(&h,&[0xaa;6]);assert_eq!(h.app.search.replacement,"11 22");
+    h.click("Preview replace all");phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    for _ in 0..20 {
+        let out=h.frame(vec![]);
+        if find_text(&out,"Replace all 2").is_some(){break;}
+        let pos=find_text(&out,"Preview replace all").unwrap();
+        h.frame(vec![egui::Event::PointerMoved(pos),egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,-80.),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:Modifiers::NONE}]);
+    }
+    let pos=find_text(&h.frame(vec![]),"Replace all 2").unwrap();
+    h.frame(vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);
+    h.frame_with_focus(vec![],false);
+    h.frame(vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]);
+    phase3b_data(&h,&[0xaa;6]);assert_eq!(h.app.ws.history_summary().steps,0);
+    h.click("Replace all 2");phase3b_wait(&mut h,|h|!h.app.ws.busy());
+    phase3b_data(&h,&[0xaa,0x11,0x22,0x11,0x22,0xaa]);
+    assert_eq!(h.app.ws.history_summary().steps,1);
+}
+
+#[test]
+fn replace_readonly_and_two_field_input_routing() {
+    let mut h=EditUi::new();h.open("readonly-replace.bin",&[0xaa;2],true);
+    h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    assert!(!h.app.owns_replacement(&h.ctx));assert!(h.app.ws.start_replace(false,"11".into(),&h.ctx).is_err());
+    h.key(Key::F,EditUi::ctrl(),None);h.frame(vec![egui::Event::Text("AA".into())]);
+    h.key(Key::F3,Modifiers::NONE,None);phase3b_wait(&mut h,|h|!h.app.ws.busy());assert!(h.tab().search.hit.is_some());
+    phase3b_data(&h,&[0xaa;2]);h.key(Key::Escape,Modifiers::NONE,None);
+    h.open("editable-replace.bin",&[0xaa;2],false);h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    h.frame(vec![egui::Event::Paste("AA".into())]);h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+    h.frame(vec![egui::Event::Paste("11".into())]);assert_eq!(h.app.search.replacement,"11");
+    h.key(Key::Enter,Modifiers::NONE,None);assert!(h.app.search.replacement.contains('\n'));
+    for _ in 0..60 {h.frame(vec![]);}
+    h.key(Key::A,EditUi::ctrl(),None);h.key(Key::Delete,Modifiers::NONE,None);assert!(h.app.search.replacement.is_empty());
+    h.key(Key::Z,EditUi::ctrl(),None);assert!(!h.app.search.replacement.is_empty());
+    assert_eq!(h.tab().search.text,"AA");assert_eq!(h.tab().content_version(),0);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit{text:"候".into(),active_range_chars:None})]);h.key(Key::Escape,Modifiers::NONE,None);
+    assert!(h.app.search.open);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Commit("選".into()))]);
+    h.key(Key::Escape,Modifiers::NONE,None);assert!(!h.app.search.open);
+    assert!(h.app.search.replacement.is_empty());phase3b_data(&h,&[0xaa;2]);
+}

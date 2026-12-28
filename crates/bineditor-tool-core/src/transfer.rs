@@ -507,6 +507,7 @@ impl EditSnapshot {
                 sparse: None,
                 mask: None,
                 expected_evictions: None,
+                replacement_summary: None,
             }
         } else if let Some(mask) = &mask {
             if let Some(hex) = &self.hex {
@@ -636,6 +637,7 @@ impl EditSnapshot {
             sparse: None,
             mask: Some(mask.clone()),
             expected_evictions: None,
+            replacement_summary: None,
         })
     }
 }

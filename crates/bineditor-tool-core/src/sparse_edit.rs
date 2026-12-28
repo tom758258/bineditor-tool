@@ -766,6 +766,46 @@ impl HexState {
         }
         self.overlay(snapshot, mask, &Payload { bytes, runs }, None, c)
     }
+    pub(super) fn replacement_work_bound(&self, segments: usize) -> Result<u64, Error> {
+        // Intermediate output runs + inverse relative payload + forward
+        // relative payload; no allocation proportional to the sparse span.
+        let runs = self
+            .runs
+            .len()
+            .checked_add(segments.checked_mul(2).ok_or(Error::Overflow)?)
+            .and_then(|n| n.checked_mul(size_of::<Run>()))
+            .ok_or(Error::Overflow)?;
+        let relative = self
+            .runs
+            .len()
+            .checked_add(segments.checked_mul(2).ok_or(Error::Overflow)?)
+            .and_then(|n| n.checked_mul(size_of::<Relative>()))
+            .ok_or(Error::Overflow)?;
+        Ok(runs.checked_add(relative).ok_or(Error::Overflow)? as u64)
+    }
+    pub(super) fn validate_replace_replay(
+        &self,
+        edit: &PreparedEdit,
+        mask: &WriteMask,
+    ) -> Result<(), Error> {
+        let (after, exchange) = edit.sparse.as_ref().ok_or(Error::StaleEdit)?;
+        // Equal-length replacement never changes geometry. Bound both replay directions.
+        for count in [self.runs.len(), after.runs.len()] {
+            let requested = count
+                .checked_add(mask.len())
+                .and_then(|n| n.checked_add(exchange.payload.runs.capacity()))
+                .and_then(|n| n.checked_mul(size_of::<Run>()))
+                .ok_or(Error::Overflow)?;
+            if requested > HEX_WORK_BUDGET {
+                return Err(Error::ResourceLimit {
+                    requested: requested as u64,
+                    limit: HEX_WORK_BUDGET as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn replay_overlay(
         &self,
         snapshot: &EditSnapshot,
@@ -1410,6 +1450,7 @@ fn prepared(
         typing: None,
         mask: None,
         expected_evictions: None,
+        replacement_summary: None,
         sparse: state
             .zip(exchange)
             .map(|(state, exchange)| (Arc::new(state), exchange)),

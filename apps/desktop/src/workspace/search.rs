@@ -7,6 +7,8 @@ pub(crate) struct Search {
     pub fixed: Option<ByteRange>,
     pub stale: bool,
     pub hit: Option<ByteRange>,
+    replacement_authorized: bool,
+    replacement_revision: u64,
     pub list: Option<List>,
     pub status: Message,
     generation: u64,
@@ -136,7 +138,18 @@ impl Search {
     pub fn control_key(&self) -> (u64, u64) {
         (self.generation, self.intent)
     }
+    pub fn replacement_hit(&self) -> Option<ByteRange> {
+        self.hit.filter(|_| self.replacement_authorized)
+    }
+    pub fn replacement_revision(&self) -> u64 {
+        self.replacement_revision
+    }
+    pub fn revoke_replacement(&mut self) {
+        self.replacement_authorized = false;
+        self.replacement_revision = operation_id();
+    }
     pub fn changed(&mut self) {
+        self.revoke_replacement();
         self.generation = operation_id();
         self.hit = None;
         self.list = None;
@@ -165,6 +178,7 @@ impl Tab {
         let scroll = (self.position.top, self.position.horizontal);
         if self.position.selection != s.selection {
             s.hit = None;
+            s.revoke_replacement();
             s.selection = self.position.selection;
             s.interrupt();
         }
@@ -194,6 +208,7 @@ impl Tab {
         self.search.selection = self.position.selection;
         self.search.scroll = Some((self.position.top, self.position.horizontal));
         self.search.hit = Some(range);
+        self.search.replacement_authorized = true;
         self.search.status = msg!("找到 · 0x{:X}", "Match · 0x{:X}", range.start());
     }
     pub fn layout_adjusted(&mut self) {
@@ -458,6 +473,13 @@ impl Workspace {
         } else if self.waiting_full() {
             return;
         }
+        if matches!(
+            q.request,
+            SearchRequest::Next(_) | SearchRequest::Previous(_)
+        ) && let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id)
+        {
+            t.search.revoke_replacement();
+        }
         if self.open_incumbent() {
             let t = self.tabs.iter().find(|t| t.id == q.id).unwrap();
             self.queued = Some(Waiting {
@@ -684,12 +706,16 @@ impl Workspace {
                     if notify {
                         t.show_match(ByteRange::from_len(a, r.length).unwrap())
                     } else {
+                        s.revoke_replacement();
                         s.status = msg!(
                             "找到 · 0x{a:X}，未定位",
                             "Match · 0x{a:X}, cursor unchanged"
                         )
                     }
                 } else {
+                    if notify && s.hit.is_some() {
+                        s.replacement_authorized = true;
+                    }
                     s.status = end_message(matches!(q.request, SearchRequest::Previous(_)))
                 }
             }

@@ -1,10 +1,22 @@
 use super::*;
-use crate::workspace::{PageAction, Query};
+use crate::workspace::{EditTarget, PageAction, Query};
+use bineditor_tool_core::ReplacePlan;
 use bineditor_tool_core::SearchRequest;
 
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
+    replace_open: bool,
+    replace_focus: bool,
+    pub(super) replacement: String,
+    replace_instance: u64,
+    replace_revision: u64,
+    replace_validation: Option<(u64, u64, Message)>,
+    replace_tab: Option<DocumentId>,
+    replace_key: Option<(EditTarget, u64, u64)>,
+    pub(super) replace_pending: Option<u64>,
+    discard_serial: Option<u64>,
+    pub(super) replace_plan: Option<(ReplacePlan, usize, u64)>,
     focus: bool,
     expanded: bool,
     instance: u64,
@@ -15,7 +27,7 @@ pub(super) struct Panel {
     step: Option<bool>,
 }
 
-pub(super) fn commands(l: Lang) -> [(&'static str, Command); 3] {
+pub(super) fn commands(l: Lang) -> [(&'static str, Command); 4] {
     [
         (
             l.text("搜尋 HEX (Ctrl+F)", "Find HEX (Ctrl+F)"),
@@ -26,6 +38,10 @@ pub(super) fn commands(l: Lang) -> [(&'static str, Command); 3] {
             Command::Step(true),
         ),
         (l.text("下一筆 (F3)", "Next (F3)"), Command::Step(false)),
+        (
+            l.text("取代 HEX (Ctrl+H)", "Replace HEX (Ctrl+H)"),
+            Command::Replace,
+        ),
     ]
 }
 impl App {
@@ -34,6 +50,47 @@ impl App {
     }
     pub(super) fn owns_search(&self, ctx: &egui::Context) -> bool {
         self.search.open && ctx.memory(|m| m.has_focus(self.search_id()))
+            || self.owns_replacement(ctx)
+    }
+    pub(super) fn replacement_id(&self) -> Id {
+        Id::unique((
+            "hex-replacement",
+            self.ws.active,
+            self.search.replace_instance,
+        ))
+    }
+    pub(super) fn owns_replacement(&self, ctx: &egui::Context) -> bool {
+        self.search.open
+            && self.search.replace_open
+            && ctx.memory(|m| m.has_focus(self.replacement_id()))
+    }
+    pub(super) fn open_replace(&mut self) {
+        if self.ws.edit_target().is_none() {
+            return;
+        }
+        self.open_search();
+        self.search.replace_open = true;
+        self.search.replace_tab = self.ws.active;
+        self.search.replace_focus = self
+            .ws
+            .active_tab()
+            .is_some_and(|t| !t.search.text.is_empty());
+        self.search.focus = !self.search.replace_focus;
+    }
+    fn clear_replace(&mut self) {
+        if let Some(t) = self.ws.active_tab_mut() {
+            t.search.revoke_replacement();
+        }
+        self.search.replace_instance = self.search.replace_instance.wrapping_add(1);
+        self.search.replacement.clear();
+        self.search.replace_plan = None;
+        self.search.replace_validation = None;
+        self.ws.retire_replace();
+        self.search.replace_key = None;
+        if let Some(serial) = self.search.replace_pending.take() {
+            self.ws.cancel_replace_preview(serial);
+        }
+        self.ws.cancel_field_paste();
     }
     pub(super) fn open_search(&mut self) {
         if self.ws.active_tab().is_some_and(|t| !t.invalid) {
@@ -54,6 +111,8 @@ impl App {
             m.request_focus(grid::grid_id())
         });
         self.ws.cancel_field_paste();
+        self.clear_replace();
+        self.search.replace_open = false;
         self.search.open = false;
         self.search.focus = false;
         self.search.step = None;
@@ -61,6 +120,14 @@ impl App {
     }
     pub(super) fn search_keys(&mut self, ctx: &egui::Context, events: &[egui::Event]) -> bool {
         if self.search.open && self.fresh_escape(ctx) {
+            if self.search.replace_plan.take().is_some() {
+                self.ws.retire_replace();
+                return true;
+            }
+            if let Some(serial) = self.search.replace_pending.take() {
+                self.ws.cancel_replace_preview(serial);
+                return true;
+            }
             self.close_search(ctx);
             return true;
         }
@@ -83,6 +150,11 @@ impl App {
                 {
                     if *key == Key::F && m.ctrl && !m.shift {
                         self.execute(Command::Find, ctx);
+                        return true;
+                    }
+                    if *key == Key::H && m.ctrl && !m.shift {
+                        ctx.input_mut(|i|i.events.retain(|e| !matches!(e,egui::Event::Key{key:Key::H,modifiers,..} if modifiers.ctrl)));
+                        self.execute(Command::Replace, ctx);
                         return true;
                     }
                     if *key == Key::F3 && !m.ctrl && !m.command {
@@ -173,10 +245,22 @@ impl App {
     }
     pub(super) fn search_window(&mut self, ctx: &egui::Context) {
         let l = self.ws.lang;
+        if self.search.replace_tab != self.ws.active {
+            self.clear_replace();
+            self.search.replace_tab = self.ws.active;
+            if let Some(t) = self.ws.active_tab_mut() {
+                t.search.revoke_replacement();
+            }
+        }
         if self.ws.active.is_none() {
             self.search.open = false
         }
         if self.modal() {
+            self.search.replace_plan = None;
+            self.ws.retire_replace();
+            if let Some(serial) = self.search.replace_pending.take() {
+                self.ws.cancel_replace_preview(serial);
+            }
             if let Some(t) = self.ws.active_tab_mut()
                 && self.search.pending.is_none()
             {
@@ -201,7 +285,32 @@ impl App {
                 .path
                 .as_ref()
                 .map(|p| self.ws.work_path(p));
+            let replace_id = self.replacement_id();
+            let replace_focus = std::mem::take(&mut self.search.replace_focus);
+            let target = self.ws.replacement_target();
+            let available = self.ws.replace_available();
+            if !available && self.search.replace_plan.is_some() {
+                self.search.replace_plan = None;
+                self.ws.retire_replace();
+            }
+            let mut replace_action = 0;
+            let mut replace_error = None;
+            if let Some(serial) = self.search.replace_pending
+                && let Some(plan) = self.ws.take_replace(serial)
+            {
+                self.search.replace_pending = None;
+                match self.ws.replace_evictions(&plan) {
+                    Ok(n) => self.search.replace_plan = Some((plan, n, serial)),
+                    Err(e) => replace_error = Some(e),
+                }
+            }
+            if let Some(serial) = self.search.replace_pending
+                && !self.ws.replacement_pending(serial)
+            {
+                self.search.replace_pending = None;
+            }
             let t = self.ws.active_tab_mut().unwrap();
+            t.observe_position();
             let mut locate = None;
             let mut editing = focus;
             let window = egui::Window::new(l.text("搜尋 HEX", "Find HEX"))
@@ -235,7 +344,8 @@ impl App {
                     || field.response.gained_focus()
                     || field.response.clicked()
                     || (field.response.has_focus() && self.ime);
-                if field.response.changed() {
+                let find_changed = field.response.changed();
+                if find_changed {
                     s.changed()
                 }
                 let controls = (
@@ -306,6 +416,204 @@ impl App {
                         });
                     });
                     ui.label(s.status.get(l));
+                    if ui
+                        .add_enabled(
+                            target.is_some() || self.search.replace_open,
+                            egui::Button::new(if self.search.replace_open {
+                                l.text("收起取代", "Hide replacement")
+                            } else {
+                                l.text("取代 HEX", "Replace HEX")
+                            }),
+                        )
+                        .clicked()
+                    {
+                        self.search.replace_open = !self.search.replace_open;
+                        if !self.search.replace_open {
+                            replace_action = 4;
+                        }
+                    }
+                    if self.search.replace_open {
+                        let field = transfer_dialog::show_field(
+                            ui,
+                            egui::TextEdit::multiline(&mut self.search.replacement)
+                                .id(replace_id)
+                                .hint_text("11 22")
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if replace_focus {
+                            field.response.request_focus()
+                        }
+                        editing |= field.response.changed() || field.response.has_focus();
+                        if field.response.changed() {
+                            self.search.replace_revision =
+                                self.search.replace_revision.wrapping_add(1);
+                        }
+                        let key = target
+                            .map(|t| (t, s.replacement_revision(), self.search.replace_revision));
+                        if self.search.replace_key != key || field.response.changed() {
+                            if self.search.replace_plan.take().is_some() {
+                                replace_action = 7;
+                            }
+                            if let Some(serial) = self.search.replace_pending.take() {
+                                replace_action = 6;
+                                self.search.discard_serial = Some(serial);
+                            }
+                            self.search.replace_key = key;
+                        }
+                        let input_key = (s.control_key().0, self.search.replace_revision);
+                        if self
+                            .search
+                            .replace_validation
+                            .as_ref()
+                            .is_none_or(|(a, b, _)| (*a, *b) != input_key)
+                        {
+                            use bineditor_tool_core::hex_pattern_length;
+                            let error = match (
+                                hex_pattern_length(&s.text),
+                                hex_pattern_length(&self.search.replacement),
+                            ) {
+                                (Err(e), _) => {
+                                    msg!(lang, "搜尋格式：{}", "Find pattern: {}", lang.error(&e))
+                                }
+                                (_, Err(e)) => msg!(
+                                    lang,
+                                    "取代格式：{}",
+                                    "Replacement pattern: {}",
+                                    lang.error(&e)
+                                ),
+                                (Ok(a), Ok(b)) if a != b => {
+                                    msg!("長度不同", "Patterns must be equal length")
+                                }
+                                _ => Message::default(),
+                            };
+                            self.search.replace_validation =
+                                Some((input_key.0, input_key.1, error));
+                        }
+                        let valid = self
+                            .search
+                            .replace_validation
+                            .as_ref()
+                            .unwrap()
+                            .2
+                            .get(l)
+                            .is_empty();
+                        if !valid {
+                            ui.label(self.search.replace_validation.as_ref().unwrap().2.get(l));
+                        }
+                        if !available {
+                            ui.label(l.text(
+                                "目前工作進行中，請稍後再試",
+                                "Work in progress. Retry when finished.",
+                            ));
+                        }
+                        let enabled = available
+                            && valid
+                            && can_submit
+                            && !s.stale
+                            && !field.response.changed()
+                            && !find_changed
+                            && !self.search.replacement.is_empty();
+                        ui.push_id(
+                            (
+                                self.search.replace_instance,
+                                self.search.replace_key.as_ref().map(|(_, k, _)| *k),
+                                self.search.replace_revision,
+                                self.search.replace_plan.is_some(),
+                            ),
+                            |ui| {
+                                if ui
+                                    .add_enabled(
+                                        enabled && s.replacement_hit().is_some(),
+                                        egui::Button::new(
+                                            l.text("取代目前命中", "Replace current match"),
+                                        ),
+                                    )
+                                    .on_disabled_hover_text(
+                                        l.text("請先定位一筆", "Locate a match first"),
+                                    )
+                                    .clicked()
+                                {
+                                    replace_action = 1;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(
+                                            l.text("預覽全部取代", "Preview replace all"),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    replace_action = 2;
+                                }
+                                if let Some((plan, n, _)) = &self.search.replace_plan {
+                                    let p = plan.preview();
+                                    ui.label(format!(
+                                        "{}: {} · {}: {}",
+                                        l.text("筆數", "Matches"),
+                                        p.hits,
+                                        l.text("段數", "Segments"),
+                                        p.segments
+                                    ));
+                                    ui.label(format!(
+                                        "{}: {} Bytes · {}: {} Bytes",
+                                        l.text("覆寫", "Written"),
+                                        p.written,
+                                        l.text("修改", "Changed"),
+                                        p.changed
+                                    ));
+                                    ui.label(format!(
+                                        "{}: {} Bytes · {}: {}",
+                                        l.text("歷史", "History"),
+                                        p.history_bytes,
+                                        l.text("淘汰", "Removed"),
+                                        n
+                                    ));
+                                    ui.monospace(format!(
+                                        "0x{:X} - 0x{:X} · {} Bytes",
+                                        p.span.start(),
+                                        p.span.end() - 1,
+                                        p.span.len()
+                                    ));
+                                    ui.label(format!(
+                                        "{}: {} Bytes → {} Bytes",
+                                        l.text("有效資料", "Defined data"),
+                                        p.defined,
+                                        p.defined
+                                    ));
+                                    ui.label(format!(
+                                        "{}: {} Bytes · {}: {}",
+                                        l.text("省略", "Omitted"),
+                                        p.written.saturating_sub(p.samples.len() as u64),
+                                        l.text("省略段數", "Omitted segments"),
+                                        p.omitted_segments
+                                    ));
+                                    for (address, old, new) in &p.samples {
+                                        ui.monospace(format!(
+                                            "0x{address:X}: {old:02X} → {new:02X}"
+                                        ));
+                                    }
+                                    if ui.button(l.text("返回", "Return")).clicked() {
+                                        replace_action = 5;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            enabled,
+                                            egui::Button::new(format!(
+                                                "{} {}",
+                                                l.text("全部取代", "Replace all"),
+                                                p.hits
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        replace_action = 3;
+                                    }
+                                }
+                            },
+                        );
+                    }
                     if let Some(list) = &s.list
                         && list.total > 0
                         && !list.starts.is_empty()
@@ -395,6 +703,44 @@ impl App {
             if !open {
                 self.close_search(ctx);
                 return;
+            }
+            if let Some(serial) = self.search.discard_serial.take() {
+                self.ws.cancel_replace_preview(serial);
+            }
+            match replace_action {
+                1 | 2 => {
+                    self.search.replace_plan = None;
+                    match self.ws.start_replace(
+                        replace_action == 1,
+                        self.search.replacement.clone(),
+                        ctx,
+                    ) {
+                        Ok(serial) => {
+                            if replace_action == 2 {
+                                self.search.replace_pending = Some(serial);
+                            }
+                        }
+                        Err(e) => replace_error = Some(e),
+                    }
+                }
+                3 => {
+                    if let (Some(target), Some((plan, n, serial))) =
+                        (target, self.search.replace_plan.take())
+                        && let Err(e) = self.ws.submit_replace(target, serial, plan, n, ctx)
+                    {
+                        replace_error = Some(e);
+                    }
+                }
+                4 => self.clear_replace(),
+                5 | 7 => {
+                    self.ws.retire_replace();
+                    self.search.replace_plan = None;
+                    self.search.replace_pending = None;
+                }
+                _ => {}
+            }
+            if let Some(e) = replace_error {
+                self.ws.unseen_transfer_failure(Message::error(&e));
             }
         }
         if let Some(back) = self.search.step.take()

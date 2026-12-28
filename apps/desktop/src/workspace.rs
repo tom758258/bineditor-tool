@@ -258,6 +258,29 @@ impl Tab {
             self.position.set_bounds(doc.bounds(), self.visible_rows);
             self.refresh();
         }
+        if let Some(summary) = result.replacement_summary {
+            if result.changed
+                && match placement {
+                    Placement::Replacement(selection)
+                    | Placement::ReplacementHistory(selection, _) => {
+                        *selection == self.position.selection
+                    }
+                    Placement::Undo | Placement::Redo => true,
+                    _ => false,
+                }
+            {
+                self.position.choose_selection(
+                    Selection {
+                        anchor: summary.first.end() - 1,
+                        cursor: summary.first.start(),
+                    },
+                    self.visible_rows,
+                );
+                self.position.reveal_column = true;
+                self.tail_stop = false;
+            }
+            return;
+        }
         match placement {
             Placement::Typed(_) => {
                 // A valid same-value overwrite also advances the cursor.
@@ -625,6 +648,9 @@ pub(crate) enum PreviewResult {
     Pending(u64),
 }
 enum Placement {
+    Replacement(Option<Selection>),
+    ReplacementHistory(Option<Selection>, bool),
+    ReplacementSilent,
     Typed(Option<u64>),
     Batch(Option<Selection>, EditMode),
     Resize(EditOperation),
@@ -655,6 +681,10 @@ impl TransferKind {
     }
 }
 enum EditWorkKind {
+    Replace {
+        target: EditTarget,
+        current: bool,
+    },
     Transfer {
         kind: TransferKind,
         target: EditTarget,
@@ -680,6 +710,7 @@ enum EditWorkKind {
     },
 }
 enum EditWorkResult {
+    Replace(Result<bineditor_tool_core::ReplaceOutcome, bineditor_tool_core::ReplaceFailure>),
     Transfer(Result<TransferReady, Error>),
     Copy(Result<String, Error>),
     Published(Result<(), Error>),
@@ -700,6 +731,7 @@ impl EditWork {
             EditWorkKind::Publish { target }
             | EditWorkKind::Copy { target, .. }
             | EditWorkKind::Transfer { target, .. }
+            | EditWorkKind::Replace { target, .. }
             | EditWorkKind::Preview { target }
             | EditWorkKind::Commit { target, .. } => Some(target.id),
         }
@@ -796,6 +828,8 @@ pub(crate) struct Workspace {
     pub(crate) field_submit_blocked: bool,
     field_pending: Option<transfer::FieldRequest>,
     field_paste: Option<(egui::Id, String)>,
+    replace_result: Option<(u64, bineditor_tool_core::ReplacePlan)>,
+    replacement_approval: Option<(u64, EditTarget, u64)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), Message>>,
     pub queued: Option<Waiting>,
@@ -842,6 +876,7 @@ impl Workspace {
             return;
         }
         self.supersede_copy();
+        self.retire_replace();
         // Switching away retires unconfirmed results even after a round trip.
         if let Some((_, _, result)) = &mut self.preview_result
             && result.is_ok()
@@ -854,7 +889,9 @@ impl Workspace {
         if let Some(w) = &self.edit_work
             && matches!(
                 w.kind,
-                EditWorkKind::Transfer { .. } | EditWorkKind::Preview { .. }
+                EditWorkKind::Transfer { .. }
+                    | EditWorkKind::Preview { .. }
+                    | EditWorkKind::Replace { current: false, .. }
             )
         {
             w.job.cancel();
@@ -863,6 +900,7 @@ impl Workspace {
         self.break_group();
         if let Some(old) = self.active_tab_mut() {
             old.search.interrupt();
+            old.search.revoke_replacement();
             old.demand = None;
         }
         self.active = Some(id);
@@ -1607,7 +1645,34 @@ impl Workspace {
     }
     fn apply_result(&mut self, id: DocumentId, result: EditResult, placement: &Placement) {
         if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+            let no_locate = Placement::ReplacementSilent;
+            let placement = if result.replacement_summary.is_some() && self.active != Some(id) {
+                &no_locate
+            } else {
+                placement
+            };
             t.edit_committed(result, placement);
+            if let Some(s) = result.replacement_summary {
+                let kind = match placement {
+                    Placement::ReplacementHistory(_, true) | Placement::Redo => {
+                        msg!("重做", "Redo")
+                    }
+                    Placement::ReplacementHistory(_, false) | Placement::Undo => {
+                        msg!("復原", "Undo")
+                    }
+                    _ => msg!("完成", "Complete"),
+                };
+                self.success(msg!(
+                    lang,
+                    "{} · {} 筆 · {} Bytes · 淘汰 {}",
+                    "{} · {} matches · {} Bytes · Removed {}",
+                    kind.get(lang),
+                    s.hits,
+                    s.written,
+                    result.evicted
+                ));
+                return;
+            }
             if let Placement::Transfer(_, written, _) = placement {
                 let status = if result.changed {
                     msg!("完成", "Complete")
@@ -1641,6 +1706,131 @@ impl Workspace {
                 _ => {}
             }
         }
+    }
+    pub fn replacement_target(&self) -> Option<EditTarget> {
+        self.active_tab()
+            .filter(|t| t.can_edit())
+            .map(Self::target_of)
+    }
+    pub fn retire_replace(&mut self) {
+        self.replacement_approval = None;
+        self.replace_result = None;
+    }
+    pub fn replacement_pending(&self, serial: u64) -> bool {
+        self.edit_work.as_ref().is_some_and(|w| w.serial == serial)
+            || self
+                .replace_result
+                .as_ref()
+                .is_some_and(|(id, _)| *id == serial)
+    }
+    pub fn cancel_replace_preview(&mut self, serial: u64) {
+        if let Some(w) = &self.edit_work
+            && w.serial == serial
+            && matches!(w.kind, EditWorkKind::Replace { current: false, .. })
+        {
+            w.job.cancel();
+        }
+        if self
+            .replace_result
+            .as_ref()
+            .is_some_and(|(id, _)| *id == serial)
+        {
+            self.replace_result = None;
+        }
+    }
+    pub fn replace_available(&self) -> bool {
+        self.large_available()
+            && self.edit_target().is_some()
+            && !self.field_submit_blocked
+            && !self.field_read_pending()
+    }
+    pub fn start_replace(
+        &mut self,
+        current: bool,
+        replacement: String,
+        ctx: &egui::Context,
+    ) -> Result<u64, Error> {
+        if !self.replace_available() {
+            return Err(Self::busy_error());
+        }
+        let t = self.active_tab_mut().ok_or(Error::EditUnavailable)?;
+        t.observe_position();
+        if t.search.stale {
+            return Err(Error::StaleEdit);
+        }
+        let request = if current {
+            let hit = t.search.replacement_hit().ok_or(Error::StaleEdit)?;
+            bineditor_tool_core::ReplaceRequest::Current(hit)
+        } else {
+            bineditor_tool_core::ReplaceRequest::All
+        };
+        let target = Self::target_of(t);
+        let range = t.search.fixed.unwrap_or(target.bounds);
+        let find = t.search.text.clone();
+        let snapshot = t
+            .doc
+            .as_ref()
+            .ok_or(Error::EditUnavailable)?
+            .edit_snapshot()?;
+        let serial = self.next_id();
+        let job = task(ctx, "prepare-replacement", move |c| {
+            EditWorkResult::Replace(snapshot.plan_replace(range, &find, &replacement, request, c))
+        })
+        .map_err(|e| Error::Io {
+            operation: "start replacement",
+            source: e,
+        })?;
+        self.active_tab_mut().unwrap().edit_busy = true;
+        self.retire_replace();
+        self.edit_work = Some(EditWork {
+            serial,
+            kind: EditWorkKind::Replace { target, current },
+            job,
+        });
+        self.retain_edit_focus();
+        Ok(serial)
+    }
+    pub fn take_replace(&mut self, serial: u64) -> Option<bineditor_tool_core::ReplacePlan> {
+        if self
+            .replace_result
+            .as_ref()
+            .is_some_and(|(id, _)| *id == serial)
+        {
+            self.replace_result.take().map(|(_, p)| p)
+        } else {
+            None
+        }
+    }
+    pub fn replace_evictions(
+        &self,
+        plan: &bineditor_tool_core::ReplacePlan,
+    ) -> Result<usize, Error> {
+        plan.evictions(&self.history)
+    }
+    pub fn submit_replace(
+        &mut self,
+        target: EditTarget,
+        serial: u64,
+        plan: bineditor_tool_core::ReplacePlan,
+        evictions: usize,
+        ctx: &egui::Context,
+    ) -> Result<(), Error> {
+        let approval = self.replacement_approval.take();
+        let t = self.target_tab(target)?;
+        if approval != Some((serial, target, t.search.replacement_revision()))
+            || !self.large_available()
+            || !plan.matches(t.doc.as_ref().unwrap())
+            || self.replace_evictions(&plan)? != evictions
+        {
+            return Err(Error::StaleEdit);
+        }
+        self.start_preparation(
+            target,
+            Placement::Replacement(target.selection),
+            false,
+            ctx,
+            move |c| plan.confirm(Some(evictions), c),
+        )
     }
     fn start_preparation(
         &mut self,
@@ -1965,13 +2155,20 @@ impl Workspace {
                 return Ok(());
             }
             let replay = self.history.prepare_move(core_id, redo)?;
+            let placement = if replay.replacement_summary().is_some() {
+                Placement::ReplacementHistory(target.selection, redo)
+            } else if redo {
+                Placement::Redo
+            } else {
+                Placement::Undo
+            };
             let work_len = if let Some(work) = replay.sparse_work_estimate() {
                 work.saturating_add(t.doc.as_ref().unwrap().edit_work_estimate())
             } else {
                 match replay.operation() {
                     EditOperation::Overwrite => replay
-                        .range()
-                        .len()
+                        .replacement_summary()
+                        .map_or(replay.range().len(), |s| s.written)
                         .saturating_add(t.doc.as_ref().unwrap().edit_work_estimate()),
                     EditOperation::Insert
                     | EditOperation::Expand
@@ -1984,17 +2181,9 @@ impl Workspace {
             };
             if work_len > SYNC_EDIT_BYTES {
                 let snapshot = t.doc.as_ref().unwrap().edit_snapshot()?;
-                self.start_preparation(
-                    target,
-                    if redo {
-                        Placement::Redo
-                    } else {
-                        Placement::Undo
-                    },
-                    false,
-                    ctx,
-                    move |c| replay.prepare(&snapshot, target.version, c),
-                )
+                self.start_preparation(target, placement, false, ctx, move |c| {
+                    replay.prepare(&snapshot, target.version, c)
+                })
             } else {
                 drop(replay);
                 let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
@@ -2004,15 +2193,7 @@ impl Workspace {
                 } else {
                     self.history.undo(d, core_id, target.version)
                 }?;
-                self.commit_result(
-                    target.id,
-                    result,
-                    if redo {
-                        Placement::Redo
-                    } else {
-                        Placement::Undo
-                    },
-                );
+                self.commit_result(target.id, result, placement);
                 Ok(())
             }
         })();
@@ -2074,6 +2255,7 @@ impl Workspace {
         // A genuine failure remains reportable even if cancellation raced it.
         let completion;
         let mut transfer = None;
+        let mut replacement = false;
         let result: Result<(), Error> = match work.kind {
             EditWorkKind::Copy { target, slot } => {
                 let result = match joined {
@@ -2134,6 +2316,74 @@ impl Workspace {
                     _ => Err(panic_error()),
                 }
             }
+            EditWorkKind::Replace { target, current } => {
+                use bineditor_tool_core::{ReplaceFailure, ReplaceOutcome};
+                let outcome = match joined {
+                    Ok(EditWorkResult::Replace(r)) => r,
+                    _ => Err(ReplaceFailure::Edit(panic_error())),
+                };
+                match outcome {
+                    Err(
+                        ReplaceFailure::Find(Error::Cancelled)
+                        | ReplaceFailure::Replacement(Error::Cancelled)
+                        | ReplaceFailure::Edit(Error::Cancelled),
+                    ) => self.success(msg!("已取消", "Cancelled")),
+                    Err(error) => {
+                        let message = match error {
+                            ReplaceFailure::Find(e) => {
+                                msg!(lang, "搜尋格式：{}", "Find pattern: {}", lang.error(&e))
+                            }
+                            ReplaceFailure::Replacement(e) => msg!(
+                                lang,
+                                "取代格式：{}",
+                                "Replacement pattern: {}",
+                                lang.error(&e)
+                            ),
+                            ReplaceFailure::UnequalLength => {
+                                msg!("長度不同", "Patterns must be equal length")
+                            }
+                            ReplaceFailure::Edit(e) => Message::error(&e),
+                        };
+                        let error = self.target_failure(target, message);
+                        self.unseen_transfer_failure(error);
+                    }
+                    Ok(_) if cancelled => self.success(msg!("已取消", "Cancelled")),
+                    Ok(ReplaceOutcome::NoMatches) => self.success(msg!("找不到", "No matches")),
+                    Ok(ReplaceOutcome::SameValue(n)) => {
+                        self.success(msg!("共 {n} 筆，內容相同", "{n} matches, no change"))
+                    }
+                    Ok(ReplaceOutcome::Ready(plan)) if current => {
+                        let result = match self.tabs.iter_mut().find(|t| {
+                            t.id == target.id && t.can_edit() && t.version == target.version
+                        }) {
+                            Some(t) => plan
+                                .confirm(None, &mut bineditor_tool_core::NoControl)
+                                .and_then(|p| {
+                                    self.history.commit_prepared(t.doc.as_mut().unwrap(), p)
+                                }),
+                            None => Err(Error::StaleEdit),
+                        };
+                        match result {
+                            Ok(result) => self.apply_result(
+                                target.id,
+                                result,
+                                &Placement::Replacement(target.selection),
+                            ),
+                            Err(e) => {
+                                let m = self.target_failure(target, Message::error(&e));
+                                self.unseen_transfer_failure(m);
+                            }
+                        }
+                    }
+                    Ok(ReplaceOutcome::Ready(plan)) if self.target_valid(target) => {
+                        let revision = self.active_tab().unwrap().search.replacement_revision();
+                        self.replacement_approval = Some((work.serial, target, revision));
+                        self.replace_result = Some((work.serial, plan))
+                    }
+                    Ok(ReplaceOutcome::Ready(_)) => {}
+                }
+                return;
+            }
             EditWorkKind::Preview { target } => {
                 let result = match joined {
                     Ok(EditWorkResult::Preview(Ok(preview)))
@@ -2169,6 +2419,7 @@ impl Workspace {
                 completion: report,
             } => {
                 completion = report;
+                replacement = matches!(placement, Placement::Replacement(_));
                 if let Placement::Transfer(_, _, kind) = placement {
                     transfer = Some(kind);
                 }
@@ -2236,6 +2487,8 @@ impl Workspace {
                         None => error,
                     };
                     self.pending_transfer_error = Some(self.global_failure(error));
+                } else if replacement {
+                    self.unseen_transfer_failure(error);
                 } else {
                     self.record_failure(error);
                 }
@@ -2938,12 +3191,18 @@ impl Workspace {
             EditWorkKind::Publish { .. } => l.text("寫入剪貼簿", "Write clipboard"),
             EditWorkKind::Transfer { kind, .. } => kind.label(l),
             EditWorkKind::Create { .. } => l.text("新增 BIN", "New BIN"),
+            EditWorkKind::Replace { .. } => l.text("取代 HEX", "Replace HEX"),
             EditWorkKind::Preview { .. } => l.text("準備預覽", "Preparing preview"),
             EditWorkKind::Commit { placement, .. } => match placement {
                 Placement::Resize(EditOperation::Delete) => l.text("範圍刪除", "Delete range"),
                 Placement::Resize(EditOperation::Crop) => l.text("裁切", "Crop"),
                 Placement::Resize(_) => l.text("擴充", "Expand"),
                 Placement::Transfer(_, _, kind) => kind.label(l),
+                Placement::ReplacementHistory(_, true) => l.text("重做", "Redo"),
+                Placement::ReplacementHistory(_, false) => l.text("復原", "Undo"),
+                Placement::Replacement(_) | Placement::ReplacementSilent => {
+                    l.text("取代 HEX", "Replace HEX")
+                }
                 Placement::Undo => l.text("復原", "Undo"),
                 Placement::Redo => l.text("重做", "Redo"),
                 Placement::Batch(_, EditMode::Overwrite) => l.text("覆寫", "Overwrite"),
@@ -6445,6 +6704,119 @@ pub(crate) mod tests {
                 assert_eq!(w.failure.is_some(), real_failure);
             }
         }
+    }
+    #[test]
+    fn replace_workspace_cancel_late_preview_and_cross_page_commit() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let mut w = Workspace::default();
+        let ap = tmp.file("replace-a.bin", &[0xaa; 6]);
+        let bp = tmp.file("replace-b.bin", &[0x55]);
+        open(&mut w, ap.clone(), OpenOptions::default(), &c);
+        let a = w.active.unwrap();
+        open(&mut w, bp.clone(), OpenOptions::default(), &c);
+        let b = w.active.unwrap();
+        w.switch(a);
+        w.active_tab_mut().unwrap().search.text = "AA AA".into();
+        let serial = w.start_replace(false, "11 22".into(), &c).unwrap();
+        wait_for_edit_finished(&w);
+        w.cancel_replace_preview(serial);
+        pump(&mut w, &c, |w| !w.editing());
+        assert!(w.take_replace(serial).is_none());
+        assert_eq!(w.active_tab().unwrap().version, 0);
+        let serial = w.start_replace(false, "11 22".into(), &c).unwrap();
+        wait_for_edit_finished(&w);
+        w.switch(b);
+        w.switch(a);
+        pump(&mut w, &c, |w| !w.editing());
+        assert!(w.take_replace(serial).is_none());
+        let serial = w.start_replace(false, "11 22".into(), &c).unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        let p = w.take_replace(serial).unwrap();
+        let target = w.edit_target().unwrap();
+        let n = w.replace_evictions(&p).unwrap();
+        w.switch(b);
+        w.switch(a);
+        assert!(matches!(
+            w.submit_replace(target, serial, p, n, &c),
+            Err(Error::StaleEdit)
+        ));
+        for cancel in [true, false] {
+            let serial = w.start_replace(false, "11 22".into(), &c).unwrap();
+            pump(&mut w, &c, |w| !w.editing());
+            let p = w.take_replace(serial).unwrap();
+            let target = w.edit_target().unwrap();
+            let n = w.replace_evictions(&p).unwrap();
+            w.submit_replace(target, serial, p, n, &c).unwrap();
+            w.switch(b);
+            wait_for_edit_finished(&w);
+            if cancel {
+                w.cancel_edit_work();
+            }
+            pump(&mut w, &c, |w| !w.editing());
+            assert_eq!(w.active, Some(b));
+            assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0x55));
+            w.switch(a);
+            let t = w.active_tab().unwrap();
+            assert_eq!(t.version, u64::from(!cancel));
+            assert_eq!(t.cell(0), Cell::Data(if cancel { 0xaa } else { 0x11 }));
+        }
+        assert_eq!(w.history_summary().steps, 1);
+        assert_eq!(fs::read(ap).unwrap(), [0xaa; 6]);
+        assert_eq!(fs::read(bp).unwrap(), [0x55]);
+    }
+
+    #[test]
+    fn replace_rechecks_global_eviction_at_commit_after_other_page_edit() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let mut w = Workspace::default();
+        open(
+            &mut w,
+            tmp.file("replace-a.bin", &[0xaa; 2]),
+            OpenOptions::default(),
+            &c,
+        );
+        let a = w.active.unwrap();
+        open(
+            &mut w,
+            tmp.file("replace-b.bin", &[0]),
+            OpenOptions::default(),
+            &c,
+        );
+        let b = w.active.unwrap();
+        for i in 0..199 {
+            w.break_group();
+            let t = w.active_tab_mut().unwrap();
+            t.tail_stop = false;
+            t.position
+                .choose_range(ByteRange::new(0, 1).unwrap(), t.visible_rows);
+            assert!(w.type_byte(0, if i % 2 == 0 { 1 } else { 0 }, 0, &c));
+        }
+        assert_eq!(w.history_summary().steps, 199);
+        w.switch(a);
+        w.active_tab_mut().unwrap().search.text = "AA".into();
+        let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        let p = w.take_replace(serial).unwrap();
+        let target = w.edit_target().unwrap();
+        let n = w.replace_evictions(&p).unwrap();
+        assert_eq!(n, 0);
+        w.submit_replace(target, serial, p, n, &c).unwrap();
+        w.switch(b);
+        w.break_group();
+        let t = w.active_tab_mut().unwrap();
+        t.tail_stop = false;
+        t.position
+            .choose_range(ByteRange::new(0, 1).unwrap(), t.visible_rows);
+        assert!(w.type_byte(0, 0, 0, &c));
+        wait_for_edit_finished(&w);
+        pump(&mut w, &c, |w| !w.editing());
+        assert_eq!(w.history_summary().steps, 200);
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0));
+        w.switch(a);
+        assert_eq!(w.active_tab().unwrap().version, 0);
+        assert_eq!(w.active_tab().unwrap().cell(0), Cell::Data(0xaa));
     }
     #[test]
     fn sparse_background_prepare_cancel_and_cross_page_commit() {
