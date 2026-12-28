@@ -1707,3 +1707,276 @@ fn compare_remaining_capacity_cannot_hide_impossible_pages() {
     assert_eq!(f.reopen, [false, false]);
     assert!(!x.invalidated());
 }
+
+#[test]
+fn compare_source_presence_run_bounds_and_anchors_match_byte_model() {
+    // Enumerate concrete presence/value pairs independently of the interval
+    // formula. HEX interior may independently be missing or contain 0/1;
+    // its endpoints must be present. Every attainable difference pattern
+    // must fit the bounds (exact in this freely varying metadata model).
+    const WIDTH: u64 = 4;
+    let mut documents = Vec::new();
+    for format in [Format::Binary, Format::IntelHex] {
+        for start in 0..=WIDTH {
+            for end in start..=WIDTH {
+                let mut cells = Vec::new();
+                for encoded in 0..3u32.pow(WIDTH as u32) {
+                    let mut v = encoded;
+                    let mut data = [None; WIDTH as usize];
+                    for cell in &mut data {
+                        *cell = match v % 3 {
+                            0 => None,
+                            1 => Some(0),
+                            _ => Some(1),
+                        };
+                        v /= 3;
+                    }
+                    if data.iter().enumerate().all(|(i, cell)| {
+                        let i = i as u64;
+                        if i < start || i >= end {
+                            cell.is_none()
+                        } else if format == Format::Binary || i == start || i + 1 == end {
+                            cell.is_some()
+                        } else {
+                            true
+                        }
+                    }) {
+                        cells.push(data);
+                    }
+                }
+                documents.push((range(start, end), format, cells));
+            }
+        }
+    }
+    let mut checks = 0u64;
+    let mut anchors_checked = 0u64;
+    for (a, af, av) in &documents {
+        for (b, bf, bv) in &documents {
+            let domain = Domain::from_bounds([(*a, *af), (*b, *bf)]);
+            let mut patterns = [false; 1 << WIDTH];
+            for x in av {
+                for y in bv {
+                    let mut mask = 0;
+                    for i in 0..WIDTH as usize {
+                        if x[i] != y[i] {
+                            mask |= 1 << i;
+                        }
+                    }
+                    patterns[mask] = true;
+                }
+            }
+            // Check exact closed boundaries and one unfinished endpoint.
+            // The anchors themselves are one-byte observed differences;
+            // evaluate each concrete intervening pattern with separators.
+            let anchors: Vec<_> = std::iter::once(None)
+                .chain(
+                    (0..WIDTH)
+                        .filter(|&at| {
+                            patterns
+                                .iter()
+                                .enumerate()
+                                .any(|(m, e)| *e && (m & (1 << at)) != 0)
+                        })
+                        .map(|at| Some(range(at, at + 1))),
+                )
+                .collect();
+            for &left in &anchors {
+                for &right in &anchors {
+                    for (left_open, right_open) in [(false, false), (true, false), (false, true)] {
+                        if (left_open && left.is_none()) || (right_open && right.is_none()) {
+                            continue;
+                        }
+                        let low = left.map_or(0, |r| r.end);
+                        let high = right.map_or(WIDTH, |r| r.start);
+                        let mut valid = [false; WIDTH as usize + 1];
+                        if low <= high && !(left.is_some() && right.is_some() && low == high) {
+                            for (m, e) in patterns.iter().enumerate() {
+                                if !e {
+                                    continue;
+                                }
+                                let bit = |at: u64| at < WIDTH && (m & (1 << at)) != 0;
+                                if left.is_some_and(|r| !bit(r.start))
+                                    || right.is_some_and(|r| !bit(r.start))
+                                {
+                                    continue;
+                                }
+                                if left.is_some() && !left_open && bit(low) {
+                                    continue;
+                                }
+                                if right.is_some() && !right_open && high > 0 && bit(high - 1) {
+                                    continue;
+                                }
+                                let mut previous = left_open || right_open;
+                                let mut count = 0;
+                                for i in 0..high - low {
+                                    let value =
+                                        bit(if right_open { high - 1 - i } else { low + i });
+                                    count += usize::from(value && !previous);
+                                    previous = value;
+                                }
+                                valid[count] = true;
+                            }
+                        }
+                        for count in 0..=WIDTH {
+                            assert_eq!(
+                                domain.between_fit(left, right, count, left_open, right_open),
+                                valid[count as usize],
+                                "anchor {a:?}/{af:?} {b:?}/{bf:?} {left:?} {right:?} open={left_open}/{right_open} count={count}"
+                            );
+                            anchors_checked += 1;
+                        }
+                    }
+                }
+            }
+            for low in 0..=WIDTH {
+                for high in low..=WIDTH {
+                    for reverse in [false, true] {
+                        for prior in [false, true] {
+                            let w = range(low, high);
+                            let mut feasible = [false; WIDTH as usize + 1];
+                            let mut separated = [false; WIDTH as usize + 1];
+                            for (mask, exists) in patterns.iter().enumerate() {
+                                if !exists {
+                                    continue;
+                                }
+                                let mut previous = prior;
+                                let mut starts = 0usize;
+                                for i in 0..(high - low) {
+                                    let at = if reverse { high - 1 - i } else { low + i };
+                                    let differs = (mask & (1 << at)) != 0;
+                                    starts += usize::from(differs && !previous);
+                                    previous = differs;
+                                }
+                                feasible[starts] = true;
+                                if !previous {
+                                    separated[starts] = true;
+                                }
+                            }
+                            let expected = (
+                                feasible.iter().position(|v| *v).unwrap() as u128,
+                                feasible.iter().rposition(|v| *v).unwrap() as u128,
+                            );
+                            assert_eq!(
+                                domain.run_bounds(w, reverse, prior),
+                                expected,
+                                "{a:?}/{af:?} {b:?}/{bf:?} {w:?} rev={reverse} prior={prior}"
+                            );
+                            for count in 0..=WIDTH {
+                                assert_eq!(
+                                    domain.gap_fit(w, reverse, prior, false, count),
+                                    feasible[count as usize]
+                                );
+                                assert_eq!(
+                                    domain.gap_fit(w, reverse, prior, true, count),
+                                    separated[count as usize]
+                                );
+                            }
+                            checks += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3 mandatory tail bytes always contribute exactly one run, or extend
+    // a pending run with zero starts. Two mandatory segments separated by
+    // a free byte can merge or split; a forced separator cannot split one.
+    let d = Domain::from_bounds([(range(0, 1), Format::Binary), (range(0, 4), Format::Binary)]);
+    assert_eq!(d.run_bounds(range(1, 4), false, false), (1, 1));
+    assert_eq!(d.run_bounds(range(1, 4), false, true), (0, 0));
+    assert!(!d.missing_fit(Some(range(1, 2)), Some(range(3, 4)), 0));
+    let max = u64::MAX;
+    let d = Domain::from_bounds([
+        (range(0, max), Format::Binary),
+        (range(max - 3, max - 2), Format::Binary),
+    ]);
+    assert_eq!(d.run_bounds(range(0, max), false, false), (1, 2));
+    assert_eq!(d.run_bounds(range(0, max), true, false), (1, 2));
+    println!(
+        "independent concrete BIN/HEX clipped states={checks}, anchor/count cases={anchors_checked}"
+    );
+}
+
+#[test]
+fn compare_contiguous_single_source_tail_bounds_after_rescan() {
+    // The first forward rescan window contains 200 sealed runs, but the
+    // unvisited single-source tail has only one possible run, not two.
+    // Retain the actual read coverage and cancellation ordering assertions.
+    let block = 512;
+    let edge = 399 + block;
+    TEST_BLOCK.with(|v| v.set(Some(block as u64)));
+    for (extra, swap, cancel) in [
+        (false, false, false),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let t = Temp::new();
+        let a = bin(&t, "a.bin", &vec![0; edge], true);
+        let mut data = vec![0; edge + 3];
+        for i in 0..if extra { 400 } else { 401 } {
+            data[2 * i] = 255;
+        }
+        let b = bin(&t, "b.bin", &data, true);
+        let (left, right) = if swap { (&b, &a) } else { (&a, &b) };
+        let result = cmp(left, right);
+        let first = result.first().unwrap();
+        let next = pg(&result, left, right, first, CompareDirection::Next).unwrap();
+        assert_eq!(next.ranges().len(), 200);
+        let tail = pg(&result, left, right, &next, CompareDirection::Next).unwrap();
+        assert_eq!(
+            tail.ranges().last(),
+            Some(&range(edge as u64, edge as u64 + 3))
+        );
+        assert_eq!(
+            pg(&result, left, right, &tail, CompareDirection::Previous)
+                .unwrap()
+                .ranges(),
+            next.ranges()
+        );
+        hook(
+            &b,
+            0,
+            None,
+            if extra {
+                vec![(800, 255)]
+            } else {
+                vec![(400, 0)]
+            },
+            None,
+        );
+        let mut c = Track::new();
+        c.final_cancel = cancel;
+        let failure = result
+            .page(
+                src(left, 0),
+                src(right, 0),
+                first,
+                CompareDirection::Next,
+                &mut c,
+            )
+            .unwrap_err();
+        let tr = test_reads::take();
+        assert_eq!(
+            tr.reads.iter().map(|(_, _, n)| *n).sum::<usize>(),
+            2 * block
+        );
+        assert_eq!(failure.kind, CompareFailureKind::Contradiction);
+        assert_eq!(failure.reopen, [true, true]);
+        assert!(result.invalidated());
+        assert_eq!(
+            result
+                .page(
+                    src(left, 0),
+                    src(right, 0),
+                    first,
+                    CompareDirection::Next,
+                    &mut NoControl
+                )
+                .unwrap_err()
+                .kind,
+            CompareFailureKind::Stale
+        );
+        assert_eq!(cmp(left, right).total(), result.total());
+    }
+    TEST_BLOCK.with(|v| v.set(None));
+}

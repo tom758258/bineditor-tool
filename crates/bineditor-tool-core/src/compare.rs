@@ -471,89 +471,227 @@ fn intersect(a: ByteRange, b: ByteRange) -> Option<ByteRange> {
     let end = a.end.min(b.end);
     (start < end).then_some(ByteRange { start, end })
 }
-// The address domain is the union of the two aligned spans, not the
-// bounding interval between disjoint sources. Merge touching spans: they
-// can form one continuous difference. No bitmap or full-range index.
+// Model only facts available without reading data. Every source has at most
+// four boundaries (HEX endpoints are defined, but its interior may have holes).
+// The resulting ten boundaries describe at most nine constant-state intervals.
+// This is not a difference index; it is a conservative feasibility model.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellKind {
+    Equal,
+    Different,
+    Free,
+}
 #[derive(Clone, Copy)]
 struct Domain {
-    parts: [Option<ByteRange>; 2],
+    parts: [(ByteRange, CellKind); 9],
+    len: usize,
 }
 impl Domain {
     fn from_sources(sources: &[CompareSource; 2]) -> Self {
-        Self::new(sources[0].info.aligned, sources[1].info.aligned)
+        Self::from_bounds(sources.each_ref().map(|s| (s.info.aligned, s.info.format)))
     }
-    fn new(mut a: ByteRange, mut b: ByteRange) -> Self {
-        if a.start > b.start {
-            std::mem::swap(&mut a, &mut b);
+    fn from_bounds(sources: [(ByteRange, Format); 2]) -> Self {
+        Self::build(sources.map(|(r, f)| (r, Some(f))))
+    }
+    // The earlier free-cell oracle tests the unconstrained address union.
+    #[cfg(test)]
+    fn new(a: ByteRange, b: ByteRange) -> Self {
+        Self::build([(a, None), (b, None)])
+    }
+    fn build(sources: [(ByteRange, Option<Format>); 2]) -> Self {
+        let empty = ByteRange { start: 0, end: 0 };
+        let mut edges = [0, u64::MAX, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut n = 2;
+        for (r, fmt) in sources {
+            if r.is_empty() {
+                continue;
+            }
+            edges[n] = r.start;
+            edges[n + 1] = r.end;
+            n += 2;
+            if fmt == Some(Format::IntelHex) {
+                edges[n] = r.start + 1;
+                edges[n + 1] = r.end - 1;
+                n += 2;
+            }
         }
-        let parts = if a.is_empty() {
-            [(!b.is_empty()).then_some(b), None]
-        } else if b.is_empty() {
-            [Some(a), None]
-        } else if a.end >= b.start {
-            [
-                Some(ByteRange {
-                    start: a.start,
-                    end: a.end.max(b.end),
-                }),
-                None,
-            ]
-        } else {
-            [Some(a), Some(b)]
+        edges[..n].sort_unstable();
+        let mut d = Self {
+            parts: [(empty, CellKind::Equal); 9],
+            len: 0,
         };
-        Self { parts }
+        // Presence: absent, present, or unknown. Two present bytes can still
+        // have either equal or different values, never infer their contents.
+        let presence = |at: u64, (r, fmt): (ByteRange, Option<Format>)| {
+            if at < r.start || at >= r.end {
+                Some(false)
+            } else if fmt == Some(Format::Binary)
+                || (fmt == Some(Format::IntelHex) && (at == r.start || at == r.end - 1))
+            {
+                Some(true)
+            } else {
+                None
+            }
+        };
+        for pair in edges[..n].windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                continue;
+            }
+            let kind = match (presence(start, sources[0]), presence(start, sources[1])) {
+                (Some(false), Some(false)) => CellKind::Equal,
+                (Some(true), Some(false)) | (Some(false), Some(true)) => CellKind::Different,
+                _ => CellKind::Free,
+            };
+            if d.len > 0 && d.parts[d.len - 1].1 == kind {
+                d.parts[d.len - 1].0.end = end;
+            } else {
+                d.parts[d.len] = (ByteRange { start, end }, kind);
+                d.len += 1;
+            }
+        }
+        d
     }
     fn contains(self, r: ByteRange) -> bool {
         r.start < r.end
-            && self
-                .parts
-                .into_iter()
-                .flatten()
-                .any(|p| p.start <= r.start && r.end <= p.end)
+            && !self.parts[..self.len]
+                .iter()
+                .any(|&(p, kind)| kind == CellKind::Equal && intersect(p, r).is_some())
     }
-    // ceil(length / 2) nonadjacent runs fit in each continuous component;
-    // a gap between components itself supplies their required separation.
+    fn can_equal(self, at: u64) -> bool {
+        !self.parts[..self.len]
+            .iter()
+            .any(|&(p, kind)| kind == CellKind::Different && p.start <= at && at < p.end)
+    }
+    // Count transitions from equal to different in scan order. For a free
+    // interval of n>0 bytes, given entering bit p and ending bit q, the
+    // minimum is max(q-p,0), maximum floor((n+q-p)/2). Fixed intervals
+    // contribute at most one transition. Keep the two possible end states
+    // when crossing intervals, so adjacent mandatory differences merge.
+    // Arithmetic is u128 even at the exclusive u64::MAX endpoint.
+    fn run_bounds(self, window: ByteRange, reverse: bool, prior: bool) -> (u128, u128) {
+        let mut states = [None, None];
+        states[usize::from(prior)] = Some((0u128, 0u128));
+        for i in 0..self.len {
+            let (part, kind) = self.parts[if reverse { self.len - 1 - i } else { i }];
+            let Some(r) = intersect(part, window) else {
+                continue;
+            };
+            let n = u128::from(r.len());
+            let mut next: [Option<(u128, u128)>; 2] = [None, None];
+            for (p, state) in states.into_iter().enumerate() {
+                let Some((lo, hi)) = state else {
+                    continue;
+                };
+                for (q, slot) in next.iter_mut().enumerate() {
+                    if (kind == CellKind::Equal && q != 0)
+                        || (kind == CellKind::Different && q != 1)
+                    {
+                        continue;
+                    }
+                    let min = u128::from(p == 0 && q == 1);
+                    let max = if kind == CellKind::Free {
+                        (n + q as u128 - p as u128) / 2
+                    } else {
+                        min
+                    };
+                    let pair = (lo + min, hi + max);
+                    *slot = Some(match *slot {
+                        None => pair,
+                        Some((a, b)) => (a.min(pair.0), b.max(pair.1)),
+                    });
+                }
+            }
+            states = next;
+        }
+        let lo = states.into_iter().flatten().map(|v| v.0).min().unwrap_or(0);
+        let hi = states.into_iter().flatten().map(|v| v.1).max().unwrap_or(0);
+        (lo, hi)
+    }
+    #[cfg(test)]
     fn capacity(self, window: ByteRange) -> u128 {
-        self.parts
-            .into_iter()
-            .flatten()
-            .filter_map(|p| intersect(p, window))
-            .map(|p| u128::from(p.len().div_ceil(2)))
-            .sum()
+        self.run_bounds(window, false, false).1
     }
-    fn missing_fit(self, left: Option<ByteRange>, right: Option<ByteRange>, missing: u64) -> bool {
-        if let (Some(l), Some(r)) = (left, right)
-            && l.end >= r.start
-        {
+    // A known next complete run requires an equal separator immediately
+    // before it. An observed pending run supplies an entering different bit,
+    // not a fabricated equal byte: it can extend across unseen mandatory data.
+    fn gap_fit(
+        self,
+        mut window: ByteRange,
+        reverse: bool,
+        prior: bool,
+        end_equal: bool,
+        count: u64,
+    ) -> bool {
+        if end_equal {
+            if window.is_empty() {
+                return !prior && count == 0;
+            }
+            let at = if reverse {
+                window.start
+            } else {
+                window.end - 1
+            };
+            if !self.can_equal(at) {
+                return false;
+            }
+            if reverse {
+                window.start += 1;
+            } else {
+                window.end -= 1;
+            }
+        }
+        let (lo, hi) = self.run_bounds(window, reverse, prior);
+        (lo..=hi).contains(&u128::from(count))
+    }
+    fn between_fit(
+        self,
+        left: Option<ByteRange>,
+        right: Option<ByteRange>,
+        missing: u64,
+        left_open: bool,
+        right_open: bool,
+    ) -> bool {
+        let mut start = left.map_or(0, |l| l.end);
+        let mut end = right.map_or(u64::MAX, |r| r.start);
+        if end < start || (left.is_some() && right.is_some() && start == end) {
             return false;
         }
-        if missing == 0 {
-            return true;
+        // Exact known endpoints must be delimited by a possible equal byte,
+        // except at the address-space edge. The same single separator can
+        // serve both complete endpoints. An unfinished endpoint is open.
+        if left.is_some() && !left_open && start < u64::MAX {
+            if start == end || !self.can_equal(start) {
+                return false;
+            }
+            start += 1;
         }
-        // Reserve one real address next to each known difference. It can be
-        // in a gap outside the union; it is never charged as a source byte.
-        let start = match left {
-            Some(l) => match l.end.checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            },
-            None => 0,
-        };
-        let end = match right {
-            Some(r) => match r.start.checked_sub(1) {
-                Some(v) => v,
-                None => return false,
-            },
-            None => u64::MAX,
-        };
-        start < end && self.capacity(ByteRange { start, end }) >= u128::from(missing)
+        if right.is_some() && !right_open && end > 0 {
+            if start == end {
+                return !left_open && left.is_some() && missing == 0;
+            }
+            if !self.can_equal(end - 1) {
+                return false;
+            }
+            end -= 1;
+        }
+        let window = ByteRange { start, end };
+        // When scanning away from an open endpoint, that endpoint may extend
+        // until the next equality, while only new starts count as missing.
+        let (lo, hi) = self.run_bounds(window, right_open, left_open || right_open);
+        (lo..=hi).contains(&u128::from(missing))
+    }
+    fn missing_fit(self, left: Option<ByteRange>, right: Option<ByteRange>, missing: u64) -> bool {
+        self.between_fit(left, right, missing, false, false)
     }
     fn page_fits(self, total: u64, offset: u64, ranges: &[ByteRange]) -> bool {
         if offset >= total
             || !offset.is_multiple_of(COMPARISON_PAGE as u64)
             || ranges.len() as u64 != (total - offset).min(COMPARISON_PAGE as u64)
             || ranges.iter().any(|&r| !self.contains(r))
-            || ranges.windows(2).any(|pair| pair[0].end >= pair[1].start)
+            || ranges
+                .windows(2)
+                .any(|pair| !self.missing_fit(Some(pair[0]), Some(pair[1]), 0))
         {
             return false;
         }
@@ -581,13 +719,24 @@ impl Domain {
             missing,
         )
     }
-    fn segment_fits(self, total: u64, ordinal: u64, r: ByteRange) -> bool {
+    fn segment_fits(
+        self,
+        total: u64,
+        ordinal: u64,
+        r: ByteRange,
+        complete: bool,
+        reverse: bool,
+    ) -> bool {
         ordinal < total
-            && self.missing_fit(None, Some(r), ordinal)
-            && self.missing_fit(Some(r), None, total - ordinal - 1)
+            && self.between_fit(None, Some(r), ordinal, false, !complete && reverse)
+            && self.between_fit(
+                Some(r),
+                None,
+                total - ordinal - 1,
+                !complete && !reverse,
+                false,
+            )
     }
-    // A partial run has only one fixed edge. Use its observed extent as an
-    // optimistic bound; extending it cannot create more room for other runs.
     fn observation_fits(
         self,
         page: &ComparePage,
@@ -597,10 +746,12 @@ impl Domain {
         reverse: bool,
     ) -> bool {
         if ordinal < page.offset {
-            return self.missing_fit(
+            return self.between_fit(
                 Some(r),
                 page.ranges.first().copied(),
                 page.offset - ordinal - 1,
+                !complete && !reverse,
+                false,
             );
         }
         let relative = ordinal - page.offset;
@@ -614,10 +765,12 @@ impl Domain {
                 r.start == known.start && r.end <= known.end
             };
         }
-        self.missing_fit(
+        self.between_fit(
             page.ranges.last().copied(),
             Some(r),
             relative - page.ranges.len() as u64,
+            false,
+            !complete && reverse,
         )
     }
 }
@@ -646,19 +799,36 @@ struct PageExpected<'a> {
     known_target: Option<&'a ComparePage>,
 }
 impl PageExpected<'_> {
-    fn observed(self, completed: u64, r: ByteRange, complete: bool, reverse: bool) -> bool {
-        let ordinal = if reverse {
+    fn ordinal(self, completed: u64, reverse: bool) -> Option<u64> {
+        if reverse {
             self.current
                 .offset
                 .checked_sub(completed)
                 .and_then(|v| v.checked_sub(1))
         } else {
             self.offset.checked_add(completed)
-        };
+        }
+    }
+    // If the pending run is already retained, its unobserved extent is
+    // constrained to remain different and its closing neighbor equal. This
+    // is a feasibility constraint only; all returned bytes still get read.
+    fn pending_anchor(self, completed: u64, reverse: bool) -> Option<ByteRange> {
+        let ordinal = self.ordinal(completed, reverse)?;
+        [Some(self.first), Some(self.current), self.known_target]
+            .into_iter()
+            .flatten()
+            .find_map(|page| {
+                let index = usize::try_from(ordinal.checked_sub(page.offset)?).ok()?;
+                page.ranges.get(index).copied()
+            })
+    }
+    fn observed(self, completed: u64, r: ByteRange, complete: bool, reverse: bool) -> bool {
+        let ordinal = self.ordinal(completed, reverse);
         let Some(ordinal) = ordinal else {
             return false;
         };
-        self.domain.segment_fits(self.total, ordinal, r)
+        self.domain
+            .segment_fits(self.total, ordinal, r, complete, reverse)
             && [Some(self.first), Some(self.current), self.known_target]
                 .into_iter()
                 .flatten()
@@ -670,7 +840,7 @@ impl PageExpected<'_> {
     // Check the closest still-unobserved ordinal from each retained page.
     // A processed equal prefix cannot silently consume an expected range,
     // even if there is enough total space elsewhere for the old count.
-    fn unseen_fit(self, observed: u64, remaining: ByteRange, reverse: bool) -> bool {
+    fn unseen_fit(self, observed: u64, remaining: ByteRange, reverse: bool, pending: bool) -> bool {
         let next = if reverse {
             self.current.offset.checked_sub(observed)
         } else {
@@ -696,14 +866,16 @@ impl PageExpected<'_> {
                         return false;
                     }
                     let missing = next - 1 - index;
-                    if missing == 0 {
-                        return true;
-                    }
-                    anchor
-                        .end
-                        .checked_add(1)
-                        .and_then(|start| ByteRange::new(start, remaining.end).ok())
-                        .is_some_and(|range| self.domain.capacity(range) >= u128::from(missing))
+                    self.domain.gap_fit(
+                        ByteRange {
+                            start: anchor.end,
+                            end: remaining.end,
+                        },
+                        true,
+                        pending,
+                        true,
+                        missing,
+                    )
                 } else {
                     if next >= page_end {
                         return true;
@@ -714,14 +886,16 @@ impl PageExpected<'_> {
                         return false;
                     }
                     let missing = index - next;
-                    if missing == 0 {
-                        return true;
-                    }
-                    anchor
-                        .start
-                        .checked_sub(1)
-                        .and_then(|end| ByteRange::new(remaining.start, end).ok())
-                        .is_some_and(|range| self.domain.capacity(range) >= u128::from(missing))
+                    self.domain.gap_fit(
+                        ByteRange {
+                            start: remaining.start,
+                            end: anchor.start,
+                        },
+                        false,
+                        pending,
+                        true,
+                        missing,
+                    )
                 }
             })
     }
@@ -840,20 +1014,41 @@ impl Scan<'_> {
         if reached_edge {
             return Ok(observed != u128::from(p.remaining));
         }
-        // If the pending run touches the frontier, the first unseen address
-        // must separate it from any new run (which maximizes future capacity).
-        if let Some(r) = self.pending {
-            if self.reverse && r.start == remaining.end {
-                remaining.end = remaining.end.saturating_sub(1).max(remaining.start);
-            } else if !self.reverse && r.end == remaining.start {
-                remaining.start = remaining.start.saturating_add(1).min(remaining.end);
+        let mut pending = self.pending.is_some();
+        if pending && let Some(anchor) = p.pending_anchor(self.count, self.reverse) {
+            // Constrain the previously retained run and its closing gap.
+            // Do not advance the real logical frontier or progress counter.
+            if self.reverse {
+                if anchor.start < remaining.start || anchor.start > remaining.end {
+                    return Ok(true);
+                }
+                remaining.end = anchor.start;
+                if !remaining.is_empty() {
+                    if !self.domain.can_equal(remaining.end - 1) {
+                        return Ok(true);
+                    }
+                    remaining.end -= 1;
+                }
+            } else {
+                if anchor.end < remaining.start || anchor.end > remaining.end {
+                    return Ok(true);
+                }
+                remaining.start = anchor.end;
+                if !remaining.is_empty() {
+                    if !self.domain.can_equal(remaining.start) {
+                        return Ok(true);
+                    }
+                    remaining.start += 1;
+                }
             }
+            pending = false;
         }
-        Ok(
-            observed + self.domain.capacity(remaining) < u128::from(p.remaining)
-                || !p.unseen_fit(observed as u64, remaining, self.reverse),
-        )
+        let (lo, hi) = self.domain.run_bounds(remaining, self.reverse, pending);
+        let needed = u128::from(p.remaining) - observed;
+        Ok(!(lo..=hi).contains(&needed)
+            || !p.unseen_fit(observed as u64, remaining, self.reverse, pending))
     }
+
     fn processed(&mut self, n: u64) -> Result<(), Error> {
         self.processed = self.processed.checked_add(n).ok_or(Error::Overflow)?;
         Ok(())
