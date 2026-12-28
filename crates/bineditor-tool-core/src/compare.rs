@@ -268,31 +268,13 @@ impl Comparison {
         &self,
         page: &ComparePage,
         first: &ComparePage,
-        whole: ByteRange,
+        domain: Domain,
     ) -> Result<(), CompareFailure> {
         if page.round != self.round {
             return Err(CompareFailure::new(CompareFailureKind::Stale));
         }
-        if page.offset >= self.total
-            || !page.offset.is_multiple_of(COMPARISON_PAGE as u64)
-            || page.ranges.len() as u64 != (self.total - page.offset).min(COMPARISON_PAGE as u64)
-            || page.ranges.is_empty()
-            || page
-                .ranges
-                .iter()
-                .any(|r| r.start >= r.end || r.start < whole.start || r.end > whole.end)
-            || page
-                .ranges
-                .windows(2)
-                .any(|pair| pair[0].end >= pair[1].start)
-            || if page.offset == 0 {
-                page.ranges != first.ranges
-            } else {
-                first
-                    .ranges
-                    .last()
-                    .is_none_or(|r| r.end >= page.ranges[0].start)
-            }
+        if !domain.page_fits(self.total, page.offset, &page.ranges)
+            || !domain.pages_fit(first, page)
         {
             return Err(CompareFailure::new(CompareFailureKind::InvalidRequest));
         }
@@ -333,14 +315,15 @@ impl Comparison {
         }
         let invalid = || CompareFailure::new(CompareFailureKind::InvalidRequest);
         let whole = span(&sources);
+        let domain = Domain::from_sources(&sources);
         let first = self.first.as_ref().ok_or_else(invalid)?;
         if first.offset != 0 || first.round != self.round {
             return Err(invalid());
         }
-        self.validate_page(first, first, whole)?;
-        self.validate_page(current, first, whole)?;
+        self.validate_page(first, first, domain)?;
+        self.validate_page(current, first, domain)?;
         if let Some(target) = known_target {
-            self.validate_page(target, first, whole)?;
+            self.validate_page(target, first, domain)?;
         }
         let reverse = direction == CompareDirection::Previous;
         let offset = if reverse {
@@ -359,17 +342,10 @@ impl Comparison {
                 Ok(None)
             };
         };
-        if let Some(target) = known_target {
-            let (earlier, later) = if reverse {
-                (target, current)
-            } else {
-                (current, target)
-            };
-            if target.offset != offset
-                || earlier.ranges.last().unwrap().end >= later.ranges[0].start
-            {
-                return Err(invalid());
-            }
+        if let Some(target) = known_target
+            && (target.offset != offset || !domain.pages_fit(current, target))
+        {
+            return Err(invalid());
         }
         let boundary = if reverse {
             current.ranges[0].start
@@ -401,13 +377,12 @@ impl Comparison {
                     size,
                     remaining,
                     terminal,
-                    boundary,
-                    after_first: (offset != 0).then(|| first.ranges.last().unwrap().end),
-                    known_ranges: if offset == 0 {
-                        self.first.as_ref().map(|p| p.ranges.as_slice())
-                    } else {
-                        known_target.map(|p| p.ranges.as_slice())
-                    },
+                    offset,
+                    total: self.total,
+                    domain,
+                    first,
+                    current,
+                    known_target,
                 }),
             },
             c,
@@ -496,6 +471,156 @@ fn intersect(a: ByteRange, b: ByteRange) -> Option<ByteRange> {
     let end = a.end.min(b.end);
     (start < end).then_some(ByteRange { start, end })
 }
+// The address domain is the union of the two aligned spans, not the
+// bounding interval between disjoint sources. Merge touching spans: they
+// can form one continuous difference. No bitmap or full-range index.
+#[derive(Clone, Copy)]
+struct Domain {
+    parts: [Option<ByteRange>; 2],
+}
+impl Domain {
+    fn from_sources(sources: &[CompareSource; 2]) -> Self {
+        Self::new(sources[0].info.aligned, sources[1].info.aligned)
+    }
+    fn new(mut a: ByteRange, mut b: ByteRange) -> Self {
+        if a.start > b.start {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let parts = if a.is_empty() {
+            [(!b.is_empty()).then_some(b), None]
+        } else if b.is_empty() {
+            [Some(a), None]
+        } else if a.end >= b.start {
+            [
+                Some(ByteRange {
+                    start: a.start,
+                    end: a.end.max(b.end),
+                }),
+                None,
+            ]
+        } else {
+            [Some(a), Some(b)]
+        };
+        Self { parts }
+    }
+    fn contains(self, r: ByteRange) -> bool {
+        r.start < r.end
+            && self
+                .parts
+                .into_iter()
+                .flatten()
+                .any(|p| p.start <= r.start && r.end <= p.end)
+    }
+    // ceil(length / 2) nonadjacent runs fit in each continuous component;
+    // a gap between components itself supplies their required separation.
+    fn capacity(self, window: ByteRange) -> u128 {
+        self.parts
+            .into_iter()
+            .flatten()
+            .filter_map(|p| intersect(p, window))
+            .map(|p| u128::from(p.len().div_ceil(2)))
+            .sum()
+    }
+    fn missing_fit(self, left: Option<ByteRange>, right: Option<ByteRange>, missing: u64) -> bool {
+        if let (Some(l), Some(r)) = (left, right)
+            && l.end >= r.start
+        {
+            return false;
+        }
+        if missing == 0 {
+            return true;
+        }
+        // Reserve one real address next to each known difference. It can be
+        // in a gap outside the union; it is never charged as a source byte.
+        let start = match left {
+            Some(l) => match l.end.checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            },
+            None => 0,
+        };
+        let end = match right {
+            Some(r) => match r.start.checked_sub(1) {
+                Some(v) => v,
+                None => return false,
+            },
+            None => u64::MAX,
+        };
+        start < end && self.capacity(ByteRange { start, end }) >= u128::from(missing)
+    }
+    fn page_fits(self, total: u64, offset: u64, ranges: &[ByteRange]) -> bool {
+        if offset >= total
+            || !offset.is_multiple_of(COMPARISON_PAGE as u64)
+            || ranges.len() as u64 != (total - offset).min(COMPARISON_PAGE as u64)
+            || ranges.iter().any(|&r| !self.contains(r))
+            || ranges.windows(2).any(|pair| pair[0].end >= pair[1].start)
+        {
+            return false;
+        }
+        let Some((&first, &last)) = ranges.first().zip(ranges.last()) else {
+            return false;
+        };
+        self.missing_fit(None, Some(first), offset)
+            && self.missing_fit(Some(last), None, total - offset - ranges.len() as u64)
+    }
+    fn pages_fit(self, a: &ComparePage, b: &ComparePage) -> bool {
+        if a.offset == b.offset {
+            return a.ranges == b.ranges;
+        }
+        let (left, right) = if a.offset < b.offset { (a, b) } else { (b, a) };
+        let Some(missing) = right
+            .offset
+            .checked_sub(left.offset)
+            .and_then(|v| v.checked_sub(left.ranges.len() as u64))
+        else {
+            return false;
+        };
+        self.missing_fit(
+            left.ranges.last().copied(),
+            right.ranges.first().copied(),
+            missing,
+        )
+    }
+    fn segment_fits(self, total: u64, ordinal: u64, r: ByteRange) -> bool {
+        ordinal < total
+            && self.missing_fit(None, Some(r), ordinal)
+            && self.missing_fit(Some(r), None, total - ordinal - 1)
+    }
+    // A partial run has only one fixed edge. Use its observed extent as an
+    // optimistic bound; extending it cannot create more room for other runs.
+    fn observation_fits(
+        self,
+        page: &ComparePage,
+        ordinal: u64,
+        r: ByteRange,
+        complete: bool,
+        reverse: bool,
+    ) -> bool {
+        if ordinal < page.offset {
+            return self.missing_fit(
+                Some(r),
+                page.ranges.first().copied(),
+                page.offset - ordinal - 1,
+            );
+        }
+        let relative = ordinal - page.offset;
+        if relative < page.ranges.len() as u64 {
+            let known = page.ranges[relative as usize];
+            return if complete {
+                r == known
+            } else if reverse {
+                r.end == known.end && r.start >= known.start
+            } else {
+                r.start == known.start && r.end <= known.end
+            };
+        }
+        self.missing_fit(
+            page.ranges.last().copied(),
+            Some(r),
+            relative - page.ranges.len() as u64,
+        )
+    }
+}
 fn next_edge(s: &CompareSource, range: ByteRange, reverse: bool) -> Option<u64> {
     let r = intersect(range, s.info.aligned)?;
     let base = s.info.base;
@@ -508,30 +633,131 @@ fn next_edge(s: &CompareSource, range: ByteRange, reverse: bool) -> Option<u64> 
     )?;
     (!r.is_empty()).then(|| base + if reverse { r.end } else { r.start })
 }
+#[derive(Clone, Copy)]
 struct PageExpected<'a> {
     size: u64,
     remaining: u64,
     terminal: bool,
-    boundary: u64,
-    after_first: Option<u64>,
-    known_ranges: Option<&'a [ByteRange]>,
+    offset: u64,
+    total: u64,
+    domain: Domain,
+    first: &'a ComparePage,
+    current: &'a ComparePage,
+    known_target: Option<&'a ComparePage>,
+}
+impl PageExpected<'_> {
+    fn observed(self, completed: u64, r: ByteRange, complete: bool, reverse: bool) -> bool {
+        let ordinal = if reverse {
+            self.current
+                .offset
+                .checked_sub(completed)
+                .and_then(|v| v.checked_sub(1))
+        } else {
+            self.offset.checked_add(completed)
+        };
+        let Some(ordinal) = ordinal else {
+            return false;
+        };
+        self.domain.segment_fits(self.total, ordinal, r)
+            && [Some(self.first), Some(self.current), self.known_target]
+                .into_iter()
+                .flatten()
+                .all(|page| {
+                    self.domain
+                        .observation_fits(page, ordinal, r, complete, reverse)
+                })
+    }
+    // Check the closest still-unobserved ordinal from each retained page.
+    // A processed equal prefix cannot silently consume an expected range,
+    // even if there is enough total space elsewhere for the old count.
+    fn unseen_fit(self, observed: u64, remaining: ByteRange, reverse: bool) -> bool {
+        let next = if reverse {
+            self.current.offset.checked_sub(observed)
+        } else {
+            self.offset.checked_add(observed)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        [Some(self.first), Some(self.current), self.known_target]
+            .into_iter()
+            .flatten()
+            .all(|page| {
+                let Some(page_end) = page.offset.checked_add(page.ranges.len() as u64) else {
+                    return false;
+                };
+                if reverse {
+                    if next <= page.offset {
+                        return true;
+                    }
+                    let index = next.min(page_end) - 1;
+                    let anchor = page.ranges[(index - page.offset) as usize];
+                    if anchor.start < remaining.start || anchor.end > remaining.end {
+                        return false;
+                    }
+                    let missing = next - 1 - index;
+                    if missing == 0 {
+                        return true;
+                    }
+                    anchor
+                        .end
+                        .checked_add(1)
+                        .and_then(|start| ByteRange::new(start, remaining.end).ok())
+                        .is_some_and(|range| self.domain.capacity(range) >= u128::from(missing))
+                } else {
+                    if next >= page_end {
+                        return true;
+                    }
+                    let index = next.max(page.offset);
+                    let anchor = page.ranges[(index - page.offset) as usize];
+                    if anchor.start < remaining.start || anchor.end > remaining.end {
+                        return false;
+                    }
+                    let missing = index - next;
+                    if missing == 0 {
+                        return true;
+                    }
+                    anchor
+                        .start
+                        .checked_sub(1)
+                        .and_then(|end| ByteRange::new(remaining.start, end).ok())
+                        .is_some_and(|range| self.domain.capacity(range) >= u128::from(missing))
+                }
+            })
+    }
 }
 struct ScanRequest<'a> {
     range: ByteRange,
     reverse: bool,
     expected: Option<PageExpected<'a>>,
 }
-struct Scan {
+struct ScanResult {
     ranges: Vec<ByteRange>,
     count: u64,
     processed: u64,
+}
+struct Scan<'a> {
+    ranges: Vec<ByteRange>,
+    count: u64,
+    processed: u64,
+    // Latest logically processed coordinate, separate from read prefetch.
+    frontier: u64,
     pending: Option<ByteRange>,
     reverse: bool,
     limit: usize,
+    domain: Domain,
+    expected: Option<PageExpected<'a>>,
+    contradiction: bool,
 }
-impl Scan {
+impl Scan<'_> {
     fn finish_run(&mut self) -> Result<(), Error> {
         if let Some(r) = self.pending.take() {
+            if !self.domain.contains(r) {
+                return Err(Error::InvalidRange);
+            }
+            if let Some(p) = self.expected {
+                self.contradiction |= !p.observed(self.count, r, true, self.reverse);
+            }
             self.count = self.count.checked_add(1).ok_or(Error::Overflow)?;
             if self.ranges.len() < self.limit {
                 self.ranges.push(r);
@@ -553,6 +779,80 @@ impl Scan {
         }
         self.pending = Some(range);
         Ok(())
+    }
+    fn advance_gap(&mut self, edge: u64) -> Result<(), Error> {
+        if (self.reverse && edge > self.frontier) || (!self.reverse && edge < self.frontier) {
+            return Err(Error::InvalidRange);
+        }
+        if edge != self.frontier {
+            self.finish_run()?;
+            self.frontier = edge;
+        }
+        Ok(())
+    }
+    fn logical_remaining(&self, range: ByteRange) -> ByteRange {
+        if self.reverse {
+            ByteRange {
+                start: range.start,
+                end: self.frontier,
+            }
+        } else {
+            ByteRange {
+                start: self.frontier,
+                end: range.end,
+            }
+        }
+    }
+    // Only data actually processed by compare_window can supply a proof.
+    // A pending difference already establishes another run, even if its
+    // other endpoint is not known yet.
+    fn proven(&self) -> Result<bool, Error> {
+        if let Some(r) = self.pending {
+            if !self.domain.contains(r) {
+                return Err(Error::InvalidRange);
+            }
+            if let Some(p) = self.expected
+                && !p.observed(self.count, r, false, self.reverse)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(self.contradiction)
+    }
+    // The remaining interval must begin at the logical proof frontier,
+    // including when cancellation interrupts a window. Prefetched but
+    // unprocessed bytes do not reduce its capacity.
+    fn frontier_contradicts(
+        &self,
+        mut remaining: ByteRange,
+        reached_edge: bool,
+    ) -> Result<bool, Error> {
+        if self.proven()? {
+            return Ok(true);
+        }
+        let Some(p) = self.expected else {
+            return Ok(false);
+        };
+        let observed = u128::from(self.count) + u128::from(self.pending.is_some());
+        if observed > u128::from(p.remaining) {
+            return Ok(true);
+        }
+        if reached_edge {
+            return Ok(observed != u128::from(p.remaining));
+        }
+        // If the pending run touches the frontier, the first unseen address
+        // must separate it from any new run (which maximizes future capacity).
+        if let Some(r) = self.pending {
+            if self.reverse && r.start == remaining.end {
+                remaining.end = remaining.end.saturating_sub(1).max(remaining.start);
+            } else if !self.reverse && r.end == remaining.start {
+                remaining.start = remaining.start.saturating_add(1).min(remaining.end);
+            }
+        }
+        Ok(
+            observed + self.domain.capacity(remaining) < u128::from(p.remaining)
+                || !p.unseen_fit(observed as u64, remaining, self.reverse),
+        )
     }
     fn processed(&mut self, n: u64) -> Result<(), Error> {
         self.processed = self.processed.checked_add(n).ok_or(Error::Overflow)?;
@@ -631,7 +931,7 @@ fn consume(segment: &mut Option<Segment<'_>>, start: u64, end: u64, reverse: boo
     }
 }
 fn compare_window(
-    scan: &mut Scan,
+    scan: &mut Scan<'_>,
     a: &Option<ReadChunk<'_>>,
     b: &Option<ReadChunk<'_>>,
     sources: &[CompareSource; 2],
@@ -643,6 +943,9 @@ fn compare_window(
     let mut a = ai.next();
     let mut b = bi.next();
     loop {
+        if a.is_none() && b.is_none() {
+            break;
+        }
         check_cancel(c)?;
         let (start, end, has_a, has_b) = match (&a, &b) {
             (None, None) => break,
@@ -677,6 +980,7 @@ fn compare_window(
             }
         };
         debug_assert!(start < end);
+        scan.advance_gap(if reverse { end } else { start })?;
         let range = ByteRange { start, end };
         if has_a && has_b {
             let a = a.as_ref().unwrap();
@@ -690,6 +994,11 @@ fn compare_window(
             } else {
                 for i in 0..aa.len() {
                     if i.is_multiple_of(65536) {
+                        scan.frontier = if reverse {
+                            end - i as u64
+                        } else {
+                            start + i as u64
+                        };
                         check_cancel(c)?;
                     }
                     let j = if reverse { aa.len() - 1 - i } else { i };
@@ -707,6 +1016,7 @@ fn compare_window(
         } else {
             scan.different(range)?;
         }
+        scan.frontier = if reverse { start } else { end };
         scan.processed(range.len() * (u64::from(has_a) + u64::from(has_b)))?;
         if has_a {
             consume(&mut a, start, end, reverse);
@@ -750,7 +1060,7 @@ fn scan(
     files: &mut [Option<File>; 2],
     request: &ScanRequest<'_>,
     c: &mut dyn Control,
-) -> Result<Scan, CompareFailure> {
+) -> Result<ScanResult, CompareFailure> {
     let op = |e| CompareFailure::operation(e, None, None, Stage::ReadRange);
     let block = if sources.iter().any(|s| s.data.sparse()) {
         64 * 1024
@@ -765,12 +1075,20 @@ fn scan(
         ranges: Vec::new(),
         count: 0,
         processed: 0,
+        frontier: if request.reverse {
+            request.range.end
+        } else {
+            request.range.start
+        },
         pending: None,
         reverse: request.reverse,
         limit: request
             .expected
             .as_ref()
             .map_or(COMPARISON_PAGE, |p| p.size as usize),
+        domain: Domain::from_sources(sources),
+        expected: request.expected,
+        contradiction: false,
     };
     check_cancel(c).map_err(op)?;
     budget.reserve(&mut scan.ranges, scan.limit).map_err(op)?;
@@ -788,7 +1106,7 @@ fn scan(
     };
     progress(c, Stage::ReadRange, 0, total);
     let mut remaining = request.range;
-    let mut reached_edge = false;
+    let mut reached_edge: bool;
     loop {
         check_cancel(c).map_err(op)?;
         if remaining.is_empty() {
@@ -807,17 +1125,19 @@ fn scan(
             reached_edge = true;
             break;
         };
-        // Skipping shared empty space itself ends a pending difference run.
+        // Skipping shared empty space is a logical observation, unlike
+        // prefetch. It seals a pending run and advances the proof frontier.
+        scan.advance_gap(edge).map_err(op)?;
         if request.reverse {
-            if edge != remaining.end {
-                scan.finish_run().map_err(op)?;
-            }
             remaining.end = edge;
         } else {
-            if edge != remaining.start {
-                scan.finish_run().map_err(op)?;
-            }
             remaining.start = edge;
+        }
+        if scan
+            .frontier_contradicts(scan.logical_remaining(request.range), false)
+            .map_err(op)?
+        {
+            return Err(CompareFailure::contradiction(sources));
         }
         check_cancel(c).map_err(op)?;
         let len = remaining.len().min(block);
@@ -841,22 +1161,48 @@ fn scan(
         let a = read_aligned(&sources[0], chunk, fa.as_mut(), ba, c, CompareSide::A)?;
         check_cancel(c).map_err(op)?;
         let b = read_aligned(&sources[1], chunk, fb.as_mut(), bb, c, CompareSide::B)?;
-        compare_window(&mut scan, &a, &b, sources, c).map_err(op)?;
-        progress(c, Stage::ReadRange, scan.processed, total);
-        check_cancel(c).map_err(op)?;
-        if let Some(p) = &request.expected
-            && !p.terminal
-            && scan.count >= p.size
-        {
-            // A whole bounded window has been consumed, possibly ending in
-            // gaps. If the actual boundary is already known, count to it.
-            if remaining.is_empty()
-                || !sources
-                    .iter()
-                    .any(|s| next_edge(s, remaining, request.reverse).is_some())
+        if let Err(error) = compare_window(&mut scan, &a, &b, sources, c) {
+            // A completed observed segment or partial run may already
+            // establish a contradiction before cancellation. Use only the
+            // actual processed prefix, never the prefetched remainder.
+            if matches!(error, Error::Cancelled)
+                && scan
+                    .frontier_contradicts(scan.logical_remaining(request.range), false)
+                    .map_err(op)?
             {
-                reached_edge = true;
+                return Err(CompareFailure::contradiction(sources));
             }
+            return Err(op(error));
+        }
+        reached_edge = remaining.is_empty()
+            || !sources
+                .iter()
+                .any(|s| next_edge(s, remaining, request.reverse).is_some());
+        scan.advance_gap(if request.reverse {
+            chunk.start
+        } else {
+            chunk.end
+        })
+        .map_err(op)?;
+        if reached_edge {
+            scan.finish_run().map_err(op)?;
+        }
+        // Seal the logical proof *before* the final progress/cancel callback.
+        // A callback can cancel or change a file, but it cannot erase already
+        // established evidence. The finalizer will still verify both P sides.
+        let contradiction = scan
+            .frontier_contradicts(remaining, reached_edge)
+            .map_err(op)?;
+        progress(c, Stage::ReadRange, scan.processed, total);
+        if contradiction {
+            return Err(CompareFailure::contradiction(sources));
+        }
+        check_cancel(c).map_err(op)?;
+        if reached_edge
+            || request
+                .expected
+                .is_some_and(|p| !p.terminal && scan.count >= p.size)
+        {
             break;
         }
     }
@@ -866,22 +1212,14 @@ fn scan(
     if request.reverse {
         scan.ranges.reverse();
     }
-    if let Some(p) = &request.expected {
-        let adjacent = if request.reverse {
-            scan.ranges.last().is_some_and(|r| r.end >= p.boundary)
-        } else {
-            scan.ranges.first().is_some_and(|r| r.start <= p.boundary)
-        };
-        if scan.ranges.len() as u64 != p.size
-            || adjacent
-            || p.after_first
-                .is_some_and(|end| scan.ranges.first().is_some_and(|r| r.start <= end))
-            || scan.count > p.remaining
-            || (reached_edge && scan.count != p.remaining)
-            || p.known_ranges.is_some_and(|r| r != scan.ranges)
+    if let Some(p) = request.expected {
+        if scan
+            .frontier_contradicts(remaining, reached_edge)
+            .map_err(op)?
+            || !p.domain.page_fits(p.total, p.offset, &scan.ranges)
         {
-            // Flag as contradiction only after a successful logical scan. The
-            // common finalizer can narrow this to actually invalid sources.
+            // Only a legal request with a successfully observed contradiction
+            // can reach this classification.
             return Err(CompareFailure::contradiction(sources));
         }
     } else if scan.processed != total.unwrap() {
@@ -893,14 +1231,18 @@ fn scan(
             Stage::ReadRange,
         ));
     }
-    Ok(scan)
+    Ok(ScanResult {
+        ranges: scan.ranges,
+        count: scan.count,
+        processed: scan.processed,
+    })
 }
 
 fn run(
     sources: &[CompareSource; 2],
     request: ScanRequest<'_>,
     c: &mut dyn Control,
-) -> Result<Scan, CompareFailure> {
+) -> Result<ScanResult, CompareFailure> {
     if c.cancelled() {
         return Err(CompareFailure::cancelled());
     }
@@ -975,11 +1317,8 @@ fn run(
         result = Err(CompareFailure::cancelled());
     }
     if let Err(f) = &mut result {
-        // A cancellation observable before final verification supersedes an
-        // inferred count contradiction, but not a concrete I/O failure.
-        if cancelled && f.kind == CompareFailureKind::Contradiction {
-            *f = CompareFailure::cancelled();
-        }
+        // A proven contradiction or primary I/O error survives late cancel.
+        // Actual verification errors narrow the suspect reopen set.
         if confirmed.iter().any(|b| *b) {
             f.reopen = confirmed;
             f.discard = true;

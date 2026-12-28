@@ -848,10 +848,14 @@ fn compare_resource_rejections_and_synthetic_count_overflow() {
     let mut scan = Scan {
         ranges: vec![],
         count: u32::MAX as u64,
+        frontier: 0,
         pending: Some(range(0, 1)),
         processed: 0,
         reverse: false,
         limit: 0,
+        domain: Domain::new(range(0, 1), range(0, 0)),
+        expected: None,
+        contradiction: false,
     };
     scan.finish_run().unwrap();
     assert_eq!(scan.count, u32::MAX as u64 + 1);
@@ -1268,4 +1272,438 @@ fn compare_later_page_cannot_reenter_retained_first_page() {
     assert!(x.invalidated());
     assert_eq!(cmp(&a, &b).total(), 401);
     TEST_BLOCK.with(|v| v.set(None));
+}
+
+// An independent greedy Byte oracle over very small address unions. This
+// checks the shared geometry without using the production span merger or
+// its capacity formula. Endpoints remain half-open.
+#[test]
+fn compare_domain_capacity_matches_byte_oracle_and_u64_edges() {
+    for a0 in 0..=6 {
+        for a1 in a0..=6 {
+            for b0 in 0..=6 {
+                for b1 in b0..=6 {
+                    let d = Domain::new(range(a0, a1), range(b0, b1));
+                    let available = |at: u64| (a0 <= at && at < a1) || (b0 <= at && at < b1);
+                    for low in 0..=6 {
+                        for high in low..=6 {
+                            let mut n = 0u128;
+                            let mut previous: Option<u64> = None;
+                            for at in low..high {
+                                if available(at) && previous.is_none_or(|last| last + 1 < at) {
+                                    n += 1;
+                                    previous = Some(at);
+                                }
+                            }
+                            assert_eq!(d.capacity(range(low, high)), n);
+                            assert_eq!(
+                                d.contains(range(low, high)),
+                                low < high && (low..high).all(available)
+                            );
+                        }
+                    }
+                    let anchors: Vec<Option<ByteRange>> = std::iter::once(None)
+                        .chain(
+                            (0..6)
+                                .filter(|&at| available(at))
+                                .map(|at| Some(range(at, at + 1))),
+                        )
+                        .collect();
+                    for &left in &anchors {
+                        for &right in &anchors {
+                            let ordered = match (left, right) {
+                                (Some(l), Some(r)) => l.end() < r.start(),
+                                _ => true,
+                            };
+                            let mut n = 0;
+                            let mut previous: Option<u64> = None;
+                            if ordered {
+                                for at in 0..6 {
+                                    if available(at)
+                                        && left.is_none_or(|l| at > l.end())
+                                        && right.is_none_or(|r| at + 1 < r.start())
+                                        && previous.is_none_or(|last| last + 1 < at)
+                                    {
+                                        n += 1;
+                                        previous = Some(at);
+                                    }
+                                }
+                            }
+                            for missing in 0..=4 {
+                                assert_eq!(
+                                    d.missing_fit(left, right, missing),
+                                    ordered && missing <= n
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let max = u64::MAX;
+    let d = Domain::new(range(0, max - 1), range(max - 1, max));
+    assert!(d.contains(range(0, max)));
+    assert_eq!(d.capacity(range(0, max)), u128::from(max.div_ceil(2)));
+    assert!(d.missing_fit(None, None, max.div_ceil(2)));
+    assert!(!d.missing_fit(None, None, max.div_ceil(2) + 1));
+    assert!(!d.missing_fit(Some(range(max - 1, max)), None, 1));
+    assert!(!d.missing_fit(None, Some(range(0, 1)), 1));
+    // Synthetic high ordinal, actual feasible range. No fake tiny source
+    // or attempt to allocate several GiB just to test checked page arithmetic.
+    let offset = (u32::MAX as u64 / 200 + 1) * 200;
+    let total = offset + 201;
+    let d = Domain::new(range(0, 2 * total), range(0, 0));
+    let first = ComparePage {
+        round: 1,
+        offset: 0,
+        ranges: (0..200).map(|i| range(2 * i, 2 * i + 1)).collect(),
+    };
+    let middle = ComparePage {
+        round: 1,
+        offset,
+        ranges: (offset..offset + 200)
+            .map(|i| range(2 * i, 2 * i + 1))
+            .collect(),
+    };
+    let last = ComparePage {
+        round: 1,
+        offset: offset + 200,
+        ranges: vec![range(2 * (offset + 200), 2 * (offset + 200) + 1)],
+    };
+    assert!(
+        d.page_fits(total, first.offset, &first.ranges)
+            && d.page_fits(total, middle.offset, &middle.ranges)
+            && d.page_fits(total, last.offset, &last.ranges)
+    );
+    assert!(d.pages_fit(&first, &middle) && d.pages_fit(&middle, &last));
+    let p = PageExpected {
+        size: 1,
+        remaining: 1,
+        terminal: true,
+        offset: last.offset,
+        total,
+        domain: d,
+        first: &first,
+        current: &middle,
+        known_target: Some(&last),
+    };
+    assert!(p.observed(0, last.ranges[0], true, false));
+    assert!(!p.observed(1, last.ranges[0], true, false));
+    let p = PageExpected {
+        size: 200,
+        remaining: last.offset,
+        terminal: false,
+        offset,
+        total,
+        domain: d,
+        first: &first,
+        current: &last,
+        known_target: Some(&middle),
+    };
+    assert!(
+        p.observed(0, middle.ranges[199], true, true)
+            && p.observed(199, middle.ranges[0], true, true)
+    );
+    assert!(!p.observed(199, middle.ranges[1], true, true));
+}
+
+#[test]
+fn compare_contradiction_precedes_late_cancel_but_not_unprocessed_prefetch() {
+    for reverse in [false, true] {
+        for change in [false, true] {
+            for final_callback in [false, true] {
+                for swapped in [false, true] {
+                    let t = Temp::new();
+                    let (a, b) = paged_fixture(&t, 201, true);
+                    let (l, r) = if swapped { (&b, &a) } else { (&a, &b) };
+                    let x = cmp(l, r);
+                    let p2 = pg(&x, l, r, x.first().unwrap(), CompareDirection::Next).unwrap();
+                    let (cur, dir, bytes) = if reverse {
+                        (&p2, CompareDirection::Previous, 800)
+                    } else {
+                        (x.first().unwrap(), CompareDirection::Next, 6)
+                    };
+                    hook(
+                        &b,
+                        0,
+                        None,
+                        if change {
+                            vec![(if reverse { 0 } else { 400 }, 0)]
+                        } else {
+                            vec![]
+                        },
+                        None,
+                    );
+                    let mut c = Track::new();
+                    if final_callback {
+                        c.final_cancel = true;
+                    } else {
+                        c.stop = Some(bytes);
+                    }
+                    let f = x.page(src(l, 0), src(r, 0), cur, dir, &mut c).unwrap_err();
+                    test_reads::take();
+                    assert_eq!(
+                        f.kind,
+                        if change {
+                            CompareFailureKind::Contradiction
+                        } else {
+                            CompareFailureKind::Operation
+                        }
+                    );
+                    assert_eq!(f.reopen, [change, change]);
+                    assert_eq!(f.discard, change);
+                    assert_eq!(x.invalidated(), change);
+                    if !change {
+                        assert!(matches!(f.primary.unwrap().error, Error::Cancelled));
+                        assert!(pg(&x, l, r, cur, dir).is_some());
+                    } else {
+                        assert_eq!(cmp(l, r).total(), 201);
+                    }
+                }
+            }
+        }
+    }
+    // Both sides actually read a full window, but a cancellation during the
+    // read must not infer a mismatch from its untouched prefetched bytes.
+    // After the fixed-start observed segment is processed, that same
+    // cancellation-at-a-later-checkpoint cannot erase the known contradiction.
+    use std::{cell::Cell, rc::Rc};
+    struct Armed {
+        flag: Rc<Cell<bool>>,
+        ticks: u32,
+        stop: u32,
+    }
+    impl Control for Armed {
+        fn cancelled(&mut self) -> bool {
+            if self.flag.get() {
+                self.ticks += 1;
+                self.ticks >= self.stop
+            } else {
+                false
+            }
+        }
+    }
+    for missing in [false, true] {
+        for stop in [1, 5] {
+            let t = Temp::new();
+            let n = PAGE_SIZE + 440;
+            let a = bin(&t, "a.bin", &vec![0; n as usize], true);
+            let mut data = vec![0; n as usize];
+            for i in 0..400 {
+                data[2 * i] = 255;
+            }
+            data[n as usize - 1] = 255;
+            let b = bin(&t, "b.bin", &data, true);
+            let x = cmp(&a, &b);
+            let first = x.first().unwrap();
+            let known = pg(&x, &a, &b, first, CompareDirection::Next).unwrap();
+            let flag = Rc::new(Cell::new(false));
+            let f = flag.clone();
+            let changes = if missing {
+                // Erase the entire expected target inside the processed equal
+                // prefix; a distant marker forces actual per-byte iteration.
+                (200..400)
+                    .map(|i| (2 * i, 0))
+                    .chain([(200000, 255)])
+                    .collect()
+            } else {
+                vec![(400, 0), (401, 255)]
+            };
+            hook(&b, 399, None, changes, Some(Box::new(move || f.set(true))));
+            let mut c = Armed {
+                flag,
+                ticks: 0,
+                stop,
+            };
+            let e = x
+                .page_checked(
+                    src(&a, 0),
+                    src(&b, 0),
+                    first,
+                    CompareDirection::Next,
+                    Some(&known),
+                    &mut c,
+                )
+                .unwrap_err();
+            let reads = test_reads::take().reads;
+            assert_eq!(
+                reads.iter().map(|(_, _, n)| *n as u64).sum::<u64>(),
+                2 * PAGE_SIZE
+            );
+            assert_eq!(e.discard, stop == 5);
+            assert_eq!(e.reopen, [stop == 5, stop == 5]);
+            assert_eq!(x.invalidated(), stop == 5);
+            if stop == 1 {
+                assert!(matches!(e.primary.unwrap().error, Error::Cancelled));
+            } else {
+                assert_eq!(e.kind, CompareFailureKind::Contradiction);
+            }
+            assert_eq!(cmp(&a, &b).total(), 401);
+        }
+    }
+}
+
+#[test]
+fn compare_pending_extra_and_retained_ordinals_beyond_output() {
+    // With small bounded windows a final unsealed run is already an observed
+    // extra segment. Exercise both directions at the same chunk boundary.
+    for reverse in [false, true] {
+        let t = Temp::new();
+        let k = 2048;
+        let edge = if reverse { 100 } else { 399 + k - 1 };
+        let mut data = vec![0; k + 440];
+        if reverse {
+            for i in 0..400 {
+                data[100 + 4 * i] = 255;
+            }
+            data[edge + k] = 255;
+        } else {
+            for i in 0..200 {
+                data[2 * i] = 255;
+                data[400 + 4 * i] = 255;
+            }
+            data[edge] = 255;
+        }
+        let a = bin(&t, "a.bin", &vec![0; data.len()], true);
+        let b = bin(&t, "b.bin", &data, true);
+        TEST_BLOCK.with(|v| v.set(Some(k as u64)));
+        let x = cmp(&a, &b);
+        let p2 = pg(&x, &a, &b, x.first().unwrap(), CompareDirection::Next).unwrap();
+        let p3 = pg(&x, &a, &b, &p2, CompareDirection::Next).unwrap();
+        let (current, dir, mark) = if reverse {
+            (&p3, CompareDirection::Previous, 902)
+        } else {
+            (x.first().unwrap(), CompareDirection::Next, 402)
+        };
+        hook(&b, 0, None, vec![(mark, 255)], None);
+        let mut c = Track::new();
+        let f = x
+            .page(src(&a, 0), src(&b, 0), current, dir, &mut c)
+            .unwrap_err();
+        let tr = test_reads::take();
+        assert_eq!(
+            tr.reads.iter().map(|(_, _, n)| *n as u64).sum::<u64>(),
+            2 * k as u64
+        );
+        assert_eq!(f.kind, CompareFailureKind::Contradiction);
+        assert!(x.invalidated());
+        assert_eq!(f.reopen, [true, true]);
+        assert_eq!(cmp(&a, &b).total(), 401);
+        TEST_BLOCK.with(|v| v.set(None));
+    }
+    // The middle page itself can look identical while already scanned
+    // first-page ordinals differ; retaining only 200 output ranges must
+    // not hide that fact.
+    for known in [false, true] {
+        let t = Temp::new();
+        let bytes = (0..1604)
+            .map(|i| if i % 4 == 0 { 255 } else { 0 })
+            .collect::<Vec<_>>();
+        let a = bin(&t, "a.bin", &vec![0; bytes.len()], true);
+        let b = bin(&t, "b.bin", &bytes, true);
+        let x = cmp(&a, &b);
+        let p2 = pg(&x, &a, &b, x.first().unwrap(), CompareDirection::Next).unwrap();
+        let p3 = pg(&x, &a, &b, &p2, CompareDirection::Next).unwrap();
+        hook(&b, 0, None, vec![(0, 0), (1, 255)], None);
+        let f = x
+            .page_checked(
+                src(&a, 0),
+                src(&b, 0),
+                &p3,
+                CompareDirection::Previous,
+                known.then_some(&p2),
+                &mut NoControl,
+            )
+            .unwrap_err();
+        let tr = test_reads::take();
+        assert_eq!(
+            tr.reads.iter().map(|(_, _, n)| *n as u64).sum::<u64>(),
+            3200
+        );
+        assert_eq!(f.kind, CompareFailureKind::Contradiction);
+        assert!(x.invalidated());
+    }
+}
+
+#[test]
+fn compare_remaining_capacity_cannot_hide_impossible_pages() {
+    // A window can return a fully sealed page yet leave too little physical
+    // room for the advertised remaining runs, both forward at the tail and
+    // reverse before the retained first-page anchor.
+    let k = 2048;
+    TEST_BLOCK.with(|v| v.set(Some(k)));
+    for reverse in [false, true] {
+        let t = Temp::new();
+        let n = if reverse { k + 689 } else { k + 400 };
+        let a = bin(&t, "a.bin", &vec![0; n as usize], true);
+        let mut bytes = vec![0; n as usize];
+        for i in 0..if reverse { 600 } else { 402 } {
+            bytes[2 * i] = 255;
+        }
+        if reverse {
+            bytes[(n - 1) as usize] = 255;
+        }
+        let b = bin(&t, "b.bin", &bytes, true);
+        let x = cmp(&a, &b);
+        let first = x.first().unwrap();
+        let p2 = pg(&x, &a, &b, first, CompareDirection::Next).unwrap();
+        let p3 = pg(&x, &a, &b, &p2, CompareDirection::Next).unwrap();
+        let p4 = pg(&x, &a, &b, &p3, CompareDirection::Next);
+        let (current, dir, changes) = if reverse {
+            (
+                p4.as_ref().unwrap(),
+                CompareDirection::Previous,
+                vec![(800, 0)],
+            )
+        } else {
+            (
+                first,
+                CompareDirection::Next,
+                vec![(798, 0), (800, 0), (802, 0), (k + 397, 255)],
+            )
+        };
+        let expected = if reverse { p3.ranges() } else { p2.ranges() };
+        assert_eq!(pg(&x, &a, &b, current, dir).unwrap().ranges(), expected);
+        hook(&b, 0, None, changes, None);
+        let f = x
+            .page(src(&a, 0), src(&b, 0), current, dir, &mut NoControl)
+            .unwrap_err();
+        let trace = test_reads::take();
+        assert_eq!(
+            trace.reads.iter().map(|(_, _, n)| *n as u64).sum::<u64>(),
+            2 * k
+        );
+        assert_eq!(f.kind, CompareFailureKind::Contradiction);
+        assert_eq!(f.reopen, [true, true]);
+        assert!(x.invalidated());
+    }
+    TEST_BLOCK.with(|v| v.set(None));
+    // A privately malformed first page can bridge the certain common gap.
+    // Even the no-target request must reject without reading either source.
+    let t = Temp::new();
+    let a = hex(
+        &t,
+        "a.hex",
+        &(0..200).map(|i| (2 * i, 255)).collect::<Vec<_>>(),
+        true,
+    );
+    let b = bin(&t, "b.bin", &[255; 4], true);
+    let x = compare(src(&a, 0), src(&b, 5000), &mut NoControl).unwrap();
+    let mut x = x;
+    x.first.as_mut().unwrap().ranges[199] = range(398, 5001);
+    hook(&b, 0, None, vec![], None);
+    let f = x
+        .page(
+            src(&a, 0),
+            src(&b, 5000),
+            x.first().unwrap(),
+            CompareDirection::Previous,
+            &mut NoControl,
+        )
+        .unwrap_err();
+    assert!(test_reads::take().reads.is_empty());
+    assert_eq!(f.kind, CompareFailureKind::InvalidRequest);
+    assert_eq!(f.reopen, [false, false]);
+    assert!(!x.invalidated());
 }
