@@ -56,7 +56,73 @@ pub struct SearchFailure {
     pub verification: Option<Error>,
 }
 
+/// Shared bounded read window. Memory and independent file buffers are borrowed;
+/// sparse windows own only their bounded fragments, never the address span.
+pub(super) enum ReadChunk<'a> {
+    Bytes { start: u64, bytes: &'a [u8] },
+    Fragments(Vec<Fragment>),
+}
+struct CancelOnly<'a>(&'a mut dyn Control);
+impl Control for CancelOnly<'_> {
+    fn cancelled(&mut self) -> bool {
+        self.0.cancelled()
+    }
+}
 impl SearchSource {
+    pub(super) fn file_info(&self) -> Option<&SourceInfo> {
+        if let Data::File(info) = &self.data {
+            Some(info)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn sparse(&self) -> bool {
+        matches!(self.data, Data::Sparse(_) | Data::Edited(_))
+    }
+
+    pub(super) fn skip_gap(&self, range: ByteRange, reverse: bool) -> Option<ByteRange> {
+        match &self.data {
+            Data::Sparse(index) => index.skip_gap(range, reverse),
+            Data::Edited(index) => index.skip_gap(range, reverse),
+            _ => Some(range),
+        }
+    }
+
+    pub(super) fn read_chunk<'a>(
+        &'a self,
+        chunk: ByteRange,
+        file: Option<&mut std::fs::File>,
+        buffer: &'a mut [u8],
+        c: &mut dyn Control,
+    ) -> Result<ReadChunk<'a>, Error> {
+        chunk.within(self.bounds)?;
+        let start = chunk.start();
+        let len = usize::try_from(chunk.len()).map_err(|_| Error::Overflow)?;
+        match &self.data {
+            Data::Memory(data) => Ok(ReadChunk::Bytes {
+                start,
+                bytes: &data[usize::try_from(start).map_err(|_| Error::Overflow)?
+                    ..usize::try_from(chunk.end()).map_err(|_| Error::Overflow)?],
+            }),
+            Data::File(info) => {
+                let f = file.expect("independent handle");
+                info.verify(f)?;
+                #[cfg(test)]
+                let mut reader = test_reads::Reader::new(f, info);
+                #[cfg(test)]
+                let f = &mut reader;
+                f.seek(SeekFrom::Start(start))
+                    .map_err(|e| Error::io("seek sequential", e))?;
+                let bytes = &mut buffer[..len];
+                binary::fill(f, bytes, c)?;
+                Ok(ReadChunk::Bytes { start, bytes })
+            }
+            Data::Sparse(s) => Ok(ReadChunk::Fragments(s.read(chunk, &mut CancelOnly(c))?)),
+            Data::Edited(s) => Ok(ReadChunk::Fragments(s.read(chunk, &mut CancelOnly(c))?)),
+        }
+    }
+
     pub fn search(
         &self,
         range: ByteRange,
@@ -162,7 +228,7 @@ impl SearchSource {
         let mut budget = Budget::new(HEX_WORK_BUDGET);
         Budget::new(RESULT_BUDGET).reserve(&mut out.starts, limit)?;
         let mut matcher = Matcher::new(&pattern, &mut budget, c)?;
-        let sparse = matches!(self.data, Data::Sparse(_) | Data::Edited(_));
+        let sparse = self.sparse();
         let total = (!sparse).then_some(range.len());
         let size = if sparse {
             block.min(64 * 1024)
@@ -177,11 +243,7 @@ impl SearchSource {
         progress(c, Stage::Search, 0, total);
         while !range.is_empty() {
             check_cancel(c)?;
-            let Some(remaining) = (match &self.data {
-                Data::Sparse(index) => index.skip_gap(range, reverse),
-                Data::Edited(index) => index.skip_gap(range, reverse),
-                _ => Some(range),
-            }) else {
+            let Some(remaining) = self.skip_gap(range, reverse) else {
                 break;
             };
             range = remaining;
@@ -202,29 +264,9 @@ impl SearchSource {
 
                 Ok::<_, Error>(stopped)
             };
-            let stop = match &self.data {
-                Data::Memory(data) => feed(
-                    a,
-                    &data[usize::try_from(a).map_err(|_| Error::Overflow)?
-                        ..usize::try_from(chunk.end).map_err(|_| Error::Overflow)?],
-                    c,
-                )?,
-                Data::File(info) => {
-                    let f = file.as_deref_mut().expect("independent handle");
-                    info.verify(f)?;
-                    f.seek(SeekFrom::Start(a))
-                        .map_err(|e| Error::io("seek sequential", e))?;
-                    let bytes = &mut buffer[..len as usize];
-                    binary::fill(f, bytes, c)?;
-                    feed(a, bytes, c)?
-                }
-                _ => {
-                    // Bound descriptors as well as payload, even for alternating holes.
-                    let mut fragments = match &self.data {
-                        Data::Sparse(s) => s.read(chunk, &mut NoControl)?,
-                        Data::Edited(s) => s.read(chunk, &mut NoControl)?,
-                        _ => unreachable!(),
-                    };
+            let stop = match self.read_chunk(chunk, file.as_deref_mut(), &mut buffer, c)? {
+                ReadChunk::Bytes { start, bytes } => feed(start, bytes, c)?,
+                ReadChunk::Fragments(mut fragments) => {
                     if reverse {
                         fragments.reverse()
                     }
@@ -652,5 +694,119 @@ mod tests {
             .search(d.bounds(), "01", Next(0), &mut Replace(&path, false))
             .unwrap_err();
         assert!(matches!(e.error, Error::SourceChanged));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_reads {
+    use super::*;
+    use std::{
+        cell::RefCell,
+        io::{Read, Seek},
+        path::PathBuf,
+    };
+    #[derive(Clone, Debug)]
+    pub enum Fault {
+        Seek,
+        Read,
+        Eof,
+        InterruptOnce,
+        InterruptAlways,
+        Short(usize),
+    }
+    pub struct State {
+        pub path: PathBuf,
+        pub at: u64,
+        pub fault: Option<Fault>,
+        pub changes: Vec<(u64, u8)>,
+        pub reads: Vec<(PathBuf, u64, usize)>,
+        pub fail_action: Option<Box<dyn FnOnce()>>,
+    }
+    thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+    pub fn set(state: State) {
+        STATE.with(|s| {
+            *s.borrow_mut() = Some(state);
+        });
+    }
+    pub fn take() -> State {
+        STATE.with(|s| s.borrow_mut().take().unwrap())
+    }
+    pub struct Reader<'a> {
+        file: &'a mut std::fs::File,
+        path: &'a Path,
+        position: u64,
+    }
+    impl<'a> Reader<'a> {
+        pub fn new(file: &'a mut std::fs::File, info: &'a SourceInfo) -> Self {
+            Self {
+                file,
+                path: info.path(),
+                position: 0,
+            }
+        }
+        fn err() -> io::Error {
+            io::Error::other("injected comparison I/O error")
+        }
+    }
+    impl Seek for Reader<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let failed = STATE.with(|s| {
+                s.borrow().as_ref().is_some_and(|s| {
+                    s.path == self.path
+                        && matches!(s.fault, Some(Fault::Seek))
+                        && matches!(pos, SeekFrom::Start(at) if at >= s.at)
+                })
+            });
+            if failed {
+                return Err(Self::err());
+            }
+            self.position = self.file.seek(pos)?;
+            Ok(self.position)
+        }
+    }
+    impl Read for Reader<'_> {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let (fault, action) = STATE.with(|s| {
+                let mut s = s.borrow_mut();
+                let Some(s) = s
+                    .as_mut()
+                    .filter(|s| s.path == self.path && self.position >= s.at)
+                else {
+                    return (None, None);
+                };
+                let f = s.fault.clone();
+                if matches!(f, Some(Fault::InterruptOnce)) {
+                    s.fault = None;
+                }
+                (f, s.fail_action.take())
+            });
+            if let Some(action) = action {
+                action();
+            }
+            let max = match fault {
+                Some(Fault::Read) => return Err(Self::err()),
+                Some(Fault::Eof) => return Ok(0),
+                Some(Fault::InterruptOnce | Fault::InterruptAlways) => {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Some(Fault::Short(max)) => max.min(bytes.len()),
+                _ => bytes.len(),
+            };
+            let n = self.file.read(&mut bytes[..max])?;
+            STATE.with(|s| {
+                if let Some(s) = s.borrow_mut().as_mut() {
+                    s.reads.push((self.path.to_owned(), self.position, n));
+                    if s.path == self.path {
+                        for &(pos, value) in &s.changes {
+                            if pos >= self.position && pos - self.position < n as u64 {
+                                bytes[(pos - self.position) as usize] = value;
+                            }
+                        }
+                    }
+                }
+            });
+            self.position += n as u64;
+            Ok(n)
+        }
     }
 }

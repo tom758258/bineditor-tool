@@ -36,7 +36,7 @@ Edits stay in memory. Saving, persistent preferences, the settings shortcut
 
 | Component | Responsibility |
 | --- | --- |
-| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits and history; no GUI dependencies. |
+| [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits, history and read-only comparison; no GUI dependencies. |
 | [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
 
 Both packages use one Cargo workspace, version and root lockfile.
@@ -198,9 +198,21 @@ Search includes unsaved edits and works on read-only documents. Gaps never match
 FF. Searching leaves data, history, files and the clipboard unchanged. Closing
 the movable search window leaves a running search cancellable from the status bar.
 
+### Core read-only comparison
+
+Core compares two distinct current documents (including unsaved edits). BIN
+bases are independent byte offsets; Intel HEX uses absolute addresses.
+Undefined bytes and actual `FF` differ. The first scan counts every contiguous
+difference range and retains at most 200; subsequent pages rescan from full
+range boundaries in either direction. Independent bounded reads preserve the
+visible cache and verify both paged sources before returning results. Failed
+or cancelled work returns no partial page. Results do not hold editable data
+snapshots. Metadata checks cannot guarantee atomic snapshots of external files.
+The Desktop comparison interface is not available yet.
+
 ## Limitations
 
-Grid cut, comparison, saving and exporting, persistent settings,
+Grid cut, Desktop comparison, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the
 platform; the embedded UI font covers shipped labels, while arbitrary path

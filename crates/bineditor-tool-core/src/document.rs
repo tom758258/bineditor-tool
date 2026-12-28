@@ -1,3 +1,9 @@
+#[path = "compare.rs"]
+mod compare;
+pub use compare::{
+    COMPARISON_PAGE, CompareDirection, CompareFailure, CompareFailureKind, CompareIssue,
+    ComparePage, CompareSide, CompareSource, CompareSourceInfo, Comparison, cells_differ, compare,
+};
 #[path = "search.rs"]
 mod search;
 use crate::{AddressUnit, SourceInfo, StartAddresses, binary, intel_hex};
@@ -409,9 +415,31 @@ pub(crate) struct Budget {
     live: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    // One-shot limit on a selected real allocation budget constructor.
+    static TEST_BUDGET: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
 impl Budget {
     pub(crate) fn new(limit: usize) -> Self {
+        #[cfg(test)]
+        let limit = TEST_BUDGET.with(|v| match v.get() {
+            Some((0, cap)) => {
+                v.set(None);
+                limit.min(cap)
+            }
+            Some((n, cap)) => {
+                v.set(Some((n - 1, cap)));
+                limit
+            }
+            None => limit,
+        });
         Self { limit, live: 0 }
+    }
+    #[cfg(test)]
+    pub(crate) fn test_limit_after(skip: usize, limit: usize) {
+        TEST_BUDGET.with(|v| v.set(Some((skip, limit))));
     }
 
     pub(crate) fn reserve<T>(&mut self, vec: &mut Vec<T>, additional: usize) -> Result<(), Error> {
