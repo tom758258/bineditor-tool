@@ -1494,9 +1494,16 @@ impl App {
         // The menu bar itself is a global interaction owner (language,
         // theme and menu navigation survive a document change). Bind only
         // comparison commands that use the current target to the press scope.
-        let target_item = |ui: &mut egui::Ui, scoped: bool, available, label: &str| {
+        let difference_step = self.compare_command_semantic(Command::CompareDifference(false));
+        let search_step = self.compare_command_semantic(Command::Step(false));
+        let target_item = |ui: &mut egui::Ui, scoped: bool, available, label: &str, command| {
             if scoped {
-                ui.push_id(("command-target", command_scope, label), |ui| {
+                let semantic = match command {
+                    Command::CompareDifference(_) => difference_step,
+                    Command::Step(_) => search_step,
+                    _ => None,
+                };
+                ui.push_id(("command-target", command_scope, semantic, label), |ui| {
                     ui.add_enabled(available, egui::Button::new(label))
                 })
                 .inner
@@ -1524,6 +1531,7 @@ impl App {
                         comparing,
                         editable && settings && !self.ws.open_incumbent(),
                         import(lang),
+                        Command::Import,
                     )
                     .clicked()
                     {
@@ -1546,6 +1554,7 @@ impl App {
                             comparing && matches!(c, Command::Close(Close::Page(_))),
                             available,
                             command_labels(lang)[i],
+                            c,
                         )
                         .clicked()
                         {
@@ -1556,7 +1565,8 @@ impl App {
                 });
                 let edit = ui.menu_button(lang.text("編輯", "Edit"), |ui| {
                     for (i, c) in [(5, Command::Range), (6, Command::All)] {
-                        if target_item(ui, comparing, selection, command_labels(lang)[i]).clicked()
+                        if target_item(ui, comparing, selection, command_labels(lang)[i], c)
+                            .clicked()
                         {
                             command = Some(c);
                             ui.close()
@@ -1566,7 +1576,13 @@ impl App {
                         (
                             copy(lang),
                             Command::Copy,
-                            self.ws.copy_target().is_some() && !self.ws.open_incumbent(),
+                            if comparing {
+                                self.ws
+                                    .comparison()
+                                    .is_some_and(|c| self.ws.compare_copy_available(&c.view))
+                            } else {
+                                self.ws.copy_target().is_some() && !self.ws.open_incumbent()
+                            },
                         ),
                         (
                             paste(lang),
@@ -1621,7 +1637,7 @@ impl App {
                                     .is_some_and(|t| t.format == Format::Binary),
                         ),
                     ] {
-                        if target_item(ui, comparing, allowed, label)
+                        if target_item(ui, comparing, allowed, label, c)
                             .on_disabled_hover_text(if !settings && c != Command::ToggleMode {
                                 settings_hint
                             } else {
@@ -1636,7 +1652,7 @@ impl App {
                     ui.separator();
                     for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
                         let (available, hint) = self.history_action(c == Command::Redo);
-                        if target_item(ui, comparing, available, edit_labels(lang)[i])
+                        if target_item(ui, comparing, available, edit_labels(lang)[i], c)
                             .on_hover_text(&hint)
                             .on_disabled_hover_text(&hint)
                             .clicked()
@@ -1661,6 +1677,7 @@ impl App {
                             searchable
                                 && (c != Command::Replace || self.ws.edit_target().is_some()),
                             label,
+                            c,
                         )
                         .on_disabled_hover_text(no_source)
                         .clicked()
@@ -1669,14 +1686,22 @@ impl App {
                             ui.close()
                         }
                     }
-                    if target_item(ui, comparing, selection, command_labels(lang)[4]).clicked() {
+                    if target_item(
+                        ui,
+                        comparing,
+                        selection,
+                        command_labels(lang)[4],
+                        Command::Jump,
+                    )
+                    .clicked()
+                    {
                         command = Some(Command::Jump);
                         ui.close()
                     }
                 });
                 ui.menu_button(lang.text("比較", "Compare"), |ui| {
                     for (label, c, enabled) in self.compare_commands(lang) {
-                        if target_item(ui, true, enabled, label).clicked() {
+                        if target_item(ui, true, enabled, label, c).clicked() {
                             command = Some(c);
                             ui.close()
                         }
@@ -3390,9 +3415,11 @@ impl App {
         // Compact readable text throughout the status body; actions retain
         // their normal control size.
         status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
-        if self.ws.active_tab().is_some_and(|t| {
-            t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
-        }) {
+        if !self.ws.comparison_active()
+            && self.ws.active_tab().is_some_and(|t| {
+                t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
+            })
+        {
             status_ui.label(tr!(
                 lang,
                 "格線插入：後段位址 +1 · {}",
@@ -3410,6 +3437,9 @@ impl App {
         let body_height = status_ui.available_height().max(1.0);
         let status_rows = egui::ScrollArea::vertical()
             .id_salt("status-messages")
+            // A short pane must not inherit egui's 64-point minimum
+            // scrolling viewport: its hidden tail would be unreachable.
+            .min_scrolled_height(0.0)
             .max_height(body_height)
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui))
@@ -4197,6 +4227,189 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn comparison_gesture_completed_difference_rank_is_semantic_target_in_both_directions() {
+        for back in [false, true] {
+            let (mut h, _, _) = comparison_gesture_pair(401);
+            if back {
+                h.click("Next page");
+                comparison_gesture_idle(&mut h);
+            }
+            h.app.ws.compare_locate(if back { 200 } else { 199 });
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            for _ in 0..2 {
+                h.key(
+                    if back {
+                        Key::ArrowLeft
+                    } else {
+                        Key::ArrowRight
+                    },
+                    Modifiers::NONE,
+                    None,
+                );
+            }
+            let expected = if back { (199, 398) } else { (200, 400) };
+            let command = Command::CompareDifference(back);
+            let button = if back {
+                "Previous difference"
+            } else {
+                "Next difference"
+            };
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(expected.1));
+            let pos = find_text(&h.frame(vec![]), button).unwrap();
+            let ctx = h.ctx.clone();
+            // Normal navigation, collection held until real pointer-down;
+            // the old rank is still valid when the gesture begins.
+            h.app.execute(command, &ctx);
+            let pending_origin = h.app.compare_command_semantic(command);
+            assert!(pending_origin.is_some());
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                comparison_gesture_button(pos, true),
+            ]);
+            comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(expected.0));
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(expected.1));
+            assert_ne!(
+                h.app.compare_command_semantic(command),
+                pending_origin,
+                "completed rank is a different semantic origin at the same cursor"
+            );
+            h.frame(vec![comparison_gesture_button(pos, false)]);
+            comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(expected.0));
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(expected.1));
+            h.click(button);
+            comparison_gesture_idle(&mut h);
+            let next = if back { (198, 396) } else { (201, 402) };
+            assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(next.0));
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(next.1));
+        }
+    }
+
+    #[test]
+    fn comparison_gesture_edit_query_then_immediate_fresh_click() {
+        let (mut h, _, _) = comparison_gesture_pair(3);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        // Use the actual focused field, then press directly against the
+        // newly rendered result without a spare layout/observation frame.
+        let edited = h.frame(vec![egui::Event::Text("FF".into())]);
+        assert_eq!(h.app.ws.comparison().unwrap().searches[0].text, "FF");
+        let pos = find_text(&edited, "List all").unwrap();
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            comparison_gesture_button(pos, true),
+        ]);
+        h.frame(vec![comparison_gesture_button(pos, false)]);
+        comparison_gesture_idle(&mut h);
+        let c = h.app.ws.comparison().unwrap();
+        assert_eq!(c.searches[0].list.as_ref().unwrap().total, 3);
+    }
+
+    #[test]
+    fn comparison_gesture_completed_search_hit_is_semantic_target_in_both_directions() {
+        for back in [false, true] {
+            let (mut h, _, _) = comparison_gesture_pair(401);
+            h.app.ws.compare_locate(u64::from(back));
+            h.key(Key::F, EditUi::ctrl(), None);
+            let search = &mut h.app.ws.comparison.as_mut().unwrap().searches[0];
+            search.text = "FF".into();
+            search.changed();
+            let cursor = if back { 2 } else { 0 };
+            let next = if back { 0 } else { 2 };
+            let command = Command::Step(back);
+            let button = if back { "Previous" } else { "Next" };
+            let pos = find_text(&h.frame(vec![]), button).unwrap();
+            let ctx = h.ctx.clone();
+            assert!(h.app.ws.comparison().unwrap().searches[0].hit.is_none());
+            h.app.execute(command, &ctx);
+            let pending_origin = h.app.compare_command_semantic(command);
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                comparison_gesture_button(pos, true),
+            ]);
+            comparison_gesture_idle(&mut h);
+            let c = h.app.ws.comparison().unwrap();
+            assert_eq!(c.view.cursor, Some(cursor));
+            assert_eq!(c.searches[0].hit.unwrap().start(), cursor);
+            assert_ne!(h.app.compare_command_semantic(command), pending_origin);
+            h.frame(vec![comparison_gesture_button(pos, false)]);
+            comparison_gesture_idle(&mut h);
+            let c = h.app.ws.comparison().unwrap();
+            assert_eq!(c.view.cursor, Some(cursor));
+            assert_eq!(c.searches[0].hit.unwrap().start(), cursor);
+            h.click(button);
+            comparison_gesture_idle(&mut h);
+            let c = h.app.ws.comparison().unwrap();
+            assert_eq!(c.view.cursor, Some(next));
+            assert_eq!(c.searches[0].hit.unwrap().start(), next);
+        }
+    }
+
+    #[test]
+    fn comparison_gesture_completed_display_and_search_pages_keep_independent_origins() {
+        let (mut h, _, _) = comparison_gesture_pair(401);
+        let pos = find_text(&h.frame(vec![]), "Next page").unwrap();
+        let ctx = h.ctx.clone();
+        let original_cursor = h.app.ws.comparison().unwrap().view.cursor;
+        h.app.ws.compare_flip(false, &ctx);
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            comparison_gesture_button(pos, true),
+        ]);
+        comparison_gesture_idle(&mut h);
+        assert_eq!(h.app.ws.comparison().unwrap().shown_page().unwrap().0, 200);
+        h.frame(vec![comparison_gesture_button(pos, false)]);
+        comparison_gesture_idle(&mut h);
+        assert_eq!(h.app.ws.comparison().unwrap().shown_page().unwrap().0, 200);
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, original_cursor);
+        h.click("Next page");
+        comparison_gesture_idle(&mut h);
+        assert_eq!(h.app.ws.comparison().unwrap().shown_page().unwrap().0, 400);
+
+        h.key(Key::F, EditUi::ctrl(), None);
+        let search = &mut h.app.ws.comparison.as_mut().unwrap().searches[0];
+        search.text = "FF".into();
+        search.changed();
+        h.click("List all");
+        comparison_gesture_idle(&mut h);
+        let pos = find_text(&h.frame(vec![]), "Last").unwrap();
+        h.app
+            .ws
+            .compare_search_page(crate::workspace::PageAction::More, &ctx);
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            comparison_gesture_button(pos, true),
+        ]);
+        comparison_gesture_idle(&mut h);
+        assert_eq!(
+            h.app.ws.comparison().unwrap().searches[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .offset,
+            128
+        );
+        h.frame(vec![comparison_gesture_button(pos, false)]);
+        comparison_gesture_idle(&mut h);
+        let c = h.app.ws.comparison().unwrap();
+        assert_eq!(c.searches[0].list.as_ref().unwrap().offset, 128);
+        assert_eq!(c.shown_page().unwrap().0, 400);
+        assert_eq!(c.view.cursor, original_cursor);
+        h.click("Last");
+        comparison_gesture_idle(&mut h);
+        assert_eq!(
+            h.app.ws.comparison().unwrap().searches[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .offset,
+            384
+        );
     }
 
     #[test]
@@ -6913,6 +7126,237 @@ let mono=FontId::monospace(14.0);
         );
     }
 
+    #[test]
+    fn comparison_short_difference_list_can_scroll_to_last_row() {
+        fn fully_visible(out: &egui::FullOutput, label: &str) -> bool {
+            fn painted(shape: &egui::Shape, clip: egui::Rect, label: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        t.galley.text() == label
+                            && clip.contains_rect(t.galley.rect.translate(t.pos.to_vec2()))
+                    }
+                    egui::Shape::Vec(xs) => xs.iter().any(|s| painted(s, clip, label)),
+                    _ => false,
+                }
+            }
+            out.shapes
+                .iter()
+                .any(|s| painted(&s.shape, s.clip_rect, label))
+        }
+        let mut h = EditUi::new();
+        let a = h.open("list-a.bin", &[0; 40], false);
+        let b = h.open(
+            "list-b.bin",
+            &(0..40)
+                .map(|i| if i % 2 == 0 { 1 } else { 0 })
+                .collect::<Vec<u8>>(),
+            false,
+        );
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0, 0],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() || !h.app.ws.compare_valid() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        h.screen = egui::vec2(680., 440.);
+        h.app.ws.comparison.as_mut().unwrap().view.stacked = true;
+        h.app.ws.comparison.as_mut().unwrap().view.unit = AddressUnit::FourBytes;
+        assert!(h.app.ws.comparison().unwrap().list_open);
+        h.frame(vec![]);
+        let first = "1   0x0 – 0x0   1 B";
+        let last = "20   0x26 – 0x26   1 B";
+        let out = h.frame(vec![]);
+        assert!(fully_visible(&out, first));
+        let hover = find_text(&out, first).unwrap();
+        for _ in 0..20 {
+            let out = h.frame(vec![
+                egui::Event::PointerMoved(hover),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -100.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            if fully_visible(&out, last) {
+                eprintln!("short list last segment fully visible");
+                return;
+            }
+        }
+        panic!("short difference list cannot scroll to complete last row");
+    }
+
+    #[test]
+    fn comparison_high_addresses_leave_complete_error_rows_and_controls() {
+        // Actual App frames: check complete painted text rows against clip,
+        // not just label existence or a visible center pixel.
+        fn rows(out: &egui::FullOutput, screen: egui::Rect, needle: &str, exact: bool) -> usize {
+            fn count(shape: &egui::Shape, clip: egui::Rect, needle: &str, exact: bool) -> usize {
+                match shape {
+                    egui::Shape::Text(t) => t
+                        .galley
+                        .rows
+                        .iter()
+                        .filter(|row| {
+                            let text: String = row.glyphs.iter().map(|g| g.chr).collect();
+                            (if exact {
+                                text == needle
+                            } else {
+                                text.contains(needle)
+                            }) && clip.contains_rect(row.rect().translate(t.pos.to_vec2()))
+                        })
+                        .count(),
+                    egui::Shape::Vec(xs) => xs.iter().map(|s| count(s, clip, needle, exact)).sum(),
+                    _ => 0,
+                }
+            }
+            out.shapes
+                .iter()
+                .map(|s| count(&s.shape, s.clip_rect.intersect(screen), needle, exact))
+                .sum()
+        }
+        let mut h = EditUi::new();
+        let a = h.open("high-A.bin", &[0x11, 0x22, 0x33], false);
+        let b = h.open("high-B.bin", &[0x44, 0x55, 0x66], false);
+        let base = u64::MAX - 3;
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [base, base],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() || !h.app.ws.compare_valid() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let os = std::fs::File::open(h.temp.0.join("no-such-high.bin")).unwrap_err();
+        let error = format!("Missing file: {os}");
+        let cases = [
+            (680., 440., Lang::En, true, AddressUnit::Byte),
+            (680., 440., Lang::En, true, AddressUnit::TwoBytes),
+            (680., 440., Lang::Zh, true, AddressUnit::FourBytes),
+            (680., 440., Lang::Zh, false, AddressUnit::Byte),
+            (1060., 640., Lang::En, false, AddressUnit::FourBytes),
+            (1440., 900., Lang::Zh, true, AddressUnit::TwoBytes),
+        ];
+        for (width, height, lang, stacked, unit) in cases {
+            h.screen = egui::vec2(width, height);
+            h.app.preference = Preference::Fixed(lang);
+            h.app.ws.set_language(lang);
+            let c = h.app.ws.comparison.as_mut().unwrap();
+            c.view.stacked = stacked;
+            c.view.unit = unit;
+            assert!(c.list_open);
+            c.view.choose_range(ByteRange::new(base, u64::MAX).unwrap());
+            h.app.ws.record_failure(error.clone().into());
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
+            let addr = format!("0x{:08X}", (base / 16 * 16) / unit.bytes());
+            assert!(rows(&out, screen, &addr, true) >= 2);
+            assert!(rows(&out, screen, "11", true) > 0);
+            assert!(rows(&out, screen, "44", true) > 0);
+            assert!(
+                rows(&out, screen, &error, true) > 0,
+                "error line clipped: {width} {height} {lang:?} {stacked} {unit:?}"
+            );
+            let dismiss = lang.text("清除", "Dismiss");
+            assert!(rows(&out, screen, dismiss, true) > 0);
+            let visible = h.app.ws.comparison().unwrap().view.visible_rows;
+            h.click(dismiss);
+            assert!(h.app.ws.failure.is_none());
+            h.frame(vec![]);
+            assert_eq!(h.app.ws.comparison().unwrap().view.visible_rows, visible);
+            eprintln!(
+                "N4 {width}x{height} {lang:?} stacked={stacked} {unit:?}: complete rows, true OS diagnosis and clear PASS"
+            );
+        }
+
+        // Long diagnostics may wrap and scroll, but no line should be
+        // permanently unreadable. Retain both independently recorded errors.
+        h.screen = egui::vec2(680., 440.);
+        h.app.preference = Preference::Fixed(Lang::En);
+        h.app.ws.set_language(Lang::En);
+        h.app.ws.comparison.as_mut().unwrap().view.stacked = true;
+        h.app
+            .ws
+            .record_failure(format!("First: {os}\n{}", "Long diagnostic data ".repeat(120)).into());
+        h.app.ws.record_failure(format!("Last: {os}").into());
+        h.frame(vec![]);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
+        let initial = h.frame(vec![]);
+        assert!(rows(&initial, screen, "First:", false) > 0);
+        let mut last = false;
+        for _ in 0..35 {
+            let out = h.frame(vec![
+                egui::Event::PointerMoved(Pos2::new(300., h.screen.y - 12.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -100.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            if rows(&out, screen, "Last:", false) > 0 {
+                last = true;
+                break;
+            }
+        }
+        assert!(last, "long diagnostics cannot be fully scrolled");
+        h.click("Dismiss");
+        assert!(h.app.ws.failure.is_none());
+
+        // A real held comparison worker with elapsed progress and a second
+        // unrelated true OS diagnostic must retain both actions simultaneously.
+        for lang in [Lang::En, Lang::Zh] {
+            h.app.preference = Preference::Fixed(lang);
+            h.app.ws.set_language(lang);
+            h.app.ws.record_failure(error.clone().into());
+            let release = h.app.ws.hold_comparison_progress_for_test(&h.ctx);
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            let cancel = lang.text("取消", "Cancel");
+            let dismiss = lang.text("清除", "Dismiss");
+            assert!(rows(&out, screen, cancel, true) > 0);
+            assert!(rows(&out, screen, dismiss, true) > 0);
+            assert!(rows(&out, screen, &error, true) > 0);
+            h.click(cancel);
+            assert!(h.app.ws.progress().is_some_and(|p| p.cancelling));
+            assert!(h.app.ws.failure.is_some());
+            release.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(8);
+            while h.app.ws.busy() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+            assert!(h.app.ws.failure.is_some());
+            h.click(dismiss);
+            assert!(h.app.ws.failure.is_none());
+            // Restore a successful comparison for the next independent test.
+            h.app.ws.compare_retry(&h.ctx);
+            while h.app.ws.busy() || !h.app.ws.compare_valid() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline);
+            }
+        }
+    }
+
     // R04: actual product frames, not a comparison-grid-only fixture. Check
     // complete text geometry against clip rectangles on both actual sides.
     #[test]
@@ -7225,5 +7669,374 @@ let mono=FontId::monospace(14.0);
                 mutate
             );
         }
+    }
+    // Disposable Re tests for adjacent explicit UI requirements after R01–04.
+    fn re_r2_ui_wait(h: &mut EditUi) {
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() || !h.app.ws.compare_valid() {
+            h.frame(vec![]);
+            assert!(
+                std::time::Instant::now() < end,
+                "comparison did not become valid"
+            );
+        }
+        h.frame(vec![]);
+    }
+    fn re_r2_ui_full_labels(
+        out: &egui::FullOutput,
+        label: &str,
+        screen: egui::Rect,
+    ) -> Vec<egui::Rect> {
+        fn inner(shape: &egui::Shape, clip: egui::Rect, label: &str, found: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text() == label => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    if clip.contains_rect(rect) {
+                        found.push(rect);
+                    }
+                }
+                egui::Shape::Vec(xs) => {
+                    for s in xs {
+                        inner(s, clip, label, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for s in &out.shapes {
+            inner(&s.shape, s.clip_rect.intersect(screen), label, &mut found);
+        }
+        found
+    }
+    #[test]
+    fn re_r2_ui_narrow_high_u64_both_panes_and_error_reachable() {
+        // U fixture, extended with both sides distinct so each pane is identifiable.
+        let mut h = EditUi::new();
+        let a = h.open("re-u-A.bin", &[0x11, 0x22, 0x33], false);
+        let b = h.open("re-u-B.bin", &[0x44, 0x55, 0x66], false);
+        let base = u64::MAX - 3;
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [base, base],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        re_r2_ui_wait(&mut h);
+        h.screen = egui::vec2(680., 440.);
+        h.frame(vec![]);
+        h.click("Toggle layout");
+        assert!(h.app.ws.comparison().unwrap().view.stacked);
+        assert!(h.app.ws.comparison().unwrap().list_open);
+        for unit in [
+            AddressUnit::Byte,
+            AddressUnit::TwoBytes,
+            AddressUnit::FourBytes,
+        ] {
+            h.app.ws.comparison.as_mut().unwrap().view.unit = unit;
+            h.app
+                .ws
+                .comparison
+                .as_mut()
+                .unwrap()
+                .view
+                .choose_range(ByteRange::new(base, u64::MAX).unwrap());
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.screen);
+            let label = format!("0x{:08X}", (base / 16 * 16) / unit.bytes());
+            let rows = re_r2_ui_full_labels(&out, &label, screen);
+            let actual_a = ["11", "22", "33"]
+                .iter()
+                .map(|x| re_r2_ui_full_labels(&out, x, screen).len())
+                .sum::<usize>();
+            let actual_b = ["44", "55", "66"]
+                .iter()
+                .map(|x| re_r2_ui_full_labels(&out, x, screen).len())
+                .sum::<usize>();
+            eprintln!(
+                "high U narrow {unit:?}: rows={} data_a={actual_a} data_b={actual_b}",
+                rows.len()
+            );
+            assert!(
+                rows.len() >= 2 && actual_a > 0 && actual_b > 0,
+                "at least one actual row and source byte on each side"
+            );
+        }
+        let error = format!(
+            "Missing file: {}",
+            std::fs::File::open(h.temp.0.join("re-u-missing.bin")).unwrap_err()
+        );
+        h.app.ws.record_failure(error.clone().into());
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.screen);
+        assert!(
+            !re_r2_ui_full_labels(&out, "Dismiss", screen).is_empty(),
+            "dismiss clipped"
+        );
+        // Diagnostic: status rows can legitimately wrap and scroll. Measure actual
+        // error text rectangle intersections, not just the entire galley.
+        fn trace_error(out: &egui::FullOutput, err: &str) -> (usize, f32) {
+            fn rec(shape: &egui::Shape, clip: egui::Rect, err: &str, n: &mut usize, h: &mut f32) {
+                match shape {
+                    egui::Shape::Text(t) if t.galley.text().contains(err) => {
+                        let r = t.galley.rect.translate(t.pos.to_vec2());
+                        eprintln!(
+                            "error galley {:?}; clip {:?}; intersection {:?}",
+                            r,
+                            clip,
+                            r.intersect(clip)
+                        );
+                        *n += 1;
+                        *h = (*h).max(r.intersect(clip).height().max(0.));
+                    }
+                    egui::Shape::Vec(xs) => {
+                        for s in xs {
+                            rec(s, clip, err, n, h);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let (mut n, mut h) = (0, 0.);
+            for s in &out.shapes {
+                rec(&s.shape, s.clip_rect, err, &mut n, &mut h);
+            }
+            (n, h)
+        }
+        let before = trace_error(&out, "Missing file:");
+        let mut max_visible = before.1;
+        for _ in 0..3 {
+            let out = h.frame(vec![
+                egui::Event::PointerMoved(Pos2::new(300., h.screen.y - 8.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -35.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: Modifiers::NONE,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]);
+            max_visible = max_visible.max(trace_error(&out, "Missing file:").1);
+        }
+        eprintln!("error viewport first={before:?}, max_visible={max_visible}");
+        assert!(
+            max_visible >= 10.,
+            "even scrolling cannot expose readable error row"
+        );
+        h.click("Dismiss");
+        assert!(h.app.ws.failure.is_none());
+    }
+    #[test]
+    fn re_r2_ui_sparse_gap_context_must_disable_real_value_copy() {
+        let mut h = EditUi::new();
+        // Sparse 0=AA,2=BB; undefined 1 distinct from actual FF in the BIN.
+        let a = h.open(
+            "re-gap.hex",
+            b":01000000AA55\n:01000200BB42\n:00000001FF\n",
+            false,
+        );
+        let b = h.open("re-ff.bin", &[0xaa, 0xff, 0xbb], false);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0, 0],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        re_r2_ui_wait(&mut h);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(1));
+        assert_eq!(h.app.ws.compare_cell(0, 1), Cell::Gap);
+        assert_eq!(h.app.ws.compare_cell(1, 1), Cell::Data(0xff));
+        h.app.ws.test_clipboard(Some("CD"), false);
+        // Actual keyboard context menu, without simulating disabled widget.
+        let out = h.frame(vec![]);
+        let positions = find_texts(&out, "—");
+        eprintln!("gap text positions: {positions:?}");
+        let pos = positions
+            .into_iter()
+            .find(|p| p.x < h.screen.x / 2. && p.y > 90. && p.y < 420.)
+            .expect("A-side visible gap text");
+        let sec = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), sec(true)]);
+        let mut out = h.frame(vec![sec(false)]);
+        let mut copy = find_text(&out, "Copy HEX");
+        for _ in 0..4 {
+            if copy.is_some() {
+                break;
+            }
+            out = h.frame(vec![]);
+            copy = find_text(&out, "Copy HEX");
+        }
+        eprintln!(
+            "gap popup opened={} copy={copy:?} cursor={:?}",
+            egui::Popup::is_any_open(&h.ctx),
+            h.app.ws.comparison().unwrap().view.cursor
+        );
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(1));
+        let copy = copy.expect("actual mouse context-menu Copy HEX label");
+        h.frame(vec![
+            egui::Event::PointerMoved(copy),
+            re_ui_button(copy, true),
+        ]);
+        h.frame(vec![re_ui_button(copy, false)]);
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        let error = h
+            .app
+            .ws
+            .failure
+            .as_ref()
+            .map(|e| e.get(h.app.ws.lang).to_owned());
+        eprintln!(
+            "gap context click clipboard={:?} failure={error:?}",
+            h.app.ws.clipboard_text()
+        );
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+        // §4.3 right-click on a gap must disable operations requiring real data.
+        // Merely failing later inside Core is not equivalent to a disabled entry.
+        assert!(
+            error.is_none(),
+            "the gap action was enabled and started an invalid operation"
+        );
+    }
+    #[test]
+    fn re_r2_ui_held_next_difference_cannot_adopt_completed_new_rank_at_same_cursor() {
+        let (mut h, _, _) = re_ui_pair(401);
+        h.app.ws.compare_locate(199);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        // Two real keyboard movements produce the next page's first
+        // address BEFORE accepting the F7 action, without changing
+        // the remembered difference rank (independent continuations).
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(400));
+        assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(199));
+        let pos = find_text(&h.frame(vec![]), "Next difference").unwrap();
+        let ctx = h.ctx.clone();
+        // Controlled delivery boundary: invoke the actual accepted F7
+        // command now, but do not run App::frame/poll until after the
+        // subsequent real mouse press. A worker finishing very quickly
+        // still cannot be adopted before the press. No mutation of
+        // comparison state, result, rank or versions by the test.
+        h.app.execute(Command::CompareDifference(false), &ctx);
+        assert!(h.app.ws.busy(), "cross-page work slot not retained");
+        assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(199));
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            re_ui_button(pos, true),
+        ]);
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        // Completion really accepted, same common cursor on the new rank.
+        assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(200));
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(400));
+        h.frame(vec![re_ui_button(pos, false)]);
+        eprintln!(
+            "held next across accepted background completion: actual rank {:?}, cursor {:?}",
+            h.app.ws.comparison().unwrap().last_rank(),
+            h.app.ws.comparison().unwrap().view.cursor
+        );
+        assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(200));
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(400));
+    }
+    #[test]
+    fn comparison_copy_entries_share_gap_permission_and_recover_on_other_side() {
+        let mut h = EditUi::new();
+        let a = h.open(
+            "permission-a.hex",
+            b":01000000AA55\n:01000200BB42\n:00000001FF\n",
+            false,
+        );
+        let b = h.open("permission-b.bin", &[0xaa, 0xff, 0xbb], false);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0, 0],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        re_r2_ui_wait(&mut h);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(1));
+        h.app.ws.test_clipboard(Some("CD"), false);
+        h.click("Edit");
+        h.click("Copy HEX (Ctrl+C)");
+        assert!(
+            h.app.ws.failure.is_none(),
+            "disabled menu must not dispatch a rejected copy"
+        );
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+        let popup_still_open = egui::Popup::is_any_open(&h.ctx);
+        eprintln!(
+            "disabled menu activation: popup={popup_still_open}, compare={}",
+            h.app.ws.comparison_active()
+        );
+        // A click on a disabled item can close its popup without
+        // dispatching Copy. Do not send an extra Escape to the page.
+        if popup_still_open {
+            h.key(Key::Escape, Modifiers::NONE, None);
+        }
+        assert!(
+            h.app.ws.comparison_active(),
+            "closing the menu must not leave comparison"
+        );
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(1));
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::C, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+        assert!(
+            h.app.ws.failure.is_some(),
+            "direct shortcut refuses rather than copying gap"
+        );
+        h.app.ws.dismiss_failures();
+        h.click("B");
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(1));
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Copy]);
+        let end = std::time::Instant::now() + Duration::from_secs(8);
+        while h.app.ws.busy() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("FF"));
+        h.app.ws.test_clipboard(Some("CD"), false);
+        h.click("Edit");
+        h.click("Copy HEX (Ctrl+C)");
+        while h.app.ws.busy() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("FF"));
     }
 }

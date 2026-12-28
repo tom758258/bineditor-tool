@@ -3529,7 +3529,9 @@ impl Workspace {
     pub fn progress(&self) -> Option<ProgressReport> {
         // A release on an already painted control still precedes collection.
         // Never flash a completed short task on a delayed first frame.
-        let (signal, finished) = if let Some(w) = &self.searching {
+        let (signal, finished) = if let Some(pair) = self.compare_progress_signal() {
+            pair
+        } else if let Some(w) = &self.searching {
             (&w.job.signal, w.job.finished())
         } else if let Some(w) = &self.edit_work {
             (&w.job.signal, w.job.finished())
@@ -3547,14 +3549,7 @@ impl Workspace {
         Some(report)
     }
     fn progress_at(&self, now: Instant) -> Option<ProgressReport> {
-        if self.comparing.is_some() {
-            return self.compare_progress(now);
-        }
-        if self.comparison_reading.is_some()
-            && self.opening.is_none()
-            && self.searching.is_none()
-            && self.edit_work.is_none()
-        {
+        if self.compare_progress_signal().is_some() {
             return self.compare_progress(now);
         }
         let lang = self.lang;

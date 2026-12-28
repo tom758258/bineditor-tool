@@ -1163,7 +1163,8 @@ fn paint(
                     weak
                 },
             );
-            if matches!(value, Cell::Data(_))
+            if view.show_differences
+                && matches!(value, Cell::Data(_))
                 && view.hits[side].is_some_and(|s| byte >= s.start() && byte < s.end())
             {
                 let rect = area.shrink(3.);

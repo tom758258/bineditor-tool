@@ -386,6 +386,21 @@ impl Workspace {
             .map(Self::target_of)
     }
     pub fn copy(&mut self, ctx: &egui::Context) {
+        // Use the same known-coverage permission as all comparison UI
+        // entries, preserving a precise refusal for direct shortcuts.
+        if self.comparison_active() {
+            if !self.large_available() || self.field_work.is_some() {
+                self.report_copy_failure(message(&Self::busy_error()));
+                return;
+            }
+            let permission = self
+                .comparison()
+                .map(|c| self.compare_copy_permission(&c.view));
+            if let Some(Err(e)) = permission {
+                self.report_copy_failure(message(&e));
+                return;
+            }
+        }
         let Some(target) = self.copy_target() else {
             self.report_copy_failure(msg!(
                 "無法複製，請確認選區",
@@ -469,7 +484,14 @@ impl Workspace {
             }
             Ok(_) if source_invalid => return self.copy_failure(target, Error::SourceChanged),
             Err(e) => return self.copy_failure(target, e),
-            Ok(_) if signal.cancelled() || self.copy_target() != Some(target) => {
+            Ok(_)
+                if signal.cancelled()
+                    || if self.comparison_copy.is_some() {
+                        self.copy_target_for_publish() != Some(target)
+                    } else {
+                        self.copy_target() != Some(target)
+                    } =>
+            {
                 return self.success(msg!("已取消", "Cancelled"));
             }
             Ok(text) => text,

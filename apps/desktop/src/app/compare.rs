@@ -26,6 +26,84 @@ pub(super) struct Gesture {
     input: u64,
     priority: bool,
 }
+// A comparison result can adopt a new logical target without moving the
+// cursor. Keep this origin separate from the physical gesture and from the
+// publisher's restorable authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum SemanticTarget {
+    DifferenceStep(Option<u64>, Option<u64>, u64),
+    DifferencePage(Option<u64>, Option<u64>, u64),
+    DifferenceRow(Option<u64>, Option<u64>, u64, u64),
+    SearchStep(Option<u64>, u64, Option<(u64, u64)>, Option<u64>, u64),
+    SearchList(Option<u64>, u64, u64, Option<(u64, u64)>),
+    SearchRow(Option<u64>, u64, u64, Option<(u64, u64)>, u64),
+}
+#[derive(Clone, Copy)]
+enum Purpose {
+    DifferenceStep,
+    DifferencePage,
+    DifferenceRow,
+    SearchStep,
+    SearchList,
+    SearchRow,
+}
+impl Purpose {
+    const ALL: [Self; 6] = [
+        Self::DifferenceStep,
+        Self::DifferencePage,
+        Self::DifferenceRow,
+        Self::SearchStep,
+        Self::SearchList,
+        Self::SearchRow,
+    ];
+}
+#[derive(Clone, Copy)]
+struct SearchOrigin {
+    round: Option<u64>,
+    generation: u64,
+    list_revision: u64,
+    hit: Option<(u64, u64)>,
+    list: Option<(u64, u64)>,
+    cursor: Option<u64>,
+    location: u64,
+}
+impl SearchOrigin {
+    fn step(self) -> SemanticTarget {
+        SemanticTarget::SearchStep(
+            self.round,
+            self.generation,
+            self.hit,
+            self.hit.is_none().then_some(self.cursor).flatten(),
+            self.location,
+        )
+    }
+    fn list(self) -> SemanticTarget {
+        SemanticTarget::SearchList(self.round, self.generation, self.list_revision, self.list)
+    }
+    fn row(self) -> SemanticTarget {
+        SemanticTarget::SearchRow(
+            self.round,
+            self.generation,
+            self.list_revision,
+            self.list,
+            self.location,
+        )
+    }
+}
+pub(super) type SemanticScope = (SemanticTarget, u64);
+fn prospective_scope(
+    target: SemanticTarget,
+    previous: Option<SemanticTarget>,
+    epoch: u64,
+) -> SemanticScope {
+    // A field edit can change the visible origin during rendering. Use
+    // the epoch that observe_comparison_targets will commit at frame end,
+    // so an immediate genuinely new press matches the rendered button.
+    (
+        target,
+        epoch.wrapping_add(u64::from(previous != Some(target))),
+    )
+}
 #[derive(Default)]
 pub(super) struct Panel {
     pub pair: Option<PairDraft>,
@@ -36,6 +114,8 @@ pub(super) struct Panel {
     suppress_pointer: bool,
     nav_priority: bool,
     input_epoch: u64,
+    observed_targets: [Option<SemanticTarget>; 6],
+    target_epochs: [u64; 6],
     pub(super) search_open: bool,
     search_focus: bool,
     hover: Option<(usize, u64)>,
@@ -44,6 +124,66 @@ impl App {
     pub(super) fn begin_comparison_frame(&mut self) {
         self.comparison_ui.key = None;
         self.comparison_ui.nav_priority = false;
+        self.observe_comparison_targets();
+    }
+    fn semantic_target(&self, purpose: Purpose) -> Option<SemanticTarget> {
+        let c = self
+            .ws
+            .comparison()
+            .filter(|_| self.ws.comparison_active())?;
+        let (round, display, location) = c.gesture_navigation();
+        let offset = c.shown_page().map(|(offset, _)| offset);
+        let s = &c.searches[c.view.side];
+        let (generation, list_revision) = s.gesture_revision();
+        let origin = SearchOrigin {
+            round,
+            generation,
+            list_revision,
+            hit: s.hit.map(|r| (r.start(), r.end())),
+            list: s.list.as_ref().map(|l| (l.id, l.offset)),
+            cursor: c.view.cursor,
+            location,
+        };
+        Some(match purpose {
+            Purpose::DifferenceStep => {
+                SemanticTarget::DifferenceStep(round, c.last_rank(), location)
+            }
+            Purpose::DifferencePage => SemanticTarget::DifferencePage(round, offset, display),
+            Purpose::DifferenceRow => {
+                SemanticTarget::DifferenceRow(round, offset, display, location)
+            }
+            Purpose::SearchStep => origin.step(),
+            Purpose::SearchList => origin.list(),
+            Purpose::SearchRow => origin.row(),
+        })
+    }
+    fn observe_comparison_targets(&mut self) {
+        // Withdrawal may restore a publication authority; any observed
+        // change of origin nevertheless permanently retires an earlier press.
+        for purpose in Purpose::ALL {
+            let i = purpose as usize;
+            let now = self.semantic_target(purpose);
+            if self.comparison_ui.observed_targets[i] != now {
+                self.comparison_ui.observed_targets[i] = now;
+                self.comparison_ui.target_epochs[i] =
+                    self.comparison_ui.target_epochs[i].wrapping_add(1);
+            }
+        }
+    }
+    fn semantic_scope(&self, purpose: Purpose) -> Option<SemanticScope> {
+        let i = purpose as usize;
+        Some(prospective_scope(
+            self.semantic_target(purpose)?,
+            self.comparison_ui.observed_targets[i],
+            self.comparison_ui.target_epochs[i],
+        ))
+    }
+    pub(super) fn compare_command_semantic(&self, command: Command) -> Option<SemanticScope> {
+        match command {
+            Command::CompareDifference(_) => self.semantic_scope(Purpose::DifferenceStep),
+            Command::Step(_) => self.semantic_scope(Purpose::SearchStep),
+            _ => None,
+        }
     }
     pub(super) fn compare_gesture(&self) -> Option<Gesture> {
         let c = self
@@ -534,6 +674,7 @@ impl App {
         if let Some((a, b, c)) = prior {
             self.ws.compare_changed_manually(a, b, c);
         }
+        self.observe_comparison_targets();
         if self.focus_grid && self.ws.comparison_active() && !self.modal() {
             let side = self.ws.comparison().unwrap().view.side;
             ctx.memory_mut(|m| m.request_focus(grid_id(side)));
@@ -795,7 +936,7 @@ impl App {
         ] {
             prepare_button(ui, label);
             if ui
-                .push_id((scope, label), |ui| {
+                .push_id((scope, self.compare_command_semantic(c), label), |ui| {
                     ui.add_enabled(
                         enabled && allowed,
                         egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend),
@@ -842,6 +983,8 @@ impl App {
         let l = self.ws.lang;
         let ctx = ui.ctx().clone();
         let scope = self.compare_gesture();
+        let display_scope = self.semantic_scope(Purpose::DifferencePage);
+        let row_scope = self.semantic_scope(Purpose::DifferenceRow);
         let c = self.ws.comparison().unwrap();
         let (side, revision) = (c.view.side, c.revision());
         let mut action = None;
@@ -960,31 +1103,37 @@ impl App {
                                     total
                                 )
                             });
-                            ui.push_id(("difference-page-controls", scope, offset), |ui| {
-                                for (back, enabled, label) in [
-                                    (true, offset > 0, l.text("上一頁", "Previous page")),
-                                    (
-                                        false,
-                                        offset.saturating_add(200) < total,
-                                        l.text("下一頁", "Next page"),
-                                    ),
-                                ] {
-                                    if ui
-                                        .add_enabled(
-                                            interactive && enabled,
-                                            egui::Button::new(label),
-                                        )
-                                        .clicked()
-                                    {
-                                        flip = Some(back);
+                            ui.push_id(
+                                ("difference-page-controls", scope, display_scope, offset),
+                                |ui| {
+                                    for (back, enabled, label) in [
+                                        (true, offset > 0, l.text("上一頁", "Previous page")),
+                                        (
+                                            false,
+                                            offset.saturating_add(200) < total,
+                                            l.text("下一頁", "Next page"),
+                                        ),
+                                    ] {
+                                        if ui
+                                            .add_enabled(
+                                                interactive && enabled,
+                                                egui::Button::new(label),
+                                            )
+                                            .clicked()
+                                        {
+                                            flip = Some(back);
+                                        }
                                     }
-                                }
-                            });
+                                },
+                            );
                         }
                     });
                     if let Some((offset, ranges)) = current {
                         let list_height = ui.available_height().max(0.);
                         egui::ScrollArea::vertical()
+                            // Use the actual remaining panel height so the
+                            // last list row can be completely scrolled in.
+                            .min_scrolled_height(0.0)
                             .max_height(list_height)
                             .auto_shrink([false, false])
                             .id_salt(("compare-page", revision, offset))
@@ -993,7 +1142,7 @@ impl App {
                                     let r = ranges[i];
                                     let rank = offset + i as u64;
                                     if ui
-                                        .push_id((scope, offset, rank), |ui| {
+                                        .push_id((scope, row_scope, offset, rank), |ui| {
                                             ui.add_enabled(
                                                 interactive,
                                                 egui::Button::new(format!(
@@ -1065,7 +1214,7 @@ impl App {
                     (
                         l.text("複製 HEX", "Copy HEX"),
                         Command::Copy,
-                        view.effective_selection().is_some(),
+                        self.ws.compare_copy_available(&view),
                     ),
                     (
                         l.text("上一差異", "Previous difference"),
@@ -1084,7 +1233,7 @@ impl App {
                     ),
                 ] {
                     if ui
-                        .push_id((scope, label), |ui| {
+                        .push_id((scope, self.compare_command_semantic(cmd), label), |ui| {
                             ui.add_enabled(interactive && allowed, egui::Button::new(label))
                         })
                         .inner
@@ -1114,6 +1263,7 @@ impl App {
         if interactive && !changed && self.compare_pointer_allowed() && action.is_some() {
             self.ws.compare_retry(&ctx)
         }
+        self.observe_comparison_targets();
     }
     pub(super) fn compare_search_window(&mut self, ctx: &egui::Context) {
         if !self.comparison_ui.search_open {
@@ -1125,13 +1275,19 @@ impl App {
         let mut page = None;
         let mut locate = None;
         let can_query = !self.modal() && !self.ime && self.compare_pointer_allowed();
+        let verified = self.ws.compare_valid();
         let scope = self.compare_gesture();
+        let epochs = self.comparison_ui.target_epochs;
+        let observed = self.comparison_ui.observed_targets;
         let Some(c) = self.ws.comparison.as_mut() else {
             return;
         };
+        let (round, _, location) = c.gesture_navigation();
+        let cursor = c.view.cursor;
         let side = c.view.side;
         let origin = (c.page_id, c.revision(), side);
         let id = Id::unique(("compare-pattern", c.page_id, side, c.revision()));
+        let has_result = c.result_total().is_some();
         let s = &mut c.searches[side];
         let mut focus = self.comparison_ui.search_focus;
         let target = c.view.effective_selection().map(|s| s.range());
@@ -1196,39 +1352,63 @@ impl App {
                 if let Some(r) = s.fixed {
                     ui.label(format!("0x{:X} – 0x{:X}", r.start(), r.end() - 1));
                 }
-                let query_scope = (
-                    scope,
-                    s.gesture_revision(),
-                    s.hit.map(|r| (r.start(), r.end())),
-                );
-                ui.push_id(("search-commands", query_scope), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (text, command) in [
-                            (l.text("上一筆", "Previous"), Command::Step(true)),
-                            (l.text("下一筆", "Next"), Command::Step(false)),
-                        ] {
-                            if ui
-                                .add_enabled(can_query && valid, egui::Button::new(text))
-                                .clicked()
-                            {
-                                query = Some(command)
-                            }
-                        }
+                // Re-read query identity after editing the field/scope.
+                let (generation, list_revision) = s.gesture_revision();
+                let from = SearchOrigin {
+                    round,
+                    generation,
+                    list_revision,
+                    hit: s.hit.map(|r| (r.start(), r.end())),
+                    list: s.list.as_ref().map(|l| (l.id, l.offset)),
+                    cursor,
+                    location,
+                };
+                let scoped = |purpose: Purpose, target| {
+                    let i = purpose as usize;
+                    (scope, prospective_scope(target, observed[i], epochs[i]))
+                };
+                let step_scope = scoped(Purpose::SearchStep, from.step());
+                let list_scope = scoped(Purpose::SearchList, from.list());
+                let row_scope = scoped(Purpose::SearchRow, from.row());
+                ui.horizontal_wrapped(|ui| {
+                    for (text, command) in [
+                        (l.text("上一筆", "Previous"), Command::Step(true)),
+                        (l.text("下一筆", "Next"), Command::Step(false)),
+                    ] {
                         if ui
-                            .add_enabled(
-                                can_query && valid,
-                                egui::Button::new(l.text("列出全部", "List all")),
-                            )
+                            .push_id((step_scope, text), |ui| {
+                                ui.add_enabled(
+                                    can_query && verified && valid,
+                                    egui::Button::new(text),
+                                )
+                            })
+                            .inner
                             .clicked()
                         {
-                            query = Some(Command::Find)
+                            query = Some(command)
                         }
-                    })
+                    }
+                    if ui
+                        .push_id(("search-all", list_scope), |ui| {
+                            ui.add_enabled(
+                                can_query && verified && valid,
+                                egui::Button::new(l.text("列出全部", "List all")),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        query = Some(Command::Find)
+                    }
                 });
-                ui.label(s.status.get(lang));
-                if let Some(list) = s.list.as_ref() {
+                if verified || !has_result {
+                    ui.label(s.status.get(lang));
+                } else {
+                    ui.label(c.status.get(lang));
+                }
+                if let Some(list) = s.list.as_ref().filter(|_| verified) {
                     ui.push_id(
-                        ("search-page-controls", query_scope, list.id, list.offset),
+                        ("search-page-controls", list_scope, list.id, list.offset),
                         |ui| {
                             ui.horizontal(|ui| {
                                 for (label, a) in [
@@ -1270,7 +1450,7 @@ impl App {
                             for i in rows {
                                 if let Some(at) = list.starts[i].checked_add(c.pair.bases[side])
                                     && ui
-                                        .push_id((query_scope, list.id, i), |ui| {
+                                        .push_id((row_scope, list.id, i), |ui| {
                                             ui.add_enabled(
                                                 can_query,
                                                 egui::Button::new(format!(
@@ -1315,6 +1495,7 @@ impl App {
         if !open {
             self.focus_grid = true
         }
+        self.observe_comparison_targets();
     }
     pub(super) fn compare_status(&self, ui: &mut egui::Ui) {
         let l = self.ws.lang;
@@ -1354,15 +1535,32 @@ impl App {
                 z - a + 1,
                 l.text("有效資料", "Defined")
             );
-            ui.add(
-                egui::Label::new(if ui.available_width() < 870. {
-                    compact
-                } else {
-                    detail.clone()
-                })
-                .truncate(),
-            )
-            .on_hover_text(detail);
+            if ui.available_width() < 870. {
+                let decimal = format!(
+                    "DEC {}–{} · 0x{:X} B · {} 0x{a:X}–0x{z:X} ({a}–{z})",
+                    r.start(),
+                    r.end() - 1,
+                    r.len(),
+                    l.text("位址", "Addresses"),
+                );
+                // Keep the primary summary first. The remaining DEC/HEX
+                // detail is on the same row and reachable by scrolling.
+                egui::ScrollArea::horizontal()
+                    .id_salt("compare-selection-summary")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Label::new(compact).wrap_mode(egui::TextWrapMode::Extend))
+                                .on_hover_text(&detail);
+                            ui.add(egui::Label::new(decimal).wrap_mode(egui::TextWrapMode::Extend))
+                                .on_hover_text(&detail);
+                        });
+                    });
+            } else {
+                ui.add(egui::Label::new(&detail).truncate())
+                    .on_hover_text(&detail);
+            }
         } else {
             ui.label(format!(
                 "{prefix} · {}",
@@ -1378,18 +1576,48 @@ impl App {
             let d = c.view.unit.display_address(byte);
             let a = self.ws.compare_cell(0, byte).label(l);
             let b = self.ws.compare_cell(1, byte).label(l);
-            ui.label(format!(
-                "{prefix} · {} · 0x{:X}+{} · {} 0x{byte:X} ({byte}) · A: {a} · B: {b} · {}",
+            let current_rank = self.ws.compare_valid().then(|| c.last_rank()).flatten();
+            let rank = current_rank.map_or_else(
+                || l.text("未定位差異", "No difference located").to_owned(),
+                |n| format!("{} {}", l.text("差異", "Difference"), n + 1),
+            );
+            let detail = format!(
+                "{prefix} · {} · 0x{:X}+{} · {} 0x{byte:X} ({byte}) · A: {a} · B: {b} · {rank}",
                 l.text("唯讀", "Read-only"),
                 d.address,
                 d.offset,
                 l.text("位元組", "Byte"),
-                c.last_rank().map_or_else(
-                    || l.text("未定位差異", "No difference located").to_owned(),
-                    |n| format!("{} {}", l.text("差異", "Difference"), n + 1)
-                )
-            ))
-            .on_hover_text(format!(
+            );
+            let short_rank = current_rank.map_or_else(
+                || l.text("差異 —", "Diff —").to_owned(),
+                |n| format!("{} {}", l.text("差異", "Diff"), n + 1),
+            );
+            let compact = format!(
+                "{prefix} · {} · 0x{:X}+{} · 0x{byte:X} ({byte}) · A:{a} B:{b} · {short_rank}",
+                l.text("唯讀", "Read-only"),
+                d.address,
+                d.offset,
+            );
+            // Measure actual text layout. High addresses must not wrap into
+            // the message viewport; the full values remain scrollable.
+            let measured_width = |text: &str| {
+                egui::WidgetText::from(text)
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        ui.available_width(),
+                        egui::FontSelection::Default,
+                    )
+                    .size()
+                    .x
+            };
+            let shown = if measured_width(&detail) <= ui.available_width() {
+                detail.clone()
+            } else {
+                compact
+            };
+            let needs_scroll = measured_width(&shown) > ui.available_width();
+            let original = format!(
                 "A: {} · B: {}",
                 if c.source_ready(0) {
                     c.original_address(0, byte)
@@ -1403,7 +1631,20 @@ impl App {
                 } else {
                     l.text("讀取中", "Pending").into()
                 }
-            ));
+            );
+            let tooltip = format!("{detail}\n{original}");
+            if needs_scroll {
+                egui::ScrollArea::horizontal()
+                    .id_salt("compare-position-summary")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(shown).wrap_mode(egui::TextWrapMode::Extend))
+                            .on_hover_text(tooltip);
+                    });
+            } else {
+                ui.label(shown).on_hover_text(tooltip);
+            }
         } else {
             ui.label(format!("{prefix} · {}", l.text("唯讀", "Read-only")));
         }

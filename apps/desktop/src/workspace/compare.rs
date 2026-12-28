@@ -1,6 +1,7 @@
 //! Read-only comparison is a page, not an alias of either editable tab.
 use super::*;
 use crate::compare_grid::CompareView;
+use bineditor_tool_core::CLIPBOARD_LIMIT;
 use bineditor_tool_core::{
     CompareDirection, CompareFailure, ComparePage, CompareSide, Comparison, SearchFailure,
     SearchRequest, SearchResult, compare,
@@ -128,6 +129,8 @@ pub(crate) struct CompareState {
     pub list_open: bool,
     pub searches: [CompareSearch; 2],
     pub status: Message,
+    // Explicit notices (cancel, failure, boundary) are not scan summaries.
+    summary_notice: bool,
     pub needs_retry: bool,
     recompute: bool,
     view_cache: [Option<View>; 2],
@@ -160,6 +163,7 @@ impl CompareState {
             list_open: true,
             searches: Default::default(),
             status: msg!("等待比較", "Waiting to compare"),
+            summary_notice: false,
             needs_retry: false,
             recompute: false,
             view_cache: [None, None],
@@ -172,7 +176,10 @@ impl CompareState {
             location_revision: operation_id(),
         }
     }
-    fn clear_round(&mut self) {
+    // Retire every identity derived from an old comparison round. A
+    // successful replacement keeps its newly acquired source verification;
+    // an invalidation additionally resets verification and view caches.
+    fn retire_round_authority(&mut self) {
         self.result = None;
         self.displayed = None;
         self.located = None;
@@ -190,11 +197,52 @@ impl CompareState {
             }
         });
         self.view.hits = [None, None];
-        self.reset_verification();
-        self.read_failed = [false, false];
         self.revision = operation_id();
         self.display_revision = operation_id();
         self.location_revision = operation_id();
+        self.set_status(msg!("等待比較", "Waiting to compare"));
+    }
+    fn clear_round(&mut self) {
+        self.retire_round_authority();
+        self.read_failed = [false, false];
+        self.reset_verification();
+    }
+    fn current_verification(&self) -> bool {
+        self.verified.iter().all(|v| *v) && self.read_failed.iter().all(|v| !*v)
+    }
+    fn set_status(&mut self, message: Message) {
+        self.summary_notice = false;
+        self.status = message;
+    }
+    fn publish_summary(&mut self) {
+        self.summary_notice = true;
+        self.refresh_summary();
+    }
+    // Only a current, jointly verified scan may advertise a total. Keep
+    // pending result structure internally, and keep explicit cancel/failure
+    // or boundary notices until the next actual scan publication.
+    fn refresh_summary(&mut self) {
+        if !self.summary_notice {
+            return;
+        }
+        self.status = if self.read_failed.iter().any(|v| *v) {
+            msg!("讀取失敗，請重試", "Read failed. Retry.")
+        } else if !self.current_verification() {
+            msg!("正在查驗來源", "Verifying sources")
+        } else {
+            match self.result_total() {
+                Some(0) => msg!("無差異", "No differences"),
+                Some(n) => msg!("共 {n} 段差異", "{n} differences"),
+                None => msg!("等待比較", "Waiting to compare"),
+            }
+        };
+    }
+    pub(crate) fn gesture_navigation(&self) -> (Option<u64>, u64, u64) {
+        (
+            self.result.as_ref().map(|r| r.round()),
+            self.display_revision,
+            self.location_revision,
+        )
     }
     // A completed worker may have checked the same bytes but before the
     // current focus/reentry. Only checks begun under this freshness token
@@ -205,6 +253,7 @@ impl CompareState {
         self.view_cache = [None, None];
         self.count_cache = [None, None];
         self.cursor_cache = [None, None];
+        self.refresh_summary();
     }
     pub fn result_total(&self) -> Option<u64> {
         self.result
@@ -414,13 +463,17 @@ impl Workspace {
             && self
                 .comparison
                 .as_ref()
-                .is_some_and(|c| c.verified.iter().all(|v| *v) && c.read_failed.iter().all(|v| !*v))
+                .is_some_and(CompareState::current_verification)
     }
     pub fn compare_selection_defined(&self) -> Option<u64> {
         let c = self.comparison.as_ref()?;
-        let side = c.view.side;
+        self.compare_defined_for_view(&c.view)
+    }
+    fn compare_defined_for_view(&self, view: &CompareView) -> Option<u64> {
+        let c = self.comparison.as_ref()?;
+        let side = view.side;
         let key = c.keys[side];
-        let range = key.original_range(c.view.effective_selection()?.range())?;
+        let range = key.original_range(view.effective_selection()?.range())?;
         let t = self.tabs.iter().find(|t| key.matches(t))?;
         if t.format == Format::Binary {
             return Some(range.len());
@@ -880,10 +933,10 @@ impl Workspace {
             _ => {
                 if let Some(c) = &mut self.comparison {
                     c.needs_retry = true;
-                    c.status = msg!(
+                    c.set_status(msg!(
                         "無法開始比較工作，請重試",
                         "Cannot start comparison work. Retry."
-                    )
+                    ))
                 }
                 self.record_failure(msg!("無法開始比較工作", "Cannot start comparison work"));
             }
@@ -919,11 +972,11 @@ impl Workspace {
             _ => None,
         };
         let Some(rank) = rank else {
-            c.status = if back {
+            c.set_status(if back {
                 msg!("沒有上一段差異", "No previous difference")
             } else {
                 msg!("沒有下一段差異", "No next difference")
-            };
+            });
             return;
         };
         let from = c
@@ -1181,10 +1234,10 @@ impl Workspace {
             let c = self.comparison.as_mut().unwrap();
             c.clear_round();
             c.needs_retry = true;
-            c.status = msg!(
+            c.set_status(msg!(
                 "比較結果矛盾，請重新比較",
                 "Comparison inconsistent. Compare again."
-            );
+            ));
         }
         let reopen = e.reopen;
         for (side, reopen) in reopen.into_iter().enumerate() {
@@ -1199,11 +1252,11 @@ impl Workspace {
             && c.page_id == q.page
             && c.revision == q.revision
         {
-            c.status = if ordinary_cancel {
+            c.set_status(if ordinary_cancel {
                 msg!("比較已取消", "Comparison cancelled")
             } else {
                 msg!("比較失敗，請重試", "Comparison failed. Retry.")
-            };
+            });
             c.needs_retry = c.result_total().is_none() || c.read_failed.iter().any(|v| *v);
         }
         if !ordinary_cancel {
@@ -1282,37 +1335,21 @@ impl Workspace {
                             "Comparison source mismatch"
                         ));
                         if let Some(c) = &mut self.comparison {
+                            c.set_status(msg!("比較來源不符", "Comparison source mismatch"));
                             c.needs_retry = true;
                         }
                         return;
                     }
                     let c = self.comparison.as_mut().unwrap();
-                    let n = r.total();
                     if c.result.is_some() {
-                        // A successful fresh scan has its own round. The
-                        // old evidence stayed intact if the retry failed;
-                        // now retire every page and search result referring
-                        // to that old round before publishing the replacement.
-                        c.located = None;
-                        c.previous = None;
-                        c.view.hits = [None, None];
-                        for search in &mut c.searches {
-                            search.changed();
-                        }
-                        c.revision = operation_id();
-                        c.display_revision = operation_id();
-                        c.location_revision = operation_id();
+                        c.retire_round_authority();
                     }
                     c.displayed = r.first().map(|_| PageRef::First);
                     c.result = Some(Arc::new(r));
                     if c.freshness == w.freshness {
                         c.verified = c.read_failed.map(|failed| !failed);
                     }
-                    c.status = if n == 0 {
-                        msg!("無差異", "No differences")
-                    } else {
-                        msg!("共 {n} 段差異", "{n} differences")
-                    };
+                    c.publish_summary();
                     // A parallel visible read can fail even while the
                     // independent scan succeeds. Do not hide its retry.
                     c.needs_retry = c.read_failed.iter().any(|v| *v);
@@ -1333,8 +1370,7 @@ impl Workspace {
                         let r = PageRef::Other(Arc::new(p));
                         let can_locate = active
                             && c.freshness == w.freshness
-                            && c.verified.iter().all(|v| *v)
-                            && c.read_failed.iter().all(|v| !*v)
+                            && c.current_verification()
                             && c.location_revision == location_revision
                             && c.view.manual_epoch == manual_epoch;
                         if let Some(rank) = locate.filter(|_| can_locate) {
@@ -1349,11 +1385,10 @@ impl Workspace {
                     }
                 }
                 Ok(CompareResult::Search(r)) => {
-                    let current_focus = self.comparison.as_ref().is_some_and(|c| {
-                        c.freshness == w.freshness
-                            && c.verified.iter().all(|v| *v)
-                            && c.read_failed.iter().all(|v| !*v)
-                    });
+                    let current_focus = self
+                        .comparison
+                        .as_ref()
+                        .is_some_and(|c| c.freshness == w.freshness && c.current_verification());
                     self.collect_compare_search(q, r, valid, cancelled, active && current_focus)
                 }
                 Err(_) => {
@@ -1362,6 +1397,10 @@ impl Workspace {
                         "Comparison worker ended unexpectedly"
                     ));
                     if let Some(c) = &mut self.comparison {
+                        c.set_status(msg!(
+                            "比較工作異常結束，請重試",
+                            "Comparison worker ended unexpectedly. Retry."
+                        ));
                         c.needs_retry =
                             c.result_total().is_none() || c.read_failed.iter().any(|v| *v);
                     }
@@ -1371,7 +1410,7 @@ impl Workspace {
                         && cancelled
                         && let Some(c) = &mut self.comparison
                     {
-                        c.status = msg!("已取消", "Cancelled");
+                        c.set_status(msg!("已取消", "Cancelled"));
                         c.needs_retry =
                             c.result_total().is_none() || c.read_failed.iter().any(|v| *v);
                     }
@@ -1381,6 +1420,9 @@ impl Workspace {
         self.poll_compare_read();
         self.reconcile_comparison(ctx);
         self.check_visible_comparison();
+        if let Some(c) = &mut self.comparison {
+            c.refresh_summary();
+        }
     }
     fn check_visible_comparison(&mut self) {
         if !self.comparison_active() || !self.compare_valid() {
@@ -1448,10 +1490,10 @@ impl Workspace {
             let c = self.comparison.as_mut().unwrap();
             c.clear_round();
             c.needs_retry = true;
-            c.status = msg!(
+            c.set_status(msg!(
                 "可見資料與比較結果矛盾，請重新比較",
                 "Visible data conflict with comparison. Compare again."
-            );
+            ));
             if let Some(w) = &self.comparing {
                 w.job.cancel()
             }
@@ -1597,7 +1639,10 @@ impl Workspace {
                     c.clear_round();
                     c.needs_retry = true;
                     c.recompute = false;
-                    c.status = msg!("來源失效，請關閉再開", "Source invalid. Close and reopen.");
+                    c.set_status(msg!(
+                        "來源失效，請關閉再開",
+                        "Source invalid. Close and reopen."
+                    ));
                     self.supersede_compare_copy();
                     if let Some(w) = &self.comparing {
                         w.job.cancel()
@@ -1609,7 +1654,10 @@ impl Workspace {
                 c.keys = keys;
                 c.view.set_bounds(keys.map(|k| k.aligned));
                 c.clear_round();
-                c.status = msg!("內容已變更，需重新比較", "Content changed. Compare again.");
+                c.set_status(msg!(
+                    "內容已變更，需重新比較",
+                    "Content changed. Compare again."
+                ));
                 c.recompute = true;
                 c.needs_retry = false;
                 self.supersede_compare_copy();
@@ -1742,6 +1790,7 @@ impl Workspace {
                     c.read_failed[side] = true;
                     c.needs_retry = true;
                     c.verified[side] = false;
+                    c.refresh_summary();
                     self.record_failure(msg!("無法開始讀取：{e}", "Cannot start read: {e}"));
                     break;
                 }
@@ -1828,6 +1877,65 @@ impl Workspace {
             }
         }
     }
+    #[cfg(test)]
+    pub(crate) fn hold_comparison_progress_for_test(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> std::sync::mpsc::Sender<()> {
+        assert!(self.compare_valid() && !self.open_incumbent());
+        let request = self.request_for_compare(CompareAction::Full).unwrap();
+        let source = |side: usize| {
+            let k = request.keys[side];
+            self.tabs
+                .iter()
+                .find(|t| k.matches(t))
+                .unwrap()
+                .doc
+                .as_ref()
+                .unwrap()
+                .compare_source(k.base)
+                .unwrap()
+        };
+        let (a, b) = (source(0), source(1));
+        let freshness = self.comparison.as_ref().unwrap().freshness;
+        let signal = Arc::new(Signal {
+            id: operation_id(),
+            since: Instant::now() - Duration::from_millis(500),
+            progress: Mutex::new(None),
+            shown: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+        });
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = task_with_signal(ctx, "held-comparison", signal, move |control| {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            CompareResult::Full(compare(a, b, control))
+        })
+        .unwrap();
+        self.tabs
+            .iter_mut()
+            .filter(|t| request.protects(t.id))
+            .for_each(|t| t.search_busy = true);
+        self.comparing = Some(Comparing {
+            request,
+            label: "A / B".to_owned(),
+            job,
+            freshness,
+        });
+        release
+    }
+    // Keep the shown flag and progress report tied to the same selected
+    // job, including when only a comparison scan or visible read exists.
+    pub(super) fn compare_progress_signal(&self) -> Option<(&Arc<Signal>, bool)> {
+        if let Some(w) = &self.comparing {
+            Some((&w.job.signal, w.job.finished()))
+        } else if self.opening.is_none() && self.searching.is_none() && self.edit_work.is_none() {
+            self.comparison_reading
+                .as_ref()
+                .map(|r| (&r.job.signal, r.job.finished()))
+        } else {
+            None
+        }
+    }
     pub(super) fn compare_progress(&self, now: Instant) -> Option<ProgressReport> {
         let (signal, operation, source) = if let Some(w) = &self.comparing {
             (&w.job.signal, w.request.label(self.lang), w.label.clone())
@@ -1872,7 +1980,7 @@ impl Workspace {
             match q.action {
                 CompareAction::Full => {
                     c.needs_retry = true;
-                    c.status = msg!("比較已撤回", "Comparison withdrawn");
+                    c.set_status(msg!("比較已撤回", "Comparison withdrawn"));
                 }
                 CompareAction::Page {
                     display_revision,
@@ -1980,7 +2088,41 @@ impl Workspace {
             self.comparison = None;
         }
     }
+    // Resolve the actual view's selection, including the new view produced
+    // by this frame's grid interaction, never a different side's old range.
+    // Core still validates full coverage and performs real source checks at
+    // read and delivery; UI authorization uses only known complete coverage.
+    pub(crate) fn compare_copy_permission(&self, view: &CompareView) -> Result<EditTarget, Error> {
+        let target = self
+            .compare_copy_target_in(view, false)
+            .ok_or(Error::InvalidRange)?;
+        let len = target.selection.ok_or(Error::InvalidRange)?.range().len();
+        if len > CLIPBOARD_LIMIT {
+            return Err(Error::ResourceLimit {
+                requested: len,
+                limit: CLIPBOARD_LIMIT,
+            });
+        }
+        match self.compare_defined_for_view(view) {
+            Some(defined) if defined == len => Ok(target),
+            Some(_) => Err(Error::UndefinedBytes),
+            None => Err(Self::busy_error()),
+        }
+    }
+    pub(crate) fn compare_copy_available(&self, view: &CompareView) -> bool {
+        self.large_available()
+            && self.field_work.is_none()
+            && self.compare_copy_permission(view).is_ok()
+    }
     pub(super) fn compare_copy_target(&self, allow_busy: bool) -> Option<EditTarget> {
+        let c = self.comparison.as_ref()?;
+        if allow_busy {
+            self.compare_copy_target_in(&c.view, true)
+        } else {
+            self.compare_copy_permission(&c.view).ok()
+        }
+    }
+    fn compare_copy_target_in(&self, view: &CompareView, allow_busy: bool) -> Option<EditTarget> {
         if !self.comparison_active()
             || !self.compare_valid()
             || (!allow_busy && self.edit_blocked())
@@ -1991,11 +2133,8 @@ impl Workspace {
         if allow_busy && self.comparison_copy.is_some_and(|o| !o.matches(c)) {
             return None;
         }
-        let k = c.keys[c.view.side];
-        let sel = c.view.effective_selection()?;
-        if !c.verified.iter().all(|&v| v) {
-            return None;
-        }
+        let k = c.keys[view.side];
+        let sel = view.effective_selection()?;
         let t = self.tabs.iter().find(|t| {
             k.matches(t) && (allow_busy || !t.edit_busy) && !t.search_busy && t.error.is_none()
         })?;
@@ -3807,5 +3946,632 @@ mod tests {
         w.compare_flip(false, &ctx);
         pump(&mut w, &ctx, |w| !w.busy());
         assert_eq!(w.comparison().unwrap().shown_page().unwrap().0, 200);
+    }
+    // R2 A4 direct neighbouring scope authority. Insert in existing comparison
+    // tests module in disposable copy; no production edits.
+    #[test]
+    fn re2_full_retry_new_round_fixed_scope_authority() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &vec![0; 802], false);
+        let changed = (0..401).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+        let b = open(&mut w, &ctx, &temp, "b.bin", &changed, false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        let fixed = ByteRange::from_len(10, 8).unwrap();
+        {
+            let c = w.comparison.as_mut().unwrap();
+            c.view.set_side(1);
+            assert!(c.view.choose_range(fixed));
+            let selection = c.view.effective_selection().unwrap().range();
+            assert_eq!(selection, fixed);
+            // Same state transition as explicit fixed-selection control in
+            // app/compare.rs: bind effective aligned selection, clear stale,
+            // change query generation before submitting.
+            let s = &mut c.searches[1];
+            s.text = "FF".into();
+            s.fixed = Some(selection);
+            s.stale_scope = false;
+            s.changed();
+        }
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .starts,
+            [10, 12, 14, 16]
+        );
+        w.compare_flip(false, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        w.compare_locate(399);
+        let old = w.comparison().unwrap().result.as_ref().unwrap().round();
+        let old_search_id = w.comparison().unwrap().searches[1]
+            .list
+            .as_ref()
+            .unwrap()
+            .id;
+        // First page startup failure exposes retry while original result remains.
+        FAIL_START.with(|v| v.set(Some("compare-page")));
+        w.compare_nav(false, &ctx);
+        assert!(w.comparison().unwrap().needs_retry);
+        // Retry startup fails: preserve old valid query/result authority.
+        FAIL_START.with(|v| v.set(Some("compare-scan")));
+        w.compare_retry(&ctx);
+        assert!(w.comparison().unwrap().needs_retry);
+        verify_views(&mut w, &ctx);
+        {
+            let c = w.comparison().unwrap();
+            assert_eq!(c.result.as_ref().unwrap().round(), old);
+            assert_eq!(c.searches[1].fixed, Some(fixed));
+            assert!(!c.searches[1].stale_scope);
+            assert_eq!(c.searches[1].list.as_ref().unwrap().id, old_search_id);
+        }
+        // Retry accepted then cancelled before result publication: old round
+        // still exists; cancellation must not stale a still-valid fixed scope.
+        w.compare_retry(&ctx);
+        assert!(w.comparing.is_some());
+        w.cancel_compare_job();
+        pump(&mut w, &ctx, |w| !w.busy());
+        verify_views(&mut w, &ctx);
+        {
+            let c = w.comparison().unwrap();
+            assert_eq!(c.result.as_ref().unwrap().round(), old);
+            assert_eq!(c.searches[1].fixed, Some(fixed));
+            assert!(!c.searches[1].stale_scope);
+            assert_eq!(c.searches[1].list.as_ref().unwrap().id, old_search_id);
+        }
+        // Expose retry again through legitimate next-page startup failure,
+        // then complete a real fresh Full (no synthetic result injection).
+        FAIL_START.with(|v| v.set(Some("compare-page")));
+        w.compare_nav(false, &ctx);
+        assert!(w.comparison().unwrap().needs_retry);
+        w.compare_retry(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        let (new, old_fixed, stale_scope, has_list, expected_reselect) = {
+            let c = w.comparison().unwrap();
+            let s = &c.searches[1];
+            (
+                c.result.as_ref().unwrap().round(),
+                s.fixed,
+                s.stale_scope,
+                s.list.is_some(),
+                s.fixed.is_none() && s.stale_scope,
+            )
+        };
+        eprintln!(
+            "old={old}, new={new}, fixed={old_fixed:?}, stale={stale_scope}, list={has_list}"
+        );
+        assert_ne!(old, new);
+        assert!(!has_list);
+        assert_eq!(w.comparison().unwrap().last_rank(), None);
+        // If the old query's fixed scope is retired, a direct query cannot
+        // start until the user explicitly chooses a new scope.
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        let blocked_before_reselect = w.incumbent().is_none();
+        pump(&mut w, &ctx, |w| !w.busy());
+        {
+            let c = w.comparison.as_mut().unwrap();
+            c.view.set_side(1);
+            // A different explicitly selected aligned range -> [20,22,24,26]
+            let r = ByteRange::from_len(20, 8).unwrap();
+            c.view.choose_range(r);
+            let s = &mut c.searches[1];
+            s.fixed = Some(c.view.effective_selection().unwrap().range());
+            s.stale_scope = false;
+            s.changed();
+        }
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .starts,
+            [20, 22, 24, 26]
+        );
+        // §4.1 #5 "新輪差異序號歸未定位，撤下過期搜尋結果及固定範圍，
+        // 要求重新指定，不按舊序號重掃至遠頁。" This final assertion states
+        // the stricter new-round interpretation, not a new-version mutation.
+        assert!(
+            expected_reselect && blocked_before_reselect,
+            "new Full round must retire previous fixed scope and require explicit selection"
+        );
+    }
+
+    // R2 R09 adjacent status. Disposable real paged BINs equal at old scan,
+    // collect old Full only after reentry; actual external truncate in one case.
+    #[test]
+    #[ignore = "actual 256 MiB+1 sparse files; focused manual regression"]
+    fn re2_zero_summary_requires_current_source_verification() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut observations = Vec::new();
+        for mutate in [false, true] {
+            let mut w = Workspace::default();
+            let mut ids = Vec::new();
+            let mut files = Vec::new();
+            for side in ["a", "b"] {
+                let file = temp.0.join(format!("equal-{mutate}-{side}.bin"));
+                fs::File::create(&file)
+                    .unwrap()
+                    .set_len(EDIT_LIMIT + 1)
+                    .unwrap();
+                w.launch_open(OpenRequest::new(file.clone(), OpenOptions::default()), &ctx);
+                pump(&mut w, &ctx, |w| !w.opening());
+                let id = w.active.unwrap();
+                assert_eq!(
+                    w.tabs.iter().find(|t| t.id == id).unwrap().storage,
+                    StorageKind::Paged
+                );
+                ids.push(id);
+                files.push(file);
+            }
+            w.accept_pair(
+                Pair {
+                    ids: [ids[0], ids[1]],
+                    bases: [0, 0],
+                },
+                &ctx,
+            )
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            while !w.comparing.as_ref().unwrap().job.finished() {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+            w.switch(ids[0]);
+            if mutate {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&files[1])
+                    .unwrap()
+                    .set_len(17)
+                    .unwrap();
+            }
+            w.enter_comparison();
+            assert!(!w.compare_valid());
+            w.poll(&ctx);
+            assert!(!w.compare_valid(), "old scan verified before reentry");
+            // compare_central renders c.status.get(l) unconditionally.
+            let pending_zero = w
+                .comparison()
+                .unwrap()
+                .status
+                .get(Lang::En)
+                .contains("No differences");
+            eprintln!(
+                "mutate={mutate}, pending zero={pending_zero}, status={}",
+                w.comparison().unwrap().status.get(Lang::En)
+            );
+            for _ in 0..4 {
+                w.demand_comparison_view(&ctx);
+                pump(&mut w, &ctx, |w| !w.busy());
+            }
+            let after = w
+                .comparison()
+                .unwrap()
+                .status
+                .get(Lang::En)
+                .contains("No differences");
+            let a_invalid = w.tabs.iter().find(|t| t.id == ids[0]).unwrap().invalid;
+            let b_invalid = w.tabs.iter().find(|t| t.id == ids[1]).unwrap().invalid;
+            eprintln!(
+                "fresh check: mutate={mutate}, ready={}, A invalid={a_invalid}, B invalid={b_invalid}, final zero={after}",
+                w.compare_valid()
+            );
+            assert!(!a_invalid);
+            assert_eq!(b_invalid, mutate);
+            assert_eq!(w.compare_valid(), !mutate);
+            assert_eq!(
+                after, !mutate,
+                "legitimate zero only after fresh verification; real source failure must replace it"
+            );
+            observations.push((mutate, pending_zero));
+        }
+        assert!(
+            observations.iter().all(|&(_, zero)| !zero),
+            "comparison cannot announce verified zero while current verification is pending: {observations:?}"
+        );
+    }
+    #[test]
+    fn comparison_copy_permission_uses_current_side_known_coverage_and_recovery() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(
+            &mut w,
+            &ctx,
+            &temp,
+            "a.hex",
+            b":01000000AA55\n:01000200BB42\n:00000001FF\n",
+            false,
+        );
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[0xaa, 0xff, 0xbb], false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        let mut prospective = w.comparison().unwrap().view.clone();
+        prospective.choose_range(ByteRange::new(0, 3).unwrap());
+        assert!(matches!(
+            w.compare_copy_permission(&prospective),
+            Err(Error::UndefinedBytes)
+        ));
+        // Same aligned range on B is valid including real FF.
+        prospective.set_side(1);
+        prospective.choose_range(ByteRange::new(0, 3).unwrap());
+        assert!(w.compare_copy_available(&prospective));
+        assert_eq!(w.compare_copy_permission(&prospective).unwrap().id, b);
+        // A still owns its actual previous selection. Merely querying a
+        // prospective view cannot change that selection or authorization.
+        assert_eq!(w.copy_target().unwrap().id, a);
+        w.comparison.as_mut().unwrap().view = prospective;
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("AA FF BB"));
+        w.comparison.as_mut().unwrap().view.set_side(0);
+        w.comparison
+            .as_mut()
+            .unwrap()
+            .view
+            .choose_range(ByteRange::new(0, 3).unwrap());
+        assert!(w.copy_target().is_none());
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        assert_eq!(w.clipboard_text().as_deref(), Some("CD"));
+        assert!(!w.busy());
+        w.comparison
+            .as_mut()
+            .unwrap()
+            .view
+            .choose_range(ByteRange::new(2, 3).unwrap());
+        w.compare_interrupt();
+        assert!(w.copy_target().is_none());
+        verify_views(&mut w, &ctx);
+        assert!(w.copy_target().is_some());
+        w.copy(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("BB"));
+    }
+
+    #[test]
+    fn comparison_copy_permission_readonly_count_and_limit() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(
+            &mut w,
+            &ctx,
+            &temp,
+            "readonly.hex",
+            b":02000000AAFF55\n:01000300BB41\n:00000001FF\n",
+            true,
+        );
+        let b = open(
+            &mut w,
+            &ctx,
+            &temp,
+            "dense.bin",
+            &vec![0u8; CLIPBOARD_LIMIT as usize + 1],
+            false,
+        );
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        let c = w.comparison.as_mut().unwrap();
+        c.view.choose_range(ByteRange::new(0, 2).unwrap());
+        // Unknown exact defined amount before asynchronous count, no
+        // optimistic authorization. Once known, FF is genuine data.
+        assert!(w.copy_target().is_none());
+        verify_views(&mut w, &ctx);
+        assert!(w.copy_target().is_some());
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("AA FF"));
+        w.comparison
+            .as_mut()
+            .unwrap()
+            .view
+            .choose_range(ByteRange::new(1, 4).unwrap());
+        verify_views(&mut w, &ctx);
+        assert!(matches!(
+            w.compare_copy_permission(&w.comparison().unwrap().view),
+            Err(Error::UndefinedBytes)
+        ));
+        let c = w.comparison.as_mut().unwrap();
+        c.view.set_side(1);
+        c.view
+            .choose_range(ByteRange::new(0, CLIPBOARD_LIMIT).unwrap());
+        assert!(w.copy_target().is_some());
+        w.comparison
+            .as_mut()
+            .unwrap()
+            .view
+            .choose_range(ByteRange::new(0, CLIPBOARD_LIMIT + 1).unwrap());
+        assert!(matches!(
+            w.compare_copy_permission(&w.comparison().unwrap().view),
+            Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn comparison_new_round_retires_both_search_scopes_and_failed_retry_does_not() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[1, 2, 1, 2], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[3, 4, 3, 4], false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        for (side, pattern) in [(0, "01"), (1, "03")] {
+            let c = w.comparison.as_mut().unwrap();
+            c.view.set_side(side);
+            c.view.choose_range(ByteRange::new(0, 3).unwrap());
+            let s = &mut c.searches[side];
+            s.text = pattern.into();
+            s.fixed = Some(ByteRange::new(0, 3).unwrap());
+            s.changed();
+            w.compare_search_submit(SearchRequest::All, 0, &ctx);
+            pump(&mut w, &ctx, |w| !w.busy());
+            assert_eq!(
+                w.comparison().unwrap().searches[side]
+                    .list
+                    .as_ref()
+                    .unwrap()
+                    .starts,
+                [0, 2]
+            );
+        }
+        let before = w.comparison().unwrap().result.as_ref().unwrap().round();
+        FAIL_START.with(|v| v.set(Some("compare-scan")));
+        w.compare_retry(&ctx);
+        assert!(
+            w.comparison()
+                .unwrap()
+                .searches
+                .iter()
+                .all(|s| s.fixed.is_some() && !s.stale_scope && s.list.is_some())
+        );
+        // Accepting the failed Full invalidates source verification, not
+        // the old round/scope. Reacquire current verification before the
+        // next independent cancellation control.
+        assert!(!w.compare_valid());
+        verify_views(&mut w, &ctx);
+        assert_eq!(
+            w.comparison().unwrap().result.as_ref().unwrap().round(),
+            before
+        );
+        let release = w.hold_comparison_progress_for_test(&ctx);
+        let p = w
+            .progress()
+            .expect("active comparison progress must select comparison worker");
+        w.cancel_compare_progress(p.id);
+        release.send(()).unwrap();
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().result.as_ref().unwrap().round(),
+            before
+        );
+        assert!(
+            w.comparison()
+                .unwrap()
+                .searches
+                .iter()
+                .all(|s| s.fixed.is_some() && !s.stale_scope && s.list.is_some())
+        );
+        w.compare_retry(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        verify_views(&mut w, &ctx);
+        let c = w.comparison().unwrap();
+        assert_ne!(c.result.as_ref().unwrap().round(), before);
+        assert!(
+            c.searches
+                .iter()
+                .all(|s| s.fixed.is_none() && s.stale_scope && s.list.is_none() && s.hit.is_none())
+        );
+        assert_eq!(c.searches[0].text, "01");
+        assert_eq!(c.searches[1].text, "03");
+        for side in [0, 1] {
+            let c = w.comparison.as_mut().unwrap();
+            c.view.set_side(side);
+            w.compare_search_submit(SearchRequest::All, 0, &ctx);
+            assert!(!w.busy());
+            let s = &mut w.comparison.as_mut().unwrap().searches[side];
+            s.fixed = Some(ByteRange::new(2, 4).unwrap());
+            s.stale_scope = false;
+            s.changed();
+            w.compare_search_submit(SearchRequest::All, 0, &ctx);
+            pump(&mut w, &ctx, |w| !w.busy());
+            assert_eq!(
+                w.comparison().unwrap().searches[side]
+                    .list
+                    .as_ref()
+                    .unwrap()
+                    .starts,
+                [2]
+            );
+        }
+    }
+
+    #[test]
+    fn comparison_summary_only_current_and_explicit_cancel_not_replaced() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        for nonzero in [false, true] {
+            let mut w = Workspace::default();
+            let a = open(
+                &mut w,
+                &ctx,
+                &temp,
+                &format!("summary-{nonzero}-a.bin"),
+                &[1, 2],
+                true,
+            );
+            let b = open(
+                &mut w,
+                &ctx,
+                &temp,
+                &format!("summary-{nonzero}-b.bin"),
+                &[1, if nonzero { 3 } else { 2 }],
+                true,
+            );
+            scan(
+                &mut w,
+                &ctx,
+                Pair {
+                    ids: [a, b],
+                    bases: [0, 0],
+                },
+            );
+            verify_views(&mut w, &ctx);
+            let expected = if nonzero {
+                "1 differences"
+            } else {
+                "No differences"
+            };
+            assert_eq!(w.comparison().unwrap().status.get(Lang::En), expected);
+            w.compare_interrupt();
+            assert!(!w.compare_valid());
+            assert_eq!(
+                w.comparison().unwrap().status.get(Lang::En),
+                "Verifying sources"
+            );
+            FAIL_START.with(|v| v.set(Some("compare-visible")));
+            w.demand_comparison_view(&ctx);
+            assert!(!w.compare_valid());
+            assert_eq!(
+                w.comparison().unwrap().status.get(Lang::En),
+                "Read failed. Retry."
+            );
+            w.compare_retry(&ctx);
+            verify_views(&mut w, &ctx);
+            assert_eq!(w.comparison().unwrap().status.get(Lang::En), expected);
+            let release = w.hold_comparison_progress_for_test(&ctx);
+            let progress = w.progress().unwrap();
+            assert!(w.cancel_compare_progress(progress.id));
+            release.send(()).unwrap();
+            pump(&mut w, &ctx, |w| !w.busy());
+            let cancel = w.comparison().unwrap().status.get(Lang::En).to_owned();
+            assert!(cancel.to_ascii_lowercase().contains("cancel"));
+            w.compare_interrupt();
+            verify_views(&mut w, &ctx);
+            assert_eq!(w.comparison().unwrap().status.get(Lang::En), cancel);
+        }
+    }
+    #[test]
+    #[ignore = "actual two 256 MiB+1 sparse files; focused manual regression"]
+    fn comparison_nonzero_summary_and_page_require_current_both_sources() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        for mutate_a in [false, true] {
+            let mut w = Workspace::default();
+            let mut ids = Vec::new();
+            let mut files = Vec::new();
+            for (i, name) in ["a", "b"].into_iter().enumerate() {
+                use std::io::Write;
+                let file = temp.0.join(format!("nonzero-{mutate_a}-{name}.bin"));
+                let mut f = fs::File::create(&file).unwrap();
+                f.set_len(EDIT_LIMIT + 1).unwrap();
+                if i == 1 {
+                    f.write_all(&[0x55]).unwrap();
+                }
+                drop(f);
+                w.launch_open(OpenRequest::new(file.clone(), OpenOptions::default()), &ctx);
+                pump(&mut w, &ctx, |w| !w.opening());
+                ids.push(w.active.unwrap());
+                files.push(file);
+            }
+            w.accept_pair(
+                Pair {
+                    ids: [ids[0], ids[1]],
+                    bases: [0, 0],
+                },
+                &ctx,
+            )
+            .unwrap();
+            let end = Instant::now() + Duration::from_secs(30);
+            while !w.comparing.as_ref().unwrap().job.finished() {
+                assert!(Instant::now() < end);
+                thread::yield_now();
+            }
+            w.switch(ids[1]);
+            if mutate_a {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&files[0])
+                    .unwrap()
+                    .set_len(1)
+                    .unwrap();
+            }
+            w.enter_comparison();
+            w.poll(&ctx);
+            assert!(!w.compare_valid());
+            assert_eq!(
+                w.comparison().unwrap().status.get(Lang::En),
+                "Verifying sources"
+            );
+            let old = w.comparison().unwrap().last_rank();
+            w.compare_nav(false, &ctx);
+            assert_eq!(w.comparison().unwrap().last_rank(), old);
+            for _ in 0..4 {
+                w.demand_comparison_view(&ctx);
+                pump(&mut w, &ctx, |w| !w.busy());
+            }
+            assert_eq!(w.compare_valid(), !mutate_a);
+            assert_eq!(
+                w.tabs.iter().find(|t| t.id == ids[0]).unwrap().invalid,
+                mutate_a
+            );
+            assert!(!w.tabs.iter().find(|t| t.id == ids[1]).unwrap().invalid);
+            if !mutate_a {
+                assert_eq!(
+                    w.comparison().unwrap().status.get(Lang::En),
+                    "1 differences"
+                );
+                w.compare_nav(false, &ctx);
+                assert_eq!(w.comparison().unwrap().last_rank(), Some(0));
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0));
+            } else {
+                assert!(
+                    !w.comparison()
+                        .unwrap()
+                        .status
+                        .get(Lang::En)
+                        .contains("1 differences")
+                );
+                assert!(w.comparison().unwrap().result_total().is_none());
+            }
+        }
     }
 }
