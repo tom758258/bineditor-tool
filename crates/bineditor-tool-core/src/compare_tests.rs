@@ -1068,3 +1068,204 @@ fn compare_ambiguous_contradiction_respects_resident_sources() {
     assert_eq!(cmp(&mem, &initial).total(), 201);
     assert_eq!(m.defined_bytes(), 402);
 }
+
+#[test]
+fn compare_rejects_invalid_page_parameters_before_reading() {
+    struct NoCallbacks;
+    impl Control for NoCallbacks {
+        fn cancelled(&mut self) -> bool {
+            panic!("invalid request reached work")
+        }
+        fn progress(&mut self, _: Progress) {
+            panic!("invalid request reached work")
+        }
+    }
+    let t = Temp::new();
+    let (a, b) = paged_fixture(&t, 401, true);
+    let x = cmp(&a, &b);
+    let p1 = x.first().unwrap();
+    let p2 = pg(&x, &a, &b, p1, CompareDirection::Next).unwrap();
+    let p3 = pg(&x, &a, &b, &p2, CompareDirection::Next).unwrap();
+    let other = cmp(&a, &b);
+    let reject = |page: &ComparePage, dir, target: Option<&ComparePage>, kind| {
+        let result = match target {
+            None => x.page(src(&a, 0), src(&b, 0), page, dir, &mut NoCallbacks),
+            Some(target) => x.page_checked(
+                src(&a, 0),
+                src(&b, 0),
+                page,
+                dir,
+                Some(target),
+                &mut NoCallbacks,
+            ),
+        };
+        let f = result.unwrap_err();
+        assert_eq!(f.kind, kind);
+        assert_eq!(f.reopen, [false, false]);
+        assert!(!f.discard && !x.invalidated());
+    };
+    use CompareDirection::{Next, Previous};
+    use CompareFailureKind::{InvalidRequest, Stale};
+    hook(&a, 0, None, vec![], None);
+    for (p, dir) in [(p1, Previous), (&p3, Next)] {
+        assert!(
+            x.page(src(&a, 0), src(&b, 0), p, dir, &mut NoCallbacks)
+                .unwrap()
+                .is_none()
+        );
+        reject(p, dir, Some(other.first().unwrap()), Stale);
+        reject(p, dir, Some(p), InvalidRequest);
+    }
+    // Test-only broken cursor shapes in both current and retained arguments.
+    // They must reject before scanning rather than reopen a valid P pair.
+    for (page, dir, target, known_dir) in [
+        (p1, Next, &p2, Previous),
+        (&p2, Previous, &p3, Previous),
+        (&p2, Next, p1, Next),
+        (&p3, Previous, &p2, Next),
+    ] {
+        for problem in 0..8 {
+            let mut invalid = ComparePage {
+                round: page.round,
+                offset: page.offset,
+                ranges: page.ranges.clone(),
+            };
+            match problem {
+                0 => invalid.ranges[0].end = invalid.ranges[0].start,
+                1 => {
+                    invalid.ranges[0].end = invalid.ranges[0].start.saturating_sub(1);
+                    if invalid.ranges[0].start == 0 {
+                        invalid.ranges[0].start = 1;
+                    }
+                }
+                2 => invalid.ranges[0] = range(10_000, 10_001),
+                3 => {
+                    if invalid.ranges.len() > 1 {
+                        invalid.ranges[1] = invalid.ranges[0];
+                    } else {
+                        invalid.offset += 1;
+                    }
+                }
+                4 => {
+                    if invalid.ranges.len() > 1 {
+                        invalid.ranges.swap(0, 1);
+                    } else {
+                        invalid.ranges.clear();
+                    }
+                }
+                5 => {
+                    if invalid.ranges.len() > 1 {
+                        invalid.ranges[0].end = invalid.ranges[1].start;
+                    } else {
+                        invalid.ranges[0] = range(0, 1);
+                    }
+                }
+                6 => invalid.offset = x.total(),
+                _ => {
+                    invalid.ranges.pop();
+                }
+            }
+            reject(&invalid, dir, None, InvalidRequest);
+            reject(target, known_dir, Some(&invalid), InvalidRequest);
+        }
+    }
+    // A valid-looking first page with wrong ranges must not be silently
+    // replaced by the original. A later page touching the next known page
+    // is also an invalid request, not a source contradiction.
+    let mut wrong_first = ComparePage {
+        round: p1.round,
+        offset: 0,
+        ranges: p1.ranges.clone(),
+    };
+    wrong_first.ranges[199] = range(399, 400);
+    reject(&wrong_first, Next, None, InvalidRequest);
+    reject(&p2, Previous, Some(&wrong_first), InvalidRequest);
+    let mut touching = ComparePage {
+        round: p2.round,
+        offset: p2.offset,
+        ranges: p2.ranges.clone(),
+    };
+    touching.ranges[199].end = p3.ranges[0].start;
+    reject(&p3, Previous, Some(&touching), InvalidRequest);
+    reject(other.first().unwrap(), Next, None, Stale);
+    assert!(test_reads::take().reads.is_empty());
+    // Recovery and legitimate retained target in both directions.
+    for (p, dir, target) in [(p1, Next, &p2), (&p2, Previous, p1), (&p2, Next, &p3)] {
+        assert_eq!(
+            x.page_checked(src(&a, 0), src(&b, 0), p, dir, Some(target), &mut NoControl)
+                .unwrap()
+                .unwrap()
+                .ranges(),
+            target.ranges()
+        );
+    }
+    // A valid request with contradictory data still invalidates the P pair.
+    hook(&b, 0, None, vec![(800, 0)], None);
+    let f = x
+        .page(src(&a, 0), src(&b, 0), &p2, Next, &mut NoControl)
+        .unwrap_err();
+    test_reads::take();
+    assert_eq!(f.kind, CompareFailureKind::Contradiction);
+    assert_eq!(f.reopen, [true, true]);
+    assert!(x.invalidated());
+    assert_eq!(
+        x.page(src(&a, 0), src(&b, 0), &p2, Next, &mut NoCallbacks)
+            .unwrap_err()
+            .kind,
+        Stale
+    );
+    assert_eq!(cmp(&a, &b).total(), 401);
+}
+
+#[test]
+fn compare_later_page_cannot_reenter_retained_first_page() {
+    let t = Temp::new();
+    // First page's valid segments have widely spaced gaps. If a changed
+    // byte stream subsequently removes the middle page and adds differences
+    // inside that retained first page, reverse scanning can still collect
+    // 200 complete ranges before the actual low boundary.
+    TEST_BLOCK.with(|v| v.set(Some(512)));
+    let a = bin(&t, "a.bin", &vec![0; 6002], true);
+    let mut data = vec![0; 6002];
+    for i in 0..200 {
+        data[16 * i] = 255;
+        data[4000 + 2 * i] = 255;
+    }
+    data[6000] = 255;
+    let b = bin(&t, "b.bin", &data, true);
+    let x = cmp(&a, &b);
+    assert_eq!(x.total(), 401);
+    let p1 = x.first().unwrap();
+    let p2 = pg(&x, &a, &b, p1, CompareDirection::Next).unwrap();
+    let p3 = pg(&x, &a, &b, &p2, CompareDirection::Next).unwrap();
+    assert_eq!(p1.ranges().last().unwrap(), &range(3184, 3185));
+    assert_eq!(
+        pg(&x, &a, &b, &p3, CompareDirection::Previous)
+            .unwrap()
+            .ranges(),
+        p2.ranges()
+    );
+    let changes = (0..200)
+        .flat_map(|i| [(4000 + 2 * i, 0), (16 * i + 2, 255)])
+        .collect();
+    hook(&b, 0, None, changes, None);
+    let f = x
+        .page(
+            src(&a, 0),
+            src(&b, 0),
+            &p3,
+            CompareDirection::Previous,
+            &mut NoControl,
+        )
+        .unwrap_err();
+    let reads = test_reads::take().reads;
+    assert!(
+        reads.iter().all(|(_, at, _)| *at > 0),
+        "contradiction known before lower endpoint"
+    );
+    assert_eq!(f.kind, CompareFailureKind::Contradiction);
+    assert_eq!(f.reopen, [true, true]);
+    assert!(x.invalidated());
+    assert_eq!(cmp(&a, &b).total(), 401);
+    TEST_BLOCK.with(|v| v.set(None));
+}

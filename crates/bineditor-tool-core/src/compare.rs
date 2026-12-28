@@ -261,6 +261,44 @@ impl Comparison {
         self.invalidated.load(Ordering::Relaxed)
     }
 
+    // Validate every supplied page before deriving a scan range, including
+    // calls at either navigation edge. A malformed cursor is a caller/program
+    // error, not evidence that either source changed.
+    fn validate_page(
+        &self,
+        page: &ComparePage,
+        first: &ComparePage,
+        whole: ByteRange,
+    ) -> Result<(), CompareFailure> {
+        if page.round != self.round {
+            return Err(CompareFailure::new(CompareFailureKind::Stale));
+        }
+        if page.offset >= self.total
+            || !page.offset.is_multiple_of(COMPARISON_PAGE as u64)
+            || page.ranges.len() as u64 != (self.total - page.offset).min(COMPARISON_PAGE as u64)
+            || page.ranges.is_empty()
+            || page
+                .ranges
+                .iter()
+                .any(|r| r.start >= r.end || r.start < whole.start || r.end > whole.end)
+            || page
+                .ranges
+                .windows(2)
+                .any(|pair| pair[0].end >= pair[1].start)
+            || if page.offset == 0 {
+                page.ranges != first.ranges
+            } else {
+                first
+                    .ranges
+                    .last()
+                    .is_none_or(|r| r.end >= page.ranges[0].start)
+            }
+        {
+            return Err(CompareFailure::new(CompareFailureKind::InvalidRequest));
+        }
+        Ok(())
+    }
+
     /// Reacquire both sources for every request; the page must belong to this
     /// exact result round, not merely the same pair of document versions.
     pub fn page(
@@ -289,39 +327,48 @@ impl Comparison {
         if self.invalidated()
             || self.sources != [sources[0].info, sources[1].info]
             || current.round != self.round
+            || known_target.is_some_and(|target| target.round != self.round)
         {
             return Err(CompareFailure::new(CompareFailureKind::Stale));
         }
-        if current.offset >= self.total
-            || !current.offset.is_multiple_of(COMPARISON_PAGE as u64)
-            || current.ranges.len() as u64
-                != (self.total - current.offset).min(COMPARISON_PAGE as u64)
-            || current.ranges.is_empty()
-        {
-            return Err(CompareFailure::new(CompareFailureKind::InvalidRequest));
+        let invalid = || CompareFailure::new(CompareFailureKind::InvalidRequest);
+        let whole = span(&sources);
+        let first = self.first.as_ref().ok_or_else(invalid)?;
+        if first.offset != 0 || first.round != self.round {
+            return Err(invalid());
+        }
+        self.validate_page(first, first, whole)?;
+        self.validate_page(current, first, whole)?;
+        if let Some(target) = known_target {
+            self.validate_page(target, first, whole)?;
         }
         let reverse = direction == CompareDirection::Previous;
         let offset = if reverse {
-            let Some(offset) = current.offset.checked_sub(COMPARISON_PAGE as u64) else {
-                return Ok(None);
-            };
-            offset
+            current.offset.checked_sub(COMPARISON_PAGE as u64)
         } else {
-            let offset = current
+            let next = current
                 .offset
                 .checked_add(COMPARISON_PAGE as u64)
-                .ok_or_else(|| CompareFailure::new(CompareFailureKind::InvalidRequest))?;
-            if offset >= self.total {
-                return Ok(None);
-            }
-            offset
+                .ok_or_else(invalid)?;
+            (next < self.total).then_some(next)
+        };
+        let Some(offset) = offset else {
+            return if known_target.is_some() {
+                Err(invalid())
+            } else {
+                Ok(None)
+            };
         };
         if let Some(target) = known_target {
-            if target.round != self.round {
-                return Err(CompareFailure::new(CompareFailureKind::Stale));
-            }
-            if target.offset != offset {
-                return Err(CompareFailure::new(CompareFailureKind::InvalidRequest));
+            let (earlier, later) = if reverse {
+                (target, current)
+            } else {
+                (current, target)
+            };
+            if target.offset != offset
+                || earlier.ranges.last().unwrap().end >= later.ranges[0].start
+            {
+                return Err(invalid());
             }
         }
         let boundary = if reverse {
@@ -336,13 +383,15 @@ impl Comparison {
             self.total - offset
         };
         let terminal = remaining == size;
-        let range = span(&sources);
         let range = if reverse {
-            ByteRange::new(range.start, boundary)
+            ByteRange::new(whole.start, boundary)
         } else {
-            ByteRange::new(boundary, range.end)
+            ByteRange::new(boundary, whole.end)
         }
-        .map_err(|_| CompareFailure::new(CompareFailureKind::InvalidRequest))?;
+        .map_err(|_| invalid())?;
+        if range.is_empty() {
+            return Err(invalid());
+        }
         let scan = run(
             &sources,
             ScanRequest {
@@ -353,6 +402,7 @@ impl Comparison {
                     remaining,
                     terminal,
                     boundary,
+                    after_first: (offset != 0).then(|| first.ranges.last().unwrap().end),
                     known_ranges: if offset == 0 {
                         self.first.as_ref().map(|p| p.ranges.as_slice())
                     } else {
@@ -463,6 +513,7 @@ struct PageExpected<'a> {
     remaining: u64,
     terminal: bool,
     boundary: u64,
+    after_first: Option<u64>,
     known_ranges: Option<&'a [ByteRange]>,
 }
 struct ScanRequest<'a> {
@@ -823,6 +874,8 @@ fn scan(
         };
         if scan.ranges.len() as u64 != p.size
             || adjacent
+            || p.after_first
+                .is_some_and(|end| scan.ranges.first().is_some_and(|r| r.start <= end))
             || scan.count > p.remaining
             || (reached_edge && scan.count != p.remaining)
             || p.known_ranges.is_some_and(|r| r != scan.ranges)
