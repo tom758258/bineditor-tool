@@ -348,6 +348,15 @@ impl Tab {
             }
         }
     }
+    fn report_read_failure(&mut self) -> Option<Message> {
+        let ReadFailure::Failed(e) = self.error.as_ref()? else {
+            return None;
+        };
+        let error =
+            Message::new(|lang| format!("{} · {}", self.source_label().get(lang), e.get(lang)));
+        self.error = Some(ReadFailure::Reported(e.clone()));
+        Some(error)
+    }
     fn invalidate(&mut self) {
         self.invalid = true;
         self.search.changed();
@@ -2350,16 +2359,7 @@ impl Workspace {
                     }
                     && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
             })
-            .filter_map(|t| {
-                let ReadFailure::Failed(e) = t.error.as_ref()? else {
-                    return None;
-                };
-                let error = Message::new(|lang| {
-                    format!("{} · {}", t.source_label().get(lang), e.get(lang))
-                });
-                t.error = Some(ReadFailure::Reported(e.clone()));
-                Some(error)
-            })
+            .filter_map(Tab::report_read_failure)
             .collect();
         for error in completed_errors {
             self.record_failure(error);
@@ -2498,7 +2498,7 @@ impl Workspace {
                     Close::Page(id) => id == reading.key.id,
                     _ => true,
                 });
-            let mut closing_error = None;
+            let mut read_report = None;
             let read_failure = if closing_tab {
                 ReadFailure::Reported
             } else {
@@ -2515,14 +2515,17 @@ impl Workspace {
                             && doc.id() == t.core_id
                             && doc.version() == t.version =>
                     {
+                        let invalid = doc.source_invalid();
                         if !t.invalid {
                             t.doc = Some(doc);
                         }
-                        if closing_tab
+                        // Search may have invalidated this tab after the read
+                        // failed. Preserve that independent error as on close.
+                        if (closing_tab || t.invalid)
                             && let Err(e) = &result
                             && !matches!(e, Error::Cancelled)
                         {
-                            closing_error = Some(msg!(
+                            read_report = Some(msg!(
                                 lang,
                                 "{} · 讀取失敗：{}",
                                 "{} · Read failed: {}",
@@ -2531,12 +2534,19 @@ impl Workspace {
                             ));
                         }
                         match result {
-                            Err(e @ (Error::SourceChanged | Error::SourceCheck(_))) => {
+                            _ if t.invalid => {}
+                            Err(e)
+                                if invalid
+                                    || matches!(
+                                        e,
+                                        Error::SourceChanged | Error::SourceCheck(_)
+                                    ) =>
+                            {
                                 t.invalidate();
                                 t.error = Some(read_failure(msg!(
                                     lang,
-                                    "來源失效，請關閉再開：{}",
-                                    "Source invalid. Close and reopen: {}",
+                                    "讀取失敗，來源失效，請關閉再開：{}",
+                                    "Read failed. Source invalid. Close and reopen: {}",
                                     lang.error(&e)
                                 )));
                             }
@@ -2579,7 +2589,7 @@ impl Workspace {
                             t.error = Some(read_failure(msg!("目標已變更", "Target changed")));
                         }
                         if closing_tab {
-                            closing_error = Some(msg!(
+                            read_report = Some(msg!(
                                 lang,
                                 "{} · 目標已變更",
                                 "{} · Target changed",
@@ -2589,7 +2599,7 @@ impl Workspace {
                     }
                     Err(_) => {
                         if closing_tab {
-                            closing_error = Some(msg!(
+                            read_report = Some(msg!(
                                 lang,
                                 "{} · 讀取工作異常結束",
                                 "{} · Read worker ended unexpectedly",
@@ -2608,8 +2618,12 @@ impl Workspace {
             } else {
                 let _ = reading.job.join.join();
             }
-            if let Some(error) = closing_error {
-                self.record_failure(error);
+            if let Some(error) = read_report {
+                if closing_tab {
+                    self.record_failure(error);
+                } else {
+                    self.unseen_transfer_failure(error);
+                }
             }
         }
         // The UI has now routed the input collected before the last error
@@ -3503,6 +3517,175 @@ pub(crate) mod tests {
         let t = w.active_tab().unwrap();
         assert!(t.search.list.is_none() && t.editable());
     }
+    #[test]
+    fn search_waiting_step_owns_final_position() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        for back in [true, false] {
+            let mut w = Workspace::default();
+            w.new_bin(4, vec![0xaa, 0], AddressUnit::Byte, &c).unwrap();
+            let t = w.active_tab_mut().unwrap();
+            t.position.choose(1, false, 1);
+            t.search.text = "aa".into();
+            for dir in [back, !back] {
+                let r = w.active_tab_mut().unwrap().step_request(dir).unwrap();
+                let q = w.query(r, 0).unwrap();
+                w.submit_search(q, None, &c);
+            }
+            assert!(w.queued.is_some());
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab_mut().unwrap();
+            let a = if back { 2 } else { 0 };
+            assert_eq!(t.position.selection.unwrap().cursor, a);
+            assert_eq!(t.search.hit.unwrap().start(), a);
+            assert_eq!(t.step_request(false), Some(Next(a + 1)));
+        }
+    }
+    #[test]
+    fn search_pages_require_the_original_list_and_count() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(130, vec![0xaa], AddressUnit::Byte, &c).unwrap();
+        w.active_tab_mut().unwrap().search.text = "aa".into();
+        let run = |w: &mut Workspace, r, offset| {
+            let q = w.query(r, offset).unwrap();
+            w.submit_search(q, None, &c);
+            pump(w, &c, |w| !w.busy());
+        };
+        run(&mut w, All, 0);
+        let more = Page {
+            start: 128,
+            reverse: false,
+            limit: 2,
+        };
+        let stale = w.query(more, 128).unwrap();
+        run(&mut w, All, 0);
+        w.submit_search(stale, None, &c);
+        assert!(!w.busy());
+        run(&mut w, more, 128);
+        assert_eq!(
+            w.active_tab().unwrap().search.list.as_ref().unwrap().starts,
+            [128, 129]
+        );
+        run(
+            &mut w,
+            Page {
+                start: 127,
+                reverse: true,
+                limit: 128,
+            },
+            0,
+        );
+        // Simulate a page returning fewer starts than the previous count promised.
+        for start in [129, 130] {
+            run(
+                &mut w,
+                Page {
+                    start,
+                    reverse: false,
+                    limit: 2,
+                },
+                128,
+            );
+            let s = &w.active_tab().unwrap().search;
+            assert!(s.list.is_none() && s.hit.is_none());
+            assert!(!s.status.get(Lang::En).is_empty());
+            run(&mut w, All, 0);
+        }
+    }
+    #[test]
+    fn search_and_view_failures_survive_invalidation_once() {
+        let tmp = Temp::new();
+        let mut w = Workspace::default();
+        let c = egui::Context::default();
+        open(&mut w, tmp.file("sample.bin", &[1]), Default::default(), &c);
+        let q = w.query(bineditor_tool_core::SearchRequest::All, 0).unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.error = Some(ReadFailure::Failed(msg!(
+            "讀取失敗 view-error",
+            "Read failed view-error"
+        )));
+        let job = task(&c, "failed-search", |_| {
+            Err(bineditor_tool_core::SearchFailure {
+                error: Error::SourceCheck(std::io::Error::other("scan-error")),
+                verification: None,
+            })
+        })
+        .unwrap();
+        w.searching = Some(search::Running { query: q, job });
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.active_tab().unwrap().invalid);
+        w.request_close(Close::Page(q.id));
+        for l in [Lang::Zh, Lang::En] {
+            let m = w.failure.as_ref().unwrap().get(l);
+            for e in ["view-error", "scan-error"] {
+                assert_eq!(m.matches(e).count(), 1);
+            }
+            assert_eq!(m.matches("sample.bin").count(), 2);
+        }
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn search_rejects_completed_hit_after_failed_view_verification() {
+        let tmp = Temp::new();
+        let p = tmp.file("paged.bin", &[0, 0xaa]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, p.clone(), Default::default(), &c);
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        t.search.fixed = Some(ByteRange::new(0, 2).unwrap());
+        let q = w
+            .query(bineditor_tool_core::SearchRequest::Next(0), 0)
+            .unwrap();
+        w.submit_search(q, None, &c);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !w.searching.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        let key = Demand {
+            serial: w.next_id(),
+            id: q.id,
+            version: 0,
+            range: ByteRange::new(0, 2).unwrap(),
+            count: None,
+            cursor: None,
+        };
+        let t = w.active_tab_mut().unwrap();
+        let mut doc = t.doc.take().unwrap();
+        // Model a primary short read accompanied by an independently failed final check.
+        fs::write(p, []).unwrap();
+        assert!(doc.read_range(key.range).is_err());
+        assert!(doc.source_invalid());
+        let job = task(&c, "failed-view", move |_| ReadResult {
+            doc,
+            result: Err(Error::IncompleteRead {
+                expected: 1048576,
+                actual: 0,
+            }),
+        })
+        .unwrap();
+        w.reading = Some(Reading { key, job });
+        while !w.reading_finished_for_test() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        w.poll(&c);
+        let t = w.active_tab().unwrap();
+        assert!(t.invalid && t.search.hit.is_none());
+        assert_eq!(t.position.selection.unwrap().cursor, 0);
+        assert!(t.error.as_ref().unwrap().get(Lang::En).contains("1048576"));
+    }
+
     fn data(t: &Tab) -> Vec<u8> {
         (t.position.bounds.start()..t.position.bounds.end())
             .map(|b| match t.cell(b) {

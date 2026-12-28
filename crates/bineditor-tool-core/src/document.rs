@@ -723,6 +723,12 @@ impl Document {
             _ => None,
         }
     }
+    /// A paged read can fail before its final source check also fails.
+    /// The read error remains primary, but the document can no longer be used.
+    pub fn source_invalid(&self) -> bool {
+        matches!(&self.storage, Storage::Paged(p) if p.invalid())
+    }
+
     pub fn read_stats(&self) -> ReadStats {
         match &self.storage {
             Storage::Paged(p) => p.stats(),

@@ -22,6 +22,9 @@ pub(crate) struct List {
     pub length: u64,
 }
 impl Search {
+    pub fn control_key(&self) -> (u64, u64) {
+        (self.generation, self.intent)
+    }
     pub fn changed(&mut self) {
         self.generation = operation_id();
         self.hit = None;
@@ -117,6 +120,7 @@ pub(crate) struct Query {
     range: ByteRange,
     request: SearchRequest,
     offset: u64,
+    page_of: Option<u64>,
 }
 impl Query {
     fn source_valid(&self, t: &Tab) -> bool {
@@ -125,6 +129,9 @@ impl Query {
     fn valid(&self, t: &Tab) -> bool {
         self.source_valid(t)
             && self.generation == t.search.generation
+            && self
+                .page_of
+                .is_none_or(|id| t.search.list.as_ref().is_some_and(|l| l.id == id))
             && !t.search.stale
             && self.range == t.search.fixed.unwrap_or(t.position.bounds)
     }
@@ -193,6 +200,10 @@ impl Workspace {
             range: t.search.fixed.unwrap_or(t.position.bounds),
             request,
             offset,
+            page_of: match request {
+                SearchRequest::Page { .. } => Some(t.search.list.as_ref()?.id),
+                _ => None,
+            },
         };
         if self
             .searching
@@ -328,7 +339,11 @@ impl Workspace {
         t.search_busy = false;
         let source = t.source_label();
         let valid = q.valid(t);
-        let notify = jump && t.search.intent == q.intent;
+        // A queued step owns the next jump. Moving now would look like a
+        // manual selection to that step. Withdrawal leaves the first jump intact.
+        let next_step = matches!(&self.queued, Some(Waiting { action: Action::Search(next), .. })
+            if next.valid(t) && matches!(next.request, SearchRequest::Next(_) | SearchRequest::Previous(_)));
+        let notify = jump && !next_step && t.search.intent == q.intent;
         let s = &mut t.search;
         match result {
             Err(_) => self.unseen_transfer_failure(msg!(
@@ -369,6 +384,9 @@ impl Workspace {
                 let invalid = matches!(error, Error::SourceChanged | Error::SourceCheck(_))
                     || verification.is_some();
                 if invalid {
+                    // invalidate clears the tab message. Preserve an independent
+                    // visible read failure unless close already reported it.
+                    let pending = t.report_read_failure();
                     t.invalidate();
                     t.error = Some(ReadFailure::Reported(msg!(
                         "來源失效，請關閉再開",
@@ -378,6 +396,9 @@ impl Workspace {
                         && r.key.id == q.id
                     {
                         r.job.cancel()
+                    }
+                    if let Some(error) = pending {
+                        self.unseen_transfer_failure(error)
                     }
                 } else if valid {
                     s.status = msg!("搜尋失敗，請重試", "Search failed. Retry.")
@@ -400,20 +421,34 @@ impl Workspace {
                         .total
                         .or_else(|| s.list.as_ref().map(|l| l.total))
                         .unwrap_or(0);
-                    s.status = if total == 0 {
-                        msg!("找不到", "No matches")
-                    } else if total == 1 {
-                        msg!("共 1 筆", "1 match")
+                    let page = bineditor_tool_core::SEARCH_PAGE as u64;
+                    // Same-length writes may evade metadata checks. Never pair
+                    // a short batch with a previous count or continue from it.
+                    if !q.offset.is_multiple_of(page)
+                        || (q.page_of.is_some() && q.offset >= total)
+                        || r.starts.len() as u64 != total.saturating_sub(q.offset).min(page)
+                    {
+                        s.changed();
+                        s.status = msg!(
+                            "結果已變更，請重新搜尋或重開檔案",
+                            "Results changed. Search again or reopen the file."
+                        );
                     } else {
-                        msg!("共 {total} 筆", "{total} matches")
-                    };
-                    s.list = Some(List {
-                        id: operation_id(),
-                        starts: r.starts,
-                        total,
-                        offset: q.offset,
-                        length: r.length,
-                    });
+                        s.status = if total == 0 {
+                            msg!("找不到", "No matches")
+                        } else if total == 1 {
+                            msg!("共 1 筆", "1 match")
+                        } else {
+                            msg!("共 {total} 筆", "{total} matches")
+                        };
+                        s.list = Some(List {
+                            id: operation_id(),
+                            starts: r.starts,
+                            total,
+                            offset: q.offset,
+                            length: r.length,
+                        });
+                    }
                 } else if let Some(&a) = r.starts.first() {
                     if notify {
                         t.locate(ByteRange::from_len(a, r.length).unwrap())

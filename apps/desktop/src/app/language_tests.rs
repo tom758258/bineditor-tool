@@ -770,3 +770,76 @@ fn search_step_reopens_only_for_current_invalid_input() {
         assert_eq!(h.tab().content_version(), 0);
     }
 }
+
+#[test]
+fn search_typing_keeps_focus_through_background_open() {
+    use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+    for repeat in [false, true] {
+        let mut h = EditUi::new();
+        let a = h.open("A.bin", &[1], false);
+        let path = h.temp.0.join("B.bin");
+        if repeat {
+            h.open("B.bin", &[2], false);
+            h.app.ws.switch(a);
+            h.frame(vec![]);
+        } else {
+            std::fs::write(&path, [2]).unwrap();
+        }
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, repeat);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.typing(Key::A, "a");
+        assert!(h.app.owns_search(&h.ctx));
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.typing(Key::B, "b");
+        h.typing(Key::C, "c");
+        assert_eq!(h.app.ws.active, Some(a));
+        assert!(h.app.owns_search(&h.ctx));
+        assert_eq!(h.tab().search.text, "abc");
+        let b = &h.app.ws.tabs[1];
+        assert_eq!(b.cell(0), Cell::Data(2));
+        assert_eq!(b.content_version(), 0);
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+    }
+}
+
+#[test]
+fn search_controls_reject_interrupted_clicks() {
+    let mut h = EditUi::new();
+    let a = h.open("A.bin", &[0, 0xaa], false);
+    h.app.ws.active_tab_mut().unwrap().search.text = "aa".into();
+    h.open("B.bin", &[0, 0xbb], false);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("bb".into())]);
+    h.frame(vec![]);
+    for label in ["Use current selection", "Next", "List all"] {
+        let pos = find_text(&h.frame(vec![]), label).unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        if label == "Next" {
+            h.frame_with_focus(vec![], false);
+            h.frame(vec![]);
+        } else {
+            h.key(Key::Tab, EditUi::ctrl(), None);
+        }
+        h.frame(vec![button(false)]);
+        h.frame(vec![]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        let s = &h.tab().search;
+        assert!(
+            s.fixed.is_none() && s.hit.is_none() && s.list.is_none(),
+            "{label}"
+        );
+    }
+    assert_ne!(h.app.ws.active, Some(a));
+    h.click("Next");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().search.hit.unwrap().start(), 1);
+}

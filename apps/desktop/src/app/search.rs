@@ -191,7 +191,8 @@ impl App {
                 .map(|p| self.ws.work_path(p));
             let t = self.ws.active_tab_mut().unwrap();
             let mut locate = None;
-            egui::Window::new(l.text("搜尋 HEX", "Find HEX"))
+            let mut editing = focus;
+            let window = egui::Window::new(l.text("搜尋 HEX", "Find HEX"))
                 .id(Id::unique("search-window"))
                 .open(&mut open)
                 .collapsible(false)
@@ -199,29 +200,39 @@ impl App {
                 .default_pos(egui::pos2((screen.right() - 395.).max(8.), 76.))
                 .max_width((screen.width() - 40.).max(200.))
                 .max_height((screen.height() - 105.).max(100.))
-                .vscroll(true)
-                .show(ctx, |ui| {
-                    ui.set_min_width(260.);
-                    ui.add(
-                        egui::Label::new(name.unwrap_or_else(|| t.name().get(l).to_owned()))
-                            .truncate(),
-                    )
-                    .on_hover_text(t.source_label().get(l));
-                    let s = &mut t.search;
-                    let field = transfer_dialog::show_field(
-                        ui,
-                        egui::TextEdit::multiline(&mut s.text)
-                            .id(id)
-                            .hint_text("AA 55 AA")
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if focus {
-                        field.response.request_focus()
-                    }
-                    if field.response.changed() {
-                        s.changed()
-                    }
+                .vscroll(true);
+            window.show(ctx, |ui| {
+                ui.set_min_width(260.);
+                ui.add(
+                    egui::Label::new(name.unwrap_or_else(|| t.name().get(l).to_owned())).truncate(),
+                )
+                .on_hover_text(t.source_label().get(l));
+                let s = &mut t.search;
+                let field = transfer_dialog::show_field(
+                    ui,
+                    egui::TextEdit::multiline(&mut s.text)
+                        .id(id)
+                        .hint_text("AA 55 AA")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                );
+                if focus {
+                    field.response.request_focus()
+                }
+                editing |= field.response.changed()
+                    || field.response.gained_focus()
+                    || field.response.clicked()
+                    || (field.response.has_focus() && self.ime);
+                if field.response.changed() {
+                    s.changed()
+                }
+                let controls = (
+                    self.gesture_epoch,
+                    id,
+                    s.control_key(),
+                    t.position.selection.map(|v| (v.anchor, v.cursor)),
+                );
+                ui.push_id(controls, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .selectable_label(s.fixed.is_none(), l.text("全檔", "Whole file"))
@@ -285,6 +296,8 @@ impl App {
                     ui.label(s.status.get(l));
                     if let Some(list) = &s.list
                         && list.total > 0
+                        && let (Some(&first), Some(&last)) =
+                            (list.starts.first(), list.starts.last())
                     {
                         ui.push_id((self.gesture_epoch, list.id), |ui| {
                             let end = list.offset + list.starts.len() as u64;
@@ -312,14 +325,9 @@ impl App {
                                         l.text("上一頁", "Back"),
                                         list.offset.saturating_sub(k),
                                         true,
-                                        list.starts[0].saturating_sub(1),
+                                        first.saturating_sub(1),
                                     ),
-                                    (
-                                        l.text("下一頁", "More"),
-                                        end,
-                                        false,
-                                        list.starts.last().unwrap() + 1,
-                                    ),
+                                    (l.text("下一頁", "More"), end, false, last + 1),
                                     (
                                         l.text("末頁", "Last"),
                                         (list.total - 1) / k * k,
@@ -379,9 +387,13 @@ impl App {
                         });
                     }
                 });
+            });
             if let Some(range) = locate {
                 t.locate(range);
                 self.focus_grid = true
+            }
+            if editing {
+                self.ws.retain_edit_focus();
             }
             if !open {
                 self.close_search(ctx);
