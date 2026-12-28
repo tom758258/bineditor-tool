@@ -3710,28 +3710,57 @@ mod tests {
         assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(4));
         h.key(Key::F7, Modifiers::NONE, None);
         assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(4));
-        for key in [
-            Key::V,
-            Key::H,
-            Key::I,
-            Key::R,
-            Key::Z,
-            Key::Y,
-            Key::X,
-            Key::S,
-            Key::E,
-        ] {
-            h.key(key, EditUi::ctrl(), None);
-            assert!(!h.app.modal(), "unexpected edit modal for {key:?}");
+        let initial_history = h.app.ws.history_summary();
+        let initial_clipboard = "91";
+        h.app.ws.test_clipboard(Some(initial_clipboard), false);
+        for side in ["A", "B"] {
+            h.click(side);
+            for key in [
+                Key::V,
+                Key::H,
+                Key::I,
+                Key::R,
+                Key::Z,
+                Key::Y,
+                Key::X,
+                Key::S,
+                Key::E,
+                Key::F2,
+            ] {
+                h.key(key, EditUi::ctrl(), None);
+                assert!(!h.app.modal(), "unexpected edit modal {side} {key:?}");
+            }
+            for key in [Key::Z, Key::S, Key::F2] {
+                h.key(key, EditUi::ctrl() | Modifiers::SHIFT, None);
+                assert!(
+                    !h.app.modal(),
+                    "unexpected modified shortcut {side} {key:?}"
+                );
+            }
+            for key in [
+                Key::Insert,
+                Key::Delete,
+                Key::Enter,
+                Key::A,
+                Key::F,
+                Key::Backspace,
+                Key::F2,
+            ] {
+                h.key(key, Modifiers::NONE, None);
+                assert!(!h.app.modal());
+            }
+            h.key(Key::F2, Modifiers::SHIFT, None);
+            h.frame(vec![
+                egui::Event::Cut,
+                egui::Event::Paste("80".into()),
+                egui::Event::Text("AA".into()),
+            ]);
+            assert_eq!(h.app.ws.history_summary(), initial_history);
+            assert_eq!(
+                h.app.ws.clipboard_text().as_deref(),
+                Some(initial_clipboard)
+            );
         }
-        for key in [Key::Insert, Key::Delete, Key::Enter, Key::A, Key::F] {
-            h.key(key, Modifiers::NONE, None);
-            assert!(!h.app.modal());
-        }
-        h.frame(vec![
-            egui::Event::Paste("80".into()),
-            egui::Event::Text("AA".into()),
-        ]);
         assert_eq!(
             h.app
                 .ws
@@ -3750,6 +3779,137 @@ mod tests {
         h.frame(vec![]);
         assert!(h.app.ws.comparison().is_none());
         assert_eq!(h.app.ws.tabs.len(), 2);
+    }
+
+    #[test]
+    fn actual_comparison_pair_open_cancel_format_and_duplicate() {
+        let mut h = EditUi::new();
+        let a = h.open("first.bin", &[0x11, 0x22], false);
+        assert!(h.app.ws.type_byte(0, 0x33, 0, &h.ctx));
+        let version = h.app.ws.active_tab().unwrap().content_version();
+        h.key(Key::M, EditUi::ctrl(), None);
+        h.click("Open other file");
+        assert!(h.app.open_options.is_some());
+        h.frame(vec![]);
+        h.click("Cancel");
+        h.frame(vec![]);
+        assert!(h.app.comparison_ui.pair.is_some());
+        assert!(h.app.ws.comparison().is_none());
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        assert_eq!(h.app.ws.active_tab().unwrap().content_version(), version);
+
+        // Real open workflow, controlled result of the unavailable native
+        // picker. Preserve the pair form through a format prompt and cancel.
+        for (name, bytes, choice) in [
+            ("cancel.otp", &b"data"[..], None),
+            (
+                "bad.fpga",
+                &b":01000000AA54\n:00000001FF\n"[..],
+                Some(Format::IntelHex),
+            ),
+            ("open.otp", &b"data"[..], Some(Format::Binary)),
+            ("first.bin", &b"unused"[..], Some(Format::Binary)),
+        ] {
+            let path = h.temp.0.join(name);
+            if name != "first.bin" {
+                std::fs::write(&path, bytes).unwrap();
+            }
+            h.click("Open other file");
+            let opts = h.app.open_options.take().unwrap();
+            h.app.picker = Some(Picker {
+                join: thread::spawn(move || {
+                    Some(OpenRequest::selected(path, opts).map_err(|e| Message::error(&e)))
+                }),
+                ignored: false,
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(5);
+            while h.app.picker.is_some() || h.app.ws.opening() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < end);
+            }
+            if name != "first.bin" {
+                assert!(h.app.ws.format_prompt.is_some());
+                // Newly created modal may need an egui layout frame before
+                // the text is painted; inspect concrete shapes, never sleep.
+                let mut visible = false;
+                for _ in 0..8 {
+                    let out = h.frame(vec![]);
+                    assert!(h.app.comparison_ui.pair.as_ref().unwrap().suspended);
+                    if find_text(&out, "Intel HEX").is_some() {
+                        visible = true;
+                        break;
+                    }
+                }
+                assert!(visible, "format modal is not painted: {name}");
+                match choice {
+                    None => h.key(Key::Escape, Modifiers::NONE, None),
+                    Some(Format::IntelHex) => h.click("Intel HEX"),
+                    Some(Format::Binary) => h.click("Binary"),
+                }
+                while h.app.ws.opening() {
+                    h.frame(vec![]);
+                    assert!(std::time::Instant::now() < end);
+                }
+            }
+            h.frame(vec![]);
+            assert!(h.app.comparison_ui.pair.is_some(), "{name}");
+            assert!(h.app.ws.comparison().is_none());
+            let left = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
+            assert_eq!(left.cell(0), Cell::Data(0x33));
+            assert_eq!(left.content_version(), version);
+            assert_eq!(
+                h.app.ws.tabs.len(),
+                if matches!(name, "open.otp" | "first.bin") {
+                    2
+                } else {
+                    1
+                }
+            );
+        }
+        // The real native-picker response is simulated while its thread is
+        // held; the UI discard action revokes any late selected file.
+        let late = h.temp.0.join("late.bin");
+        std::fs::write(&late, [7]).unwrap();
+        h.click("Open other file");
+        let opts = h.app.open_options.take().unwrap();
+        let (release, held) = std::sync::mpsc::channel();
+        h.app.picker = Some(Picker {
+            join: thread::spawn(move || {
+                held.recv().unwrap();
+                Some(OpenRequest::selected(late, opts).map_err(|e| Message::error(&e)))
+            }),
+            ignored: false,
+        });
+        h.frame(vec![]);
+        h.click("Discard result");
+        assert!(h.app.picker.as_ref().unwrap().ignored);
+        release.send(()).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while h.app.picker.is_some() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, "Choose comparison files").is_some());
+        h.click("Start comparison");
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while h.app.ws.busy() || !h.app.ws.compare_valid() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert!(h.app.ws.comparison_active());
+        assert!(h.app.ws.comparison().unwrap().pair.ids.contains(&a));
+        assert_eq!(
+            h.app
+                .ws
+                .tabs
+                .iter()
+                .find(|t| t.id == a)
+                .unwrap()
+                .content_version(),
+            version
+        );
     }
 
     #[test]

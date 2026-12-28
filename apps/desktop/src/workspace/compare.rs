@@ -282,12 +282,19 @@ pub(super) enum CompareAction {
         manual_epoch: u64,
     },
 }
+#[derive(Clone, Default)]
+struct PreviousAuthority {
+    display: Option<u64>,
+    location: Option<u64>,
+    search_list: Option<u64>,
+}
 #[derive(Clone)]
 pub(super) struct CompareRequest {
     page: DocumentId,
     revision: u64,
     keys: [SourceKey; 2],
     action: CompareAction,
+    previous: PreviousAuthority,
 }
 impl CompareRequest {
     pub(super) fn related(&self, id: DocumentId) -> bool {
@@ -627,6 +634,7 @@ impl Workspace {
             revision: c.revision,
             keys: c.keys,
             action,
+            previous: PreviousAuthority::default(),
         })
     }
     fn submit_compare(&mut self, action: CompareAction, ctx: &egui::Context) {
@@ -667,7 +675,8 @@ impl Workspace {
         }
         if let Some(waiting) = &self.queued {
             if matches!(&waiting.action,Action::Compare(old) if old.same_purpose(&q)) {
-                self.queued = None;
+                let waiting = self.queued.take().unwrap();
+                self.withdraw_search_waiter(waiting);
             } else {
                 self.record_failure(msg!(
                     "已有等候工作，請先撤回",
@@ -686,9 +695,11 @@ impl Workspace {
                 location_revision,
                 ..
             } => {
+                q.previous.display = Some(c.display_revision);
                 c.display_revision = operation_id();
                 *display_revision = c.display_revision;
                 if locate.is_some() {
+                    q.previous.location = Some(c.location_revision);
                     c.location_revision = operation_id();
                     *location_revision = c.location_revision;
                 }
@@ -701,9 +712,11 @@ impl Workspace {
                 ..
             } => {
                 if matches!(query, SearchRequest::All | SearchRequest::Page { .. }) {
+                    q.previous.search_list = Some(c.searches[*side].list_revision);
                     c.searches[*side].list_revision = operation_id();
                     *list_revision = c.searches[*side].list_revision;
                 } else {
+                    q.previous.location = Some(c.location_revision);
                     c.location_revision = operation_id();
                     *location_revision = c.location_revision;
                 }
@@ -1782,9 +1795,52 @@ impl Workspace {
             .is_some_and(|c| c.page_id == q.page && c.revision == q.revision)
         {
             let c = self.comparison.as_mut().unwrap();
-            if matches!(q.action, CompareAction::Full) {
-                c.needs_retry = true;
-                c.status = msg!("比較已撤回", "Comparison withdrawn");
+            // A waiting request has reserved publication authority but has
+            // not executed. Restore only its still-owned reservations. Any
+            // intervening manual change, list rebuild or source invalidation
+            // has different authority and is never undone by withdrawal.
+            match q.action {
+                CompareAction::Full => {
+                    c.needs_retry = true;
+                    c.status = msg!("比較已撤回", "Comparison withdrawn");
+                }
+                CompareAction::Page {
+                    display_revision,
+                    location_revision,
+                    locate,
+                    ..
+                } => {
+                    if c.display_revision == display_revision
+                        && let Some(previous) = q.previous.display
+                    {
+                        c.display_revision = previous;
+                    }
+                    if locate.is_some()
+                        && c.location_revision == location_revision
+                        && let Some(previous) = q.previous.location
+                    {
+                        c.location_revision = previous;
+                    }
+                }
+                CompareAction::Search {
+                    side,
+                    generation,
+                    list_revision,
+                    location_revision,
+                    ..
+                } if c.searches[side].generation == generation => {
+                    if c.searches[side].list_revision == list_revision
+                        && let Some(previous) = q.previous.search_list
+                    {
+                        c.searches[side].list_revision = previous;
+                    }
+                    if c.location_revision == location_revision
+                        && let Some(previous) = q.previous.location
+                    {
+                        c.location_revision = previous;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -2332,6 +2388,151 @@ mod tests {
         }
     }
     #[test]
+    fn comparison_independent_page_intent_same_target_wait_and_withdraw() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let changed = (0..601).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+        for first_locates in [false, true] {
+            for choice in ["wait", "return", "withdraw", "manual"] {
+                let mut w = Workspace::default();
+                let a = open(&mut w, &ctx, &temp, "a.bin", &vec![0; 1202], false);
+                let b = open(&mut w, &ctx, &temp, "b.bin", &changed, false);
+                scan(
+                    &mut w,
+                    &ctx,
+                    Pair {
+                        ids: [a, b],
+                        bases: [0, 0],
+                    },
+                );
+                w.compare_flip(false, &ctx);
+                pump(&mut w, &ctx, |w| !w.busy());
+                w.compare_locate(399);
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(798));
+                for _ in 0..2 {
+                    w.compare_flip(false, &ctx);
+                    pump(&mut w, &ctx, |w| !w.busy());
+                }
+                assert_eq!(w.comparison().unwrap().shown_page().unwrap().0, 600);
+                // No polling between requests: the first owns the actual job
+                // even if its thread returned. Same target from two distinct
+                // origin pages and directions must not be deduplicated.
+                if first_locates {
+                    w.compare_nav(false, &ctx);
+                    w.compare_flip(true, &ctx);
+                } else {
+                    w.compare_flip(true, &ctx);
+                    w.compare_nav(false, &ctx);
+                }
+                assert!(w.comparison_pending().is_some());
+                if choice == "return" {
+                    w.answer_compare(None, &ctx);
+                } else {
+                    w.answer_compare(Some(false), &ctx);
+                    assert!(w.queued.is_some());
+                    if choice == "withdraw" {
+                        let serial = w.queued.as_ref().unwrap().serial;
+                        w.withdraw(serial);
+                    } else if choice == "manual" {
+                        let s = &mut w.comparison.as_mut().unwrap().view;
+                        let old = (s.selection_epoch, s.manual_epoch, s.location_epoch);
+                        s.choose(777, false);
+                        w.compare_changed_manually(old.0, old.1, old.2);
+                    }
+                }
+                pump(&mut w, &ctx, |w| !w.busy() && w.queued.is_none());
+                let c = w.comparison().unwrap();
+                assert_eq!(
+                    c.shown_page().unwrap().0,
+                    400,
+                    "first_locates={first_locates}, choice={choice}"
+                );
+                let expected = if choice == "manual" {
+                    777
+                } else if first_locates || choice == "wait" {
+                    800
+                } else {
+                    798
+                };
+                assert_eq!(
+                    c.view.cursor,
+                    Some(expected),
+                    "first_locates={first_locates}, choice={choice}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn comparison_waiting_search_keeps_prior_authority_unless_manually_revoked() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let bytes = (0..401).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &vec![0; 802], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &bytes, false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        let c = w.comparison.as_mut().unwrap();
+        c.view.set_side(1);
+        c.searches[1].text = "FF".into();
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .offset,
+            0
+        );
+        w.compare_search_page(PageAction::More, &ctx);
+        w.compare_search_page(PageAction::Last, &ctx);
+        assert!(w.comparison_pending().is_some());
+        w.answer_compare(Some(false), &ctx);
+        // Replace a waiting same-purpose request without starting it, then
+        // withdraw. The original list publication must still be accepted.
+        w.compare_search_page(PageAction::Last, &ctx);
+        let waiting = w.queued.as_ref().unwrap().serial;
+        w.withdraw(waiting);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[1]
+                .list
+                .as_ref()
+                .unwrap()
+                .offset,
+            128
+        );
+        for manually_revoke in [false, true] {
+            let c = w.comparison.as_mut().unwrap();
+            c.view.choose(9, false);
+            c.searches[1].hit = None;
+            w.compare_search_step(false, &ctx);
+            w.compare_search_step(true, &ctx);
+            assert!(w.comparison_pending().is_some());
+            w.answer_compare(Some(false), &ctx);
+            if manually_revoke {
+                let s = &mut w.comparison.as_mut().unwrap().view;
+                let prior = (s.selection_epoch, s.manual_epoch, s.location_epoch);
+                s.choose(7, false);
+                w.compare_changed_manually(prior.0, prior.1, prior.2);
+            }
+            let waiting = w.queued.as_ref().unwrap().serial;
+            w.withdraw(waiting);
+            pump(&mut w, &ctx, |w| !w.busy());
+            assert_eq!(
+                w.comparison().unwrap().view.cursor,
+                Some(if manually_revoke { 7 } else { 10 })
+            );
+        }
+    }
+    #[test]
     fn comparison_source_work_protection_cancel_wait_and_restart() {
         let c = egui::Context::default();
         let temp = super::super::tests::Temp::new();
@@ -2545,6 +2746,57 @@ mod tests {
         w.compare_retry(&c);
         pump(&mut w, &c, |w| !w.busy());
         verify_views(&mut w, &c);
+    }
+    #[test]
+    fn comparison_progress_threshold_and_cancel_recovery() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[1, 2, 3], true);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[1, 9], true);
+        w.accept_pair(
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+            &ctx,
+        )
+        .unwrap();
+        let sig = w.comparing.as_ref().unwrap().job.signal.clone();
+        // Hold result collection, not wall clock; threshold deterministic
+        // even when the actual worker already returned.
+        assert!(
+            w.compare_progress(sig.since + Duration::from_millis(299))
+                .is_none()
+        );
+        let p = w
+            .compare_progress(sig.since + Duration::from_millis(300))
+            .unwrap();
+        assert_eq!(p.id, sig.id);
+        assert!(p.source.contains("a.bin") && p.source.contains("b.bin"));
+        assert_eq!(p.elapsed, Duration::from_millis(300));
+        assert!(!p.cancelling);
+        let old_lang = w.lang;
+        w.lang = if old_lang == Lang::En {
+            Lang::Zh
+        } else {
+            Lang::En
+        };
+        let translated = w
+            .compare_progress(sig.since + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(translated.id, p.id);
+        assert_ne!(translated.operation, p.operation);
+        w.cancel_compare_job();
+        w.cancel_compare_job();
+        assert!(w.compare_progress(sig.since).unwrap().cancelling);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert!(w.compare_progress(Instant::now()).is_none());
+        assert!(w.comparison().unwrap().needs_retry);
+        assert!(w.tabs.iter().all(|t| t.doc.is_some() && !t.search_busy));
+        w.compare_retry(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
     }
     #[test]
     fn comparison_copy_pending_close_return_and_stale_pair() {
