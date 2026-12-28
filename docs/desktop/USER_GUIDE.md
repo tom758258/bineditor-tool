@@ -295,13 +295,17 @@ To replace the fixed range, choose **Use current selection** again. An edit
 clears the results and requires a fresh fixed range. Reopen a paged BIN if
 its identity or metadata checks fail. Same-length changes with restored
 timestamps may escape detection.
-If a page has fewer matches than expected in a paged BIN, the editor hides
+If a page in a paged BIN contradicts the known count or order of matches, the editor hides
 the old data and results. Close and reopen the file before searching again.
 
 When busy, return, wait to search, or cancel the current job first when allowed.
 A new search can replace a waiting search on the same tab. While the worker
 runs and finishes, you can scroll and switch tabs but cannot edit its source.
-F3 still works after you close the search window.
+A waiting page request keeps its original destination. If you rebuild the list,
+choose the page again. Manual navigation or scrolling prevents a pending match
+from moving the cursor. “Cursor unchanged” means the address was found but the
+editor kept your position. After switching back to the app, click Search again
+to confirm a pending prompt. F3 still works after you close the search window.
 
 ## Navigate and select
 

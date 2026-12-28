@@ -186,6 +186,7 @@ pub(crate) fn draw(
     let row = line * if below { 2.0 } else { 1.0 };
     let rows = ((height - header) / row).floor().max(1.0) as u64;
     // Normal size can be zero rows for empty input; no virtual cell is selectable.
+    tab.observe_position();
     let previously_visible = tab.position.selection.is_some_and(|selection| {
         let row = selection.cursor / 16;
         row >= tab.position.top && row < tab.position.top.saturating_add(tab.visible_rows)
@@ -232,8 +233,8 @@ pub(crate) fn draw(
         } else if x + cell > tab.position.horizontal + available {
             tab.position.horizontal = (x + cell - available).clamp(0.0, max_x);
         }
-        tab.match_column_revealed();
     }
+    tab.layout_adjusted();
     layout.offset = tab.position.horizontal;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
     if focus {

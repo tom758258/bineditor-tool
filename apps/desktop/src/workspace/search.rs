@@ -11,16 +11,127 @@ pub(crate) struct Search {
     pub status: Message,
     generation: u64,
     intent: u64,
+    focus: u64,
     selection: Option<Selection>,
     scroll: Option<(u64, f32)>,
 }
 pub(crate) struct List {
+    session: u64,
     pub id: u64,
     pub offset: u64,
     pub total: u64,
     pub starts: Vec<u64>,
     pub length: u64,
 }
+const PAGE: u64 = bineditor_tool_core::SEARCH_PAGE as u64;
+#[derive(Clone, Copy)]
+pub(crate) enum PageAction {
+    First,
+    Back,
+    More,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageOrigin {
+    session: u64,
+    total: u64,
+    length: u64,
+    offset: u64,
+    first: u64,
+    last: u64,
+}
+
+fn valid_batch(starts: &[u64], offset: u64, total: u64, length: u64, range: ByteRange) -> bool {
+    length != 0
+        && offset.is_multiple_of(PAGE)
+        && (offset < total || (offset == 0 && total == 0))
+        && starts.len() as u64 == (total - offset).min(PAGE)
+        && starts.windows(2).all(|w| w[0] < w[1])
+        && starts
+            .iter()
+            .all(|&a| a >= range.start() && a.checked_add(length).is_some_and(|e| e <= range.end()))
+}
+
+impl List {
+    fn origin(&self, range: ByteRange) -> Option<PageOrigin> {
+        if !valid_batch(&self.starts, self.offset, self.total, self.length, range) {
+            return None;
+        }
+        Some(PageOrigin {
+            session: self.session,
+            total: self.total,
+            length: self.length,
+            offset: self.offset,
+            first: *self.starts.first()?,
+            last: *self.starts.last()?,
+        })
+    }
+    pub fn page_target(
+        &self,
+        action: PageAction,
+        range: ByteRange,
+    ) -> Option<(SearchRequest, u64)> {
+        self.origin(range)?.target(action, range)
+    }
+}
+impl PageOrigin {
+    fn target(self, action: PageAction, range: ByteRange) -> Option<(SearchRequest, u64)> {
+        use PageAction::*;
+        let (offset, reverse, start) = match action {
+            First => (0, false, range.start()),
+            Back if self.first > range.start() => (
+                self.offset.checked_sub(PAGE)?,
+                true,
+                self.first.checked_sub(1)?,
+            ),
+            Back => return None,
+            More => (
+                self.offset.checked_add(PAGE)?,
+                false,
+                self.last.checked_add(1)?,
+            ),
+            Last => (
+                self.total.checked_sub(1)? / PAGE * PAGE,
+                true,
+                range.end().checked_sub(1)?,
+            ),
+        };
+        if offset == self.offset || offset >= self.total {
+            return None;
+        }
+        let limit = usize::try_from((self.total - offset).min(PAGE)).ok()?;
+        Some((
+            SearchRequest::Page {
+                start,
+                reverse,
+                limit,
+            },
+            offset,
+        ))
+    }
+    fn accepts(self, range: ByteRange, request: SearchRequest, offset: u64) -> bool {
+        use PageAction::*;
+        [First, Back, More, Last]
+            .into_iter()
+            .any(|a| self.target(a, range) == Some((request, offset)))
+    }
+    // Compare ranks, not the ends of matches. Overlapping patterns are legal.
+    fn ordered(self, offset: u64, starts: &[u64]) -> bool {
+        if offset > self.offset {
+            let gap = offset - self.offset - (self.total - self.offset).min(PAGE) + 1;
+            starts[0].checked_sub(self.last).is_some_and(|d| d >= gap)
+        } else if offset < self.offset {
+            let gap = self.offset - offset - starts.len() as u64 + 1;
+            self.first
+                .checked_sub(*starts.last().unwrap())
+                .is_some_and(|d| d >= gap)
+        } else {
+            false
+        }
+    }
+}
+
 impl Search {
     pub fn control_key(&self) -> (u64, u64) {
         (self.generation, self.intent)
@@ -40,13 +151,16 @@ impl Search {
         self.hit = None;
         self.interrupt();
     }
+    pub fn lose_focus(&mut self) {
+        self.focus = operation_id()
+    }
     pub fn interrupt(&mut self) {
         self.intent = operation_id()
     }
 }
 
 impl Tab {
-    fn observe_position(&mut self) {
+    pub fn observe_position(&mut self) {
         let s = &mut self.search;
         let scroll = (self.position.top, self.position.horizontal);
         if self.position.selection != s.selection {
@@ -82,10 +196,8 @@ impl Tab {
         self.search.hit = Some(range);
         self.search.status = msg!("找到 · 0x{:X}", "Match · 0x{:X}", range.start());
     }
-    pub fn match_column_revealed(&mut self) {
-        if self.search.hit.is_some() && self.search.selection == self.position.selection {
-            self.search.scroll = Some((self.position.top, self.position.horizontal));
-        }
+    pub fn layout_adjusted(&mut self) {
+        self.search.scroll = Some((self.position.top, self.position.horizontal));
     }
     pub fn step_request(&mut self, back: bool) -> Option<SearchRequest> {
         self.observe_position();
@@ -128,21 +240,67 @@ pub(crate) struct Query {
     version: u64,
     generation: u64,
     intent: u64,
+    focus: u64,
     range: ByteRange,
     request: SearchRequest,
     offset: u64,
-    page_of: Option<u64>,
+    page_of: Option<PageOrigin>,
 }
 impl Query {
     fn source_valid(&self, t: &Tab) -> bool {
         !t.invalid && self.id == t.id && self.core == t.core_id && self.version == t.version
     }
+    fn same_goal(self, other: Self) -> bool {
+        match (self.page_of, other.page_of) {
+            (Some(a), Some(b)) => {
+                self.id == other.id && a.session == b.session && self.offset == other.offset
+            }
+            _ => self == other,
+        }
+    }
+    fn consistent(self, result: &SearchResult, current: Option<&List>) -> bool {
+        let Some(origin) = self.page_of else {
+            return self.request != SearchRequest::All
+                || result
+                    .total
+                    .is_some_and(|n| valid_batch(&result.starts, 0, n, result.length, self.range));
+        };
+        let SearchRequest::Page { start, reverse, .. } = self.request else {
+            return false;
+        };
+        let starts = &result.starts;
+        if result.total.is_some()
+            || result.length != origin.length
+            || !valid_batch(starts, self.offset, origin.total, result.length, self.range)
+            || !origin.ordered(self.offset, starts)
+            || (if reverse {
+                *starts.last().unwrap() > start
+            } else {
+                starts[0] < start
+            })
+        {
+            return false;
+        }
+        current
+            .filter(|l| l.session == origin.session)
+            .is_none_or(|l| {
+                if l.offset == self.offset {
+                    l.starts == *starts
+                } else {
+                    l.origin(self.range)
+                        .is_some_and(|o| o.ordered(self.offset, starts))
+                }
+            })
+    }
     fn valid(&self, t: &Tab) -> bool {
         self.source_valid(t)
             && self.generation == t.search.generation
-            && self
-                .page_of
-                .is_none_or(|id| t.search.list.as_ref().is_some_and(|l| l.id == id))
+            && self.page_of.is_none_or(|o| {
+                o.accepts(self.range, self.request, self.offset)
+                    && t.search.list.as_ref().is_some_and(|l| {
+                        l.session == o.session && l.total == o.total && l.length == o.length
+                    })
+            })
             && !t.search.stale
             && self.range == t.search.fixed.unwrap_or(t.position.bounds)
     }
@@ -208,24 +366,24 @@ impl Workspace {
             version: t.version,
             generation: t.search.generation,
             intent: t.search.intent,
+            focus: t.search.focus,
             range: t.search.fixed.unwrap_or(t.position.bounds),
             request,
             offset,
             page_of: match request {
-                SearchRequest::Page { limit, .. } => {
-                    let list = t.search.list.as_ref()?;
-                    let page = bineditor_tool_core::SEARCH_PAGE as u64;
-                    if !offset.is_multiple_of(page)
-                        || offset >= list.total
-                        || limit as u64 != (list.total - offset).min(page)
-                    {
-                        return None;
-                    }
-                    Some(list.id)
-                }
-                _ => None,
+                SearchRequest::Page { .. } => Some(
+                    t.search
+                        .list
+                        .as_ref()?
+                        .origin(t.search.fixed.unwrap_or(t.position.bounds))?,
+                ),
+                _ if offset == 0 => None,
+                _ => return None,
             },
         };
+        if !q.valid(t) {
+            return None;
+        }
         if self.running_query(q) && self.queued.as_ref().and_then(Waiting::search_id) != Some(q.id)
         {
             return None;
@@ -234,7 +392,7 @@ impl Workspace {
             action: Action::Search(old),
             ..
         }) = &self.queued
-            && q == *old
+            && q.same_goal(*old)
         {
             return None;
         }
@@ -246,13 +404,49 @@ impl Workspace {
     fn running_query(&self, q: Query) -> bool {
         self.searching
             .as_ref()
-            .is_some_and(|w| w.query == q && !w.job.signal.cancelled())
+            .is_some_and(|w| w.query.same_goal(q) && !w.job.signal.cancelled())
+    }
+    pub fn reject_stale(&mut self, q: Query) -> bool {
+        let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id) else {
+            return true;
+        };
+        if q.valid(t) {
+            return false;
+        }
+        if !t.invalid && !t.search.stale {
+            t.search.status = if q.page_of.is_some() {
+                msg!(
+                    "結果已更新，請重新選頁",
+                    "List updated. Select a page again."
+                )
+            } else {
+                msg!("搜尋已變更，請重新搜尋", "Query changed. Search again.")
+            };
+        }
+        true
+    }
+    pub fn confirm_search(&mut self, mut q: Query, replace: Option<u64>, ctx: &egui::Context) {
+        if let Some(t) = self.active_tab_mut().filter(|t| t.id == q.id) {
+            t.observe_position();
+            if q.intent == t.search.intent {
+                q.focus = t.search.focus
+            }
+        }
+        self.submit_search(q, replace, ctx)
     }
     pub fn submit_search(&mut self, q: Query, replace: Option<u64>, ctx: &egui::Context) {
-        if self.edit_blocked() || !self.tabs.iter().any(|t| q.valid(t)) {
+        if self.edit_blocked() || self.reject_stale(q) {
             return;
         }
         if replace.is_some_and(|id| self.incumbent() != Some(id) || !self.can_replace()) {
+            return;
+        }
+        if let Some(Waiting {
+            action: Action::Search(old),
+            ..
+        }) = &self.queued
+            && q.same_goal(*old)
+        {
             return;
         }
         if self.queued.as_ref().and_then(Waiting::search_id) == Some(q.id) {
@@ -293,9 +487,13 @@ impl Workspace {
         }
     }
     pub(super) fn start_search(&mut self, q: Query, ctx: &egui::Context) {
-        let Some(t) = self.tabs.iter_mut().find(|t| q.valid(t)) else {
+        if self.reject_stale(q) {
             return;
-        };
+        }
+        let t = self.tabs.iter_mut().find(|t| t.id == q.id).unwrap();
+        if q.page_of.is_some() && t.search.list.as_ref().is_some_and(|l| l.offset == q.offset) {
+            return;
+        }
         let source: SearchSource = match &t.read_source {
             Some(s) => s.clone(),
             None => t.doc.as_ref().expect("editable tab").search_source(),
@@ -337,6 +535,7 @@ impl Workspace {
         }) = &self.queued
             && !self.tabs.iter().any(|t| q.valid(t))
         {
+            self.reject_stale(*q);
             self.queued = None
         }
         // Changing the query retires its results, not the running job.
@@ -349,7 +548,7 @@ impl Workspace {
     }
     fn invalidate_search_source(&mut self, id: DocumentId) {
         let t = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
-        let pending = t.report_read_failure();
+        let pending = t.read_event();
         t.invalidate();
         t.error = Some(ReadFailure::Reported(msg!(
             "來源失效，請關閉再開",
@@ -361,7 +560,7 @@ impl Workspace {
             r.job.cancel()
         }
         if let Some(error) = pending {
-            self.unseen_transfer_failure(error)
+            self.promote_event(error)
         }
         self.retire_search();
     }
@@ -384,12 +583,13 @@ impl Workspace {
         t.search_busy = false;
         let source = t.source_label();
         let valid = q.valid(t);
-        let paged_source = t.storage == StorageKind::Paged && q.source_valid(t);
+        let same_source = q.source_valid(t);
+        let paged_source = t.storage == StorageKind::Paged && same_source;
         // Only the last accepted step should move the cursor. Withdrawal
         // leaves the first jump intact.
         let next_step = matches!(&self.queued, Some(Waiting { action: Action::Search(next), .. })
             if next.valid(t) && matches!(next.request, SearchRequest::Next(_) | SearchRequest::Previous(_)));
-        let notify = jump && !next_step && t.search.intent == q.intent;
+        let notify = jump && !next_step && t.search.intent == q.intent && t.search.focus == q.focus;
         let s = &mut t.search;
         match result {
             Err(_) => self.unseen_transfer_failure(msg!(
@@ -429,7 +629,7 @@ impl Workspace {
             })) => {
                 let invalid = matches!(error, Error::SourceChanged | Error::SourceCheck(_))
                     || verification.is_some();
-                if invalid {
+                if invalid && (same_source || t.invalid) {
                     self.invalidate_search_source(q.id);
                 } else if valid {
                     s.status = msg!("搜尋失敗，請重試", "Search failed. Retry.")
@@ -444,60 +644,50 @@ impl Workspace {
                     ))
                 }
             }
-            // Page limits are the exact counts promised by the original list.
-            // A completed short page contradicts the cached view even if a
-            // newer query or late cancellation has retired the result itself.
-            Ok(Ok(r))
-                if paged_source
-                    && matches!(q.request,
-                SearchRequest::Page { limit, .. } if r.starts.len() != limit) =>
-            {
-                self.invalidate_search_source(q.id);
-                self.unseen_transfer_failure(msg!(
-                    lang,
-                    "{} · 搜尋結果與來源不符，請關閉再開",
-                    "{} · Search results conflict with the source. Close and reopen.",
-                    source.get(lang)
-                ));
+            // Evidence of a contradiction belongs to the source even when
+            // the user has already retired this query or cancelled delivery.
+            Ok(Ok(r)) if !q.consistent(&r, s.list.as_ref()) => {
+                if paged_source {
+                    self.invalidate_search_source(q.id);
+                    self.unseen_transfer_failure(msg!(
+                        lang,
+                        "{} · 搜尋結果與來源不符，請關閉再開",
+                        "{} · Search results conflict with the source. Close and reopen.",
+                        source.get(lang)
+                    ));
+                } else if valid {
+                    s.changed();
+                    s.status = msg!("結果已變更，請重新搜尋", "Results changed. Search again.");
+                }
             }
             Ok(Ok(_)) if !valid => {}
             Ok(Ok(_)) if cancelled => s.status = msg!("已取消搜尋", "Search cancelled"),
             Ok(Ok(r)) => {
                 if matches!(q.request, SearchRequest::All | SearchRequest::Page { .. }) {
-                    let total = r
-                        .total
-                        .or_else(|| s.list.as_ref().map(|l| l.total))
-                        .unwrap_or(0);
-                    let page = bineditor_tool_core::SEARCH_PAGE as u64;
-                    // Same-length writes may evade metadata checks. Never pair
-                    // a short batch with a previous count or continue from it.
-                    if !q.offset.is_multiple_of(page)
-                        || (q.page_of.is_some() && q.offset >= total)
-                        || r.starts.len() as u64 != total.saturating_sub(q.offset).min(page)
-                    {
-                        s.changed();
-                        s.status = msg!("結果已變更，請重新搜尋", "Results changed. Search again.");
+                    let total = q.page_of.map(|o| o.total).or(r.total).unwrap();
+                    s.status = if total == 0 {
+                        msg!("找不到", "No matches")
+                    } else if total == 1 {
+                        msg!("共 1 筆", "1 match")
                     } else {
-                        s.status = if total == 0 {
-                            msg!("找不到", "No matches")
-                        } else if total == 1 {
-                            msg!("共 1 筆", "1 match")
-                        } else {
-                            msg!("共 {total} 筆", "{total} matches")
-                        };
-                        s.list = Some(List {
-                            id: operation_id(),
-                            starts: r.starts,
-                            total,
-                            offset: q.offset,
-                            length: r.length,
-                        });
-                    }
+                        msg!("共 {total} 筆", "{total} matches")
+                    };
+                    s.list = Some(List {
+                        session: q.page_of.map_or_else(operation_id, |o| o.session),
+                        id: operation_id(),
+                        starts: r.starts,
+                        total,
+                        offset: q.offset,
+                        length: r.length,
+                    });
                 } else if let Some(&a) = r.starts.first() {
                     if notify {
                         t.show_match(ByteRange::from_len(a, r.length).unwrap())
                     } else {
-                        s.status = msg!("找到 · 0x{a:X}", "Match · 0x{a:X}")
+                        s.status = msg!(
+                            "找到 · 0x{a:X}，未定位",
+                            "Match · 0x{a:X}, cursor unchanged"
+                        )
                     }
                 } else {
                     s.status = end_message(matches!(q.request, SearchRequest::Previous(_)))

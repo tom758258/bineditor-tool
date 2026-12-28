@@ -499,8 +499,10 @@ impl Workspace {
 
     pub(super) fn copy_failure(&mut self, target: EditTarget, e: Error) {
         if matches!(e, Error::SourceChanged | Error::SourceCheck(_))
-            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id)
+            && self.tabs.iter().any(|t| t.id == target.id)
         {
+            self.promote_read(target.id);
+            let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
             t.invalidate();
             t.error = Some(ReadFailure::Reported(message(&e)));
         }
@@ -619,17 +621,77 @@ impl Workspace {
             self.unseen_transfer_failure(error);
         }
     }
-    pub fn unseen_transfer_failure(&mut self, error: Message) {
-        // Track each occurrence separately, including identical service failures.
-        // A pending picker starts request_close only after collection. Let
-        // that call build the exit list once, including any later retry.
+    pub(super) fn clear_exit_report(&mut self) {
+        self.exit_failure = None;
+        for event in &mut self.unseen_transfer_errors {
+            event.exit = None
+        }
+    }
+
+    // Registration is independent of the surface that first displays a failure.
+    fn register_failure(&mut self, message: Message, status: Option<Offsets>) -> u64 {
+        let id = operation_id();
         let exit = (!self.picker_exit_pending && self.exit_pending())
-            .then(|| Self::append_failure(&mut self.exit_failure, &error));
-        let status = self.append_status_error(&error);
+            .then(|| Self::append_failure(&mut self.exit_failure, &message));
         self.unseen_transfer_errors.push(UnseenTransferError {
+            id,
+            message,
             status,
             exit,
             seen: Vec::new(),
+            tab_seen: Vec::new(),
+        });
+        id
+    }
+    pub(super) fn global_failure(&mut self, error: Message) -> Offsets {
+        let status = self.append_status_error(&error);
+        self.register_failure(error, Some(status.clone()));
+        status
+    }
+    pub fn unseen_transfer_failure(&mut self, error: Message) {
+        self.global_failure(error);
+    }
+    pub(crate) fn read_failed(&mut self, id: DocumentId, reason: Message, global: bool) {
+        self.promote_read(id);
+        let t = self.tabs.iter().find(|t| t.id == id).unwrap();
+        let source = t.source_label();
+        let message = msg!(
+            lang,
+            "{} · {}",
+            "{} · {}",
+            source.get(lang),
+            reason.get(lang)
+        );
+        let event = self.register_failure(message, None);
+        self.tabs.iter_mut().find(|t| t.id == id).unwrap().error =
+            Some(ReadFailure::Failed(event, reason));
+        if global {
+            self.promote_event(event)
+        }
+    }
+    pub(super) fn promote_read(&mut self, id: DocumentId) {
+        if let Some(event) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(Tab::read_event)
+        {
+            self.promote_event(event)
+        }
+    }
+    pub(super) fn promote_event(&mut self, id: u64) {
+        if let Some(event) = self
+            .unseen_transfer_errors
+            .iter_mut()
+            .find(|e| e.id == id && e.status.is_none())
+        {
+            self.failure_revision = operation_id();
+            event.status = Some(Self::append_failure(&mut self.failure, &event.message));
+        }
+    }
+    pub fn tab_presented(&mut self, id: u64, len: usize, visible: std::ops::Range<usize>) {
+        self.unseen_transfer_errors.retain_mut(|e| {
+            e.id != id || !UnseenTransferError::cover(&mut e.tab_seen, &visible, &(0..len))
         });
     }
     pub fn status_presented(&mut self, visible: std::ops::Range<usize>) {
@@ -649,7 +711,7 @@ impl Workspace {
     pub fn dismiss_failures(&mut self) {
         self.pending_transfer_error = None;
         self.failure = None;
-        self.unseen_transfer_errors.clear();
+        self.unseen_transfer_errors.retain(|e| e.status.is_none());
     }
     pub fn same_file(&self, file: Option<&SourceInfo>) -> bool {
         self.active_tab()

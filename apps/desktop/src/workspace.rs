@@ -96,7 +96,7 @@ struct Demand {
 
 pub(crate) enum ReadFailure {
     Cancelled,
-    Failed(Message),
+    Failed(u64, Message),
     // The global report owns this event. Keep the tab's invalid state
     // without promoting the same failure again on close.
     Reported(Message),
@@ -105,13 +105,13 @@ impl ReadFailure {
     pub fn get(&self, lang: Lang) -> &str {
         match self {
             Self::Cancelled => lang.text("讀取已取消", "Read cancelled"),
-            Self::Failed(message) | Self::Reported(message) => message.get(lang),
+            Self::Failed(_, message) | Self::Reported(message) => message.get(lang),
         }
     }
 }
 mod search;
-pub(crate) use search::Query;
 use search::{Action, Waiting};
+pub(crate) use search::{PageAction, Query};
 pub(crate) struct Tab {
     pub search: search::Search,
     search_busy: bool,
@@ -348,14 +348,12 @@ impl Tab {
             }
         }
     }
-    fn report_read_failure(&mut self) -> Option<Message> {
-        let ReadFailure::Failed(e) = self.error.as_ref()? else {
-            return None;
-        };
-        let error =
-            Message::new(|lang| format!("{} · {}", self.source_label().get(lang), e.get(lang)));
-        self.error = Some(ReadFailure::Reported(e.clone()));
-        Some(error)
+    pub fn read_event(&self) -> Option<u64> {
+        if let Some(ReadFailure::Failed(id, _)) = &self.error {
+            Some(*id)
+        } else {
+            None
+        }
     }
     fn invalidate(&mut self) {
         self.invalid = true;
@@ -731,7 +729,10 @@ impl Offsets {
     }
 }
 struct UnseenTransferError {
-    status: Offsets,
+    id: u64,
+    message: Message,
+    status: Option<Offsets>,
+    tab_seen: Vec<std::ops::Range<usize>>,
     exit: Option<Offsets>,
     seen: Vec<std::ops::Range<usize>>,
 }
@@ -739,15 +740,16 @@ struct UnseenTransferError {
 impl UnseenTransferError {
     // Relative byte ranges survive scrolling, wrapping and rebuilding the exit list.
     fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool, lang: Lang) -> bool {
-        let range = if exit {
-            let Some(range) = &self.exit else {
-                return false;
-            };
-            range
-        } else {
-            &self.status
-        }
-        .get(lang);
+        let Some(offsets) = (if exit { &self.exit } else { &self.status }) else {
+            return false;
+        };
+        Self::cover(&mut self.seen, visible, offsets.get(lang))
+    }
+    fn cover(
+        seen: &mut Vec<std::ops::Range<usize>>,
+        visible: &std::ops::Range<usize>,
+        range: &std::ops::Range<usize>,
+    ) -> bool {
         if visible.start <= range.start && visible.end >= range.end {
             return true;
         }
@@ -756,7 +758,7 @@ impl UnseenTransferError {
         }
         let mut part =
             visible.start.saturating_sub(range.start)..visible.end.min(range.end) - range.start;
-        self.seen.retain(|old| {
+        seen.retain(|old| {
             if old.end < part.start || old.start > part.end {
                 return true;
             }
@@ -765,7 +767,7 @@ impl UnseenTransferError {
             false
         });
         let complete = part.len() == range.len();
-        self.seen.push(part);
+        seen.push(part);
         complete
     }
 }
@@ -882,10 +884,9 @@ impl Workspace {
         }
     }
     pub fn refresh_active(&mut self) {
-        if let Some(t) = self.active_tab_mut()
-            && !t.invalid
-        {
-            t.refresh()
+        if let Some(id) = self.active_tab().filter(|t| !t.invalid).map(|t| t.id) {
+            self.promote_read(id);
+            self.active_tab_mut().unwrap().refresh()
         }
     }
     pub fn cycle(&mut self, reverse: bool) {
@@ -1159,6 +1160,7 @@ impl Workspace {
             self.lang = lang;
             for event in &mut self.unseen_transfer_errors {
                 event.seen.clear();
+                event.tab_seen.clear();
             }
         }
     }
@@ -2233,9 +2235,7 @@ impl Workspace {
                         Some(path) => transfer_failure(Some(path), e),
                         None => error,
                     };
-                    self.unseen_transfer_failure(error);
-                    self.pending_transfer_error =
-                        self.unseen_transfer_errors.last().map(|e| e.status.clone());
+                    self.pending_transfer_error = Some(self.global_failure(error));
                 } else {
                     self.record_failure(error);
                 }
@@ -2280,7 +2280,7 @@ impl Workspace {
             if discard {
                 self.remove_closed(which);
             } else if which == Close::Exit {
-                self.exit_failure = None;
+                self.clear_exit_report();
             }
         }
     }
@@ -2295,13 +2295,12 @@ impl Workspace {
             self.cancel_transfer(*serial);
         }
         if which == Close::Exit {
+            self.clear_exit_report();
             for unseen in &mut self.unseen_transfer_errors {
-                if let Some(list) = &self.failure {
-                    let error = Message::new(|lang| {
-                        list.get(lang)[unseen.status.get(lang).clone()].to_owned()
-                    });
-                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, &error));
-                }
+                unseen.exit = Some(Self::append_failure(
+                    &mut self.exit_failure,
+                    &unseen.message,
+                ));
             }
         }
 
@@ -2331,7 +2330,7 @@ impl Workspace {
         };
         let Some(cancel) = wait else {
             if which == Close::Exit {
-                self.exit_failure = None;
+                self.clear_exit_report();
             }
             return;
         };
@@ -2351,22 +2350,6 @@ impl Workspace {
             w.job.cancel()
         }
         self.closing = Some(which);
-        let completed_errors: Vec<_> = self
-            .tabs
-            .iter_mut()
-            .filter(|t| {
-                which != Close::Exit
-                    && match which {
-                        Close::Page(id) => id == t.id,
-                        _ => true,
-                    }
-                    && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
-            })
-            .filter_map(Tab::report_read_failure)
-            .collect();
-        for error in completed_errors {
-            self.unseen_transfer_failure(error);
-        }
         if matches!(which, Close::All | Close::Exit) {
             self.queued = None;
             self.format_prompt = None;
@@ -2401,6 +2384,17 @@ impl Workspace {
         }
     }
     fn remove_closed(&mut self, which: Close) {
+        if which != Close::Exit {
+            let events: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|t| !matches!(which,Close::Page(id) if id!=t.id))
+                .filter_map(Tab::read_event)
+                .collect();
+            for event in events {
+                self.promote_event(event)
+            }
+        }
         self.break_group();
         match which {
             Close::Page(id) => {
@@ -2501,12 +2495,8 @@ impl Workspace {
                     Close::Page(id) => id == reading.key.id,
                     _ => true,
                 });
-            let mut read_report = None;
-            let read_failure = if closing_tab {
-                ReadFailure::Reported
-            } else {
-                ReadFailure::Failed
-            };
+            let mut failure = None;
+            let mut orphan = None;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == reading.key.id) {
                 let current = t.matches_demand(reading.key);
                 if !current && t.demand == Some(reading.key) {
@@ -2522,37 +2512,31 @@ impl Workspace {
                         if !t.invalid {
                             t.doc = Some(doc);
                         }
-                        // Search may have invalidated this tab after the read
-                        // failed. Preserve that independent error as on close.
-                        if (closing_tab || t.invalid)
-                            && let Err(e) = &result
-                            && !matches!(e, Error::Cancelled)
-                        {
-                            read_report = Some(msg!(
-                                lang,
-                                "{} · 讀取失敗：{}",
-                                "{} · Read failed: {}",
-                                t.source_label().get(lang),
-                                lang.error(e)
-                            ));
-                        }
                         match result {
-                            _ if t.invalid => {}
-                            Err(e)
-                                if invalid
-                                    || matches!(
-                                        e,
-                                        Error::SourceChanged | Error::SourceCheck(_)
-                                    ) =>
-                            {
-                                t.invalidate();
-                                t.error = Some(read_failure(msg!(
-                                    lang,
-                                    "讀取失敗，來源失效，請關閉再開：{}",
-                                    "Read failed. Source invalid. Close and reopen: {}",
-                                    lang.error(&e)
-                                )));
+                            Err(e) if invalid || !matches!(e, Error::Cancelled) => {
+                                let lost = invalid
+                                    || matches!(e, Error::SourceChanged | Error::SourceCheck(_));
+                                let reason = if lost {
+                                    msg!(
+                                        lang,
+                                        "讀取失敗，來源失效，請關閉再開：{}",
+                                        "Read failed. Source invalid. Close and reopen: {}",
+                                        lang.error(&e)
+                                    )
+                                } else {
+                                    msg!(lang, "讀取失敗：{}", "Read failed: {}", lang.error(&e))
+                                };
+                                if t.invalid || (!current && !lost) {
+                                    orphan = Some(reason);
+                                } else {
+                                    t.view = None;
+                                    if lost {
+                                        t.invalidate()
+                                    }
+                                    failure = Some(reason);
+                                }
                             }
+                            _ if t.invalid => {}
                             Ok((view, count, cursor)) if current && !cancelled && !t.invalid => {
                                 if let (Some(byte), Some(cell)) = (reading.key.cursor, cursor) {
                                     t.cursor_value = Some((byte, cell));
@@ -2568,15 +2552,6 @@ impl Workspace {
                                 }
                                 t.error = None;
                             }
-                            Err(e) if current && !matches!(e, Error::Cancelled) => {
-                                t.view = None;
-                                t.error = Some(read_failure(msg!(
-                                    lang,
-                                    "讀取失敗：{}",
-                                    "Read failed: {}",
-                                    lang.error(&e)
-                                )));
-                            }
                             _ if current => {
                                 t.view = None;
                                 t.error = Some(ReadFailure::Cancelled);
@@ -2584,45 +2559,42 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    Ok(_) => {
-                        // An obsolete identity must never replace an existing
-                        // document; if ownership was unexpectedly lost fail closed.
-                        if t.doc.is_none() {
-                            t.invalidate();
-                            t.error = Some(read_failure(msg!("目標已變更", "Target changed")));
-                        }
-                        if closing_tab {
-                            read_report = Some(msg!(
-                                lang,
-                                "{} · 目標已變更",
-                                "{} · Target changed",
-                                t.source_label().get(lang)
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        if closing_tab {
-                            read_report = Some(msg!(
-                                lang,
-                                "{} · 讀取工作異常結束",
-                                "{} · Read worker ended unexpectedly",
-                                t.source_label().get(lang)
-                            ));
-                        }
-                        if t.doc.is_none() {
-                            t.invalidate();
-                            t.error = Some(read_failure(msg!(
+                    other => {
+                        let reason = if other.is_err() {
+                            msg!(
                                 "讀取工作異常結束，請關閉再開",
                                 "Read worker ended unexpectedly. Reopen."
-                            )));
+                            )
+                        } else {
+                            msg!("目標已變更", "Target changed")
+                        };
+                        if t.doc.is_none() && !t.invalid {
+                            t.invalidate();
+                            failure = Some(reason);
+                        } else {
+                            orphan = Some(reason)
                         }
                     }
                 }
             } else {
                 let _ = reading.job.join.join();
             }
-            if let Some(error) = read_report {
-                self.unseen_transfer_failure(error);
+            if let Some(reason) = failure {
+                self.read_failed(reading.key.id, reason, closing_tab)
+            } else if let Some(reason) = orphan {
+                let source = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == reading.key.id)
+                    .unwrap()
+                    .source_label();
+                self.unseen_transfer_failure(msg!(
+                    lang,
+                    "{} · {}",
+                    "{} · {}",
+                    source.get(lang),
+                    reason.get(lang)
+                ))
             }
         }
         // The UI has now routed the input collected before the last error
@@ -2708,20 +2680,20 @@ impl Workspace {
         // directly queries bounded cells; a small view is kept for matching
         // demand bookkeeping, refreshed only when needed.
         if t.can_edit() {
+            t.demand = None;
             if t.view.as_ref().is_none_or(|v| v.range != range) {
                 match t.doc.as_mut().unwrap().read_range(range) {
                     Ok(f) => t.view = Some(View::from_fragments(range, f)),
                     Err(e) => {
-                        t.error = Some(ReadFailure::Failed(msg!(
-                            lang,
-                            "讀取失敗：{}",
-                            "Read failed: {}",
-                            lang.error(&e)
-                        )))
+                        let id = t.id;
+                        self.read_failed(
+                            id,
+                            msg!(lang, "讀取失敗：{}", "Read failed: {}", lang.error(&e)),
+                            false,
+                        )
                     }
                 }
             }
-            t.demand = None;
             return;
         }
         let count = t.count_request();
@@ -2802,10 +2774,12 @@ impl Workspace {
             Ok(job) => self.reading = Some(Reading { job, key }),
             Err(e) => {
                 t.doc = slot.lock().unwrap().take();
-                t.error = Some(ReadFailure::Failed(msg!(
-                    "無法開始讀取：{e}",
-                    "Cannot start read: {e}"
-                )));
+                let id = t.id;
+                self.read_failed(
+                    id,
+                    msg!("無法開始讀取：{e}", "Cannot start read: {e}"),
+                    false,
+                );
             }
         }
     }
@@ -3553,6 +3527,179 @@ pub(crate) mod tests {
             }
         }
     }
+    // Keep a real accepted request, source and cancellation signal. Only
+    // change the completed worker's starts before the normal collection path.
+    fn inject_batch(w: &mut Workspace, c: &egui::Context, starts: Vec<u64>) {
+        let search::Running { query, job } = w.searching.take().unwrap();
+        let mut result = job.join.join().unwrap().unwrap();
+        assert!(!result.starts.is_empty());
+        result.starts = starts;
+        let job = task_with_signal(c, "batch", job.signal, move |_| Ok(result)).unwrap();
+        w.searching = Some(search::Running { query, job });
+    }
+
+    #[test]
+    fn search_page_boundaries_and_absolute_waiters() {
+        use PageAction::*;
+        let c = egui::Context::default();
+        for (n, pattern) in [
+            (0, "bb"),
+            (1, "aa"),
+            (128, "aa"),
+            (129, "aa aa"),
+            (130, "aa"),
+            (256, "aa"),
+            (257, "aa"),
+            (385, "aa"),
+        ] {
+            let mut w = Workspace::default();
+            w.new_bin(
+                n.max(1) + u64::from(pattern == "aa aa"),
+                vec![0xaa],
+                AddressUnit::Byte,
+                &c,
+            )
+            .unwrap();
+            w.active_tab_mut().unwrap().search.text = pattern.into();
+            let target = |w: &Workspace, a| {
+                let t = w.active_tab().unwrap();
+                t.search
+                    .list
+                    .as_ref()
+                    .unwrap()
+                    .page_target(a, t.position.bounds)
+            };
+            let run = |w: &mut Workspace, (r, o)| {
+                let q = w.query(r, o).unwrap();
+                w.submit_search(q, None, &c);
+            };
+            for late in [false, true] {
+                run(&mut w, (bineditor_tool_core::SearchRequest::All, 0));
+                pump(&mut w, &c, |w| !w.busy());
+                let list = w.active_tab().unwrap().search.list.as_ref().unwrap();
+                assert_eq!(list.total, n);
+                assert_eq!(list.starts, (0..n.min(128)).collect::<Vec<_>>());
+                assert!(target(&w, First).is_none() && target(&w, Back).is_none());
+                if n <= 128 {
+                    assert!(target(&w, More).is_none() && target(&w, Last).is_none());
+                    break;
+                }
+                let more = target(&w, More).unwrap();
+                let last = target(&w, Last).unwrap();
+                let (first, second) = if n == 385 { (last, more) } else { (more, last) };
+                run(&mut w, first);
+                if n > 256 {
+                    let q = w.query(second.0, second.1).unwrap();
+                    if late {
+                        pump(&mut w, &c, |w| !w.busy())
+                    }
+                    w.submit_search(q, None, &c);
+                }
+                pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+                let list = w.active_tab().unwrap().search.list.as_ref().unwrap();
+                assert_eq!(list.offset, second.1);
+                assert_eq!(
+                    list.starts,
+                    (second.1..n.min(second.1 + 128)).collect::<Vec<_>>()
+                );
+                let back = target(&w, if late { First } else { Back }).unwrap();
+                run(&mut w, back);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(
+                    w.active_tab().unwrap().search.list.as_ref().unwrap().offset,
+                    back.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_page_conflicting_ranks_and_late_intent() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(385, vec![0xaa], AddressUnit::Byte, &c).unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        for bad in [127, 126, 255] {
+            let q = w.query(All, 0).unwrap();
+            w.submit_search(q, None, &c);
+            pump(&mut w, &c, |w| !w.busy());
+            let q = w
+                .query(
+                    Page {
+                        start: 384,
+                        reverse: true,
+                        limit: 1,
+                    },
+                    384,
+                )
+                .unwrap();
+            w.submit_search(q, None, &c);
+            inject_batch(&mut w, &c, vec![bad]);
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab().unwrap();
+            assert!(!t.invalid && t.search.list.is_none());
+            assert_eq!(t.cell(bad), Cell::Data(0xaa));
+        }
+        let q = w.query(Next(42), 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.active_tab_mut().unwrap().position.top = 1;
+        pump(&mut w, &c, |w| !w.busy());
+        let t = w.active_tab().unwrap();
+        assert!(t.search.hit.is_none());
+        assert_eq!(t.position.selection.unwrap().cursor, 0);
+        assert!(t.search.status.get(Lang::En).contains("unchanged"));
+        let q = w.query(Next(42), 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.active_tab_mut().unwrap().search.lose_focus();
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.active_tab().unwrap().search.hit.is_none());
+    }
+
+    #[test]
+    fn unread_tab_errors_keep_identity_across_retry_clear_and_close() {
+        let mut w = Workspace::default();
+        let c = egui::Context::default();
+        w.new_bin(2, vec![0], AddressUnit::Byte, &c).unwrap();
+        let id = w.active.unwrap();
+        w.set_language(Lang::En);
+        w.read_failed(id, "read error".into(), false);
+        let first = w.active_tab().unwrap().read_event().unwrap();
+        w.tab_presented(first, 10, 0..4);
+        w.set_language(Lang::Zh);
+        w.tab_presented(first, 10, 4..10);
+        assert_eq!(w.unseen_transfer_errors.len(), 1);
+        w.tab_presented(first, 10, 0..4);
+        w.retry_read(w.retry_key().unwrap());
+        assert!(w.unseen_transfer_errors.is_empty() && w.failure.is_none());
+        w.read_failed(id, "read error".into(), false);
+        let second = w.active_tab().unwrap().read_event().unwrap();
+        assert_ne!(first, second);
+        w.new_bin(1, vec![1], AddressUnit::Byte, &c).unwrap();
+        w.unseen_transfer_failure("global".into());
+        w.dismiss_failures();
+        assert_eq!(w.unseen_transfer_errors.len(), 1);
+        w.request_close(Close::Page(id));
+        assert_eq!(w.discard_prompt, Some(Close::Page(id)));
+        w.answer_discard(false);
+        assert!(w.failure.is_none());
+        w.request_close(Close::Page(id));
+        w.answer_discard(true);
+        assert_eq!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .matches("read error")
+                .count(),
+            1
+        );
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure, w.failure);
+        assert_eq!(w.unseen_transfer_errors[0].id, second);
+    }
+
     #[test]
     fn search_pages_require_the_original_list_and_count() {
         use bineditor_tool_core::SearchRequest::*;
@@ -3589,17 +3736,22 @@ pub(crate) mod tests {
             },
             0,
         );
-        // Simulate a page returning fewer starts than the previous count promised.
         for start in [129, 130] {
-            run(
-                &mut w,
-                Page {
-                    start,
-                    reverse: false,
-                    limit: 2,
-                },
-                128,
+            assert!(
+                w.query(
+                    Page {
+                        start,
+                        reverse: false,
+                        limit: 2
+                    },
+                    128
+                )
+                .is_none()
             );
+            let q = w.query(more, 128).unwrap();
+            w.submit_search(q, None, &c);
+            inject_batch(&mut w, &c, (start..130).collect());
+            pump(&mut w, &c, |w| !w.busy());
             let s = &w.active_tab().unwrap().search;
             assert!(s.list.is_none() && s.hit.is_none());
             assert!(!s.status.get(Lang::En).is_empty());
@@ -3614,10 +3766,12 @@ pub(crate) mod tests {
         open(&mut w, tmp.file("sample.bin", &[1]), Default::default(), &c);
         let q = w.query(bineditor_tool_core::SearchRequest::All, 0).unwrap();
         let t = w.active_tab_mut().unwrap();
-        t.error = Some(ReadFailure::Failed(msg!(
-            "讀取失敗 view-error",
-            "Read failed view-error"
-        )));
+        let id = t.id;
+        w.read_failed(
+            id,
+            msg!("讀取失敗 view-error", "Read failed view-error"),
+            false,
+        );
         let job = task(&c, "failed-search", |_| {
             Err(bineditor_tool_core::SearchFailure {
                 error: Error::SourceCheck(std::io::Error::other("scan-error")),
@@ -3745,11 +3899,21 @@ pub(crate) mod tests {
         w.submit_search(all, None, &c);
         pump(&mut w, &c, |w| !w.busy());
         let (release, cancelled) = w.hold_visible_read_for_test(&c);
-        // Force an empty response where the original count promises one more hit.
+        assert!(
+            w.query(
+                Page {
+                    start: 129,
+                    reverse: false,
+                    limit: 1
+                },
+                128
+            )
+            .is_none()
+        );
         let page = w
             .query(
                 Page {
-                    start: 129,
+                    start: 128,
                     reverse: false,
                     limit: 1,
                 },
@@ -3757,6 +3921,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         w.submit_search(page, None, &c);
+        inject_batch(&mut w, &c, vec![]);
         let next = w.query(Next(0), 0).unwrap();
         w.submit_search(next, None, &c);
         pump(&mut w, &c, |w| !w.searching());

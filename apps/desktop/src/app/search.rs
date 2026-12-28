@@ -1,6 +1,6 @@
 use super::*;
-use crate::workspace::Query;
-use bineditor_tool_core::{SEARCH_PAGE, SearchRequest};
+use crate::workspace::{PageAction, Query};
+use bineditor_tool_core::SearchRequest;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -9,6 +9,8 @@ pub(super) struct Panel {
     expanded: bool,
     instance: u64,
     pub pending: Option<Query>,
+    pending_window: u64,
+    pending_job: Option<u64>,
     pub menu_owner: Option<Id>,
     step: Option<bool>,
 }
@@ -112,6 +114,8 @@ impl App {
         }
         if let Some(q) = self.ws.query(request, offset) {
             if self.ws.open_incumbent() && self.ws.queued.is_none() {
+                self.search.pending_window = self.search.instance;
+                self.search.pending_job = self.ws.incumbent();
                 self.search.pending = Some(q);
             } else {
                 self.ws.submit_search(q, None, ctx)
@@ -120,8 +124,13 @@ impl App {
     }
     pub(super) fn busy_search(&mut self, ctx: &egui::Context, q: Query, escape: bool) {
         let l = self.ws.lang;
+        if self.ws.reject_stale(q) || self.search.instance != self.search.pending_window {
+            self.search.pending = None;
+            return;
+        }
         let current = self.ws.incumbent();
         let mut choice = None;
+        let can_replace = current == self.search.pending_job && self.ws.can_replace();
         egui::Modal::new(Id::unique(("wait-search", self.gesture_epoch, current))).show(
             ctx,
             |ui| {
@@ -142,7 +151,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        self.ws.can_replace(),
+                        can_replace,
                         egui::Button::new(l.text("取消目前，再搜尋", "Cancel current then search")),
                     )
                     .clicked()
@@ -154,9 +163,12 @@ impl App {
                 }
             },
         );
-        if let Some(replace) = choice {
+        if let Some(replace) = choice
+            && !escape
+            && ctx.input(|i| i.focused)
+        {
             self.search.pending = None;
-            self.ws.submit_search(q, replace, ctx)
+            self.ws.confirm_search(q, replace, ctx)
         }
     }
     pub(super) fn search_window(&mut self, ctx: &egui::Context) {
@@ -296,8 +308,7 @@ impl App {
                     ui.label(s.status.get(l));
                     if let Some(list) = &s.list
                         && list.total > 0
-                        && let (Some(&first), Some(&last)) =
-                            (list.starts.first(), list.starts.last())
+                        && !list.starts.is_empty()
                     {
                         ui.push_id((self.gesture_epoch, list.id), |ui| {
                             let end = list.offset + list.starts.len() as u64;
@@ -317,41 +328,22 @@ impl App {
                             if !self.search.expanded {
                                 return;
                             }
-                            let k = SEARCH_PAGE as u64;
                             ui.horizontal_wrapped(|ui| {
-                                for (label, offset, reverse, start) in [
-                                    (l.text("首頁", "First"), 0, false, r.start()),
-                                    (
-                                        l.text("上一頁", "Back"),
-                                        list.offset.saturating_sub(k),
-                                        true,
-                                        first.saturating_sub(1),
-                                    ),
-                                    (l.text("下一頁", "More"), end, false, last + 1),
-                                    (
-                                        l.text("末頁", "Last"),
-                                        (list.total - 1) / k * k,
-                                        true,
-                                        r.end() - 1,
-                                    ),
+                                for (label, action) in [
+                                    (l.text("首頁", "First"), PageAction::First),
+                                    (l.text("上一頁", "Back"), PageAction::Back),
+                                    (l.text("下一頁", "More"), PageAction::More),
+                                    (l.text("末頁", "Last"), PageAction::Last),
                                 ] {
+                                    let target = list.page_target(action, r);
                                     if ui
                                         .add_enabled(
-                                            can_submit
-                                                && offset != list.offset
-                                                && offset < list.total,
+                                            can_submit && target.is_some(),
                                             egui::Button::new(label),
                                         )
                                         .clicked()
                                     {
-                                        submit = Some((
-                                            SearchRequest::Page {
-                                                start,
-                                                reverse,
-                                                limit: (list.total - offset).min(k) as usize,
-                                            },
-                                            offset,
-                                        ))
+                                        submit = target
                                     }
                                 }
                             });

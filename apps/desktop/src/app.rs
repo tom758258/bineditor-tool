@@ -378,6 +378,12 @@ pub(crate) struct App {
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
 }
+struct StatusRow {
+    range: std::ops::Range<usize>,
+    rect: egui::Rect,
+    tab: Option<(u64, usize)>,
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
@@ -718,6 +724,7 @@ impl App {
                     let before = t.position.selection;
                     t.position.collapse();
                     if t.position.selection != before {
+                        t.search.reset_step();
                         t.tail_stop = false;
                     }
                 }
@@ -726,6 +733,7 @@ impl App {
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
                     let before = t.position.selection;
+                    t.search.reset_step();
                     t.position.key(m, shift, t.visible_rows);
                     if t.position.selection != before {
                         if t.outside_input_blocked {
@@ -1933,18 +1941,33 @@ impl App {
         }
         rows
     }
-    fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+    fn work_status(&self, ui: &mut egui::Ui) -> Vec<StatusRow> {
         let lang = self.ws.lang;
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
-            rows = Self::failure_rows(ui, error.get(lang));
+            rows.extend(Self::failure_rows(ui, error.get(lang)).into_iter().map(
+                |(range, rect)| StatusRow {
+                    range,
+                    rect,
+                    tab: None,
+                },
+            ));
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice.get(lang));
         }
         if let Some(t) = self.ws.active_tab()
             && let Some(e) = &t.error
         {
-            ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
+            let text = e.get(lang);
+            let tab = t.read_event().map(|id| (id, text.len()));
+            let visible = Self::failure_rows(ui, text);
+            if tab.is_some() {
+                rows.extend(
+                    visible
+                        .into_iter()
+                        .map(|(range, rect)| StatusRow { range, rect, tab }),
+                )
+            }
         }
         if let Some(queued) = &self.ws.queued {
             let name = self.ws.waiting_label(queued, false);
@@ -1957,12 +1980,8 @@ impl App {
         }
         rows
     }
-    fn acknowledge_status(
-        &mut self,
-        ctx: &egui::Context,
-        mut rows: Vec<(std::ops::Range<usize>, egui::Rect)>,
-    ) {
-        if rows.is_empty() || ctx.will_discard() {
+    fn acknowledge_status(&mut self, ctx: &egui::Context, mut rows: Vec<StatusRow>) {
+        if rows.is_empty() || ctx.will_discard() || self.next_preference.is_some() {
             return;
         }
         // Use the current layout and paint list. Area memory also contains
@@ -1978,14 +1997,16 @@ impl App {
         ctx.graphics(|g| {
             for (layer, rect) in windows {
                 if g.get(layer).is_some_and(|paint| !paint.is_empty()) {
-                    rows.retain(|(_, row)| !rect.intersects(*row));
+                    rows.retain(|row| !rect.intersects(row.rect));
                 }
             }
         });
-        // A hidden line can split a run of visible messages.
-        for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
-            self.ws
-                .status_presented(run[0].0.start..run.last().unwrap().0.end);
+        for row in rows {
+            if let Some((id, len)) = row.tab {
+                self.ws.tab_presented(id, len, row.range)
+            } else {
+                self.ws.status_presented(row.range)
+            }
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
@@ -2925,7 +2946,7 @@ impl App {
         }
         if !focused {
             if let Some(t) = self.ws.active_tab_mut() {
-                t.search.interrupt()
+                t.search.lose_focus()
             }
             self.gesture_epoch = self.gesture_epoch.wrapping_add(1);
             self.cancel_edit();
@@ -4267,7 +4288,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }
