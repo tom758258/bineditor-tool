@@ -6922,7 +6922,12 @@ pub(crate) mod tests {
                 if collect_first {
                     w.poll(&ctx);
                     let tab = w.active_tab().unwrap();
-                    assert!(tab.invalid && tab.doc.is_some() && tab.view.is_none());
+                    assert!(
+                        tab.invalid
+                            && tab.doc.is_none()
+                            && tab.read_source.is_none()
+                            && tab.view.is_none()
+                    );
                 }
                 w.answer_close(Some(false));
                 pump(&mut w, &ctx, |w| !w.busy() && !w.closing());
