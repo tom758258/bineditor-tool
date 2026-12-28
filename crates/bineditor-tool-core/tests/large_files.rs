@@ -704,3 +704,263 @@ fn actual_sparse_history_capacity() {
         rss()
     );
 }
+
+#[derive(Default)]
+struct CompareTrack {
+    last: u64,
+    total: Option<u64>,
+    cancel_at: Option<u64>,
+}
+impl Control for CompareTrack {
+    fn progress(&mut self, p: Progress) {
+        if p.stage == Stage::ReadRange {
+            assert!(p.processed >= self.last);
+            assert!(p.total.is_none_or(|t| p.processed <= t));
+            self.last = p.processed;
+            self.total = p.total;
+        }
+    }
+    fn cancelled(&mut self) -> bool {
+        self.cancel_at.is_some_and(|n| self.last >= n)
+    }
+}
+#[cfg(target_os = "linux")]
+fn process_read_chars() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("rchar: "))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+#[allow(clippy::result_large_err)] // preserve inline errors under allocation failure
+fn compare_actual(
+    a: &Document,
+    b: &Document,
+    c: &mut CompareTrack,
+) -> Result<Comparison, CompareFailure> {
+    compare(
+        a.compare_source(0).unwrap(),
+        b.compare_source(0).unwrap(),
+        c,
+    )
+}
+fn assert_diff(actual: &Comparison, expected: &[ByteRange]) {
+    assert_eq!(actual.total(), expected.len() as u64);
+    assert_eq!(
+        actual.first().map_or(&[][..], ComparePage::ranges),
+        expected
+    );
+}
+#[test]
+#[ignore = "actual dual sparse BIN >4 GiB, complete bounded scan; execute explicitly, serially"]
+fn actual_compare_paged_4gib() {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let t = Temp::new();
+    let g = 1u64 << 32;
+    let n = g + 17;
+    preflight(&t.path(""), 64 * 1024 * 1024, 64 * 1024 * 1024);
+    let make = |name: &str, marker: u8| {
+        let p = t.path(name);
+        let mut f = File::create(&p).unwrap();
+        extend_sparse(&f, &p, n).expect("cannot create confirmed sparse file");
+        f.seek(SeekFrom::Start(g - 1)).unwrap();
+        f.write_all(&[0xaa, marker]).unwrap();
+        drop(f);
+        assert!(allocated_size(&p).unwrap() < n / 100);
+        p
+    };
+    let ap = make("a.bin", 0x55);
+    let bp = make("b.bin", 0x56);
+    // Formula-based checksum without materializing the data. Hash real
+    // original separately before and after, outside scan I/O accounting.
+    let hash_expected = |marker: u8| {
+        let mut h = Sha256::new();
+        let mut buf = vec![0; PAGE_SIZE as usize];
+        for i in 0..(g / PAGE_SIZE) {
+            if i + 1 == g / PAGE_SIZE {
+                buf[PAGE_SIZE as usize - 1] = 0xaa;
+            }
+            h.update(&buf);
+        }
+        let mut tail = [0; 17];
+        tail[0] = marker;
+        h.update(tail);
+        h.finalize()
+    };
+    let hash_actual = |p: &std::path::Path| {
+        let mut h = Sha256::new();
+        let mut f = File::open(p).unwrap();
+        let mut buf = vec![0; PAGE_SIZE as usize];
+        loop {
+            let len = f.read(&mut buf).unwrap();
+            if len == 0 {
+                break;
+            }
+            h.update(&buf[..len]);
+        }
+        h.finalize()
+    };
+    let ha = hash_expected(0x55);
+    let hb = hash_expected(0x56);
+    assert_eq!(hash_actual(&ap), ha);
+    assert_eq!(hash_actual(&bp), hb);
+    println!(
+        "A {} SHA256={ha:x}; B {} SHA256={hb:x}",
+        metadata_size(&ap),
+        metadata_size(&bp)
+    );
+    let started = Instant::now();
+    let mut a = Document::open(&ap, OpenOptions::default()).unwrap();
+    let mut b = Document::open(&bp, OpenOptions::default()).unwrap();
+    assert_eq!(a.storage_kind(), StorageKind::Paged);
+    assert_eq!(b.storage_kind(), StorageKind::Paged);
+    assert_eq!(a.permission(), Permission::CapacityReadOnly);
+    assert_eq!(b.permission(), Permission::CapacityReadOnly);
+    assert_eq!(a.last_address(), Some(0x1_0000_0010));
+    assert_eq!(b.last_address(), a.last_address());
+    check_data(&mut a, g - 2, &[0, 0xaa, 0x55, 0]);
+    check_data(&mut b, g - 2, &[0, 0xaa, 0x56, 0]);
+    let before = [a.read_stats(), b.read_stats()];
+    println!("open {:?}; {} stats {before:?}", started.elapsed(), rss());
+    let started = Instant::now();
+    let mut c = CompareTrack::default();
+    #[cfg(target_os = "linux")]
+    let io = process_read_chars();
+    let x = compare_actual(&a, &b, &mut c).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let read = process_read_chars() - io;
+        assert!(read >= 2 * n);
+        assert!(read < 2 * n + PAGE_SIZE);
+        println!(
+            "dual comparison process rchar delta={read} expected file bytes={}",
+            2 * n
+        );
+    }
+    assert_diff(&x, &[ByteRange::from_len(g, 1).unwrap()]);
+    assert_eq!((c.last, c.total), (2 * n, Some(2 * n)));
+    assert_eq!([a.read_stats(), b.read_stats()], before);
+    println!("dual {:?}; {}", started.elapsed(), rss());
+    let empty = Document::open(t.write("empty.bin", []), OpenOptions::default()).unwrap();
+    let started = Instant::now();
+    let mut c = CompareTrack::default();
+    #[cfg(target_os = "linux")]
+    let io = process_read_chars();
+    let x = compare_actual(&a, &empty, &mut c).unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let read = process_read_chars() - io;
+        assert!(read >= n);
+        assert!(read < n + PAGE_SIZE);
+        println!("single comparison process rchar delta={read} expected file bytes={n}");
+    }
+    assert_diff(&x, &[ByteRange::from_len(0, n).unwrap()]);
+    assert_eq!((c.last, c.total), (n, Some(n)));
+    println!("single {:?}; {}", started.elapsed(), rss());
+    let started = Instant::now();
+    let mut c = CompareTrack {
+        cancel_at: Some(32 * PAGE_SIZE),
+        ..Default::default()
+    };
+    let f = compare_actual(&a, &b, &mut c).unwrap_err();
+    assert!(matches!(f.primary.unwrap().error, Error::Cancelled));
+    assert!(!f.discard);
+    assert_eq!(f.reopen, [false, false]);
+    println!(
+        "cancel total elapsed {:?} processed={} {}",
+        started.elapsed(),
+        c.last,
+        rss()
+    );
+    assert_eq!([a.read_stats(), b.read_stats()], before);
+    check_data(&mut a, g - 2, &[0, 0xaa, 0x55, 0]);
+    let mut c = CompareTrack::default();
+    assert_diff(
+        &compare_actual(&a, &b, &mut c).unwrap(),
+        &[ByteRange::from_len(g, 1).unwrap()],
+    );
+    assert_eq!(hash_actual(&ap), ha);
+    assert_eq!(hash_actual(&bp), hb);
+    assert_eq!(allocated_size(&ap).unwrap(), allocated_size(&bp).unwrap());
+    println!("recovery and SHA verified; {}", rss());
+    drop(a);
+    drop(b);
+    std::fs::rename(&ap, t.path("moved.bin")).unwrap();
+}
+#[test]
+#[ignore = "actual sparse 4 GiB address span; execute explicitly, serially"]
+fn actual_compare_sparse_hex_4gib() {
+    let t = Temp::new();
+    let bytes = b":01000000AA55\n:02000004FFFFFC\n:01FFFF00FF02\n:00000001FF\n";
+    let single = b":01000000AA55\n:00000001FF\n";
+    let changed = b":01000000AA55\n:02000004FFFFFC\n:01FFFF000001\n:00000001FF\n";
+    let ap = t.write("a.hex", bytes);
+    let mut a = Document::open(&ap, OpenOptions::default()).unwrap();
+    let b = Document::open(
+        t.write("b.hex", single),
+        OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let equal = Document::open(
+        t.write("same.hex", bytes),
+        OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let changed = Document::open(t.write("changed.hex", changed), OpenOptions::default()).unwrap();
+    let g = 1u64 << 32;
+    assert_eq!(a.bounds().len(), g);
+    assert_eq!(a.defined_bytes(), 2);
+    check_data(&mut a, g - 1, &[255]);
+    let started = Instant::now();
+    for (b, expected, total) in [
+        (&b, vec![ByteRange::from_len(g - 1, 1).unwrap()], 3),
+        (&equal, vec![], 4),
+        (&changed, vec![ByteRange::from_len(g - 1, 1).unwrap()], 4),
+    ] {
+        for reversed in [false, true] {
+            let mut c = CompareTrack::default();
+            let x = if reversed {
+                compare_actual(b, &a, &mut c)
+            } else {
+                compare_actual(&a, b, &mut c)
+            }
+            .unwrap();
+            assert_diff(&x, &expected);
+            assert_eq!((c.last, c.total), (total, Some(total)));
+        }
+    }
+    let mut c = CompareTrack {
+        cancel_at: Some(1),
+        ..Default::default()
+    };
+    assert!(matches!(
+        compare_actual(&a, &b, &mut c)
+            .unwrap_err()
+            .primary
+            .unwrap()
+            .error,
+        Error::Cancelled
+    ));
+    assert_diff(
+        &compare_actual(&a, &b, &mut CompareTrack::default()).unwrap(),
+        &[ByteRange::from_len(g - 1, 1).unwrap()],
+    );
+    assert_eq!(std::fs::read(&ap).unwrap(), bytes);
+    println!(
+        "sparse HEX {} defined={} span={} elapsed={:?}; {}",
+        metadata_size(&ap),
+        a.defined_bytes(),
+        a.bounds().len(),
+        started.elapsed(),
+        rss()
+    );
+}

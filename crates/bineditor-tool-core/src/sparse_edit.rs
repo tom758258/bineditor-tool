@@ -109,6 +109,54 @@ impl HexState {
         }
     }
 
+    /// Maximal constant-presence interval inside the current document.
+    /// Adjacent original/owned runs can be fragmented even when there is no
+    /// hole. Find their union through the existing rank, not by walking them.
+    pub(crate) fn coverage_at(&self, at: u64) -> (ByteRange, bool) {
+        let i = self.runs.partition_point(|r| r.end <= at);
+        let r = &self.runs[i];
+        if r.start > at {
+            return (
+                ByteRange {
+                    start: self.runs[i - 1].end,
+                    end: r.start,
+                },
+                false,
+            );
+        }
+        let mut start = r.start;
+        if i > 0 && self.runs[i - 1].end == start {
+            let mut lo = self.geom.bounds.start;
+            let mut hi = start;
+            let rank = self.rank(start);
+            while lo < hi {
+                let m = lo + (hi - lo) / 2;
+                if rank - self.rank(m) == start - m {
+                    hi = m;
+                } else {
+                    lo = m + 1;
+                }
+            }
+            start = lo;
+        }
+        let mut end = r.end;
+        if self.runs.get(i + 1).is_some_and(|next| next.start == end) {
+            let mut lo = end;
+            let mut hi = self.geom.bounds.end;
+            let rank = self.rank(end);
+            while lo < hi {
+                let m = lo + (hi - lo).div_ceil(2);
+                if self.rank(m) - rank == m - end {
+                    lo = m;
+                } else {
+                    hi = m - 1;
+                }
+            }
+            end = lo;
+        }
+        (ByteRange { start, end }, true)
+    }
+
     pub fn new(base: intel_hex::Sparse, control: &mut dyn Control) -> Result<Self, Error> {
         let ranges = base.ranges();
         let n = ranges.len();

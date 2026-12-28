@@ -88,6 +88,23 @@ impl Sparse {
         }
     }
 
+    /// Constant-presence interval containing address, within bounds.
+    pub(crate) fn coverage_at(&self, at: u64) -> (ByteRange, bool) {
+        let i = self.segments.partition_point(|r| r.end <= at);
+        let right = &self.segments[i];
+        if right.start <= at {
+            (
+                ByteRange::new(right.start, right.end).expect("validated segment"),
+                true,
+            )
+        } else {
+            (
+                ByteRange::new(self.segments[i - 1].end, right.start).expect("ordered segments"),
+                false,
+            )
+        }
+    }
+
     pub(crate) fn bounds(&self) -> ByteRange {
         ByteRange::new(
             self.segments.first().map_or(0, |s| s.start),

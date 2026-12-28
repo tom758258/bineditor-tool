@@ -197,14 +197,16 @@ mod source;
 mod test_support;
 
 pub use document::{
-    ByteRange, CLIPBOARD_LIMIT, Control, Document, EDIT_LIMIT, EditMode, EditOperation,
-    EditPreview, EditRequest, EditResult, EditSnapshot, Error, Format, FormatChoice, Fragment,
-    HEX_WORK_BUDGET, HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistoryMove,
-    HistorySummary, MAX_CACHED_PAGES, MAX_READ_BYTES, MemoryUsage, NoControl, OpenOptions,
-    PAGE_SIZE, Permission, PreparedEdit, Progress, ReadMode, ReadStats, ReplaceFailure,
-    ReplaceOutcome, ReplacePlan, ReplacePreview, ReplaceRequest, ReplacementSummary, SEARCH_PAGE,
-    SearchFailure, SearchRequest, SearchResult, SearchSource, SparsePreview, Stage, StorageKind,
-    TransferPlan, TransferPreview, TransferSource, hex_pattern_length, parse_hex_pattern,
+    ByteRange, CLIPBOARD_LIMIT, COMPARISON_PAGE, CompareDirection, CompareFailure,
+    CompareFailureKind, CompareIssue, ComparePage, CompareSide, CompareSource, CompareSourceInfo,
+    Comparison, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview, EditRequest,
+    EditResult, EditSnapshot, Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET,
+    HISTORY_BYTES, HISTORY_STEPS, HexErrorKind, History, HistoryMove, HistorySummary,
+    MAX_CACHED_PAGES, MAX_READ_BYTES, MemoryUsage, NoControl, OpenOptions, PAGE_SIZE, Permission,
+    PreparedEdit, Progress, ReadMode, ReadStats, ReplaceFailure, ReplaceOutcome, ReplacePlan,
+    ReplacePreview, ReplaceRequest, ReplacementSummary, SEARCH_PAGE, SearchFailure, SearchRequest,
+    SearchResult, SearchSource, SparsePreview, Stage, StorageKind, TransferPlan, TransferPreview,
+    TransferSource, cells_differ, compare, hex_pattern_length, parse_hex_pattern,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};
