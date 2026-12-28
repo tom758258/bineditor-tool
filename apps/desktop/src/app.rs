@@ -800,6 +800,10 @@ impl App {
                 }
             }
         }
+        if self.comparison_context_escape(ctx) {
+            // Escape belongs only to the comparison menu this frame.
+            return;
+        }
         if self.keyboard_anchor.is_some()
             && (self.modal()
                 || (!self.ime && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
@@ -3264,6 +3268,7 @@ impl App {
             self.tabs(ui);
         });
         self.sync_replace_tab();
+        self.prune_comparison_context(&ctx);
         // A released/canceled press cannot suppress a later, unrelated Undo.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.undo_draft_press = None;
@@ -4176,6 +4181,248 @@ mod tests {
         h.key(Key::Escape, Modifiers::NONE, None);
         assert_eq!(h.app.ws.active, Some(c));
     }
+    fn comparison_context_right(h: &mut EditUi, pos: Pos2) -> egui::FullOutput {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Secondary,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        h.frame(vec![button(false)]);
+        let mut out = h.frame(vec![]);
+        for _ in 0..4 {
+            if find_text(&out, "Copy HEX").is_some() {
+                break;
+            }
+            out = h.frame(vec![]);
+        }
+        out
+    }
+    fn comparison_context_pair(screen: egui::Vec2, stacked: bool) -> EditUi {
+        let mut h = EditUi::new();
+        h.screen = screen;
+        let a = h.open("context-left.bin", b"KL", false);
+        let b = h.open("context-right.bin", b"MN", false);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0x1003; 2],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        comparison_gesture_idle(&mut h);
+        h.app.ws.comparison.as_mut().unwrap().view.stacked = stacked;
+        h.app.ws.comparison.as_mut().unwrap().list_open = false;
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h
+    }
+    #[test]
+    fn comparison_context_spatial_target_in_both_layouts_and_representations() {
+        for (screen, stacked) in [
+            (egui::vec2(1060., 640.), false),
+            (egui::vec2(680., 440.), true),
+        ] {
+            let mut h = comparison_context_pair(screen, stacked);
+            for side in 0..2 {
+                for ascii in [false, true] {
+                    for col in [-1, 0, 1, 2] {
+                        h.app.ws.comparison.as_mut().unwrap().view.set_side(side);
+                        h.app
+                            .ws
+                            .comparison
+                            .as_mut()
+                            .unwrap()
+                            .view
+                            .choose(0x1003, false);
+                        h.app.focus_grid = true;
+                        let out = h.frame(vec![]);
+                        let labels = if ascii {
+                            [["K", "L"], ["M", "N"]]
+                        } else {
+                            [["4B", "4C"], ["4D", "4E"]]
+                        };
+                        let p = find_text(&out, labels[side][0]).unwrap();
+                        let n = find_text(&out, labels[side][1]).unwrap();
+                        assert!((p.y - n.y).abs() < 1. && n.x > p.x);
+                        let pos = Pos2::new(p.x + (n.x - p.x) * col as f32, p.y);
+                        h.app.ws.test_clipboard(Some("CD"), false);
+                        let start = (
+                            h.app.ws.clipboard_dispatches_for_test(),
+                            h.app.ws.clipboard_writes_for_test(),
+                        );
+                        let out = comparison_context_right(&mut h, pos);
+                        assert!(
+                            egui::Popup::is_any_open(&h.ctx),
+                            "stacked={stacked} side={side} ascii={ascii} col={col}"
+                        );
+                        assert_eq!(h.app.ws.comparison().unwrap().view.side, side);
+                        let outside = ![0, 1].contains(&col);
+                        if outside {
+                            let label = format!("0x{:X} · Outside", 0x1003i32 + col);
+                            assert!(find_text(&out, &label).is_some(), "missing {label}");
+                        }
+                        h.click("Copy HEX");
+                        comparison_gesture_idle(&mut h);
+                        let n = u64::from(!outside);
+                        assert_eq!(h.app.ws.clipboard_dispatches_for_test(), start.0 + n);
+                        assert_eq!(h.app.ws.clipboard_writes_for_test(), start.1 + n);
+                        assert_eq!(
+                            h.app.ws.clipboard_text().as_deref(),
+                            Some(if outside {
+                                "CD"
+                            } else {
+                                [["4B", "4C"], ["4D", "4E"]][side][col as usize]
+                            })
+                        );
+                        if egui::Popup::is_any_open(&h.ctx) {
+                            h.key(Key::Escape, Modifiers::NONE, None);
+                        }
+                        assert!(h.app.ws.comparison_active());
+                        eprintln!(
+                            "context spatial stacked={stacked} side={side} ascii={ascii} col={col} dispatch={n} writes={n}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                std::fs::read(h.temp.0.join("context-left.bin")).unwrap(),
+                b"KL"
+            );
+            assert_eq!(
+                std::fs::read(h.temp.0.join("context-right.bin")).unwrap(),
+                b"MN"
+            );
+        }
+    }
+    #[test]
+    fn comparison_context_keyboard_uses_focused_side_without_pointer_and_restores() {
+        for side in 0..2 {
+            for (key, mods) in [(Key::F10, Modifiers::SHIFT), (Key::Menu, Modifiers::NONE)] {
+                for pointer in [0, 1, 2] {
+                    let mut h = comparison_context_pair(egui::vec2(1060., 640.), false);
+                    h.app.ws.comparison.as_mut().unwrap().view.set_side(side);
+                    h.app.focus_grid = true;
+                    let out = h.frame(vec![]);
+                    if pointer != 0 {
+                        let other = find_text(&out, ["4D", "4B"][side]).unwrap();
+                        h.frame(vec![egui::Event::PointerMoved(other)]);
+                        if pointer == 2 {
+                            h.frame(vec![egui::Event::PointerGone]);
+                        }
+                    }
+                    h.app.ws.test_clipboard(Some("CD"), false);
+                    let start = (
+                        h.app.ws.clipboard_dispatches_for_test(),
+                        h.app.ws.clipboard_writes_for_test(),
+                    );
+                    h.key(key, mods, None);
+                    let mut shown = false;
+                    for _ in 0..8 {
+                        shown |= find_text(&h.frame(vec![]), "Copy HEX").is_some();
+                    }
+                    assert!(
+                        shown && egui::Popup::is_any_open(&h.ctx),
+                        "side={side} key={key:?} pointer={pointer}"
+                    );
+                    assert_eq!(h.app.ws.comparison().unwrap().view.side, side);
+                    // First enabled menu item is Find; four Down moves reach Copy.
+                    for _ in 0..4 {
+                        h.key(Key::ArrowDown, Modifiers::NONE, None);
+                        h.frame(vec![]);
+                    }
+                    h.key(Key::Enter, Modifiers::NONE, None);
+                    comparison_gesture_idle(&mut h);
+                    assert_eq!(h.app.ws.clipboard_dispatches_for_test(), start.0 + 1);
+                    assert_eq!(h.app.ws.clipboard_writes_for_test(), start.1 + 1);
+                    assert_eq!(
+                        h.app.ws.clipboard_text().as_deref(),
+                        Some(["4B", "4D"][side])
+                    );
+                    assert!(!egui::Popup::is_any_open(&h.ctx));
+                    h.app.focus_grid = true;
+                    h.frame(vec![]);
+                    h.key(key, mods, None);
+                    h.frame(vec![]);
+                    h.key(Key::Escape, Modifiers::NONE, None);
+                    h.frame(vec![]);
+                    assert!(!egui::Popup::is_any_open(&h.ctx));
+                    assert!(h.app.ws.comparison_active());
+                    assert!(
+                        h.ctx
+                            .memory(|m| m.has_focus(crate::compare_grid::grid_id(side)))
+                    );
+                    h.key(Key::F7, Modifiers::NONE, None);
+                    comparison_gesture_idle(&mut h);
+                    assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(0));
+                    h.key(Key::Escape, Modifiers::NONE, None);
+                    h.frame(vec![]);
+                    assert!(!h.app.ws.comparison_active());
+                    eprintln!(
+                        "context keyboard side={side} key={key:?} pointer={pointer} one write, Esc/F7/return"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn comparison_context_revoked_popup_cannot_dispatch_after_scope_change() {
+        for change in 0..3 {
+            let mut h = comparison_context_pair(egui::vec2(1060., 640.), false);
+            h.app.ws.test_clipboard(Some("CD"), false);
+            let start = (
+                h.app.ws.clipboard_dispatches_for_test(),
+                h.app.ws.clipboard_writes_for_test(),
+            );
+            h.key(Key::Menu, Modifiers::NONE, None);
+            h.frame(vec![]);
+            let p = find_text(&h.frame(vec![]), "Copy HEX").unwrap();
+            h.frame(vec![
+                egui::Event::PointerMoved(p),
+                comparison_gesture_button(p, true),
+            ]);
+            // Controlled intervening authority transitions while press is
+            // held; actual button release then must not inherit the new target.
+            match change {
+                0 => {
+                    h.app.ws.comparison.as_mut().unwrap().view.set_side(1);
+                    h.frame(vec![]);
+                }
+                1 => {
+                    h.app
+                        .ws
+                        .comparison
+                        .as_mut()
+                        .unwrap()
+                        .view
+                        .choose(0x1004, false);
+                    h.frame(vec![]);
+                }
+                _ => {
+                    h.frame_with_focus(vec![], false);
+                }
+            }
+            h.frame(vec![comparison_gesture_button(p, false)]);
+            comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.clipboard_dispatches_for_test(), start.0);
+            assert_eq!(h.app.ws.clipboard_writes_for_test(), start.1);
+            assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            h.key(Key::F10, Modifiers::SHIFT, None);
+            h.frame(vec![]);
+            h.click("Copy HEX");
+            comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.clipboard_dispatches_for_test(), start.0 + 1);
+            assert_eq!(h.app.ws.clipboard_writes_for_test(), start.1 + 1);
+        }
+    }
+
     fn comparison_gesture_pair(n: usize) -> (EditUi, DocumentId, DocumentId) {
         let mut h = EditUi::new();
         let a = h.open("gesture-a.bin", &vec![0; n * 2], false);

@@ -873,6 +873,8 @@ pub(crate) struct Workspace {
     pending_copy: Option<(u64, EditTarget)>,
     paste_after_grid_copy: Option<egui::Id>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
+    #[cfg(test)]
+    copy_dispatches: u64,
     field_work: Option<transfer::FieldWork>,
     pub(crate) field_submit_blocked: bool,
     field_pending: Option<transfer::FieldRequest>,
@@ -3072,6 +3074,7 @@ impl Workspace {
                 self.finish_close(which)
             }
         }
+        self.yield_reads_for_compare_waiter();
         if !self.open_incumbent()
             && !self.closing()
             && !self.picker_exit_pending

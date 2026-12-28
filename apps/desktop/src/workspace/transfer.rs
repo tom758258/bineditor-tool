@@ -46,6 +46,8 @@ pub(crate) struct Clipboard {
     text: Option<String>,
     #[cfg(test)]
     fail: bool,
+    #[cfg(test)]
+    writes: u64,
 }
 impl Clipboard {
     #[cfg(not(test))]
@@ -80,6 +82,7 @@ impl Clipboard {
                 return Err(());
             }
             self.text = Some(text);
+            self.writes += 1;
             Ok(())
         }
     }
@@ -441,6 +444,10 @@ impl Workspace {
             EditWorkResult::Copy(reader.as_mut().unwrap().copy_hex(range, c))
         }) {
             Ok(job) => {
+                #[cfg(test)]
+                {
+                    self.copy_dispatches += 1;
+                }
                 tab.edit_busy = true;
                 self.edit_work = Some(EditWork {
                     serial,
@@ -818,6 +825,12 @@ impl Workspace {
     }
     pub(crate) fn clipboard_for_test(&self) -> Arc<Mutex<Clipboard>> {
         self.clipboard.clone()
+    }
+    pub(crate) fn clipboard_writes_for_test(&self) -> u64 {
+        self.clipboard.lock().unwrap().writes
+    }
+    pub(crate) fn clipboard_dispatches_for_test(&self) -> u64 {
+        self.copy_dispatches
     }
     pub(crate) fn clipboard_text(&self) -> Option<String> {
         self.clipboard.lock().unwrap().text.clone()

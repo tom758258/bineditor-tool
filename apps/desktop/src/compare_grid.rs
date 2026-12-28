@@ -305,10 +305,22 @@ pub(crate) struct CompareGrid {
     drag: Option<Drag>,
     pub options: GridOptions,
 }
+/// Spatial result of a secondary click, independently of the old selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextHit {
+    InUnion(u64),
+    Outside(Option<u64>),
+}
+#[derive(Clone, Copy)]
+pub(crate) struct GridContext {
+    pub side: usize,
+    pub hit: ContextHit,
+    pub anchor: Pos2,
+}
 pub(crate) struct GridOutput {
     pub responses: [Response; 2],
     pub hover: Option<(usize, u64)>,
-    pub context_side: Option<usize>,
+    pub context: Option<GridContext>,
     pub scroll_owned: [bool; 2],
 }
 pub(crate) fn grid_id(side: usize) -> Id {
@@ -456,7 +468,7 @@ impl CompareGrid {
         {
             self.drag = None;
         }
-        let mut context_side = None;
+        let mut context = None;
         let mut scroll_owned = [false; 2];
         // Process both panes' gestures before painting either, so their rows
         // never diverge even when the right/bottom side caused the change.
@@ -529,19 +541,30 @@ impl CompareGrid {
                     view.choose_group(byte);
                     self.drag = None;
                 }
+                // Non-data areas do not create a data context target. The
+                // same geometry distinguishes a real position from a blank
+                // leading/trailing cell; an outside click never borrows the
+                // previous selection as its target.
                 if responses[side].secondary_clicked()
-                    && let Some(byte) = hit
+                    && let Some(anchor) = pointer
+                    && let Some(at) = layouts[side].context_hit(anchor, view)
                 {
                     view.set_side(side);
-                    let keep = view
-                        .effective_selection()
-                        .is_some_and(|s| byte >= s.range().start() && byte < s.range().end());
-                    if !keep && !view.choose(byte, false) {
-                        view.position_at(byte);
-                        view.manual();
-                        view.location_epoch[side] = view.location_epoch[side].wrapping_add(1);
+                    if let ContextHit::InUnion(byte) = at {
+                        let keep = view
+                            .effective_selection()
+                            .is_some_and(|s| byte >= s.range().start() && byte < s.range().end());
+                        if !keep && !view.choose(byte, false) {
+                            view.position_at(byte);
+                            view.manual();
+                            view.location_epoch[side] = view.location_epoch[side].wrapping_add(1);
+                        }
                     }
-                    context_side = Some(side);
+                    context = Some(GridContext {
+                        side,
+                        hit: at,
+                        anchor,
+                    });
                     responses[side].request_focus();
                     self.drag = None;
                 }
@@ -787,7 +810,7 @@ impl CompareGrid {
         GridOutput {
             responses,
             hover,
-            context_side,
+            context,
             scroll_owned,
         }
     }
@@ -944,6 +967,12 @@ impl Layout {
         self.rect.top() + self.header + row as f32 * self.row
     }
     fn hit(self, p: Pos2, view: &CompareView) -> Option<u64> {
+        match self.context_hit(p, view)? {
+            ContextHit::InUnion(byte) => Some(byte),
+            ContextHit::Outside(_) => None,
+        }
+    }
+    fn context_hit(self, p: Pos2, view: &CompareView) -> Option<ContextHit> {
         if !self.rect.contains(p)
             || p.x < self.rect.left() + self.left
             || p.y < self.rect.top() + self.header
@@ -967,11 +996,14 @@ impl Layout {
             {
                 let byte = view
                     .top
-                    .checked_add(row)?
-                    .checked_mul(16)?
-                    .checked_add(col)?;
+                    .checked_add(row)
+                    .and_then(|r| r.checked_mul(16))
+                    .and_then(|start| start.checked_add(col));
                 let u = view.union_bounds();
-                return (byte >= u.start() && byte < u.end()).then_some(byte);
+                return Some(match byte {
+                    Some(byte) if byte >= u.start() && byte < u.end() => ContextHit::InUnion(byte),
+                    _ => ContextHit::Outside(byte),
+                });
             }
         }
         None

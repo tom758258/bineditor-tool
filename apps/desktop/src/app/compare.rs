@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    compare_grid::{CompareGrid, grid_id},
+    compare_grid::{CompareGrid, ContextHit, grid_id},
     workspace::Pair,
 };
 use bineditor_tool_core::{SearchRequest, hex_pattern_length};
@@ -104,6 +104,17 @@ fn prospective_scope(
         epoch.wrapping_add(u64::from(previous != Some(target))),
     )
 }
+// The popup is an actual input owner, not a selection inferred from whichever
+// side happens to be active when it is drawn. Its geometric anchor is fixed
+// on opening, even when no pointer has ever existed.
+#[derive(Clone, Copy)]
+struct CompareContext {
+    scope: Gesture,
+    anchor: egui::Pos2,
+    hit: Option<ContextHit>, // None means a keyboard request for the focused side.
+    id: egui::Id,
+    focus_pending: bool,
+}
 #[derive(Default)]
 pub(super) struct Panel {
     pub pair: Option<PairDraft>,
@@ -116,6 +127,9 @@ pub(super) struct Panel {
     input_epoch: u64,
     observed_targets: [Option<SemanticTarget>; 6],
     target_epochs: [u64; 6],
+    context_request: Option<Gesture>,
+    context: Option<CompareContext>,
+    context_serial: u64,
     pub(super) search_open: bool,
     search_focus: bool,
     hover: Option<(usize, u64)>,
@@ -125,6 +139,47 @@ impl App {
         self.comparison_ui.key = None;
         self.comparison_ui.nav_priority = false;
         self.observe_comparison_targets();
+    }
+    fn close_comparison_context(&mut self, ctx: &egui::Context, restore: bool) {
+        if let Some(menu) = self.comparison_ui.context.take() {
+            egui::Popup::close_id(ctx, menu.id);
+            if restore && self.compare_gesture() == Some(menu.scope) && !self.modal() {
+                ctx.memory_mut(|m| m.request_focus(grid_id(menu.scope.side)));
+                self.focus_grid = true;
+            }
+        }
+        self.comparison_ui.context_request = None;
+    }
+    pub(super) fn prune_comparison_context(&mut self, ctx: &egui::Context) {
+        if let Some(menu) = self.comparison_ui.context {
+            let valid = self.compare_gesture() == Some(menu.scope)
+                && !self.modal()
+                && ctx.input(|i| i.focused);
+            if !valid || !egui::Popup::is_id_open(ctx, menu.id) {
+                // Don't steal a deliberately moved focus when clicking a
+                // different control, tab or text field.
+                let restore = valid
+                    && ctx
+                        .memory(|m| m.focused().is_none() || m.has_focus(grid_id(menu.scope.side)));
+                self.close_comparison_context(ctx, restore);
+            }
+        }
+    }
+    pub(super) fn comparison_context_escape(&mut self, ctx: &egui::Context) -> bool {
+        // egui may already have released menu focus by the time keys run.
+        // An owned menu still gets this Escape before any underlying page.
+        if self
+            .comparison_ui
+            .context
+            .is_some_and(|m| self.compare_gesture() == Some(m.scope))
+            && self.fresh_escape(ctx)
+        {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            self.close_comparison_context(ctx, true);
+            return true;
+        }
+        self.prune_comparison_context(ctx);
+        false
     }
     fn semantic_target(&self, purpose: Purpose) -> Option<SemanticTarget> {
         let c = self
@@ -662,7 +717,7 @@ impl App {
                 self.focus_grid = true;
             }
             Command::Context => {
-                self.keyboard_menu = true;
+                self.comparison_ui.context_request = self.compare_gesture();
             }
             Command::Open(_) | Command::New | Command::Close(_) | Command::Cycle(_) => {
                 return false;
@@ -815,7 +870,9 @@ impl App {
                 (Key::G, true, true, false) => Some(Command::Range),
                 (Key::A, true, false, false) if !field => Some(Command::All),
                 (Key::C, true, false, false) if !field => Some(Command::Copy),
-                (Key::F10, false, true, false) | (Key::Menu, false, false, false) if !field => {
+                (Key::F10, false, true, false) | (Key::Menu, false, false, false)
+                    if grid && !field =>
+                {
                     Some(Command::Context)
                 }
                 (Key::O, true, false, false) => Some(Command::Open(false)),
@@ -1017,7 +1074,7 @@ impl App {
                             ui.selectable_value(&mut view.unit, unit, label);
                         }
                     });
-                if c.needs_retry
+                if c.retry_needed()
                     && ui
                         .add_enabled(
                             interactive,
@@ -1178,75 +1235,144 @@ impl App {
         }
         self.comparison_ui.hover = output.hover;
         let _ = output.scroll_owned;
-        let context_side = output.context_side.unwrap_or(view.side);
-        let mut context = None;
-        let response = &output.responses[context_side];
-        if context_side == view.side {
-            let popup = egui::Popup::context_menu(response);
-            let popup = if std::mem::take(&mut self.keyboard_menu) {
-                popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
-            } else {
-                popup
-            };
-            popup.show(|ui| {
-                ui.label(format!(
-                    "{} · {}",
-                    if context_side == 0 { "A" } else { "B" },
-                    view.labels[context_side]
-                ));
-                for (label, cmd, allowed) in [
-                    (l.text("搜尋 HEX", "Find HEX"), Command::Find, true),
-                    (
-                        l.text("跳至", "Go to"),
-                        Command::Jump,
-                        !view.bounds[context_side].is_empty(),
-                    ),
-                    (
-                        l.text("選取範圍", "Select range"),
-                        Command::Range,
-                        !view.bounds[context_side].is_empty(),
-                    ),
-                    (
-                        l.text("全選", "Select all"),
-                        Command::All,
-                        !view.bounds[context_side].is_empty(),
-                    ),
-                    (
-                        l.text("複製 HEX", "Copy HEX"),
-                        Command::Copy,
-                        self.ws.compare_copy_available(&view),
-                    ),
-                    (
-                        l.text("上一差異", "Previous difference"),
-                        Command::CompareDifference(true),
-                        self.ws.compare_valid(),
-                    ),
-                    (
-                        l.text("下一差異", "Next difference"),
-                        Command::CompareDifference(false),
-                        self.ws.compare_valid(),
-                    ),
-                    (
-                        l.text("返回編輯", "Return to editing"),
-                        Command::CompareReturn,
-                        true,
-                    ),
-                ] {
-                    if ui
-                        .push_id((scope, self.compare_command_semantic(cmd), label), |ui| {
-                            ui.add_enabled(interactive && allowed, egui::Button::new(label))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        context = Some(cmd);
-                        ui.close();
-                    }
-                }
-            });
-        }
+        // Commit the actual hit/selection before capturing popup authority.
+        // No later render can convert a failed spatial hit into a valid old
+        // selection, and commands recheck the same committed view.
         self.ws.comparison.as_mut().unwrap().view = view;
         self.ws.compare_changed_manually(old.0, old.1, old.2);
+        self.prune_comparison_context(&ctx);
+        let current_scope = self.compare_gesture().unwrap();
+        let keyboard = self.comparison_ui.context_request.take() == Some(current_scope);
+        let mut opened = false;
+        if interactive {
+            let target = if keyboard {
+                let response = &output.responses[current_scope.side];
+                let visible = response.rect.intersect(ui.clip_rect());
+                visible.is_positive().then_some((None, visible.center()))
+            } else {
+                output
+                    .context
+                    .filter(|hit| hit.side == current_scope.side)
+                    .map(|hit| (Some(hit.hit), hit.anchor))
+            };
+            if let Some((hit, anchor)) = target {
+                self.close_comparison_context(&ctx, false);
+                self.comparison_ui.context_serial =
+                    self.comparison_ui.context_serial.wrapping_add(1);
+                self.comparison_ui.context = Some(CompareContext {
+                    scope: current_scope,
+                    hit,
+                    anchor,
+                    id: egui::Id::unique(("comparison-context", self.comparison_ui.context_serial)),
+                    focus_pending: keyboard,
+                });
+                opened = true;
+            }
+        }
+        let mut context = None;
+        if let Some(menu) = self.comparison_ui.context {
+            let view = &self.ws.comparison().unwrap().view;
+            let context_side = menu.scope.side;
+            let response = &output.responses[context_side];
+            let spatial_copy = !matches!(menu.hit, Some(ContextHit::Outside(_)));
+            let popup = egui::Popup::menu(response)
+                .id(menu.id)
+                .anchor(menu.anchor)
+                .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)));
+            let mut focus_pending = menu.focus_pending;
+            let shown = popup
+                .show(|ui| {
+                    ui.label(format!(
+                        "{} · {}",
+                        if context_side == 0 { "A" } else { "B" },
+                        view.labels[context_side]
+                    ));
+                    if let Some(hit) = menu.hit {
+                        let (byte, cell) = match hit {
+                            ContextHit::InUnion(byte) => {
+                                (Some(byte), self.ws.compare_cell(context_side, byte))
+                            }
+                            ContextHit::Outside(byte) => (byte, Cell::Outside),
+                        };
+                        let state = cell.label(l);
+                        ui.label(match byte {
+                            Some(byte) => format!("0x{byte:X} · {state}"),
+                            None => state,
+                        });
+                    } else if let Some(byte) = view.cursor {
+                        ui.label(format!(
+                            "0x{byte:X} · {}",
+                            self.ws.compare_cell(context_side, byte).label(l)
+                        ));
+                    }
+                    for (label, cmd, allowed) in [
+                        (l.text("搜尋 HEX", "Find HEX"), Command::Find, true),
+                        (
+                            l.text("跳至", "Go to"),
+                            Command::Jump,
+                            !view.bounds[context_side].is_empty(),
+                        ),
+                        (
+                            l.text("選取範圍", "Select range"),
+                            Command::Range,
+                            !view.bounds[context_side].is_empty(),
+                        ),
+                        (
+                            l.text("全選", "Select all"),
+                            Command::All,
+                            !view.bounds[context_side].is_empty(),
+                        ),
+                        (
+                            l.text("複製 HEX", "Copy HEX"),
+                            Command::Copy,
+                            spatial_copy && self.ws.compare_copy_available(view),
+                        ),
+                        (
+                            l.text("上一差異", "Previous difference"),
+                            Command::CompareDifference(true),
+                            self.ws.compare_valid(),
+                        ),
+                        (
+                            l.text("下一差異", "Next difference"),
+                            Command::CompareDifference(false),
+                            self.ws.compare_valid(),
+                        ),
+                        (
+                            l.text("返回編輯", "Return to editing"),
+                            Command::CompareReturn,
+                            true,
+                        ),
+                    ] {
+                        let response = ui
+                            .push_id(
+                                (menu.scope, self.compare_command_semantic(cmd), label),
+                                |ui| {
+                                    ui.add_enabled(interactive && allowed, egui::Button::new(label))
+                                },
+                            )
+                            .inner;
+                        if focus_pending && response.enabled() && !ui.is_sizing_pass() {
+                            // Give keyboard focus to the first enabled entry;
+                            // the grid locks arrows and cannot own menu navigation.
+                            response.request_focus();
+                            focus_pending = false;
+                        }
+                        if response.clicked() {
+                            context = Some(cmd);
+                            ui.close();
+                        }
+                    }
+                })
+                .is_some();
+            if !shown || !egui::Popup::is_id_open(&ctx, menu.id) {
+                let restore = context.is_some()
+                    || ctx
+                        .memory(|m| m.focused().is_none() || m.has_focus(grid_id(menu.scope.side)));
+                self.close_comparison_context(&ctx, restore);
+            } else if let Some(menu) = self.comparison_ui.context.as_mut() {
+                menu.focus_pending = focus_pending;
+            }
+        }
         let changed = side != self.ws.comparison().unwrap().view.side
             || old.0 != self.ws.comparison().unwrap().view.selection_epoch;
         if interactive && !changed && self.compare_pointer_allowed() {
