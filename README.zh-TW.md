@@ -157,7 +157,7 @@ cargo test --release --locked -p bineditor-tool-core --test large_files -- --ign
 
 ## 目前限制
 
-資料格剪下、取代、比較、
+資料格剪下、比較、
 儲存及匯出、偏好持久化、說明、封裝及發布驗收留後續階段。
 工作區不寫入來源或持久保存分頁與設定。原生選檔依平台而異；內嵌字型涵蓋介面
 標籤，任意路徑字元需相符的系統字型。背景取消無法中斷已進入系統的 I/O。
@@ -169,3 +169,5 @@ cargo test --release --locked -p bineditor-tool-core --test large_files -- --ign
 ## 授權
 
 [MIT](LICENSE)。內嵌字型另依[個別授權與來源](licenses/README.md)。
+
+可編輯 BIN 與 Intel HEX 支援 Ctrl+H 等長 HEX 取代，依指定搜尋範圍預覽全部取代並確認一次，整批可一次復原及重做。

@@ -766,6 +766,47 @@ impl HexState {
         }
         self.overlay(snapshot, mask, &Payload { bytes, runs }, None, c)
     }
+    pub(super) fn replacement_work_bound(&self, segments: usize) -> Result<u64, Error> {
+        // Intermediate output runs + inverse relative payload + forward
+        // relative payload; no allocation proportional to the sparse span.
+        let runs = self
+            .runs
+            .len()
+            .checked_add(segments.checked_mul(2).ok_or(Error::Overflow)?)
+            .and_then(|n| n.checked_mul(size_of::<Run>()))
+            .ok_or(Error::Overflow)?;
+        let relative = self
+            .runs
+            .len()
+            .checked_add(segments.checked_mul(2).ok_or(Error::Overflow)?)
+            .and_then(|n| n.checked_mul(size_of::<Relative>()))
+            .ok_or(Error::Overflow)?;
+        Ok(runs.checked_add(relative).ok_or(Error::Overflow)? as u64)
+    }
+    pub(super) fn validate_replace_replay(
+        &self,
+        edit: &PreparedEdit,
+        mask: &WriteMask,
+        limit: usize,
+    ) -> Result<(), Error> {
+        let (after, exchange) = edit.sparse.as_ref().ok_or(Error::StaleEdit)?;
+        // Equal-length replacement never changes geometry. Bound both replay directions.
+        for count in [self.runs.len(), after.runs.len()] {
+            let requested = count
+                .checked_add(mask.len())
+                .and_then(|n| n.checked_add(exchange.payload.runs.capacity()))
+                .and_then(|n| n.checked_mul(size_of::<Run>()))
+                .ok_or(Error::Overflow)?;
+            if requested > limit {
+                return Err(Error::ResourceLimit {
+                    requested: requested as u64,
+                    limit: limit as u64,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn replay_overlay(
         &self,
         snapshot: &EditSnapshot,
@@ -1410,6 +1451,7 @@ fn prepared(
         typing: None,
         mask: None,
         expected_evictions: None,
+        replacement_summary: None,
         sparse: state
             .zip(exchange)
             .map(|(state, exchange)| (Arc::new(state), exchange)),
@@ -1458,6 +1500,40 @@ mod tests {
     }
     fn range(a: u64, b: u64) -> ByteRange {
         ByteRange::new(a, b).unwrap()
+    }
+    #[test]
+    fn replace_replay_checks_fragmented_reverse_work_limit() {
+        let temp = Temp::new();
+        let text = format!(
+            "{}{}",
+            crate::test_support::hex_record(0x10, 0, &[0xaa, 0x11, 0xbb, 0x22, 0xaa]),
+            crate::test_support::hex_record(0, 1, &[])
+        );
+        let d = open(&temp, "fragmented.hex", text.as_bytes());
+        let snapshot = d.edit_snapshot().unwrap();
+        let hex = snapshot.hex.as_ref().unwrap();
+        let mask = Arc::new(vec![range(0x11, 0x12), range(0x13, 0x14)]);
+        let prepared = hex
+            .prepare_overlay(&snapshot, &mask, Arc::new(vec![0x99, 0x99]), &mut NoControl)
+            .unwrap();
+        let (after, exchange) = prepared.sparse.as_ref().unwrap();
+        let forward =
+            (hex.runs.len() + mask.len() + exchange.payload.runs.capacity()) * size_of::<Run>();
+        let inverse =
+            (after.runs.len() + mask.len() + exchange.payload.runs.capacity()) * size_of::<Run>();
+        assert!(inverse > forward, "{forward} {inverse}");
+        assert!(
+            matches!(hex.validate_replace_replay(&prepared,&mask,forward),Err(Error::ResourceLimit{requested,limit}) if requested==inverse as u64 && limit==forward as u64)
+        );
+        assert!(
+            hex.validate_replace_replay(&prepared, &mask, inverse)
+                .is_ok()
+        );
+        assert_eq!(d.version(), 0);
+        assert_eq!(d.defined_bytes(), 5);
+        eprintln!(
+            "forward={forward} inverse={inverse}; exact limit accepted, smaller forward-only limit rejected"
+        );
     }
     #[test]
     fn deletion_preview_excludes_outside_bounds() {

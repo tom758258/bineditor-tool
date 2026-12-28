@@ -254,14 +254,18 @@ impl SearchSource {
 
 // Address continuity, rather than chunk boundaries, determines when a partial
 // match must be discarded. Reversing both streams preserves candidate starts.
-struct Matcher<'a> {
+pub(super) struct Matcher<'a> {
     pattern: &'a [u8],
     prefix: Vec<u32>,
     matched: usize,
     edge: Option<u64>,
 }
 impl<'a> Matcher<'a> {
-    fn new(pattern: &'a [u8], budget: &mut Budget, c: &mut dyn Control) -> Result<Self, Error> {
+    pub(super) fn new(
+        pattern: &'a [u8],
+        budget: &mut Budget,
+        c: &mut dyn Control,
+    ) -> Result<Self, Error> {
         let mut prefix = Vec::new();
         budget.reserve(&mut prefix, pattern.len())?;
         prefix.push(0u32);
@@ -300,6 +304,28 @@ impl<'a> Matcher<'a> {
         out: &mut SearchResult,
         c: &mut dyn Control,
     ) -> Result<bool, Error> {
+        let total = &mut out.total;
+        let starts = &mut out.starts;
+        self.feed_hits(base, bytes, reverse, &mut out.scanned, c, |at| {
+            if let Some(count) = total {
+                *count = count.checked_add(1).ok_or(Error::Overflow)?;
+            }
+            if starts.len() < limit {
+                starts.push(at);
+            }
+            Ok(total.is_none() && starts.len() == limit)
+        })
+    }
+
+    pub(super) fn feed_hits(
+        &mut self,
+        base: u64,
+        bytes: &[u8],
+        reverse: bool,
+        scanned: &mut u64,
+        c: &mut dyn Control,
+        mut hit: impl FnMut(u64) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
         let end = base
             .checked_add(bytes.len() as u64)
             .ok_or(Error::Overflow)?;
@@ -308,7 +334,7 @@ impl<'a> Matcher<'a> {
         }
         self.edge = Some(if reverse { base } else { end });
         for i in 0..bytes.len() {
-            if out.scanned.is_multiple_of(65536) {
+            if (*scanned).is_multiple_of(65536) {
                 check_cancel(c)?
             }
             let j = if reverse { bytes.len() - 1 - i } else { i };
@@ -319,18 +345,15 @@ impl<'a> Matcher<'a> {
             if self.pattern[self.matched] == b {
                 self.matched += 1
             }
-            out.scanned = out.scanned.checked_add(1).ok_or(Error::Overflow)?;
+            *scanned = scanned.checked_add(1).ok_or(Error::Overflow)?;
             if self.matched == self.pattern.len() {
-                if let Some(count) = &mut out.total {
-                    *count = count.checked_add(1).ok_or(Error::Overflow)?
-                }
-                if out.starts.len() < limit {
-                    let at = base + j as u64;
-                    out.starts
-                        .push(if reverse { at } else { at + 1 - out.length });
-                    if out.total.is_none() && out.starts.len() == limit {
-                        return Ok(true);
-                    }
+                let at = base + j as u64;
+                if hit(if reverse {
+                    at
+                } else {
+                    at + 1 - self.pattern.len() as u64
+                })? {
+                    return Ok(true);
                 }
                 self.matched = self.prefix[self.matched - 1] as usize;
             }

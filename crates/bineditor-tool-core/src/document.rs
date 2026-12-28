@@ -16,7 +16,9 @@ mod history;
 pub use history::{
     CLIPBOARD_LIMIT, EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot,
     HISTORY_BYTES, HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit,
-    SparsePreview, TransferPlan, TransferPreview, TransferSource, parse_hex_pattern,
+    ReplaceFailure, ReplaceOutcome, ReplacePlan, ReplacePreview, ReplaceRequest,
+    ReplacementSummary, SparsePreview, TransferPlan, TransferPreview, TransferSource,
+    hex_pattern_length, parse_hex_pattern,
 };
 use history::{HexState, Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);

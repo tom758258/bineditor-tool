@@ -200,7 +200,7 @@ the movable search window leaves a running search cancellable from the status ba
 
 ## Limitations
 
-Grid cut, replacement, comparison, saving and exporting, persistent settings,
+Grid cut, comparison, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the
 platform; the embedded UI font covers shipped labels, while arbitrary path
@@ -214,3 +214,5 @@ edits. Review and resubmit any blocked edit after the job finishes.
 ## License
 
 [MIT](LICENSE). Embedded fonts have separate [licenses and source details](licenses/README.md).
+
+Editable BIN and Intel HEX support equal-length HEX replacement with Ctrl+H. Preview all replacements in the selected search scope and confirm once; each completed batch is one Undo/Redo operation.

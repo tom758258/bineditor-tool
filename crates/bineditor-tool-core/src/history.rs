@@ -3,10 +3,13 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::mem::size_of;
+#[path = "replace.rs"]
+mod replace;
 #[path = "sparse_edit.rs"]
 mod sparse_edit;
 #[path = "transfer.rs"]
 mod transfer;
+pub use replace::{ReplaceFailure, ReplaceOutcome, ReplacePlan, ReplacePreview, ReplaceRequest};
 use sparse_edit::Exchange;
 pub(super) use sparse_edit::HexState;
 pub use sparse_edit::SparsePreview;
@@ -233,7 +236,14 @@ pub struct MemoryUsage {
     pub sparse_run_index_bytes: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplacementSummary {
+    pub first: ByteRange,
+    pub hits: u64,
+    pub written: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditResult {
+    pub replacement_summary: Option<ReplacementSummary>,
     pub range: ByteRange,
     pub version: u64,
     pub changed: bool,
@@ -245,6 +255,8 @@ pub struct EditResult {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HistorySummary {
+    pub next_undo_replacement: Option<ReplacementSummary>,
+    pub next_redo_replacement: Option<ReplacementSummary>,
     pub undo: usize,
     pub redo: usize,
     pub steps: usize,
@@ -262,62 +274,69 @@ pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
     parse_bytes(text, EDIT_LIMIT, &mut NoControl)
 }
 
-pub(super) fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, Error> {
-    fn digit(b: u8) -> Result<u8, Error> {
-        match b {
-            b'0'..=b'9' => Ok(b - b'0'),
-            b'a'..=b'f' => Ok(b - b'a' + 10),
-            b'A'..=b'F' => Ok(b - b'A' + 10),
-            _ => Err(Error::InvalidPattern),
-        }
+fn hex_digit(b: u8) -> Result<u8, Error> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::InvalidPattern),
     }
-    let mut count = 0;
+}
+fn hex_text_pass(
+    text: &str,
+    limit: u64,
+    stage: Stage,
+    c: &mut dyn Control,
+    mut byte: impl FnMut(u8),
+) -> Result<usize, Error> {
+    let mut count = 0usize;
     let mut high = None;
-    let mut bytes = Vec::new();
-    // Validate and bound decoded size before allocating the payload.
-    for decode in [false, true] {
-        if decode {
-            bytes = allocate_bytes(count)?;
-        }
-        let stage = if decode {
-            Stage::DecodeHexText
-        } else {
-            Stage::ValidateHexText
-        };
-        let total = Some(text.len() as u64);
-        let mut processed = 0;
-        progress(c, stage, processed, total);
-        for chunk in text.as_bytes().chunks(CHUNK) {
-            check_cancel(c)?;
-            for &b in chunk {
-                if high.is_none() && b.is_ascii_whitespace() {
-                    continue;
-                }
-                let n = digit(b)?;
-                if let Some(h) = high.take() {
-                    if decode {
-                        bytes.push(h | n);
-                    } else {
-                        count += 1;
-                        if count as u64 > limit {
-                            return Err(Error::ResourceLimit {
-                                requested: count as u64,
-                                limit,
-                            });
-                        }
-                    }
-                } else {
-                    high = Some(n << 4);
-                }
-            }
-            processed += chunk.len() as u64;
-            progress(c, stage, processed, total);
-        }
+    let total = Some(text.len() as u64);
+    let mut processed = 0u64;
+    progress(c, stage, 0, total);
+    for chunk in text.as_bytes().chunks(CHUNK) {
         check_cancel(c)?;
-        if count == 0 || high.is_some() {
-            return Err(Error::InvalidPattern);
+        for &b in chunk {
+            if high.is_none() && b.is_ascii_whitespace() {
+                continue;
+            }
+            let n = hex_digit(b)?;
+            if let Some(h) = high.take() {
+                count = count.checked_add(1).ok_or(Error::Overflow)?;
+                if count as u64 > limit {
+                    return Err(Error::ResourceLimit {
+                        requested: count as u64,
+                        limit,
+                    });
+                }
+                byte(h | n);
+            } else {
+                high = Some(n << 4);
+            }
         }
+        processed += chunk.len() as u64;
+        progress(c, stage, processed, total);
     }
+    check_cancel(c)?;
+    if count == 0 || high.is_some() {
+        return Err(Error::InvalidPattern);
+    }
+    Ok(count)
+}
+pub fn hex_pattern_length(text: &str) -> Result<u64, Error> {
+    hex_text_pass(
+        text,
+        EDIT_LIMIT,
+        Stage::ValidateHexText,
+        &mut NoControl,
+        |_| {},
+    )
+    .map(|n| n as u64)
+}
+pub(super) fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, Error> {
+    let count = hex_text_pass(text, limit, Stage::ValidateHexText, c, |_| {})?;
+    let mut bytes = allocate_bytes(count)?;
+    hex_text_pass(text, limit, Stage::DecodeHexText, c, |b| bytes.push(b))?;
     Ok(bytes)
 }
 fn bounds_for(
@@ -639,6 +658,7 @@ impl EditSnapshot {
                 typing: None,
                 mask: None,
                 expected_evictions: None,
+                replacement_summary: None,
                 sparse: None,
             });
         }
@@ -865,6 +885,7 @@ impl EditSnapshot {
                     typing: None,
                     mask: None,
                     expected_evictions: None,
+                    replacement_summary: None,
                     sparse: None,
                 });
             }
@@ -1079,6 +1100,7 @@ impl EditSnapshot {
             typing: None,
             mask: None,
             expected_evictions: None,
+            replacement_summary: None,
             sparse: None,
         })
     }
@@ -1152,10 +1174,12 @@ pub struct PreparedEdit {
     sparse: Option<(Arc<HexState>, Arc<Exchange>)>,
     mask: Option<WriteMask>,
     expected_evictions: Option<usize>,
+    replacement_summary: Option<ReplacementSummary>,
 }
 impl PreparedEdit {
     pub fn with_typing_time(mut self, ms: u64) -> Self {
         if self.expected_evictions.is_none()
+            && self.replacement_summary.is_none()
             && self.range.len() == 1
             && self.move_token.is_none()
             && matches!(
@@ -1169,6 +1193,7 @@ impl PreparedEdit {
     }
 }
 pub struct HistoryMove {
+    replacement_summary: Option<ReplacementSummary>,
     id: u64,
     sequence: u64,
     redo: bool,
@@ -1196,6 +1221,9 @@ impl HistoryMove {
         self.redo != self.operation.is_removal()
     }
     /// Estimated actual sparse bytes and exchange metadata, not address span.
+    pub fn replacement_summary(&self) -> Option<ReplacementSummary> {
+        self.replacement_summary
+    }
     pub fn sparse_work_estimate(&self) -> Option<u64> {
         self.sparse.as_ref().map(|e| e.work(self.operation))
     }
@@ -1262,6 +1290,7 @@ impl HistoryMove {
                 snapshot.binary_overlay(mask, self.payload.clone(), replacement, control)?
             };
             p.move_token = Some((self.sequence, self.redo));
+            p.replacement_summary = self.replacement_summary;
             return Ok(p);
         }
         if let Some(e) = &self.sparse {
@@ -1341,6 +1370,7 @@ impl HistoryMove {
 }
 
 struct Entry {
+    replacement_summary: Option<ReplacementSummary>,
     id: u64,
     start: u64,
     mode: EditMode,
@@ -1429,6 +1459,7 @@ impl History {
         }
         if let Some(e) = self.latest(id, false).and_then(|i| self.slots[i].as_ref()) {
             s.next_undo = Some(e.range());
+            s.next_undo_replacement = e.replacement_summary;
             s.next_undo_mode = Some(e.mode);
             s.next_undo_operation = Some(e.operation);
             s.next_undo_defined = e
@@ -1438,6 +1469,7 @@ impl History {
         }
         if let Some(e) = self.latest(id, true).and_then(|i| self.slots[i].as_ref()) {
             s.next_redo = Some(e.range());
+            s.next_redo_replacement = e.replacement_summary;
             s.next_redo_mode = Some(e.mode);
             s.next_redo_operation = Some(e.operation);
             s.next_redo_defined = e
@@ -1558,6 +1590,7 @@ impl History {
             .and_then(|i| self.slots[i].as_ref())
             .ok_or(Error::NoHistory)?;
         Ok(HistoryMove {
+            replacement_summary: item.replacement_summary,
             id,
             sequence: item.sequence,
             redo,
@@ -1673,6 +1706,7 @@ impl History {
         if !p.changed {
             self.break_group();
             return Ok(EditResult {
+                replacement_summary: p.replacement_summary,
                 range: p.range,
                 version: p.version,
                 changed: false,
@@ -1742,6 +1776,7 @@ impl History {
                 old.map_or(sequence, |e| e.sequence)
             };
             let entry = Entry {
+                replacement_summary: p.replacement_summary,
                 id: p.id,
                 start: exchange.range.start(),
                 mode: p.mode,
@@ -1771,6 +1806,7 @@ impl History {
                 .map(|ms| (p.id, entry_sequence, ms));
             self.publish_entry(entry, remove, sequence, group);
             return Ok(EditResult {
+                replacement_summary: p.replacement_summary,
                 range: p.range,
                 version,
                 changed: true,
@@ -1894,6 +1930,7 @@ impl History {
         }
         let redo = p.move_token.is_some_and(|(_, redo)| !redo);
         let entry = Entry {
+            replacement_summary: p.replacement_summary,
             id: p.id,
             start,
             mode: p.mode,
@@ -1918,6 +1955,7 @@ impl History {
             end: p.new_len,
         };
         Ok(EditResult {
+            replacement_summary: p.replacement_summary,
             range: p.range,
             version,
             changed: true,

@@ -193,6 +193,7 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
     Find,
+    Replace,
     Step(bool),
     Open(bool),
     Import,
@@ -608,6 +609,7 @@ impl App {
         ctx.request_repaint();
     }
     fn execute(&mut self, command: Command, ctx: &egui::Context) {
+        self.sync_replace_tab();
         if self.modal() {
             return;
         }
@@ -620,6 +622,7 @@ impl App {
         self.cancel_edit();
         match command {
             Command::Find => self.open_search(),
+            Command::Replace => self.open_replace(),
             Command::Step(back) => self.step(back),
             Command::Undo | Command::Redo => {
                 self.ws
@@ -1340,6 +1343,23 @@ impl App {
                 None => (false, lang.text("無歷史", "No history").into()),
             },
         };
+        let details = if available
+            && !draft
+            && let Some(r) = if redo {
+                s.next_redo_replacement
+            } else {
+                s.next_undo_replacement
+            } {
+            tr!(
+                lang,
+                "取代 · {} 筆 · {} Bytes · {details}",
+                "Replace · {} matches · {} Bytes · {details}",
+                r.hits,
+                r.written
+            )
+        } else {
+            details
+        };
         let details = if available && !draft {
             if let Some((from, to)) = if redo {
                 s.next_redo_defined
@@ -1566,7 +1586,11 @@ impl App {
                 let search_menu = ui.menu_button(lang.text("搜尋", "Search"), |ui| {
                     for (label, c) in search::commands(lang) {
                         if ui
-                            .add_enabled(searchable, egui::Button::new(label))
+                            .add_enabled(
+                                searchable
+                                    && (c != Command::Replace || self.ws.edit_target().is_some()),
+                                egui::Button::new(label),
+                            )
                             .on_disabled_hover_text(no_source)
                             .clicked()
                         {
@@ -1635,7 +1659,9 @@ impl App {
                     self.menu_grid_owner = None;
                     self.search.menu_owner = None;
                 } else if !popup_was_open {
-                    self.search.menu_owner = self.owns_search(ui.ctx()).then(|| self.search_id());
+                    self.search.menu_owner = self
+                        .owns_search(ui.ctx())
+                        .then(|| ui.ctx().memory(|m| m.focused()).unwrap());
                     self.menu_grid_owner = self
                         .ws
                         .active
@@ -1775,9 +1801,11 @@ impl App {
                         .show_ui(ui, |ui| {
                             for (unit, label) in unit_options(lang) {
                                 if ui
-                                    .selectable_value(&mut t.position.unit, unit, label)
+                                    .selectable_label(t.position.unit == unit, label)
                                     .clicked()
                                 {
+                                    t.set_address_unit(unit);
+                                    ui.close();
                                     self.focus_grid = true;
                                     self.grid.draft = None;
                                     self.grid.broke_edit = true;
@@ -2983,6 +3011,7 @@ impl App {
         } else {
             None
         };
+        self.sync_replace_tab();
         self.check_field_focus(&ctx);
         self.keys(&ctx);
         let previous = self.theme;
@@ -2990,6 +3019,7 @@ impl App {
             self.menu(ui, draft_at_press);
             self.tabs(ui)
         });
+        self.sync_replace_tab();
         // A released/canceled press cannot suppress a later, unrelated Undo.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.undo_draft_press = None;
@@ -3123,8 +3153,8 @@ impl App {
         }) {
             status_ui.label(tr!(
                 lang,
-                "後段位址 +1 · {}",
-                "Following addresses +1 · {}",
+                "格線插入：後段位址 +1 · {}",
+                "Grid insertion: Following addresses +1 · {}",
                 edit_dialog::hex_shift_warning(lang)
             ));
         }
@@ -3177,13 +3207,16 @@ impl App {
         }
         let correct_search = self.ws.poll(&ctx);
         self.poll_picker(&ctx);
+        self.sync_replace_tab();
         if correct_search.is_some_and(|id| self.ws.active == Some(id))
             && !self.modal()
             && focused
             && !egui::Popup::is_any_open(&ctx)
         {
-            self.open_search();
-            ctx.memory_mut(|m| m.request_focus(self.search_id()));
+            if !self.owns_replacement(&ctx) {
+                self.open_search();
+                ctx.memory_mut(|m| m.request_focus(self.search_id()));
+            }
             ctx.request_repaint();
         }
         self.collect_edit_completion();
@@ -3200,7 +3233,7 @@ impl App {
         // menu input and adopting any worker result, without displacing a widget.
         if view_selected
             && let Some(id) = self.search.menu_owner.take()
-            && id == self.search_id()
+            && (id == self.search_id() || id == self.replacement_id())
             && self.search.open
             && !self.modal()
         {
@@ -4288,7 +4321,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["取代 HEX 收起取代 搜尋格式 取代格式 長度不同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }
