@@ -267,6 +267,46 @@ only explicit Discard loses changes and the tab's history. Cancel preserves
 the data. Reopening an unchanged source already open preserves its edits and
 history.
 
+## Find HEX
+
+Press **Ctrl+F** or use **Search → Find HEX**, the toolbar or the grid context menu.
+Enter complete HEX bytes such as `35 46 F7` or `3546f7`. Spaces, tabs and newlines can
+separate bytes. **F3** searches forward and **Shift+F3** backward, starting at the
+cursor without wrapping. Choose **Use current selection** to require a complete
+match inside that range. Choose **List all** and click a row to go to a match.
+
+Search includes unsaved edits and works on read-only documents. Gaps never match
+FF. Searching leaves data, history, files and the clipboard unchanged. Closing
+the movable search window leaves a running search cancellable from the status bar.
+
+Set a range under **Edit → Select range** (Ctrl+Shift+G) or **Select all** (Ctrl+A).
+In a fixed range, the first step starts at the lowest address or, backward,
+the highest possible start. The cursor lands on the first byte. Purple dots
+outline the match in HEX and ASCII. The next step moves one byte from the
+match start, so `AA AA` matches at 0 and 1 in `AA AA AA`. Rows show the byte
+address followed by the display address and group offset in parentheses.
+Hide or show results and page through up to 128 rows at a time. Changing
+display units leaves the fixed range intact.
+
+Enter inserts a newline. Escape leaves composition or a menu before closing
+the window. Each tab keeps its own query for this session. **Search → Go to**
+(Ctrl+G) or a manual selection resets stepping. Scrolling alone keeps it.
+To replace the fixed range, choose **Use current selection** again. An edit
+clears the results and requires a fresh fixed range. Reopen a paged BIN if
+its identity or metadata checks fail. Same-length changes with restored
+timestamps may escape detection.
+If a page in a paged BIN contradicts the known count or order of matches, the editor hides
+the old data and results. Close and reopen the file before searching again.
+
+When busy, return, wait to search, or cancel the current job first when allowed.
+A new search can replace a waiting search on the same tab. While the worker
+runs and finishes, you can scroll and switch tabs but cannot edit its source.
+A waiting page request keeps its original destination. If you rebuild the list,
+choose the page again. Manual navigation or scrolling prevents a pending match
+from moving the cursor. “Cursor unchanged” means the address was found but the
+editor kept your position. After switching back to the app, click Search again
+to confirm a pending prompt. F3 still works after you close the search window.
+
 ## Navigate and select
 
 Each row contains 16 absolute bytes. The unit dropdown selects 1, 2 or 4
@@ -314,7 +354,7 @@ inserting one Byte at the start of a long file may need to wait. Review the
 input and submit it again yourself when the busy job finishes.
 
 When opening another file, choose **Wait then open**, **Cancel current then open**
-when available, or **Return**. Only one file can wait. **Withdraw** removes just
+when available, or **Return**. An open and a search share one waiting slot. **Withdraw** removes just
 that request. A format question keeps its place until answered. If the selected
 file changes or disappears while waiting, select it again. Moving to another
 tab or editing there keeps the new file from taking focus.
@@ -333,12 +373,12 @@ handoff. It cannot interrupt an OS call, recall a delivered clipboard write
 or undo a committed edit.
 
 After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
-Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting open once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
+Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting request once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, close that tab and reopen; ordinary read failure allows
 retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
-The window starts empty. Grid cut, search/replacement,
+The window starts empty. Grid cut, replacement,
 comparison, saving, exporting and persistent settings are not provided yet.

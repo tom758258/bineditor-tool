@@ -96,7 +96,7 @@ struct Demand {
 
 pub(crate) enum ReadFailure {
     Cancelled,
-    Failed(Message),
+    Failed(u64, Message),
     // The global report owns this event. Keep the tab's invalid state
     // without promoting the same failure again on close.
     Reported(Message),
@@ -105,11 +105,17 @@ impl ReadFailure {
     pub fn get(&self, lang: Lang) -> &str {
         match self {
             Self::Cancelled => lang.text("讀取已取消", "Read cancelled"),
-            Self::Failed(message) | Self::Reported(message) => message.get(lang),
+            Self::Failed(_, message) | Self::Reported(message) => message.get(lang),
         }
     }
 }
+mod search;
+use search::{Action, Waiting};
+pub(crate) use search::{PageAction, Query};
 pub(crate) struct Tab {
+    pub search: search::Search,
+    search_busy: bool,
+    read_source: Option<bineditor_tool_core::SearchSource>,
     pub id: DocumentId,
     pub path: Option<PathBuf>,
     source: Option<SourceInfo>,
@@ -138,6 +144,9 @@ impl Tab {
     fn new(id: DocumentId, doc: Document) -> Self {
         Self {
             id,
+            search: Default::default(),
+            search_busy: false,
+            read_source: (!doc.can_edit()).then(|| doc.search_source()),
             path: doc.source_opt().map(|source| source.path().to_owned()),
             source: doc.source_opt().cloned(),
             format: doc.format(),
@@ -238,11 +247,12 @@ impl Tab {
         !self.invalid && self.error.is_none() && self.doc.as_ref().is_some_and(Document::can_edit)
     }
     pub fn editable(&self) -> bool {
-        self.can_edit() && !self.edit_busy
+        self.can_edit() && !self.edit_busy && !self.search_busy
     }
     fn edit_committed(&mut self, result: EditResult, placement: &Placement) {
         if result.changed {
             let doc = self.doc.as_ref().expect("editable document");
+            self.search.edited();
             self.version = doc.version();
             self.defined = doc.defined_bytes();
             self.position.set_bounds(doc.bounds(), self.visible_rows);
@@ -336,6 +346,22 @@ impl Tab {
             Permission::CapacityReadOnly => {
                 lang.text("超過 256 MiB，唯讀", "Over 256 MiB, read-only")
             }
+        }
+    }
+    pub fn read_event(&self) -> Option<u64> {
+        if let Some(ReadFailure::Failed(id, _)) = &self.error {
+            Some(*id)
+        } else {
+            None
+        }
+    }
+    fn invalidate(&mut self) {
+        self.invalid = true;
+        self.search.changed();
+        self.read_source = None;
+        self.refresh();
+        if self.storage == StorageKind::Paged {
+            self.doc = None
         }
     }
     fn refresh(&mut self) {
@@ -703,7 +729,10 @@ impl Offsets {
     }
 }
 struct UnseenTransferError {
-    status: Offsets,
+    id: u64,
+    message: Message,
+    status: Option<Offsets>,
+    tab_seen: Vec<std::ops::Range<usize>>,
     exit: Option<Offsets>,
     seen: Vec<std::ops::Range<usize>>,
 }
@@ -711,15 +740,16 @@ struct UnseenTransferError {
 impl UnseenTransferError {
     // Relative byte ranges survive scrolling, wrapping and rebuilding the exit list.
     fn presented(&mut self, visible: &std::ops::Range<usize>, exit: bool, lang: Lang) -> bool {
-        let range = if exit {
-            let Some(range) = &self.exit else {
-                return false;
-            };
-            range
-        } else {
-            &self.status
-        }
-        .get(lang);
+        let Some(offsets) = (if exit { &self.exit } else { &self.status }) else {
+            return false;
+        };
+        Self::cover(&mut self.seen, visible, offsets.get(lang))
+    }
+    fn cover(
+        seen: &mut Vec<std::ops::Range<usize>>,
+        visible: &std::ops::Range<usize>,
+        range: &std::ops::Range<usize>,
+    ) -> bool {
         if visible.start <= range.start && visible.end >= range.end {
             return true;
         }
@@ -728,7 +758,7 @@ impl UnseenTransferError {
         }
         let mut part =
             visible.start.saturating_sub(range.start)..visible.end.min(range.end) - range.start;
-        self.seen.retain(|old| {
+        seen.retain(|old| {
             if old.end < part.start || old.start > part.end {
                 return true;
             }
@@ -737,7 +767,7 @@ impl UnseenTransferError {
             false
         });
         let complete = part.len() == range.len();
-        self.seen.push(part);
+        seen.push(part);
         complete
     }
 }
@@ -768,7 +798,8 @@ pub(crate) struct Workspace {
     field_paste: Option<(egui::Id, String)>,
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), Message>>,
-    pub queued: Option<OpenRequest>,
+    pub queued: Option<Waiting>,
+    searching: Option<search::Running>,
     pub format_prompt: Option<OpenRequest>,
     pub notice: Option<Message>,
     pub failure: Option<Message>,
@@ -831,6 +862,7 @@ impl Workspace {
         self.epoch = self.epoch.wrapping_add(1);
         self.break_group();
         if let Some(old) = self.active_tab_mut() {
+            old.search.interrupt();
             old.demand = None;
         }
         self.active = Some(id);
@@ -852,10 +884,9 @@ impl Workspace {
         }
     }
     pub fn refresh_active(&mut self) {
-        if let Some(t) = self.active_tab_mut()
-            && !t.invalid
-        {
-            t.refresh()
+        if let Some(id) = self.active_tab().filter(|t| !t.invalid).map(|t| t.id) {
+            self.promote_read(id);
+            self.active_tab_mut().unwrap().refresh()
         }
     }
     pub fn cycle(&mut self, reverse: bool) {
@@ -887,12 +918,17 @@ impl Workspace {
             .map(|o| o.job.signal.id)
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
             .or_else(|| self.edit_work.as_ref().map(|w| w.job.signal.id))
+            .or_else(|| self.searching.as_ref().map(|w| w.job.signal.id))
             .or(self.pending_copy.map(|(id, _)| id))
     }
     pub fn can_replace(&self) -> bool {
         self.queued.is_none()
             && !self.edit_blocked()
             && self.incumbent().is_some()
+            && !self
+                .searching
+                .as_ref()
+                .is_some_and(|w| w.job.signal.cancelled())
             && !self
                 .opening
                 .as_ref()
@@ -911,18 +947,20 @@ impl Workspace {
             return Some(request);
         }
         self.launch_open(request, ctx);
-        if self.pending_copy.is_some() {
-            self.supersede_copy()
-        } else if self.editing() {
-            self.cancel_edit_work()
-        } else {
-            self.cancel_open()
-        }
+        self.cancel_incumbent();
         None
     }
     pub fn waiting_full(&mut self) -> bool {
         let Some(r) = &self.queued else { return false };
         let name = source_text(&r.path);
+        if let Some(id) = r.search_id() {
+            let label = self.tab_label(id);
+            self.record_failure(msg!(
+                "已有一件等候搜尋 · {label}，請先撤回",
+                "A search is waiting · {label}. Withdraw it first."
+            ));
+            return true;
+        }
         self.record_failure(msg!(
             "已有一件等候開啟 · {name}，請先撤回",
             "An open request is already waiting · {name}. Withdraw it first."
@@ -935,7 +973,11 @@ impl Workspace {
         }
     }
     pub fn busy(&self) -> bool {
-        self.opening() || self.reading.is_some() || self.editing() || self.field_work.is_some()
+        self.searching()
+            || self.opening()
+            || self.reading.is_some()
+            || self.editing()
+            || self.field_work.is_some()
     }
     pub fn editing(&self) -> bool {
         self.edit_work.is_some()
@@ -954,7 +996,7 @@ impl Workspace {
         }
         request.epoch.get_or_insert(self.epoch);
         if self.open_incumbent() || self.close_prompt.is_some() {
-            self.queued = Some(request);
+            self.queued = Some(Waiting::open(request));
             return;
         }
         self.start_open(request, self.epoch, ctx);
@@ -1118,14 +1160,18 @@ impl Workspace {
             self.lang = lang;
             for event in &mut self.unseen_transfer_errors {
                 event.seen.clear();
+                event.tab_seen.clear();
             }
         }
     }
     pub(crate) fn record_failure(&mut self, error: Message) {
         if self.exit_pending() {
-            Self::append_failure(&mut self.exit_failure, &error);
+            // Returning from the prompt discards the exit report, not the
+            // unread events used to build the next one.
+            self.unseen_transfer_failure(error);
+        } else {
+            self.append_status_error(&error);
         }
-        self.append_status_error(&error);
     }
     fn append_status_error(&mut self, error: &Message) -> Offsets {
         // A new occurrence invalidates a held Dismiss, even for identical text.
@@ -2189,9 +2235,7 @@ impl Workspace {
                         Some(path) => transfer_failure(Some(path), e),
                         None => error,
                     };
-                    self.unseen_transfer_failure(error);
-                    self.pending_transfer_error =
-                        self.unseen_transfer_errors.last().map(|e| e.status.clone());
+                    self.pending_transfer_error = Some(self.global_failure(error));
                 } else {
                     self.record_failure(error);
                 }
@@ -2236,7 +2280,7 @@ impl Workspace {
             if discard {
                 self.remove_closed(which);
             } else if which == Close::Exit {
-                self.exit_failure = None;
+                self.clear_exit_report();
             }
         }
     }
@@ -2251,19 +2295,20 @@ impl Workspace {
             self.cancel_transfer(*serial);
         }
         if which == Close::Exit {
+            self.clear_exit_report();
             for unseen in &mut self.unseen_transfer_errors {
-                if let Some(list) = &self.failure {
-                    let error = Message::new(|lang| {
-                        list.get(lang)[unseen.status.get(lang).clone()].to_owned()
-                    });
-                    unseen.exit = Some(Self::append_failure(&mut self.exit_failure, &error));
-                }
+                unseen.exit = Some(Self::append_failure(
+                    &mut self.exit_failure,
+                    &unseen.message,
+                ));
             }
         }
 
         let blocked = match which {
             Close::Page(id) => {
-                self.reading.as_ref().is_some_and(|r| r.key.id == id)
+                self.searching.as_ref().is_some_and(|w| w.query.id == id)
+                    || self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
+                    || self.reading.as_ref().is_some_and(|r| r.key.id == id)
                     || self
                         .edit_work
                         .as_ref()
@@ -2285,7 +2330,7 @@ impl Workspace {
         };
         let Some(cancel) = wait else {
             if which == Close::Exit {
-                self.exit_failure = None;
+                self.clear_exit_report();
             }
             return;
         };
@@ -2293,32 +2338,18 @@ impl Workspace {
             self.pending_copy = None;
             self.paste_after_grid_copy = None;
         }
-        self.closing = Some(which);
-        let completed_errors: Vec<_> = self
-            .tabs
-            .iter_mut()
-            .filter(|t| {
-                which != Close::Exit
-                    && match which {
-                        Close::Page(id) => id == t.id,
-                        _ => true,
-                    }
-                    && !self.reading.as_ref().is_some_and(|r| r.key.id == t.id)
-            })
-            .filter_map(|t| {
-                let ReadFailure::Failed(e) = t.error.as_ref()? else {
-                    return None;
-                };
-                let error = Message::new(|lang| {
-                    format!("{} · {}", t.source_label().get(lang), e.get(lang))
-                });
-                t.error = Some(ReadFailure::Reported(e.clone()));
-                Some(error)
-            })
-            .collect();
-        for error in completed_errors {
-            self.record_failure(error);
+        if let Close::Page(id) = which
+            && self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
+        {
+            self.queued = None
         }
+        if cancel
+            && let Some(w) = &self.searching
+            && !matches!(which,Close::Page(id) if id!=w.query.id)
+        {
+            w.job.cancel()
+        }
+        self.closing = Some(which);
         if matches!(which, Close::All | Close::Exit) {
             self.queued = None;
             self.format_prompt = None;
@@ -2353,6 +2384,17 @@ impl Workspace {
         }
     }
     fn remove_closed(&mut self, which: Close) {
+        if which != Close::Exit {
+            let events: Vec<_> = self
+                .tabs
+                .iter()
+                .filter(|t| !matches!(which,Close::Page(id) if id!=t.id))
+                .filter_map(Tab::read_event)
+                .collect();
+            for event in events {
+                self.promote_event(event)
+            }
+        }
         self.break_group();
         match which {
             Close::Page(id) => {
@@ -2400,7 +2442,9 @@ impl Workspace {
             .progress()
             .filter(|r| r.id == id && r.cancellable && !r.cancelling)
         {
-            if r.editing {
+            if let Some(w) = &self.searching {
+                w.job.cancel()
+            } else if r.editing {
                 self.cancel_edit_work()
             } else if r.opening {
                 self.cancel_open()
@@ -2409,7 +2453,8 @@ impl Workspace {
             }
         }
     }
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    /// Return the tab needing input correction for this frame only.
+    pub fn poll(&mut self, ctx: &egui::Context) -> Option<DocumentId> {
         if self.opening.as_ref().is_some_and(|r| r.job.finished()) {
             let opening = self.opening.take().unwrap();
             let signal = opening.job.signal.clone();
@@ -2450,12 +2495,8 @@ impl Workspace {
                     Close::Page(id) => id == reading.key.id,
                     _ => true,
                 });
-            let mut closing_error = None;
-            let read_failure = if closing_tab {
-                ReadFailure::Reported
-            } else {
-                ReadFailure::Failed
-            };
+            let mut failure = None;
+            let mut orphan = None;
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == reading.key.id) {
                 let current = t.matches_demand(reading.key);
                 if !current && t.demand == Some(reading.key) {
@@ -2467,32 +2508,35 @@ impl Workspace {
                             && doc.id() == t.core_id
                             && doc.version() == t.version =>
                     {
-                        t.doc = Some(doc);
-                        if closing_tab
-                            && let Err(e) = &result
-                            && !matches!(e, Error::Cancelled)
-                        {
-                            closing_error = Some(msg!(
-                                lang,
-                                "{} · 讀取失敗：{}",
-                                "{} · Read failed: {}",
-                                t.source_label().get(lang),
-                                lang.error(e)
-                            ));
+                        let invalid = doc.source_invalid();
+                        if !t.invalid {
+                            t.doc = Some(doc);
                         }
                         match result {
-                            Err(e @ (Error::SourceChanged | Error::SourceCheck(_))) => {
-                                t.invalid = true;
-                                t.view = None;
-                                t.count = None;
-                                t.cursor_value = None;
-                                t.error = Some(read_failure(msg!(
-                                    lang,
-                                    "來源失效，請關閉再開：{}",
-                                    "Source invalid. Close and reopen: {}",
-                                    lang.error(&e)
-                                )));
+                            Err(e) if invalid || !matches!(e, Error::Cancelled) => {
+                                let lost = invalid
+                                    || matches!(e, Error::SourceChanged | Error::SourceCheck(_));
+                                let reason = if lost {
+                                    msg!(
+                                        lang,
+                                        "讀取失敗，來源失效，請關閉再開：{}",
+                                        "Read failed. Source invalid. Close and reopen: {}",
+                                        lang.error(&e)
+                                    )
+                                } else {
+                                    msg!(lang, "讀取失敗：{}", "Read failed: {}", lang.error(&e))
+                                };
+                                if t.invalid || (!current && !lost) {
+                                    orphan = Some(reason);
+                                } else {
+                                    t.view = None;
+                                    if lost {
+                                        t.invalidate()
+                                    }
+                                    failure = Some(reason);
+                                }
                             }
+                            _ if t.invalid => {}
                             Ok((view, count, cursor)) if current && !cancelled && !t.invalid => {
                                 if let (Some(byte), Some(cell)) = (reading.key.cursor, cursor) {
                                     t.cursor_value = Some((byte, cell));
@@ -2508,15 +2552,6 @@ impl Workspace {
                                 }
                                 t.error = None;
                             }
-                            Err(e) if current && !matches!(e, Error::Cancelled) => {
-                                t.view = None;
-                                t.error = Some(read_failure(msg!(
-                                    lang,
-                                    "讀取失敗：{}",
-                                    "Read failed: {}",
-                                    lang.error(&e)
-                                )));
-                            }
                             _ if current => {
                                 t.view = None;
                                 t.error = Some(ReadFailure::Cancelled);
@@ -2524,51 +2559,42 @@ impl Workspace {
                             _ => {}
                         }
                     }
-                    Ok(_) => {
-                        // An obsolete identity must never replace an existing
-                        // document; if ownership was unexpectedly lost fail closed.
-                        if t.doc.is_none() {
-                            t.invalid = true;
-                            t.view = None;
-                            t.count = None;
-                            t.cursor_value = None;
-                            t.error = Some(read_failure(msg!("目標已變更", "Target changed")));
-                        }
-                        if closing_tab {
-                            closing_error = Some(msg!(
-                                lang,
-                                "{} · 目標已變更",
-                                "{} · Target changed",
-                                t.source_label().get(lang)
-                            ));
-                        }
-                    }
-                    Err(_) => {
-                        if closing_tab {
-                            closing_error = Some(msg!(
-                                lang,
-                                "{} · 讀取工作異常結束",
-                                "{} · Read worker ended unexpectedly",
-                                t.source_label().get(lang)
-                            ));
-                        }
-                        if t.doc.is_none() {
-                            t.invalid = true;
-                            t.view = None;
-                            t.count = None;
-                            t.cursor_value = None;
-                            t.error = Some(read_failure(msg!(
+                    other => {
+                        let reason = if other.is_err() {
+                            msg!(
                                 "讀取工作異常結束，請關閉再開",
                                 "Read worker ended unexpectedly. Reopen."
-                            )));
+                            )
+                        } else {
+                            msg!("目標已變更", "Target changed")
+                        };
+                        if t.doc.is_none() && !t.invalid {
+                            t.invalidate();
+                            failure = Some(reason);
+                        } else {
+                            orphan = Some(reason)
                         }
                     }
                 }
             } else {
                 let _ = reading.job.join.join();
             }
-            if let Some(error) = closing_error {
-                self.record_failure(error);
+            if let Some(reason) = failure {
+                self.read_failed(reading.key.id, reason, closing_tab)
+            } else if let Some(reason) = orphan {
+                let source = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == reading.key.id)
+                    .unwrap()
+                    .source_label();
+                self.unseen_transfer_failure(msg!(
+                    lang,
+                    "{} · {}",
+                    "{} · {}",
+                    source.get(lang),
+                    reason.get(lang)
+                ))
             }
         }
         // The UI has now routed the input collected before the last error
@@ -2589,10 +2615,13 @@ impl Workspace {
         if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
             self.field_read_failed = true;
         }
+        let correct_search = self.collect_search();
+
         if let Some(which) = self.closing {
             let ready = match which {
                 Close::Page(id) => {
-                    !self.reading.as_ref().is_some_and(|r| r.key.id == id)
+                    !self.searching.as_ref().is_some_and(|w| w.query.id == id)
+                        && !self.reading.as_ref().is_some_and(|r| r.key.id == id)
                         && !self
                             .edit_work
                             .as_ref()
@@ -2610,7 +2639,10 @@ impl Workspace {
             && self.close_prompt.is_none()
             && let Some(r) = self.queued.take()
         {
-            self.start_open(r, self.epoch, ctx)
+            match r.action {
+                Action::Open(r) => self.start_open(r, self.epoch, ctx),
+                Action::Search(q) => self.start_search(q, ctx),
+            }
         }
         if let Some(at) = self.success_at {
             let remaining = Duration::from_secs(3).saturating_sub(at.elapsed());
@@ -2626,6 +2658,7 @@ impl Workspace {
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        correct_search
     }
     pub fn demand_view(&mut self, rows: u64, ctx: &egui::Context) {
         if self.closing() || self.picker_exit_pending || self.close_prompt.is_some() {
@@ -2647,20 +2680,20 @@ impl Workspace {
         // directly queries bounded cells; a small view is kept for matching
         // demand bookkeeping, refreshed only when needed.
         if t.can_edit() {
+            t.demand = None;
             if t.view.as_ref().is_none_or(|v| v.range != range) {
                 match t.doc.as_mut().unwrap().read_range(range) {
                     Ok(f) => t.view = Some(View::from_fragments(range, f)),
                     Err(e) => {
-                        t.error = Some(ReadFailure::Failed(msg!(
-                            lang,
-                            "讀取失敗：{}",
-                            "Read failed: {}",
-                            lang.error(&e)
-                        )))
+                        let id = t.id;
+                        self.read_failed(
+                            id,
+                            msg!(lang, "讀取失敗：{}", "Read failed: {}", lang.error(&e)),
+                            false,
+                        )
                     }
                 }
             }
-            t.demand = None;
             return;
         }
         let count = t.count_request();
@@ -2741,10 +2774,12 @@ impl Workspace {
             Ok(job) => self.reading = Some(Reading { job, key }),
             Err(e) => {
                 t.doc = slot.lock().unwrap().take();
-                t.error = Some(ReadFailure::Failed(msg!(
-                    "無法開始讀取：{e}",
-                    "Cannot start read: {e}"
-                )));
+                let id = t.id;
+                self.read_failed(
+                    id,
+                    msg!("無法開始讀取：{e}", "Cannot start read: {e}"),
+                    false,
+                );
             }
         }
     }
@@ -2869,8 +2904,8 @@ impl Workspace {
             .chain(
                 self.queued
                     .iter()
-                    .chain(&self.format_prompt)
-                    .map(|r| r.path.as_path()),
+                    .map(|r| r.path.as_path())
+                    .chain(self.format_prompt.iter().map(|r| r.path.as_path())),
             );
         let shared = others
             .filter(|other| *other != path)
@@ -2926,6 +2961,33 @@ impl Workspace {
         let mut labels = Vec::new();
         let mut cancel = false;
         let related = |id| !matches!(which,Some(Close::Page(page)) if id!=Some(page));
+        if let Some(w) = &self.searching
+            && related(Some(w.query.id))
+        {
+            labels.push((
+                w.job.signal.id,
+                format!(
+                    "{} · {}",
+                    l.text("搜尋", "Search"),
+                    self.tab_label(w.query.id)
+                ),
+            ));
+            cancel = !w.job.signal.cancelled();
+        }
+        if which.is_some()
+            && let Some(w) = &self.queued
+            && let Some(id) = w.search_id()
+            && related(Some(id))
+        {
+            labels.push((
+                w.serial,
+                format!(
+                    "{} · {}",
+                    l.text("等候搜尋", "Waiting to search"),
+                    self.tab_label(id)
+                ),
+            ));
+        }
         if let Some(w) = &self.edit_work
             && related(w.target())
         {
@@ -2975,7 +3037,9 @@ impl Workspace {
                 cancel = true;
             }
             if which.is_some() {
-                if let Some(r) = &self.queued {
+                if let Some(r) = &self.queued
+                    && r.search_id().is_none()
+                {
                     labels.push((
                         r.serial,
                         format!("{} · {}", l.text("等候", "Waiting"), source_text(&r.path)),
@@ -3014,7 +3078,9 @@ impl Workspace {
     pub fn progress(&self) -> Option<ProgressReport> {
         // A release on an already painted control still precedes collection.
         // Never flash a completed short task on a delayed first frame.
-        let (signal, finished) = if let Some(w) = &self.edit_work {
+        let (signal, finished) = if let Some(w) = &self.searching {
+            (&w.job.signal, w.job.finished())
+        } else if let Some(w) = &self.edit_work {
             (&w.job.signal, w.job.finished())
         } else if let Some(o) = &self.opening {
             (&o.job.signal, o.job.finished())
@@ -3031,7 +3097,14 @@ impl Workspace {
     }
     fn progress_at(&self, now: Instant) -> Option<ProgressReport> {
         let lang = self.lang;
-        let (opening, editing, tab, signal) = if let Some(w) = &self.edit_work {
+        let (opening, editing, tab, signal) = if let Some(w) = &self.searching {
+            (
+                false,
+                false,
+                self.tabs.iter().find(|t| t.id == w.query.id),
+                &w.job.signal,
+            )
+        } else if let Some(w) = &self.edit_work {
             let tab = w
                 .target()
                 .and_then(|id| self.tabs.iter().find(|t| t.id == id));
@@ -3058,7 +3131,9 @@ impl Workspace {
             serial: self.edit_work_serial(),
             operation: self.edit_work.as_ref().map_or_else(
                 || {
-                    if opening {
+                    if self.searching() {
+                        lang.text("搜尋", "Search")
+                    } else if opening {
                         lang.text("開啟中", "Opening")
                     } else {
                         lang.text("讀取中", "Reading")
@@ -3101,6 +3176,10 @@ impl Drop for Workspace {
     fn drop(&mut self) {
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
+        if let Some(w) = self.searching.take() {
+            w.job.cancel();
+            let _ = w.job.join.join();
+        }
         if let Some(w) = self.field_work.take() {
             w.job.cancel();
             let _ = w.job.join.join();
@@ -3211,6 +3290,651 @@ pub(crate) mod tests {
         ws.demand_view(rows, ctx);
         pump(ws, ctx, |s| s.reading.is_none());
     }
+
+    #[test]
+    fn search_fixed_boundaries_and_content_revision() {
+        use bineditor_tool_core::SearchRequest::*;
+        let mut w = Workspace::default();
+        let c = egui::Context::default();
+        w.new_bin(303, vec![0x35, 0x46, 0xf7], AddressUnit::Byte, &c)
+            .unwrap();
+        for (lo, hi, n) in [(0, 300, 100), (0, 301, 100), (0, 302, 101), (1, 301, 99)] {
+            for unit in [
+                AddressUnit::Byte,
+                AddressUnit::TwoBytes,
+                AddressUnit::FourBytes,
+            ] {
+                let t = w.active_tab_mut().unwrap();
+                t.position.unit = unit;
+                t.position.choose_selection(
+                    Selection {
+                        anchor: hi,
+                        cursor: lo,
+                    },
+                    12,
+                );
+                t.search.text = "35 46 f7".into();
+                t.search.fixed = t.position.selection.map(|s| s.range());
+                t.search.changed();
+                let q = w.query(All, 0).unwrap();
+                w.submit_search(q, None, &c);
+                assert!(w.edit_target().is_none());
+                pump(&mut w, &c, |w| !w.busy());
+                let t = w.active_tab_mut().unwrap();
+                let list = t.search.list.as_ref().unwrap();
+                let answers: Vec<_> = (lo..=hi - 2).filter(|x| x % 3 == 0).collect();
+                assert_eq!(list.starts, answers);
+                assert_eq!(list.total, n);
+                t.locate(ByteRange::from_len(answers[1], 3).unwrap());
+                assert_eq!(t.step_request(true), Some(Previous(answers[1] - 1)));
+                assert_eq!(t.search.fixed, Some(ByteRange::inclusive(lo, hi).unwrap()));
+            }
+        }
+        let at = w.active_tab().unwrap().position.selection.unwrap().cursor;
+        w.active_tab_mut().unwrap().position.choose(at, false, 12);
+        assert!(w.type_byte(at, 0xab, 1, &c));
+        let t = w.active_tab_mut().unwrap();
+        assert!(t.search.list.is_none() && t.search.stale);
+        t.search.fixed = None;
+        t.search.stale = false;
+        t.search.text = "ab".into();
+        t.search.changed();
+        let q = w.query(All, 0).unwrap();
+        w.submit_search(q, None, &c);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(
+            w.active_tab().unwrap().search.list.as_ref().unwrap().starts,
+            [at]
+        );
+        w.history_move_with_context(false, &c);
+        assert_eq!(w.active_tab().unwrap().cell(at), Cell::Data(0x35));
+        assert!(w.active_tab().unwrap().search.list.is_none());
+    }
+    #[test]
+    fn search_concurrent_view_and_late_intent() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(3, vec![1], AddressUnit::Byte, &c).unwrap();
+        let other = w.active.unwrap();
+        open(
+            &mut w,
+            tmp.file("A.bin", &[0, 0xaa, 0xbb]),
+            OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+            &c,
+        );
+        let id = w.active.unwrap();
+        w.active_tab_mut().unwrap().search.text = "aa".into();
+        let (release, _) = w.hold_visible_read_for_test(&c);
+        let q = w.query(Next(0), 0).unwrap();
+        w.submit_search(q, None, &c);
+        pump(&mut w, &c, |w| !w.searching());
+        assert_eq!(
+            w.active_tab().unwrap().position.selection.unwrap().cursor,
+            1
+        );
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+        let q = w.query(Previous(2), 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.switch(other);
+        assert!(w.type_byte(0, 5, 3, &c));
+        w.switch(id);
+        w.active_tab_mut().unwrap().position.choose(2, false, 10);
+        w.demand_view(10, &c);
+        pump(&mut w, &c, |w| !w.busy());
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.position.selection.unwrap().cursor, 2);
+        assert_eq!(t.cell(2), Cell::Data(0xbb));
+        assert!(!t.editable());
+        assert_eq!(w.tabs[0].cell(0), Cell::Data(5));
+    }
+    #[test]
+    fn search_wait_revalidate_withdraw_start_failure_and_late_cancel() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![1, 2], AddressUnit::Byte, &c).unwrap();
+        let id = w.active.unwrap();
+        let release = hold_checked_open(&mut w, &c, tmp.file("B.bin", &[4]), false);
+        let current = w.incumbent().unwrap();
+        for text in ["01", "02", "01"] {
+            let t = w.active_tab_mut().unwrap();
+            t.search.text = text.into();
+            t.search.changed();
+            let old = w.queued.as_ref().map(|r| r.serial);
+            let q = w.query(All, 0).unwrap();
+            w.submit_search(q, None, &c);
+            if let Some(serial) = old {
+                w.withdraw(serial)
+            }
+            assert_eq!(w.queued.as_ref().unwrap().search_id(), Some(id));
+            assert_eq!(w.incumbent(), Some(current));
+        }
+        assert!(w.type_byte(0, 3, 3, &c));
+        w.poll(&c);
+        assert!(w.queued.is_none());
+        let q = w.query(All, 0).unwrap();
+        w.submit_search(q, None, &c);
+        FAIL_START.set(Some("search"));
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        w.switch(id);
+        assert!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .contains("Cannot start search")
+        );
+        let q = w.query(All, 0).unwrap();
+        w.submit_search(q, None, &c);
+        let old = w.incumbent().unwrap();
+        w.launch_open(
+            OpenRequest::new(tmp.file("C.bin", &[7]), OpenOptions::default()),
+            &c,
+        );
+        assert!(w.query(Next(0), 0).is_none());
+        assert!(!w.searching.as_ref().unwrap().job.signal.cancelled());
+        w.request_close(Close::Page(id));
+        assert!(w.close_prompt.is_some());
+        w.answer_close(None);
+        w.searching.as_ref().unwrap().job.cancel();
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        w.switch(id);
+        assert!(w.active_tab().unwrap().search.list.is_none());
+        w.submit_search(q, None, &c);
+        w.cancel_progress(old);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(
+            w.active_tab().unwrap().search.list.as_ref().unwrap().starts,
+            [2]
+        );
+        assert!(w.active_tab().unwrap().editable());
+    }
+    #[test]
+    fn search_full_queue_rejects_new_conditions_without_cancelling() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![0xaa, 0xbb], AddressUnit::Byte, &c)
+            .unwrap();
+        let id = w.active.unwrap();
+        w.active_tab_mut().unwrap().search.text = "AA".into();
+        let q = w.query(All, 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.launch_open(
+            OpenRequest::new(tmp.file("B.bin", &[7]), OpenOptions::default()),
+            &c,
+        );
+        let serial = w.queued.as_ref().unwrap().serial;
+        assert!(w.query(Next(0), 0).is_none());
+        for fixed in [None, Some(ByteRange::new(0, 2).unwrap())] {
+            let t = w.active_tab_mut().unwrap();
+            t.search.text = "BB".into();
+            t.search.fixed = fixed;
+            t.search.changed();
+            assert!(w.query(All, 0).is_none());
+            assert_eq!(w.queued.as_ref().unwrap().serial, serial);
+            assert!(!w.searching.as_ref().unwrap().job.signal.cancelled());
+        }
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        assert_eq!(w.tabs.len(), 2);
+        w.switch(id);
+        let t = w.active_tab().unwrap();
+        assert!(t.search.list.is_none() && t.editable());
+    }
+    #[test]
+    fn search_waiting_step_owns_final_position() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        for back in [true, false] {
+            for (confirm_late, repeat_first) in [(false, false), (true, false), (false, true)] {
+                let mut w = Workspace::default();
+                w.new_bin(4, vec![0xaa, 0], AddressUnit::Byte, &c).unwrap();
+                let t = w.active_tab_mut().unwrap();
+                t.position.choose(1, false, 1);
+                t.search.text = "aa".into();
+                let step = |w: &mut Workspace, dir| {
+                    let r = w.active_tab_mut().unwrap().step_request(dir).unwrap();
+                    w.query(r, 0).unwrap()
+                };
+                let first = step(&mut w, back);
+                w.submit_search(first, None, &c);
+                let second = step(&mut w, !back);
+                if confirm_late {
+                    pump(&mut w, &c, |w| !w.busy());
+                }
+                w.submit_search(second, None, &c);
+                assert_eq!(w.queued.is_some(), !confirm_late);
+                if repeat_first {
+                    let third = step(&mut w, back);
+                    w.submit_search(third, None, &c);
+                    assert!(w.queued.is_none());
+                }
+                pump(&mut w, &c, |w| !w.busy());
+                let t = w.active_tab_mut().unwrap();
+                let a = if back ^ repeat_first { 2 } else { 0 };
+                assert_eq!(t.position.selection.unwrap().cursor, a);
+                assert_eq!(t.search.hit.unwrap().start(), a);
+                assert_eq!(t.step_request(false), Some(Next(a + 1)));
+            }
+        }
+    }
+    // Keep a real accepted request, source and cancellation signal. Only
+    // change the completed worker's starts before the normal collection path.
+    fn inject_batch(w: &mut Workspace, c: &egui::Context, starts: Vec<u64>) {
+        let search::Running { query, job } = w.searching.take().unwrap();
+        let mut result = job.join.join().unwrap().unwrap();
+        assert!(!result.starts.is_empty());
+        result.starts = starts;
+        let job = task_with_signal(c, "batch", job.signal, move |_| Ok(result)).unwrap();
+        w.searching = Some(search::Running { query, job });
+    }
+
+    #[test]
+    fn search_page_boundaries_and_absolute_waiters() {
+        use PageAction::*;
+        let c = egui::Context::default();
+        for (n, pattern) in [
+            (0, "bb"),
+            (1, "aa"),
+            (128, "aa"),
+            (129, "aa aa"),
+            (130, "aa"),
+            (256, "aa"),
+            (257, "aa"),
+            (385, "aa"),
+        ] {
+            let mut w = Workspace::default();
+            w.new_bin(
+                n.max(1) + u64::from(pattern == "aa aa"),
+                vec![0xaa],
+                AddressUnit::Byte,
+                &c,
+            )
+            .unwrap();
+            w.active_tab_mut().unwrap().search.text = pattern.into();
+            let target = |w: &Workspace, a| {
+                let t = w.active_tab().unwrap();
+                t.search
+                    .list
+                    .as_ref()
+                    .unwrap()
+                    .page_target(a, t.position.bounds)
+            };
+            let run = |w: &mut Workspace, (r, o)| {
+                let q = w.query(r, o).unwrap();
+                w.submit_search(q, None, &c);
+            };
+            for late in [false, true] {
+                run(&mut w, (bineditor_tool_core::SearchRequest::All, 0));
+                pump(&mut w, &c, |w| !w.busy());
+                let list = w.active_tab().unwrap().search.list.as_ref().unwrap();
+                assert_eq!(list.total, n);
+                assert_eq!(list.starts, (0..n.min(128)).collect::<Vec<_>>());
+                assert!(target(&w, First).is_none() && target(&w, Back).is_none());
+                if n <= 128 {
+                    assert!(target(&w, More).is_none() && target(&w, Last).is_none());
+                    break;
+                }
+                let more = target(&w, More).unwrap();
+                let last = target(&w, Last).unwrap();
+                let (first, second) = if n == 385 { (last, more) } else { (more, last) };
+                run(&mut w, first);
+                if n > 256 {
+                    let q = w.query(second.0, second.1).unwrap();
+                    if late {
+                        pump(&mut w, &c, |w| !w.busy())
+                    }
+                    w.submit_search(q, None, &c);
+                }
+                pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+                let list = w.active_tab().unwrap().search.list.as_ref().unwrap();
+                assert_eq!(list.offset, second.1);
+                assert_eq!(
+                    list.starts,
+                    (second.1..n.min(second.1 + 128)).collect::<Vec<_>>()
+                );
+                let back = target(&w, if late { First } else { Back }).unwrap();
+                run(&mut w, back);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(
+                    w.active_tab().unwrap().search.list.as_ref().unwrap().offset,
+                    back.1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn search_page_conflicting_ranks_and_late_intent() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(385, vec![0xaa], AddressUnit::Byte, &c).unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        for bad in [127, 126, 255] {
+            let q = w.query(All, 0).unwrap();
+            w.submit_search(q, None, &c);
+            pump(&mut w, &c, |w| !w.busy());
+            let q = w
+                .query(
+                    Page {
+                        start: 384,
+                        reverse: true,
+                        limit: 1,
+                    },
+                    384,
+                )
+                .unwrap();
+            w.submit_search(q, None, &c);
+            inject_batch(&mut w, &c, vec![bad]);
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab().unwrap();
+            assert!(!t.invalid && t.search.list.is_none());
+            assert_eq!(t.cell(bad), Cell::Data(0xaa));
+        }
+        let q = w.query(Next(42), 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.active_tab_mut().unwrap().position.top = 1;
+        pump(&mut w, &c, |w| !w.busy());
+        let t = w.active_tab().unwrap();
+        assert!(t.search.hit.is_none());
+        assert_eq!(t.position.selection.unwrap().cursor, 0);
+        assert!(t.search.status.get(Lang::En).contains("unchanged"));
+        let q = w.query(Next(42), 0).unwrap();
+        w.submit_search(q, None, &c);
+        w.active_tab_mut().unwrap().search.lose_focus();
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.active_tab().unwrap().search.hit.is_none());
+    }
+
+    #[test]
+    fn unread_tab_errors_keep_identity_across_retry_clear_and_close() {
+        let mut w = Workspace::default();
+        let c = egui::Context::default();
+        w.new_bin(2, vec![0], AddressUnit::Byte, &c).unwrap();
+        let id = w.active.unwrap();
+        w.set_language(Lang::En);
+        w.read_failed(id, "read error".into(), false);
+        let first = w.active_tab().unwrap().read_event().unwrap();
+        w.tab_presented(first, 10, 0..4);
+        w.set_language(Lang::Zh);
+        w.tab_presented(first, 10, 4..10);
+        assert_eq!(w.unseen_transfer_errors.len(), 1);
+        w.tab_presented(first, 10, 0..4);
+        w.retry_read(w.retry_key().unwrap());
+        assert!(w.unseen_transfer_errors.is_empty() && w.failure.is_none());
+        w.read_failed(id, "read error".into(), false);
+        let second = w.active_tab().unwrap().read_event().unwrap();
+        assert_ne!(first, second);
+        w.new_bin(1, vec![1], AddressUnit::Byte, &c).unwrap();
+        w.unseen_transfer_failure("global".into());
+        w.dismiss_failures();
+        assert_eq!(w.unseen_transfer_errors.len(), 1);
+        w.request_close(Close::Page(id));
+        assert_eq!(w.discard_prompt, Some(Close::Page(id)));
+        w.answer_discard(false);
+        assert!(w.failure.is_none());
+        w.request_close(Close::Page(id));
+        w.answer_discard(true);
+        assert_eq!(
+            w.failure
+                .as_ref()
+                .unwrap()
+                .get(Lang::En)
+                .matches("read error")
+                .count(),
+            1
+        );
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure, w.failure);
+        assert_eq!(w.unseen_transfer_errors[0].id, second);
+    }
+
+    #[test]
+    fn search_pages_require_the_original_list_and_count() {
+        use bineditor_tool_core::SearchRequest::*;
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(130, vec![0xaa], AddressUnit::Byte, &c).unwrap();
+        w.active_tab_mut().unwrap().search.text = "aa".into();
+        let run = |w: &mut Workspace, r, offset| {
+            let q = w.query(r, offset).unwrap();
+            w.submit_search(q, None, &c);
+            pump(w, &c, |w| !w.busy());
+        };
+        run(&mut w, All, 0);
+        let more = Page {
+            start: 128,
+            reverse: false,
+            limit: 2,
+        };
+        let stale = w.query(more, 128).unwrap();
+        run(&mut w, All, 0);
+        w.submit_search(stale, None, &c);
+        assert!(!w.busy());
+        run(&mut w, more, 128);
+        assert_eq!(
+            w.active_tab().unwrap().search.list.as_ref().unwrap().starts,
+            [128, 129]
+        );
+        run(
+            &mut w,
+            Page {
+                start: 127,
+                reverse: true,
+                limit: 128,
+            },
+            0,
+        );
+        for start in [129, 130] {
+            assert!(
+                w.query(
+                    Page {
+                        start,
+                        reverse: false,
+                        limit: 2
+                    },
+                    128
+                )
+                .is_none()
+            );
+            let q = w.query(more, 128).unwrap();
+            w.submit_search(q, None, &c);
+            inject_batch(&mut w, &c, (start..130).collect());
+            pump(&mut w, &c, |w| !w.busy());
+            let s = &w.active_tab().unwrap().search;
+            assert!(s.list.is_none() && s.hit.is_none());
+            assert!(!s.status.get(Lang::En).is_empty());
+            run(&mut w, All, 0);
+        }
+    }
+    #[test]
+    fn search_and_view_failures_survive_invalidation_once() {
+        let tmp = Temp::new();
+        let mut w = Workspace::default();
+        let c = egui::Context::default();
+        open(&mut w, tmp.file("sample.bin", &[1]), Default::default(), &c);
+        let q = w.query(bineditor_tool_core::SearchRequest::All, 0).unwrap();
+        let t = w.active_tab_mut().unwrap();
+        let id = t.id;
+        w.read_failed(
+            id,
+            msg!("讀取失敗 view-error", "Read failed view-error"),
+            false,
+        );
+        let job = task(&c, "failed-search", |_| {
+            Err(bineditor_tool_core::SearchFailure {
+                error: Error::SourceCheck(std::io::Error::other("scan-error")),
+                verification: None,
+            })
+        })
+        .unwrap();
+        w.searching = Some(search::Running { query: q, job });
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.active_tab().unwrap().invalid);
+        w.request_close(Close::Page(q.id));
+        for l in [Lang::Zh, Lang::En] {
+            let m = w.failure.as_ref().unwrap().get(l);
+            for e in ["view-error", "scan-error"] {
+                assert_eq!(m.matches(e).count(), 1);
+            }
+            assert_eq!(m.matches("sample.bin").count(), 2);
+        }
+    }
+
+    #[test]
+    fn unread_failures_survive_return_from_exit_until_presented() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(1, vec![1], AddressUnit::Byte, &c).unwrap();
+        let (release, _) = w.hold_visible_read_for_test(&c);
+        w.request_close(Close::Exit);
+        w.record_failure("open failed".into());
+        w.unseen_transfer_failure("read failed".into());
+        w.unseen_transfer_failure("search failed".into());
+        w.answer_close(None);
+        w.status_presented(0..3);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure, w.failure);
+        w.answer_close(None);
+        w.status_presented(0..usize::MAX);
+        w.request_close(Close::Exit);
+        assert!(w.exit_failure.is_none());
+        w.answer_close(None);
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn search_rejects_completed_hit_after_failed_view_verification() {
+        let tmp = Temp::new();
+        let p = tmp.file("paged.bin", &[0, 0xaa]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, p.clone(), Default::default(), &c);
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        t.search.fixed = Some(ByteRange::new(0, 2).unwrap());
+        let q = w
+            .query(bineditor_tool_core::SearchRequest::Next(0), 0)
+            .unwrap();
+        w.submit_search(q, None, &c);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !w.searching.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        let key = Demand {
+            serial: w.next_id(),
+            id: q.id,
+            version: 0,
+            range: ByteRange::new(0, 2).unwrap(),
+            count: None,
+            cursor: None,
+        };
+        let t = w.active_tab_mut().unwrap();
+        let mut doc = t.doc.take().unwrap();
+        // Model a primary short read accompanied by an independently failed final check.
+        fs::write(p, []).unwrap();
+        assert!(doc.read_range(key.range).is_err());
+        assert!(doc.source_invalid());
+        let job = task(&c, "failed-view", move |_| ReadResult {
+            doc,
+            result: Err(Error::IncompleteRead {
+                expected: 1048576,
+                actual: 0,
+            }),
+        })
+        .unwrap();
+        w.reading = Some(Reading { key, job });
+        while !w.reading_finished_for_test() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        w.poll(&c);
+        let t = w.active_tab().unwrap();
+        assert!(t.invalid && t.search.hit.is_none());
+        assert_eq!(t.position.selection.unwrap().cursor, 0);
+        assert!(t.error.as_ref().unwrap().get(Lang::En).contains("1048576"));
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn search_page_conflict_retires_cached_and_pending_views() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let path = tmp.file("paged.bin", &[0xaa; 129]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, path, Default::default(), &c);
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        t.search.fixed = Some(ByteRange::new(0, 129).unwrap());
+        view(&mut w, &c, 12);
+        assert_eq!(w.active_tab().unwrap().cell(128), Cell::Data(0xaa));
+        let all = w.query(All, 0).unwrap();
+        w.submit_search(all, None, &c);
+        pump(&mut w, &c, |w| !w.busy());
+        let (release, cancelled) = w.hold_visible_read_for_test(&c);
+        assert!(
+            w.query(
+                Page {
+                    start: 129,
+                    reverse: false,
+                    limit: 1
+                },
+                128
+            )
+            .is_none()
+        );
+        let page = w
+            .query(
+                Page {
+                    start: 128,
+                    reverse: false,
+                    limit: 1,
+                },
+                128,
+            )
+            .unwrap();
+        w.submit_search(page, None, &c);
+        inject_batch(&mut w, &c, vec![]);
+        let next = w.query(Next(0), 0).unwrap();
+        w.submit_search(next, None, &c);
+        pump(&mut w, &c, |w| !w.searching());
+        assert!(cancelled() && w.queued.is_none());
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+        let t = w.active_tab().unwrap();
+        assert!(t.invalid && t.search.list.is_none() && t.search.hit.is_none());
+        assert_eq!(t.cell(128), Cell::Unavailable);
+        assert_eq!(t.status_cell(128), Cell::Unavailable);
+        assert!(w.query(All, 0).is_none());
+    }
+
     fn data(t: &Tab) -> Vec<u8> {
         (t.position.bounds.start()..t.position.bounds.end())
             .map(|b| match t.cell(b) {
@@ -5436,7 +6160,9 @@ pub(crate) mod tests {
         let mut w = Workspace::default();
         w.success("Opened");
         w.record_failure("keep error".into());
-        let mut out = ctx.run_ui(egui::RawInput::default(), |_| w.poll(&ctx));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            w.poll(&ctx);
+        });
         out.textures_delta.clear();
         assert_eq!(w.notice.as_ref().map(|m| m.get(Lang::En)), Some("Opened"));
         w.success_at = Some(Instant::now() - Duration::from_secs(3));
@@ -6196,7 +6922,12 @@ pub(crate) mod tests {
                 if collect_first {
                     w.poll(&ctx);
                     let tab = w.active_tab().unwrap();
-                    assert!(tab.invalid && tab.doc.is_some() && tab.view.is_none());
+                    assert!(
+                        tab.invalid
+                            && tab.doc.is_none()
+                            && tab.read_source.is_none()
+                            && tab.view.is_none()
+                    );
                 }
                 w.answer_close(Some(false));
                 pump(&mut w, &ctx, |w| !w.busy() && !w.closing());

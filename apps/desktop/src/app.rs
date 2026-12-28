@@ -45,6 +45,8 @@ fn stage_label(lang: Lang, stage: Stage) -> &'static str {
         Stage::PreviewEdit => lang.text("準備預覽", "Preparing preview"),
         Stage::ValidateHexText => lang.text("查驗 HEX 文字", "Validate text bytes"),
         Stage::DecodeHexText => lang.text("讀取 HEX 文字", "Decode text bytes"),
+        Stage::PrepareSearch => lang.text("準備搜尋", "Prepare search"),
+        Stage::Search => lang.text("搜尋", "Search"),
     }
 }
 
@@ -190,6 +192,8 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Find,
+    Step(bool),
     Open(bool),
     Import,
     Copy,
@@ -336,7 +340,9 @@ struct Picker {
     ignored: bool,
 }
 
+mod search;
 pub(crate) struct App {
+    search: search::Panel,
     system_language: Lang,
     preference: Preference,
     next_preference: Option<Preference>,
@@ -372,6 +378,12 @@ pub(crate) struct App {
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
 }
+struct StatusRow {
+    range: std::ops::Range<usize>,
+    rect: egui::Rect,
+    tab: Option<(u64, usize)>,
+}
+
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
@@ -416,6 +428,7 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            search: Default::default(),
             ws: Workspace::default(),
             system_language: Lang::En,
             preference: Preference::System,
@@ -451,7 +464,8 @@ impl App {
         }
     }
     fn modal(&self) -> bool {
-        self.open_options.is_some()
+        self.search.pending.is_some()
+            || self.open_options.is_some()
             || self.picker.is_some()
             || self.pending_open.is_some()
             || self.number.is_some()
@@ -605,6 +619,8 @@ impl App {
         }
         self.cancel_edit();
         match command {
+            Command::Find => self.open_search(),
+            Command::Step(back) => self.step(back),
             Command::Undo | Command::Redo => {
                 self.ws
                     .history_move_with_context(command == Command::Redo, ctx);
@@ -689,6 +705,7 @@ impl App {
             Command::All => {
                 if let Some(t) = self.ws.active_tab_mut() {
                     let before = t.position.selection;
+                    t.search.reset_step();
                     t.position.all(t.visible_rows);
                     if t.outside_input_blocked && t.position.selection.is_some() {
                         t.outside_input_blocked = false;
@@ -707,6 +724,7 @@ impl App {
                     let before = t.position.selection;
                     t.position.collapse();
                     if t.position.selection != before {
+                        t.search.reset_step();
                         t.tail_stop = false;
                     }
                 }
@@ -715,6 +733,7 @@ impl App {
             Command::Move(m, shift) => {
                 if let Some(t) = self.ws.active_tab_mut() {
                     let before = t.position.selection;
+                    t.search.reset_step();
                     t.position.key(m, shift, t.visible_rows);
                     if t.position.selection != before {
                         if t.outside_input_blocked {
@@ -815,6 +834,9 @@ impl App {
         let ime_frame = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
         if ime_frame {
             self.cancel_edit();
+            return;
+        }
+        if self.search_keys(ctx, &events) {
             return;
         }
         let tab_command = events.iter().any(|event| {
@@ -1110,6 +1132,13 @@ impl App {
         let mut command = None;
         let shown = popup
             .show(|ui| {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(search::commands(lang)[0].0))
+                    .clicked()
+                {
+                    command = Some(Command::Find);
+                    ui.close()
+                }
                 for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                     if ui
                         .add_enabled(enabled, egui::Button::new(command_labels(lang)[i]))
@@ -1379,6 +1408,8 @@ impl App {
         let lang = self.ws.lang;
         let mut command = None;
         let any = self.ws.active.is_some();
+        let searchable = self.ws.active_tab().is_some_and(|t| !t.invalid);
+        let no_source = lang.text("請先開啟有效文件", "Open a valid document first");
         let selection = self
             .ws
             .active_tab()
@@ -1437,6 +1468,15 @@ impl App {
                     }
                 });
                 let edit = ui.menu_button(lang.text("編輯", "Edit"), |ui| {
+                    for (i, c) in [(5, Command::Range), (6, Command::All)] {
+                        if ui
+                            .add_enabled(selection, egui::Button::new(command_labels(lang)[i]))
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                    }
                     for (label, c, allowed) in [
                         (
                             copy(lang),
@@ -1523,15 +1563,23 @@ impl App {
                         }
                     }
                 });
-                let navigate = ui.menu_button(lang.text("導覽", "Navigate"), |ui| {
-                    for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
+                let search_menu = ui.menu_button(lang.text("搜尋", "Search"), |ui| {
+                    for (label, c) in search::commands(lang) {
                         if ui
-                            .add_enabled(selection, egui::Button::new(command_labels(lang)[i]))
+                            .add_enabled(searchable, egui::Button::new(label))
+                            .on_disabled_hover_text(no_source)
                             .clicked()
                         {
                             command = Some(c);
                             ui.close()
                         }
+                    }
+                    if ui
+                        .add_enabled(selection, egui::Button::new(command_labels(lang)[4]))
+                        .clicked()
+                    {
+                        command = Some(Command::Jump);
+                        ui.close()
                     }
                 });
                 let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
@@ -1574,7 +1622,7 @@ impl App {
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
-                let menu_visible = [file, edit, navigate, view]
+                let menu_visible = [file, edit, search_menu, view]
                     .iter()
                     .any(|menu| menu.inner.is_some());
                 if !menu_visible
@@ -1585,7 +1633,9 @@ impl App {
                     })
                 {
                     self.menu_grid_owner = None;
+                    self.search.menu_owner = None;
                 } else if !popup_was_open {
+                    self.search.menu_owner = self.owns_search(ui.ctx()).then(|| self.search_id());
                     self.menu_grid_owner = self
                         .ws
                         .active
@@ -1611,6 +1661,17 @@ impl App {
                     .clicked()
                 {
                     command = Some(Command::Open(false))
+                }
+                if ui
+                    .add_enabled(
+                        searchable,
+                        egui::Button::new(lang.text("搜尋 HEX", "Find HEX")),
+                    )
+                    .on_hover_text("Ctrl+F")
+                    .on_disabled_hover_text(no_source)
+                    .clicked()
+                {
+                    command = Some(Command::Find)
                 }
                 if ui
                     .add_enabled(selection, egui::Button::new(lang.text("跳至", "Go to")))
@@ -1842,7 +1903,7 @@ impl App {
                     ("status-withdraw", self.gesture_epoch, queued.serial),
                     |ui| {
                         ui.small_button(lang.text("撤回", "Withdraw"))
-                            .on_hover_text(source_text(&queued.path))
+                            .on_hover_text(self.ws.waiting_label(queued, true))
                     },
                 )
                 .inner
@@ -1880,36 +1941,47 @@ impl App {
         }
         rows
     }
-    fn work_status(&self, ui: &mut egui::Ui) -> Vec<(std::ops::Range<usize>, egui::Rect)> {
+    fn work_status(&self, ui: &mut egui::Ui) -> Vec<StatusRow> {
         let lang = self.ws.lang;
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
-            rows = Self::failure_rows(ui, error.get(lang));
+            rows.extend(Self::failure_rows(ui, error.get(lang)).into_iter().map(
+                |(range, rect)| StatusRow {
+                    range,
+                    rect,
+                    tab: None,
+                },
+            ));
         } else if let Some(notice) = &self.ws.notice {
             ui.label(notice.get(lang));
         }
         if let Some(t) = self.ws.active_tab()
             && let Some(e) = &t.error
         {
-            ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
+            let text = e.get(lang);
+            let tab = t.read_event().map(|id| (id, text.len()));
+            let visible = Self::failure_rows(ui, text);
+            if tab.is_some() {
+                rows.extend(
+                    visible
+                        .into_iter()
+                        .map(|(range, rect)| StatusRow { range, rect, tab }),
+                )
+            }
         }
         if let Some(queued) = &self.ws.queued {
-            let name = self.ws.work_path(&queued.path);
+            let name = self.ws.waiting_label(queued, false);
             ui.add(work_label(tr!(
                 lang,
                 "一件等候 · {name}",
                 "One waiting · {name}"
             )))
-            .on_hover_text(source_text(&queued.path));
+            .on_hover_text(self.ws.waiting_label(queued, true));
         }
         rows
     }
-    fn acknowledge_status(
-        &mut self,
-        ctx: &egui::Context,
-        mut rows: Vec<(std::ops::Range<usize>, egui::Rect)>,
-    ) {
-        if rows.is_empty() || ctx.will_discard() {
+    fn acknowledge_status(&mut self, ctx: &egui::Context, mut rows: Vec<StatusRow>) {
+        if rows.is_empty() || ctx.will_discard() || self.next_preference.is_some() {
             return;
         }
         // Use the current layout and paint list. Area memory also contains
@@ -1925,14 +1997,16 @@ impl App {
         ctx.graphics(|g| {
             for (layer, rect) in windows {
                 if g.get(layer).is_some_and(|paint| !paint.is_empty()) {
-                    rows.retain(|(_, row)| !rect.intersects(*row));
+                    rows.retain(|row| !rect.intersects(row.rect));
                 }
             }
         });
-        // A hidden line can split a run of visible messages.
-        for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
-            self.ws
-                .status_presented(run[0].0.start..run.last().unwrap().0.end);
+        for row in rows {
+            if let Some((id, len)) = row.tab {
+                self.ws.tab_presented(id, len, row.range)
+            } else {
+                self.ws.status_presented(row.range)
+            }
         }
     }
     fn progress_status(&mut self, ui: &mut egui::Ui) {
@@ -2412,6 +2486,10 @@ impl App {
             });
             return;
         }
+        if let Some(q) = self.search.pending {
+            self.busy_search(ctx, q, escape);
+            return;
+        }
         if let Some(r) = self.pending_open.take() {
             let mut selected = None;
             let incumbent = self.ws.incumbent();
@@ -2420,7 +2498,9 @@ impl App {
                 for (_, label) in self.ws.work_labels(None).0 {
                     ui.add(work_label(&label)).on_hover_text(label);
                 }
-                ui.heading(if self.ws.editing() || self.ws.grid_copy_pending() {
+                ui.heading(if self.ws.searching() {
+                    lang.text("搜尋進行中", "Search in progress")
+                } else if self.ws.editing() || self.ws.grid_copy_pending() {
                     lang.text("目前工作進行中", "Current edit in progress")
                 } else if self.ws.open_incumbent() {
                     lang.text("另一份正在開啟", "Another file is opening")
@@ -2607,6 +2687,7 @@ impl App {
                             && t.position.selection.map(|s| s.range()) == Some(d.original)
                     }) {
                         t.tail_stop = false;
+                        t.search.reset_step();
                         t.position.choose_range(r, t.visible_rows);
                         if t.outside_input_blocked {
                             t.outside_input_blocked = false;
@@ -2864,6 +2945,9 @@ impl App {
             ctx.request_repaint();
         }
         if !focused {
+            if let Some(t) = self.ws.active_tab_mut() {
+                t.search.lose_focus()
+            }
             self.gesture_epoch = self.gesture_epoch.wrapping_add(1);
             self.cancel_edit();
             self.grid.reset();
@@ -2983,7 +3067,7 @@ impl App {
                     &response,
                     &mut self.keyboard_menu,
                     &mut self.keyboard_anchor,
-                    interactive && self.grid.context_valid,
+                    interactive && self.grid.context_valid && !t.invalid,
                     interactive && t.editable() && settings_available,
                 )
                 .0;
@@ -3027,6 +3111,7 @@ impl App {
         if !ctx.memory(|m| m.has_focus(grid::grid_id())) {
             self.cancel_edit();
         }
+        self.search_window(&ctx);
         self.ws.demand_view(rows, &ctx);
         status_ui.spacing_mut().item_spacing.y = 1.0;
         self.progress_status(&mut status_ui);
@@ -3090,8 +3175,17 @@ impl App {
             // so a failed earlier write can still cancel its dependent read.
             self.read_field_pastes(id, count, &ctx);
         }
-        self.ws.poll(&ctx);
+        let correct_search = self.ws.poll(&ctx);
         self.poll_picker(&ctx);
+        if correct_search.is_some_and(|id| self.ws.active == Some(id))
+            && !self.modal()
+            && focused
+            && !egui::Popup::is_any_open(&ctx)
+        {
+            self.open_search();
+            ctx.memory_mut(|m| m.request_focus(self.search_id()));
+            ctx.request_repaint();
+        }
         self.collect_edit_completion();
         if active_before != self.ws.active {
             self.focus_grid = true;
@@ -3104,6 +3198,18 @@ impl App {
         }
         // Keys run before the next grid draw. Return focus now, after routing
         // menu input and adopting any worker result, without displacing a widget.
+        if view_selected
+            && let Some(id) = self.search.menu_owner.take()
+            && id == self.search_id()
+            && self.search.open
+            && !self.modal()
+        {
+            ctx.memory_mut(|m| {
+                if m.focused().is_none() {
+                    m.request_focus(id)
+                }
+            });
+        }
         if view_selected
             && let Some(owner) = self.menu_grid_owner.take()
             && self.ws.active == Some(owner)
@@ -4182,7 +4288,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }

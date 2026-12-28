@@ -75,6 +75,19 @@ pub(crate) struct Sparse {
 }
 
 impl Sparse {
+    pub(crate) fn skip_gap(&self, range: ByteRange, reverse: bool) -> Option<ByteRange> {
+        let runs = &self.segments;
+        if reverse {
+            let i = runs
+                .partition_point(|r| r.start < range.end())
+                .checked_sub(1)?;
+            ByteRange::new(range.start(), range.end().min(runs[i].end)).ok()
+        } else {
+            let run = runs.get(runs.partition_point(|r| r.end <= range.start()))?;
+            ByteRange::new(range.start().max(run.start), range.end()).ok()
+        }
+    }
+
     pub(crate) fn bounds(&self) -> ByteRange {
         ByteRange::new(
             self.segments.first().map_or(0, |s| s.start),

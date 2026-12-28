@@ -262,7 +262,7 @@ pub fn parse_hex_pattern(text: &str) -> Result<Vec<u8>, Error> {
     parse_bytes(text, EDIT_LIMIT, &mut NoControl)
 }
 
-fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, Error> {
+pub(super) fn parse_bytes(text: &str, limit: u64, c: &mut dyn Control) -> Result<Vec<u8>, Error> {
     fn digit(b: u8) -> Result<u8, Error> {
         match b {
             b'0'..=b'9' => Ok(b - b'0'),

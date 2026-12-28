@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
 };
 
-fn fill<R: Read>(
+pub(crate) fn fill<R: Read>(
     reader: &mut R,
     buffer: &mut [u8],
     control: &mut dyn Control,
@@ -97,6 +97,9 @@ impl Paged {
         }
     }
 
+    pub(crate) fn invalid(&self) -> bool {
+        self.invalid
+    }
     pub(crate) fn stats(&self) -> ReadStats {
         ReadStats {
             cached_pages: self.pages.len(),
@@ -306,6 +309,7 @@ mod tests {
                 ..
             })
         ));
+        assert!(!paged.invalid());
         assert_eq!(paged.stats().cached_pages, 1);
         assert_eq!(paged.stats().page_reads, 2);
         assert_eq!(
@@ -343,6 +347,7 @@ mod tests {
                 ..
             })
         ));
+        assert!(paged.invalid());
         assert_eq!(paged.stats().cached_pages, 0);
         assert!(matches!(
             paged.read(&source, range, ReadMode::Visible, &mut NoControl),

@@ -186,6 +186,7 @@ pub(crate) fn draw(
     let row = line * if below { 2.0 } else { 1.0 };
     let rows = ((height - header) / row).floor().max(1.0) as u64;
     // Normal size can be zero rows for empty input; no virtual cell is selectable.
+    tab.observe_position();
     let previously_visible = tab.position.selection.is_some_and(|selection| {
         let row = selection.cursor / 16;
         row >= tab.position.top && row < tab.position.top.saturating_add(tab.visible_rows)
@@ -233,6 +234,7 @@ pub(crate) fn draw(
             tab.position.horizontal = (x + cell - available).clamp(0.0, max_x);
         }
     }
+    tab.layout_adjusted();
     layout.offset = tab.position.horizontal;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
     if focus {
@@ -290,6 +292,7 @@ pub(crate) fn draw(
             tab.tail_stop = false;
             state.draft = None;
             state.broke_edit = true;
+            tab.search.reset_step();
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
             response.request_focus();
@@ -307,6 +310,7 @@ pub(crate) fn draw(
             tab.tail_stop = false;
             state.draft = None;
             state.broke_edit = true;
+            tab.search.reset_step();
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
             response.request_focus();
@@ -316,6 +320,7 @@ pub(crate) fn draw(
         {
             tab.outside_input_blocked = false;
             tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+            tab.search.reset_step();
             tab.position.choose_group(byte, rows);
             state.draft = None;
             state.broke_edit = true;
@@ -617,6 +622,30 @@ pub(crate) fn draw(
                         weak
                     },
                 );
+                if matches!(value, Cell::Data(_))
+                    && tab
+                        .search
+                        .hit
+                        .is_some_and(|h| byte >= h.start() && byte < h.end())
+                {
+                    let color = if visuals.dark_mode {
+                        Color32::from_rgb(213, 159, 255)
+                    } else {
+                        Color32::from_rgb(112, 34, 189)
+                    };
+                    let r = area.shrink(2.5);
+                    for (a, b) in [
+                        (r.left_top(), r.right_top()),
+                        (r.right_top(), r.right_bottom()),
+                        (r.right_bottom(), r.left_bottom()),
+                        (r.left_bottom(), r.left_top()),
+                    ] {
+                        let n = ((b - a).length() / 3.).ceil() as usize;
+                        for i in 0..n {
+                            data_painter.circle_filled(a.lerp(b, i as f32 / n as f32), 0.9, color);
+                        }
+                    }
+                }
                 if cursor == Some(byte) {
                     data_painter.rect_stroke(area, 0.0, Stroke::new(1.5, text), StrokeKind::Inside);
                 }

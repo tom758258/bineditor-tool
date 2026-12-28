@@ -173,11 +173,16 @@ impl SourceInfo {
         Ok(())
     }
 
-    /// Recheck the original file identity and change metadata without reading its contents.
-    pub fn verify_snapshot(&self) -> Result<(), Error> {
+    pub(crate) fn scan_file(&self) -> Result<File, Error> {
         let file =
             open_regular(self.path(), &mut OpenOptions::new()).map_err(Error::SourceCheck)?;
-        self.verify(&file)
+        self.verify(&file)?;
+        Ok(file)
+    }
+
+    /// Recheck the original file identity and change metadata without reading its contents.
+    pub fn verify_snapshot(&self) -> Result<(), Error> {
+        self.scan_file().map(drop)
     }
 
     pub(crate) fn open_verified(&self) -> Result<File, Error> {

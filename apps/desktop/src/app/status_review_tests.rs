@@ -371,7 +371,7 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
     assert_eq!(h.tab().visible_rows, rows);
     assert!(status_readable(&out, "Following addresses +1").is_none());
     // Actual click on Retry read: a retryable active error is cleared.
-    h.app.ws.active_tab_mut().unwrap().error = Some(crate::workspace::ReadFailure::Failed("synthetic retryable read failure".into()));
+    h.app.ws.read_failed(h.app.ws.active.unwrap(), "synthetic retryable read failure".into(), false);
     let out = h.frame(vec![]);
     let retry = status_readable(&out, "Retry read").unwrap();
     status_click(&mut h, retry);

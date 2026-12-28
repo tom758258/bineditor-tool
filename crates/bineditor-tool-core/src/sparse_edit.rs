@@ -96,6 +96,19 @@ pub(crate) struct HexState {
     work_estimate: u64,
 }
 impl HexState {
+    pub(crate) fn skip_gap(&self, range: ByteRange, reverse: bool) -> Option<ByteRange> {
+        let runs = &self.runs;
+        if reverse {
+            let i = runs
+                .partition_point(|r| r.start < range.end())
+                .checked_sub(1)?;
+            ByteRange::new(range.start(), range.end().min(runs[i].end)).ok()
+        } else {
+            let run = runs.get(runs.partition_point(|r| r.end <= range.start()))?;
+            ByteRange::new(range.start().max(run.start), range.end()).ok()
+        }
+    }
+
     pub fn new(base: intel_hex::Sparse, control: &mut dyn Control) -> Result<Self, Error> {
         let ranges = base.ranges();
         let n = ranges.len();

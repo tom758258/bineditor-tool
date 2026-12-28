@@ -593,7 +593,7 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(h.tab().cell(4), Cell::Data(0xaa));
     h.key(Key::Z, EditUi::ctrl(), None);
     h.click("檢視");
-    for label in ["檔案", "編輯", "導覽", "檢視"] {
+    for label in ["檔案", "編輯", "搜尋", "檢視"] {
         hover(&mut h, label);
     }
     hover_language(&mut h);
@@ -609,7 +609,7 @@ fn language_view_cross_menu_keyboard_owner() {
     h.key(Key::Z, EditUi::ctrl(), None);
     // Ending a menu session must not lend its focus to the next one.
     let saved = state(&h);
-    h.click("Navigate");
+    h.click("Search");
     hover(&mut h, "View");
     hover_language(&mut h);
     h.key(Key::Escape, Modifiers::NONE, None);
@@ -626,4 +626,253 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(state(&h), saved);
     phase3b_data(&h, &data);
     assert_eq!(std::fs::read(h.temp.0.join("A.bin")).unwrap(), data);
+}
+
+#[test]
+fn search_field_clipboard_language_and_first_key() {
+    let mut h = EditUi::new();
+    h.key(Key::F3, Modifiers::NONE, None);
+    assert!(!h.app.search.open);
+    h.open("A.bin", &[0x11, 0xaa, 0xaa, 0xaa], false);
+    h.key(Key::F3, Modifiers::SHIFT, None);
+    h.frame(vec![]);
+    assert!(h.app.owns_search(&h.ctx));
+    h.frame(vec![egui::Event::Paste("Aa AA".into())]);
+    h.frame(vec![]);
+    assert_eq!(h.tab().search.text, "Aa AA");
+    h.key(Key::F3, Modifiers::NONE, None);
+    for _ in 0..100 {
+        h.frame(vec![]);
+        if !h.app.ws.busy() {
+            break;
+        }
+    }
+    assert_eq!(h.tab().search.hit.unwrap(), ByteRange::new(1, 3).unwrap());
+    assert!(h.app.owns_search(&h.ctx));
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert!(h.tab().search.text.contains('\n'));
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::Delete, Modifiers::NONE, None);
+    assert!(h.tab().search.text.is_empty());
+    h.click("Search");
+    let view = find_text(&h.frame(vec![]), "View").unwrap();
+    h.frame(vec![egui::Event::PointerMoved(view)]);
+    hover_language(&mut h);
+    h.click("繁體中文");
+    assert_eq!(h.app.ws.lang, Lang::Zh);
+    assert!(h.app.owns_search(&h.ctx));
+    h.typing(Key::F, "f");
+    assert_eq!(h.tab().search.text, "f");
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "候".into(),
+        active_range_chars: None,
+    })]);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(h.app.search.open);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Commit("選".into()))]);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(!h.app.search.open);
+    assert_eq!(h.tab().content_version(), 0);
+    phase3b_data(&h, &[0x11, 0xaa, 0xaa, 0xaa]);
+}
+
+#[test]
+fn search_field_waits_for_copy_and_discards_interrupted_paste() {
+    for interrupt in ["", "type", "selection", "close", "focus", "failure"] {
+        let mut h = EditUi::new();
+        h.open("A.bin", &[0xa5, 0x12], true);
+        h.app.ws.test_clipboard(Some("CD"), interrupt == "failure");
+        let (release, _) = h.app.ws.hold_visible_read_for_test(&h.ctx);
+        h.key(Key::C, EditUi::ctrl(), None);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("12".into())]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::V, EditUi::ctrl(), None);
+        assert!(h.app.ws.field_read_pending());
+        match interrupt {
+            "type" => h.typing(Key::B, "b"),
+            "selection" => h.key(Key::ArrowLeft, Modifiers::NONE, None),
+            "close" => {
+                h.key(Key::Escape, Modifiers::NONE, None);
+                h.key(Key::F, EditUi::ctrl(), None)
+            }
+            "focus" => {
+                h.frame_with_focus(vec![], false);
+            }
+            _ => {}
+        }
+        release.send(()).unwrap();
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert_eq!(
+            h.tab().search.text,
+            match interrupt {
+                "" => "A5",
+                "type" => "b",
+                _ => "12",
+            },
+            "{interrupt}"
+        );
+        assert_eq!(h.app.ws.failure.is_some(), interrupt == "failure");
+        assert_eq!(h.tab().content_version(), 0);
+    }
+}
+
+#[test]
+fn search_step_reopens_only_for_current_invalid_input() {
+    for (i, text) in ["A", "g", "", " \t\n", "F F", "AA B", "0xFF", "ＡＡ", "AA??"]
+        .iter()
+        .enumerate()
+    {
+        let mut h = EditUi::new();
+        h.open("A.bin", &[0xaa, 0xbb, 0xaa], false);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("aa".into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.key(Key::F3, Modifiers::NONE, None);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert!(!h.app.search.open);
+        assert_eq!(h.tab().search.hit.unwrap().start(), 0);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Delete, Modifiers::NONE, None);
+        h.frame(vec![egui::Event::Text((*text).into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.search.open);
+        let back = i % 2 == 1;
+        if i < 4 {
+            h.key(
+                Key::F3,
+                Modifiers {
+                    shift: back,
+                    ..Default::default()
+                },
+                None,
+            );
+        } else {
+            h.click("Search");
+            h.click(if back {
+                "Previous (Shift+F3)"
+            } else {
+                "Next (F3)"
+            });
+        }
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        h.frame(vec![]);
+        assert!(h.app.search.open, "{text:?}");
+        assert!(h.app.owns_search(&h.ctx), "{text:?}");
+        assert_eq!(h.tab().search.text, *text);
+        assert_eq!(
+            h.tab().search.status.get(Lang::En),
+            "Enter complete HEX bytes"
+        );
+        assert!(h.tab().search.hit.is_none() && h.tab().search.list.is_none());
+        assert_eq!(h.tab().content_version(), 0);
+    }
+}
+
+#[test]
+fn search_typing_keeps_focus_through_background_open() {
+    use crate::workspace::tests::{hold_checked_open, wait_for_checked_open};
+    for repeat in [false, true] {
+        let mut h = EditUi::new();
+        let a = h.open("A.bin", &[1], false);
+        let path = h.temp.0.join("B.bin");
+        if repeat {
+            h.open("B.bin", &[2], false);
+            h.app.ws.switch(a);
+            h.frame(vec![]);
+        } else {
+            std::fs::write(&path, [2]).unwrap();
+        }
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, path, repeat);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.typing(Key::A, "a");
+        assert!(h.app.owns_search(&h.ctx));
+        release.send(()).unwrap();
+        wait_for_checked_open(&h.app.ws);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.typing(Key::B, "b");
+        h.typing(Key::C, "c");
+        assert_eq!(h.app.ws.active, Some(a));
+        assert!(h.app.owns_search(&h.ctx));
+        assert_eq!(h.tab().search.text, "abc");
+        let b = &h.app.ws.tabs[1];
+        assert_eq!(b.cell(0), Cell::Data(2));
+        assert_eq!(b.content_version(), 0);
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+    }
+}
+
+#[test]
+fn search_controls_reject_interrupted_clicks() {
+    let mut h = EditUi::new();
+    let a = h.open("A.bin", &[0, 0xaa], false);
+    h.app.ws.active_tab_mut().unwrap().search.text = "aa".into();
+    h.open("B.bin", &[0, 0xbb], false);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("bb".into())]);
+    h.frame(vec![]);
+    for label in ["Use current selection", "Next", "List all"] {
+        let pos = find_text(&h.frame(vec![]), label).unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        if label == "Next" {
+            h.frame_with_focus(vec![], false);
+            h.frame(vec![]);
+        } else {
+            h.key(Key::Tab, EditUi::ctrl(), None);
+        }
+        h.frame(vec![button(false)]);
+        h.frame(vec![]);
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        let s = &h.tab().search;
+        assert!(
+            s.fixed.is_none() && s.hit.is_none() && s.list.is_none(),
+            "{label}"
+        );
+    }
+    assert_ne!(h.app.ws.active, Some(a));
+    h.click("Next");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().search.hit.unwrap().start(), 1);
+}
+
+#[test]
+fn search_row_selection_keeps_the_visible_batch() {
+    let mut h = EditUi::new();
+    h.open("rows.bin", &[0xaa; 128], false);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("aa".into())]);
+    h.frame(vec![]);
+    h.click("List all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    let anchor = status_readable_line(&h.frame(vec![]), "0x2   (").unwrap();
+    h.frame(vec![
+        egui::Event::PointerMoved(anchor),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -480.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    let pos = status_readable_line(&h.frame(vec![]), "0x16   (").unwrap();
+    for _ in 0..2 {
+        status_click(&mut h, pos);
+        h.frame(vec![]);
+        assert_eq!(h.tab().search.hit.unwrap().start(), 22);
+        assert!(status_readable_line(&h.frame(vec![]), "0x16   (").is_some());
+    }
 }
