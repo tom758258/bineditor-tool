@@ -298,7 +298,7 @@ impl EditSnapshot {
         let bytes = Arc::new(packed);
         let mut edit = if let Some(hex) = &self.hex {
             let prepared = hex.prepare_overlay(self, &mask, bytes, c)?;
-            hex.validate_replace_replay(&prepared, &mask)?;
+            hex.validate_replace_replay(&prepared, &mask, HEX_WORK_BUDGET)?;
             prepared
         } else {
             self.binary_overlay(&mask, bytes, true, c)?
@@ -448,7 +448,7 @@ mod tests {
         let mut doc = Document::new_bin(3, &[0xaa]).unwrap();
         let mut h = History::default();
         let range = doc.bounds();
-        for bad in ["A", "A A", "0xAA", "GG", "??", "AA,BB", ""] {
+        for bad in ["A", "A A", "0xAA", "GG", "??", "AA,BB", "", "ＡＡ", "ＡA"] {
             assert!(matches!(
                 doc.edit_snapshot().unwrap().plan_replace(
                     range,
@@ -567,7 +567,9 @@ mod tests {
     }
     #[test]
     fn replace_allocation_and_cancel_leave_redo() {
-        let mut doc = Document::new_bin(4, &[0xaa]).unwrap();
+        let tmp = crate::test_support::Temp::new();
+        let path = tmp.write("reject.bin", [0xaa; 4]);
+        let mut doc = Document::open(path.clone(), OpenOptions::default()).unwrap();
         let mut h = History::default();
         let id = doc.id();
         let version = doc.version();
@@ -575,7 +577,9 @@ mod tests {
         let version = doc.version();
         h.undo(&mut doc, id, version).unwrap();
         let old = h.summary(id);
-        for n in 0..16 {
+        let version = doc.version();
+        let mut failures = 0;
+        for n in 0..64 {
             FAIL_ALLOC.with(|f| f.set(Some(n)));
             let result = doc.edit_snapshot().unwrap().plan_replace(
                 doc.bounds(),
@@ -585,10 +589,23 @@ mod tests {
                 &mut NoControl,
             );
             FAIL_ALLOC.with(|f| f.set(None));
-            drop(result);
+            match result {
+                Err(
+                    ReplaceFailure::Find(Error::Allocation { .. })
+                    | ReplaceFailure::Replacement(Error::Allocation { .. })
+                    | ReplaceFailure::Edit(Error::Allocation { .. }),
+                ) => failures += 1,
+                Ok(ReplaceOutcome::Ready(_)) => break,
+                _ => panic!("unexpected result at allocation ordinal {n}"),
+            }
             assert_eq!(h.summary(id), old);
             assert_eq!(bytes(&mut doc), [0xaa; 4]);
+            assert_eq!(doc.version(), version);
+            assert!(!doc.modified());
+            assert_eq!(std::fs::read(&path).unwrap(), [0xaa; 4]);
         }
+        assert!((8..64).contains(&failures), "{failures}");
+        eprintln!("{failures} allocation points rejected before first success");
         struct Cancel;
         impl Control for Cancel {
             fn cancelled(&mut self) -> bool {
@@ -609,6 +626,328 @@ mod tests {
         let v = doc.version();
         h.redo(&mut doc, id, v).unwrap();
         assert_eq!(bytes(&mut doc), [0x55, 0xaa, 0xaa, 0xaa]);
+    }
+    #[test]
+    fn replace_commit_and_replay_faults_are_atomic() {
+        let tmp = crate::test_support::Temp::new();
+        let path = tmp.write("atomic.bin", [0xaa, 0, 0xaa]);
+        let mut d = Document::open(path.clone(), OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        let id = d.id();
+        let before = d.version();
+        let history = h.summary(id);
+        let pending = plan(&d, "AA", "BB", ReplaceRequest::All, d.bounds())
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        // A surviving snapshot owns the original state. The commit must
+        // reject it, not fall back to an untracked write.
+        let snapshot = d.edit_snapshot().unwrap();
+        assert!(matches!(
+            h.commit_prepared(&mut d, pending),
+            Err(Error::StaleEdit)
+        ));
+        drop(snapshot);
+        assert_eq!(bytes(&mut d), [0xaa, 0, 0xaa]);
+        assert_eq!(d.version(), before);
+        assert!(!d.modified());
+        assert_eq!(h.summary(id), history);
+        let pending = plan(&d, "AA", "BB", ReplaceRequest::All, d.bounds())
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.fail_prepare = true;
+        assert!(matches!(
+            h.commit_prepared(&mut d, pending),
+            Err(Error::Allocation { .. })
+        ));
+        h.fail_prepare = false;
+        assert_eq!(h.summary(id), history);
+        assert_eq!(d.version(), before);
+        assert!(!d.modified());
+        assert_eq!(bytes(&mut d), [0xaa, 0, 0xaa]);
+        let pending = plan(&d, "AA", "BB", ReplaceRequest::All, d.bounds())
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.commit_prepared(&mut d, pending).unwrap();
+        for redo in [false, true] {
+            let history = h.summary(id);
+            let version = d.version();
+            let dirty = d.modified();
+            let expected = bytes(&mut d);
+            let mut failed = 0;
+            for ordinal in 0..64 {
+                FAIL_ALLOC.set(Some(ordinal));
+                let result = h.prepare_move(id, redo).unwrap().prepare(
+                    &d.edit_snapshot().unwrap(),
+                    version,
+                    &mut NoControl,
+                );
+                FAIL_ALLOC.set(None);
+                match result {
+                    Err(Error::Allocation { .. }) => failed += 1,
+                    Ok(_) => break,
+                    Err(e) => panic!("{e:?}"),
+                }
+                assert_eq!(h.summary(id), history);
+                assert_eq!(bytes(&mut d), expected);
+                assert_eq!(d.version(), version);
+                assert_eq!(d.modified(), dirty);
+            }
+            assert!((1..64).contains(&failed));
+            eprintln!("redo={redo} allocation points rejected: {failed}");
+            let prepared = h
+                .prepare_move(id, redo)
+                .unwrap()
+                .prepare(&d.edit_snapshot().unwrap(), version, &mut NoControl)
+                .unwrap();
+            h.fail_prepare = true;
+            assert!(matches!(
+                h.commit_prepared(&mut d, prepared),
+                Err(Error::Allocation { .. })
+            ));
+            h.fail_prepare = false;
+            assert_eq!(h.summary(id), history);
+            assert_eq!(bytes(&mut d), expected);
+            assert_eq!(d.version(), version);
+            assert_eq!(d.modified(), dirty);
+            if redo {
+                h.redo(&mut d, id, version).unwrap();
+            } else {
+                h.undo(&mut d, id, version).unwrap();
+            }
+            assert_eq!(
+                bytes(&mut d),
+                if redo {
+                    [0xbb, 0, 0xbb]
+                } else {
+                    [0xaa, 0, 0xaa]
+                }
+            );
+            assert_eq!(d.modified(), redo);
+            assert_eq!(std::fs::read(&path).unwrap(), [0xaa, 0, 0xaa]);
+        }
+    }
+    #[test]
+    fn replace_history_limit_and_adjacent_typing() {
+        let mut d = Document::new_bin(4, &[0xaa]).unwrap();
+        let mut h = History::default();
+        let id = d.id();
+        let before = d.version();
+        let pending = plan(&d, "AA", "BB", ReplaceRequest::All, d.bounds())
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.next_cost = Some(HISTORY_BYTES + 1);
+        assert!(matches!(
+            h.commit_prepared(&mut d, pending),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(d.version(), before);
+        assert_eq!(bytes(&mut d), [0xaa; 4]);
+        assert_eq!(h.summary(id).steps, 0);
+        h.next_cost = Some(HISTORY_BYTES);
+        let pending = plan(&d, "AA", "BB", ReplaceRequest::All, d.bounds())
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.commit_prepared(&mut d, pending).unwrap();
+        assert_eq!(h.summary(id).bytes, HISTORY_BYTES);
+        h.undo(&mut d, id, before + 1).unwrap();
+        assert_eq!(bytes(&mut d), [0xaa; 4]);
+        h.redo(&mut d, id, before + 2).unwrap();
+        assert_eq!(bytes(&mut d), [0xbb; 4]);
+        h.next_cost = None;
+        h.overwrite(&mut d, id, before + 3, 0, 0x11, 1).unwrap();
+        let pending = plan(
+            &d,
+            "BB",
+            "AA",
+            ReplaceRequest::Current(ByteRange::new(1, 2).unwrap()),
+            d.bounds(),
+        )
+        .confirm(None, &mut NoControl)
+        .unwrap()
+        .with_typing_time(2);
+        h.commit_prepared(&mut d, pending).unwrap();
+        h.overwrite(&mut d, id, before + 5, 2, 0x22, 3).unwrap();
+        assert_eq!(h.summary(id).steps, 3);
+        for _ in 0..3 {
+            let v = d.version();
+            h.undo(&mut d, id, v).unwrap();
+        }
+        assert_eq!(bytes(&mut d), [0xbb; 4]);
+    }
+    #[test]
+    fn replace_sparse_allocations_and_both_replay_directions() {
+        use crate::test_support::{Temp, hex_record};
+        let tmp = Temp::new();
+        let text = format!(
+            "{}{}{}",
+            hex_record(0x10, 0, &[0xaa, 0xaa]),
+            hex_record(0x15, 0, &[0xaa]),
+            hex_record(0, 1, &[])
+        );
+        let path = tmp.write("fault.hex", text.clone());
+        let mut d = Document::open(&path, OpenOptions::default()).unwrap();
+        let mut h = History::default();
+        let id = d.id();
+        let bounds = d.bounds();
+        let sparse_bytes = |d: &Document| [0x10, 0x11, 0x15].map(|a| d.editable_byte(a).unwrap());
+        let mut failures = 0;
+        for n in 0..75 {
+            FAIL_ALLOC.set(Some(n));
+            let r = d.edit_snapshot().unwrap().plan_replace(
+                bounds,
+                "AA",
+                "BB",
+                ReplaceRequest::All,
+                &mut NoControl,
+            );
+            FAIL_ALLOC.set(None);
+            match r {
+                Err(
+                    ReplaceFailure::Find(Error::Allocation { .. })
+                    | ReplaceFailure::Replacement(Error::Allocation { .. })
+                    | ReplaceFailure::Edit(Error::Allocation { .. }),
+                ) => failures += 1,
+                Ok(ReplaceOutcome::Ready(_)) => break,
+                _ => panic!("unexpected sparse fault ordinal {n}"),
+            }
+            assert_eq!(sparse_bytes(&d), [0xaa; 3]);
+            assert_eq!(d.bounds(), bounds);
+            assert_eq!(d.defined_bytes(), 3);
+            assert_eq!(d.version(), 0);
+            assert!(!d.modified());
+            assert_eq!(h.summary(id).steps, 0);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        assert!((1..75).contains(&failures));
+        eprintln!("sparse preparation allocation failures={failures}");
+        let prepared = plan(&d, "AA", "BB", ReplaceRequest::All, bounds)
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.fail_prepare = true;
+        assert!(matches!(
+            h.commit_prepared(&mut d, prepared),
+            Err(Error::Allocation { .. })
+        ));
+        h.fail_prepare = false;
+        assert_eq!(d.version(), 0);
+        assert_eq!(h.summary(id).steps, 0);
+        let prepared = plan(&d, "AA", "BB", ReplaceRequest::All, bounds)
+            .confirm(Some(0), &mut NoControl)
+            .unwrap();
+        h.commit_prepared(&mut d, prepared).unwrap();
+        for redo in [false, true] {
+            let v = d.version();
+            let old = h.summary(id);
+            let prior = sparse_bytes(&d);
+            let mut failures = 0;
+            for n in 0..75 {
+                FAIL_ALLOC.set(Some(n));
+                let r = h.prepare_move(id, redo).unwrap().prepare(
+                    &d.edit_snapshot().unwrap(),
+                    v,
+                    &mut NoControl,
+                );
+                FAIL_ALLOC.set(None);
+                match r {
+                    Err(Error::Allocation { .. }) => failures += 1,
+                    Ok(_) => break,
+                    Err(e) => panic!("{e:?}"),
+                }
+                assert_eq!(sparse_bytes(&d), prior);
+                assert_eq!(d.version(), v);
+                assert_eq!(h.summary(id), old);
+                assert_eq!(d.modified(), !redo);
+                assert_eq!(d.bounds(), bounds);
+                assert_eq!(d.defined_bytes(), 3);
+                assert!(d.editable_byte(0x13).is_none());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            }
+            assert!((1..75).contains(&failures));
+            eprintln!("sparse replay redo={redo} failures={failures}");
+            let r = h
+                .prepare_move(id, redo)
+                .unwrap()
+                .prepare(&d.edit_snapshot().unwrap(), v, &mut NoControl)
+                .unwrap();
+            h.fail_prepare = true;
+            assert!(matches!(
+                h.commit_prepared(&mut d, r),
+                Err(Error::Allocation { .. })
+            ));
+            h.fail_prepare = false;
+            assert_eq!(h.summary(id), old);
+            assert_eq!(sparse_bytes(&d), prior);
+            assert_eq!(d.version(), v);
+            if redo {
+                h.redo(&mut d, id, v).unwrap();
+            } else {
+                h.undo(&mut d, id, v).unwrap();
+            }
+            assert_eq!(sparse_bytes(&d), [if redo { 0xbb } else { 0xaa }; 3]);
+            assert_eq!(d.modified(), redo);
+            assert!(d.editable_byte(0x13).is_none());
+            assert_eq!(d.defined_bytes(), 3);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn replace_whitespace_and_inclusive_scope_boundaries() {
+        let mut d = Document::new_bin(303, &[0xaa]).unwrap();
+        let mut h = History::default();
+        for invalid in [
+            ByteRange { start: 4, end: 3 },
+            ByteRange::new(0, 304).unwrap(),
+        ] {
+            assert!(matches!(
+                d.edit_snapshot().unwrap().plan_replace(
+                    invalid,
+                    "AA",
+                    "BB",
+                    ReplaceRequest::All,
+                    &mut NoControl
+                ),
+                Err(ReplaceFailure::Edit(_))
+            ));
+        }
+        // Exercise the same decoder limit predicate on a small synthetic limit,
+        // rather than allocate a 512 MiB string simply to cross the limit.
+        assert!(matches!(
+            parse_bytes("AA BB CC", 2, &mut NoControl),
+            Err(Error::ResourceLimit {
+                requested: 3,
+                limit: 2
+            })
+        ));
+        let p = plan(
+            &d,
+            "AA	AA
+AA",
+            "11
+22	33",
+            ReplaceRequest::All,
+            ByteRange::new(1, 303).unwrap(),
+        );
+        assert_eq!(
+            (p.preview().hits, p.preview().scope, p.preview().span),
+            (
+                100,
+                ByteRange::new(1, 303).unwrap(),
+                ByteRange::new(1, 301).unwrap()
+            )
+        );
+        h.commit_prepared(&mut d, p.confirm(Some(0), &mut NoControl).unwrap())
+            .unwrap();
+        let expected = (0..303)
+            .map(|i| {
+                if (1..301).contains(&i) {
+                    [0x11, 0x22, 0x33][(i - 1) % 3]
+                } else {
+                    0xaa
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(bytes(&mut d), expected);
     }
     #[test]
     fn replace_cross_chunk_and_original_snapshot_only() {

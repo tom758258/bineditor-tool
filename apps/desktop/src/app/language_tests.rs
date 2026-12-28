@@ -994,3 +994,49 @@ fn replace_readonly_and_two_field_input_routing() {
     h.key(Key::Escape,Modifiers::NONE,None);assert!(!h.app.search.open);
     assert!(h.app.search.replacement.is_empty());phase3b_data(&h,&[0xaa;2]);
 }
+
+#[test]
+fn replace_preview_bilingual_narrow_labels_return_and_confirm() {
+    for (lang, format, name, data) in [
+        (Lang::En, "BIN", "narrow-%-same.bin", &[0xaa,0,0xaa][..]),
+        (Lang::Zh, "Intel HEX", "narrow-同名.hex", &b":01000000AA55\n:01000200AA53\n:00000001FF\n"[..]),
+    ] {
+        let mut h=EditUi::new();
+        h.screen=egui::vec2(680.,440.);
+        h.app.ws.set_language(lang);
+        h.open(name,data,false);
+        h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("AA".into())]);
+        h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("BB".into())]);
+        let visible = |h:&mut EditUi, phrase:&str| {
+            for _ in 0..40 {
+                let out=h.frame(vec![]);
+                if let Some(pos)=status_readable_line(&out,phrase) {return pos;}
+                let title=*find_texts(&out,lang.text("搜尋 HEX","Find HEX")).last().unwrap();
+                h.frame(vec![egui::Event::PointerMoved(title+egui::vec2(0.,110.)),egui::Event::MouseWheel{
+                    unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,-50.),phase:egui::TouchPhase::Move,
+                    source:egui::MouseWheelSource::Unknown,modifiers:Modifiers::NONE
+                }]);
+            }
+            let out=h.frame(vec![]);panic!("not readable in {:?}: {phrase}; {:?}",h.screen,status_texts(&out));
+        };
+        let start=visible(&mut h,lang.text("預覽全部取代","Preview replace all"));
+        status_click(&mut h,start);
+        phase3b_wait(&mut h,|h|!h.app.ws.busy());h.frame(vec![]);
+        assert!(h.app.search.replace_plan.is_some());
+        // Read all of the essential fields in their actual displayed order.
+        for phrase in [format,lang.text("目前記憶體內容","Current memory contents"),
+            "P: AA → Q: BB", "n = 1 Bytes", lang.text("全檔:","Full file:"),
+            lang.text("筆數: 2","Matches: 2"),lang.text("首尾跨度:","First-to-last span:"),
+            lang.text("全部取代 2","Replace all 2")] {
+            visible(&mut h,phrase);
+        }
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(h.app.search.replace_plan.is_none());
+        assert_eq!(h.app.search.replacement,"BB");
+        assert_eq!(h.tab().content_version(),0);
+        assert_eq!(h.app.ws.history_summary().steps,0);
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(),data);
+    }
+}

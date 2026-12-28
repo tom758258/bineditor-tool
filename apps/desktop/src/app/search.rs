@@ -1,6 +1,5 @@
 use super::*;
-use crate::workspace::{EditTarget, PageAction, Query};
-use bineditor_tool_core::ReplacePlan;
+use crate::workspace::{EditTarget, PageAction, Query, ReplaceReady};
 use bineditor_tool_core::SearchRequest;
 
 #[derive(Default)]
@@ -16,7 +15,7 @@ pub(super) struct Panel {
     replace_key: Option<(EditTarget, u64, u64)>,
     pub(super) replace_pending: Option<u64>,
     discard_serial: Option<u64>,
-    pub(super) replace_plan: Option<(ReplacePlan, usize, u64)>,
+    pub(super) replace_plan: Option<(ReplaceReady, usize, u64)>,
     focus: bool,
     expanded: bool,
     instance: u64,
@@ -519,7 +518,11 @@ impl App {
                                 self.search.replace_instance,
                                 self.search.replace_key.as_ref().map(|(_, k, _)| *k),
                                 self.search.replace_revision,
-                                self.search.replace_plan.is_some(),
+                                self.search
+                                    .replace_plan
+                                    .as_ref()
+                                    .map(|(_, _, serial)| *serial),
+                                self.gesture_epoch,
                             ),
                             |ui| {
                                 if ui
@@ -550,6 +553,39 @@ impl App {
                                 if let Some((plan, n, _)) = &self.search.replace_plan {
                                     let p = plan.preview();
                                     ui.label(format!(
+                                        "{} · {} · {}",
+                                        l.text("取代 HEX", "Replace HEX"),
+                                        match t.format {
+                                            bineditor_tool_core::Format::Binary => "BIN",
+                                            _ => "Intel HEX",
+                                        },
+                                        l.text("目前記憶體內容", "Current memory contents")
+                                    ));
+                                    let excerpt = |text: &str| {
+                                        let mut chars = text.chars();
+                                        let mut shown: String = chars.by_ref().take(48).collect();
+                                        if chars.next().is_some() {
+                                            shown.push('…');
+                                        }
+                                        shown
+                                    };
+                                    ui.label(format!(
+                                        "P: {} → Q: {} · n = {} Bytes",
+                                        excerpt(&s.text),
+                                        excerpt(&self.search.replacement),
+                                        p.first.len()
+                                    ));
+                                    ui.label(format!(
+                                        "{}: 0x{:X} - 0x{:X}",
+                                        if s.fixed.is_some() {
+                                            l.text("固定選區", "Fixed range")
+                                        } else {
+                                            l.text("全檔", "Full file")
+                                        },
+                                        p.scope.start(),
+                                        p.scope.end() - 1
+                                    ));
+                                    ui.label(format!(
                                         "{}: {} · {}: {}",
                                         l.text("筆數", "Matches"),
                                         p.hits,
@@ -571,14 +607,19 @@ impl App {
                                         n
                                     ));
                                     ui.monospace(format!(
-                                        "0x{:X} - 0x{:X} · {} Bytes",
+                                        "{}: 0x{:X} - 0x{:X} · {} Bytes",
+                                        l.text("首尾跨度", "First-to-last span"),
                                         p.span.start(),
                                         p.span.end() - 1,
                                         p.span.len()
                                     ));
                                     ui.label(format!(
                                         "{}: {} Bytes → {} Bytes",
-                                        l.text("有效資料", "Defined data"),
+                                        if t.format == bineditor_tool_core::Format::Binary {
+                                            l.text("檔案長度", "File length")
+                                        } else {
+                                            l.text("有效資料", "Defined data")
+                                        },
                                         p.defined,
                                         p.defined
                                     ));
@@ -740,7 +781,7 @@ impl App {
                 _ => {}
             }
             if let Some(e) = replace_error {
-                self.ws.unseen_transfer_failure(Message::error(&e));
+                self.ws.replacement_failure(target, Message::error(&e));
             }
         }
         if let Some(back) = self.search.step.take()
