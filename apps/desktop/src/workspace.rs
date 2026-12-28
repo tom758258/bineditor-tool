@@ -177,6 +177,18 @@ impl Tab {
             |path| source_text(Path::new(path.file_name().unwrap_or(path.as_os_str()))).into(),
         )
     }
+    pub fn set_edit_mode(&mut self, mode: EditMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            self.search.invalidate_replacement_preview();
+        }
+    }
+    pub fn set_address_unit(&mut self, unit: AddressUnit) {
+        if self.position.unit != unit {
+            self.position.unit = unit;
+            self.search.invalidate_replacement_preview();
+        }
+    }
     pub fn source_label(&self) -> Message {
         self.path
             .as_ref()
@@ -1041,7 +1053,8 @@ impl Workspace {
     }
     pub fn withdraw(&mut self, serial: u64) {
         if self.queued.as_ref().is_some_and(|r| r.serial == serial) {
-            self.queued = None;
+            let waiting = self.queued.take().unwrap();
+            self.withdraw_search_waiter(waiting);
         }
     }
     pub fn busy(&self) -> bool {
@@ -1427,10 +1440,10 @@ impl Workspace {
         let Some(t) = self.active_tab_mut().filter(|t| t.editable()) else {
             return false;
         };
-        t.mode = match t.mode {
+        t.set_edit_mode(match t.mode {
             EditMode::Overwrite => EditMode::Insert,
             EditMode::Insert => EditMode::Overwrite,
-        };
+        });
         // Changing operation mode alone does not explicitly reposition an
         // exhausted overwrite cursor; Insert ignores the overwrite-only latch.
         self.break_group();
@@ -2718,7 +2731,8 @@ impl Workspace {
         if let Close::Page(id) = which
             && self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
         {
-            self.queued = None
+            let waiting = self.queued.take().unwrap();
+            self.withdraw_search_waiter(waiting);
         }
         if cancel
             && let Some(w) = &self.searching
@@ -2728,7 +2742,9 @@ impl Workspace {
         }
         self.closing = Some(which);
         if matches!(which, Close::All | Close::Exit) {
-            self.queued = None;
+            if let Some(waiting) = self.queued.take() {
+                self.withdraw_search_waiter(waiting);
+            }
             self.format_prompt = None;
             if cancel {
                 self.cancel_field_work();
@@ -7198,6 +7214,369 @@ pub(crate) mod tests {
         assert_eq!(w.active_tab().unwrap().cell(1), Cell::Data(0xbb));
         assert_eq!(w.history_summary().steps, 1);
         assert_eq!(fs::read(path).unwrap(), [0xfe, 0xaa]);
+    }
+    #[test]
+    fn replace_valid_boundary_reused_incumbent_and_withdrawn_waiter() {
+        use bineditor_tool_core::SearchRequest::{Next, Previous};
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let mut failures = Vec::new();
+        for revoked in [false, true] {
+            for back in [false, true] {
+                for action in ["control", "repeat", "withdraw"] {
+                    let mut w = Workspace::default();
+                    let bp = tmp.file("other.bin", &[0x55]);
+                    open(&mut w, bp.clone(), OpenOptions::default(), &c);
+                    let b_id = w.active.unwrap();
+                    let path = tmp.file("valid-boundary.bin", &[0, 0xaa, 0]);
+                    open(&mut w, path.clone(), OpenOptions::default(), &c);
+                    let a_id = w.active.unwrap();
+                    let t = w.active_tab_mut().unwrap();
+                    t.search.text = "AA".into();
+                    t.search.changed();
+                    let initial = w.query(Next(0), 0).unwrap();
+                    w.submit_search(initial, None, &c);
+                    pump(&mut w, &c, |w| !w.busy());
+                    let hit = Some(ByteRange::new(1, 2).unwrap());
+                    assert_eq!(w.active_tab().unwrap().search.replacement_hit(), hit);
+                    if revoked {
+                        w.switch(b_id);
+                        w.switch(a_id);
+                        assert!(w.active_tab().unwrap().search.replacement_hit().is_none());
+                    }
+                    let (a, b) = if back {
+                        (Previous(0), Next(2))
+                    } else {
+                        (Next(2), Previous(0))
+                    };
+                    let first = w.query(a, 0).unwrap();
+                    w.submit_search(first, None, &c);
+                    if action != "control" {
+                        let second = w.query(b, 0).unwrap();
+                        w.submit_search(second, None, &c);
+                        let serial = w.queued.as_ref().unwrap().serial;
+                        if action == "repeat" {
+                            let third = w.query(a, 0).unwrap();
+                            w.submit_search(third, None, &c);
+                        } else {
+                            w.withdraw(serial);
+                        }
+                        assert!(w.queued.is_none());
+                    }
+                    pump(&mut w, &c, |w| !w.busy());
+                    let t = w.active_tab().unwrap();
+                    let authorized = t.search.replacement_hit().is_some();
+                    assert_eq!(t.search.hit, hit);
+                    let status = t.search.status.get(Lang::En).to_owned();
+                    let accepted = w.start_replace(true, "BB".into(), &c).is_ok();
+                    pump(&mut w, &c, |w| !w.busy());
+                    let t = w.active_tab().unwrap();
+                    eprintln!(
+                        "revoked={revoked} back={back} action={action} status={status} authorized={authorized} accepted={accepted} cell={:?} version={} dirty={} steps={}",
+                        t.cell(1),
+                        t.version,
+                        t.modified(),
+                        w.history_summary().steps
+                    );
+                    assert_eq!(accepted, authorized);
+                    assert_eq!(t.cell(1), Cell::Data(if accepted { 0xbb } else { 0xaa }));
+                    assert_eq!(t.version, u64::from(accepted));
+                    assert_eq!(t.modified(), accepted);
+                    assert_eq!(w.history_summary().steps, usize::from(accepted));
+                    if accepted == revoked {
+                        failures.push((revoked, back, action));
+                    }
+                    assert_eq!(fs::read(path).unwrap(), [0, 0xaa, 0]);
+                    assert_eq!(fs::read(bp).unwrap(), [0x55]);
+                    assert_eq!(w.tabs.iter().find(|t| t.id == b_id).unwrap().version, 0);
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "boundary authorization mismatches: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn replace_mode_return_does_not_reuse_preview() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let mut cases = Vec::new();
+        for changes in [0, 1, 2] {
+            let mut w = Workspace::default();
+            let path = tmp.file("mode-roundtrip.bin", &[0xfe, 0xaa]);
+            open(&mut w, path.clone(), OpenOptions::default(), &c);
+            let t = w.active_tab_mut().unwrap();
+            t.search.text = "AA".into();
+            t.search.changed();
+            let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+            pump(&mut w, &c, |w| !w.editing());
+            let plan = w.take_replace(serial).unwrap();
+            let n = w.replace_evictions(&plan).unwrap();
+            for _ in 0..changes {
+                assert!(w.toggle_mode());
+            }
+            let accepted = w
+                .submit_replace(w.edit_target().unwrap(), serial, plan, n, &c)
+                .is_ok();
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab().unwrap();
+            eprintln!(
+                "changes={changes}, mode={:?}, accepted={accepted}, byte={:?}, version={}, history={}",
+                t.mode,
+                t.cell(1),
+                t.version,
+                w.history_summary().steps
+            );
+            assert_eq!(fs::read(&path).unwrap(), [0xfe, 0xaa]);
+            if accepted != (changes == 0) {
+                cases.push(changes);
+            }
+        }
+        assert!(
+            cases.is_empty(),
+            "mode change must retire preview: {cases:?}"
+        );
+    }
+
+    #[test]
+    fn replace_accepted_replacement_survives_other_tab_mode_change() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let mut w = Workspace::default();
+        let bp = tmp.file("b-mode.bin", &[0x55]);
+        open(&mut w, bp.clone(), OpenOptions::default(), &c);
+        let b = w.active.unwrap();
+        let ap = tmp.file("a-mode.bin", &[0xfe, 0xaa]);
+        open(&mut w, ap.clone(), OpenOptions::default(), &c);
+        let a = w.active.unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "AA".into();
+        t.search.changed();
+        let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        let p = w.take_replace(serial).unwrap();
+        let n = w.replace_evictions(&p).unwrap();
+        w.submit_replace(w.edit_target().unwrap(), serial, p, n, &c)
+            .unwrap();
+        wait_for_edit_finished(&w);
+        assert!(
+            !w.toggle_mode(),
+            "conflicting A mode change during confirmed work must be blocked"
+        );
+        w.switch(b);
+        assert!(w.toggle_mode());
+        assert_eq!(w.active_tab().unwrap().mode, EditMode::Insert);
+        let b_sel = w.active_tab().unwrap().position.selection;
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.active, Some(b));
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.mode, EditMode::Insert);
+        assert_eq!(t.position.selection, b_sel);
+        assert_eq!(t.cell(0), Cell::Data(0x55));
+        assert_eq!(t.version, 0);
+        w.switch(a);
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.cell(1), Cell::Data(0xbb));
+        assert_eq!(t.version, 1);
+        assert_eq!(t.position.selection.unwrap().cursor, 0);
+        assert_eq!(w.history_summary().steps, 1);
+        assert_eq!(fs::read(ap).unwrap(), [0xfe, 0xaa]);
+        assert_eq!(fs::read(bp).unwrap(), [0x55]);
+    }
+
+    #[test]
+    fn replace_unstarted_step_withdrawal_and_list_supersession() {
+        use bineditor_tool_core::SearchRequest::{All, Next};
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        for revoked in [false, true] {
+            for supersede in [false, true] {
+                let mut w = Workspace::default();
+                open(
+                    &mut w,
+                    tmp.file("held-b.bin", &[0x55]),
+                    OpenOptions::default(),
+                    &c,
+                );
+                let b = w.active.unwrap();
+                let path = tmp.file("held-a.bin", &[0, 0xaa, 0]);
+                open(&mut w, path.clone(), OpenOptions::default(), &c);
+                let a = w.active.unwrap();
+                w.active_tab_mut().unwrap().search.text = "AA".into();
+                w.active_tab_mut().unwrap().search.changed();
+                let q = w.query(Next(0), 0).unwrap();
+                w.submit_search(q, None, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                let first = Some(ByteRange::new(1, 2).unwrap());
+                assert_eq!(w.active_tab().unwrap().search.replacement_hit(), first);
+                if revoked {
+                    w.switch(b);
+                    w.switch(a);
+                }
+                let release = hold_checked_open(&mut w, &c, tmp.file("held-c.bin", &[0x66]), false);
+                let q = w.query(Next(2), 0).unwrap();
+                w.submit_search(q, None, &c);
+                assert!(w.active_tab().unwrap().search.replacement_hit().is_none());
+                let queued = w.queued.as_ref().unwrap().serial;
+                if supersede {
+                    let q = w.query(All, 0).unwrap();
+                    w.submit_search(q, None, &c);
+                    assert_ne!(w.queued.as_ref().unwrap().serial, queued);
+                } else {
+                    w.withdraw(queued);
+                    assert!(w.queued.is_none());
+                }
+                assert_eq!(
+                    w.active_tab().unwrap().search.replacement_hit(),
+                    if revoked { None } else { first }
+                );
+                w.retain_edit_focus();
+                release.send(()).unwrap();
+                pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+                assert_eq!(w.active, Some(a));
+                let accepted = w.start_replace(true, "BB".into(), &c).is_ok();
+                assert_eq!(accepted, !revoked);
+                pump(&mut w, &c, |w| !w.busy());
+                let t = w.active_tab().unwrap();
+                assert_eq!(t.cell(1), Cell::Data(if revoked { 0xaa } else { 0xbb }));
+                assert_eq!(t.version, u64::from(!revoked));
+                assert_eq!(w.history_summary().steps, usize::from(!revoked));
+                assert_eq!(fs::read(path).unwrap(), [0, 0xaa, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn replace_unstarted_waiter_removed_for_close_return_keeps_valid_origin() {
+        use bineditor_tool_core::SearchRequest::Next;
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        for exit in [false, true] {
+            let mut w = Workspace::default();
+            let path = tmp.file("return-a.bin", &[0, 0xaa, 0]);
+            open(&mut w, path.clone(), OpenOptions::default(), &c);
+            let a = w.active.unwrap();
+            assert!(w.type_byte(0, 0x33, 0, &c)); // modified A requires discard decision
+            w.active_tab_mut().unwrap().search.text = "AA".into();
+            w.active_tab_mut().unwrap().search.changed();
+            let q = w.query(Next(0), 0).unwrap();
+            w.submit_search(q, None, &c);
+            pump(&mut w, &c, |w| !w.busy());
+            let hit = Some(ByteRange::new(1, 2).unwrap());
+            assert_eq!(w.active_tab().unwrap().search.replacement_hit(), hit);
+            let release = hold_checked_open(&mut w, &c, tmp.file("return-b.bin", &[0x55]), false);
+            let q = w.query(Next(2), 0).unwrap();
+            w.submit_search(q, None, &c);
+            assert!(w.active_tab().unwrap().search.replacement_hit().is_none());
+            let which = if exit { Close::Exit } else { Close::Page(a) };
+            w.request_close(which);
+            assert_eq!(w.close_prompt, Some(which));
+            w.answer_close(Some(true));
+            assert!(w.queued.is_none());
+            w.retain_edit_focus();
+            // For page-close the unrelated open can finish later; for Exit
+            // it was cancelled. In both cases let the worker actually settle.
+            release.send(()).unwrap();
+            pump(&mut w, &c, |w| !w.busy() && w.discard_prompt == Some(which));
+            w.answer_discard(false);
+            assert_eq!(w.active, Some(a));
+            assert_eq!(w.active_tab().unwrap().search.replacement_hit(), hit);
+            w.start_replace(true, "BB".into(), &c).unwrap();
+            pump(&mut w, &c, |w| !w.busy());
+            assert_eq!(w.active_tab().unwrap().cell(1), Cell::Data(0xbb));
+            assert_eq!(w.history_summary().steps, 2);
+            assert_eq!(fs::read(path).unwrap(), [0, 0xaa, 0]);
+        }
+    }
+    #[test]
+    fn replace_old_step_does_not_own_later_explicit_location() {
+        use bineditor_tool_core::SearchRequest::{All, Next};
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        for accepted_before_location in [false, true] {
+            let mut w = Workspace::default();
+            let path = tmp.file("late-location.bin", &[0, 0xaa, 0, 0xaa]);
+            open(&mut w, path.clone(), OpenOptions::default(), &c);
+            w.active_tab_mut().unwrap().search.text = "AA".into();
+            w.active_tab_mut().unwrap().search.changed();
+            let q = w.query(All, 0).unwrap();
+            w.submit_search(q, None, &c);
+            pump(&mut w, &c, |w| !w.busy());
+            let q = w.query(Next(2), 0).unwrap();
+            if accepted_before_location {
+                w.submit_search(q, None, &c);
+            }
+            let t = w.active_tab_mut().unwrap();
+            let list = t.search.list.as_ref().unwrap();
+            let hit = ByteRange::from_len(list.starts[0], list.length).unwrap();
+            t.locate(hit);
+            if !accepted_before_location {
+                w.confirm_search(q, None, &c);
+            }
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab().unwrap();
+            assert!(t.search.status.get(Lang::En).contains("cursor unchanged"));
+            assert_eq!(t.search.replacement_hit(), Some(hit));
+            assert_eq!(t.position.selection.unwrap().cursor, 1);
+            w.start_replace(true, "BB".into(), &c).unwrap();
+            pump(&mut w, &c, |w| !w.busy());
+            let t = w.active_tab().unwrap();
+            assert_eq!(t.cell(1), Cell::Data(0xbb));
+            assert_eq!(t.cell(3), Cell::Data(0xaa));
+            assert_eq!(t.version, 1);
+            assert_eq!(w.history_summary().steps, 1);
+            assert_eq!(fs::read(path).unwrap(), [0, 0xaa, 0, 0xaa]);
+        }
+    }
+
+    #[test]
+    fn replace_actual_unit_roundtrip_retires_pending_and_delivered_plan() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        for delivered in [false, true] {
+            for change in [false, true] {
+                let mut w = Workspace::default();
+                let path = tmp.file("unit-roundtrip.bin", &[0xfe, 0xaa]);
+                open(&mut w, path.clone(), OpenOptions::default(), &c);
+                w.active_tab_mut().unwrap().search.text = "AA".into();
+                let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+                wait_for_edit_finished(&w);
+                let plan = if delivered {
+                    pump(&mut w, &c, |w| !w.editing());
+                    Some(w.take_replace(serial).unwrap())
+                } else {
+                    None
+                };
+                let t = w.active_tab_mut().unwrap();
+                if change {
+                    t.set_address_unit(AddressUnit::TwoBytes);
+                }
+                t.set_address_unit(AddressUnit::Byte);
+                let plan = if let Some(plan) = plan {
+                    Some(plan)
+                } else {
+                    pump(&mut w, &c, |w| !w.editing());
+                    w.take_replace(serial)
+                };
+                if let Some(plan) = plan {
+                    let n = w.replace_evictions(&plan).unwrap();
+                    let accepted = w
+                        .submit_replace(w.edit_target().unwrap(), serial, plan, n, &c)
+                        .is_ok();
+                    assert_eq!(accepted, !change);
+                    pump(&mut w, &c, |w| !w.busy());
+                } else {
+                    assert!(change && !delivered);
+                }
+                let t = w.active_tab().unwrap();
+                assert_eq!(t.cell(1), Cell::Data(if change { 0xaa } else { 0xbb }));
+                assert_eq!(t.version, u64::from(!change));
+                assert_eq!(w.history_summary().steps, usize::from(!change));
+                assert_eq!(fs::read(path).unwrap(), [0xfe, 0xaa]);
+            }
+        }
     }
     #[test]
     fn replace_background_history_navigation_roundtrips_do_not_relocate() {

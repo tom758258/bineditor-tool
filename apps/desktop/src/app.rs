@@ -1801,9 +1801,11 @@ impl App {
                         .show_ui(ui, |ui| {
                             for (unit, label) in unit_options(lang) {
                                 if ui
-                                    .selectable_value(&mut t.position.unit, unit, label)
+                                    .selectable_label(t.position.unit == unit, label)
                                     .clicked()
                                 {
+                                    t.set_address_unit(unit);
+                                    ui.close();
                                     self.focus_grid = true;
                                     self.grid.draft = None;
                                     self.grid.broke_edit = true;

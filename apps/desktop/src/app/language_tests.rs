@@ -1357,3 +1357,26 @@ fn replace_same_frame_selection_roundtrip() {
 fn replace_separate_frames_selection_roundtrip() {
     replace_selection_return(false);
 }
+
+#[test]
+fn replace_mode_roundtrip_retires_preview_and_keeps_q() {
+    for same_frame in [false,true] {
+        let mut h=EditUi::new();h.screen=egui::vec2(1200.,1100.);
+        h.open("mode-preview.bin",&[0xfe,0xaa],false);
+        h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);h.frame(vec![egui::Event::Text("AA".into())]);
+        h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);h.frame(vec![egui::Event::Text("BB".into())]);
+        h.click("FE");h.frame(vec![]);h.click("Preview replace all");phase3b_wait(&mut h,|h|!h.app.ws.busy());h.frame(vec![]);
+        if !h.ctx.memory(|m|m.has_focus(grid::grid_id())) {h.click("FE");h.frame(vec![]);}
+        assert!(h.app.search.replace_plan.is_some());
+        let key=|pressed|egui::Event::Key{key:Key::Insert,physical_key:Some(Key::Insert),pressed,repeat:false,modifiers:Modifiers::NONE};
+        if same_frame {h.frame(vec![key(true),key(false),key(true),key(false)]);}
+        else {h.key(Key::Insert,Modifiers::NONE,None);assert!(h.app.search.replace_plan.is_none());h.key(Key::Insert,Modifiers::NONE,None);}
+        h.frame(vec![]);assert_eq!(h.tab().mode,EditMode::Overwrite);
+        assert!(h.app.search.replace_plan.is_none());assert_eq!(h.app.search.replacement,"BB");
+        assert_eq!(h.tab().content_version(),0);assert_eq!(h.app.ws.history_summary().steps,0);
+        assert_eq!(h.tab().cell(1),Cell::Data(0xaa));
+        h.click("Preview replace all");phase3b_wait(&mut h,|h|!h.app.ws.busy());h.frame(vec![]);
+        assert_eq!(h.app.search.replace_plan.as_ref().unwrap().0.preview().samples,[(1,0xaa,0xbb)]);
+        assert_eq!(std::fs::read(h.temp.0.join("mode-preview.bin")).unwrap(),[0xfe,0xaa]);
+    }
+}

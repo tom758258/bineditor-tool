@@ -10,6 +10,7 @@ pub(crate) struct Search {
     replacement_authorized: bool,
     replacement_suspended: bool,
     replacement_revision: u64,
+    replacement_authority: u64,
     pub list: Option<List>,
     pub status: Message,
     generation: u64,
@@ -147,21 +148,36 @@ impl Search {
     pub fn replacement_revision(&self) -> u64 {
         self.replacement_revision
     }
-    pub fn revoke_replacement(&mut self) {
+    // A preview is a separate one-shot plan: a new step or display/operation
+    // setting can retire it without revoking the located Byte match.
+    pub(super) fn invalidate_replacement_preview(&mut self) {
+        self.replacement_revision = operation_id();
+    }
+    fn revoke_match_authority(&mut self) {
         self.replacement_authorized = false;
         self.replacement_suspended = false;
-        self.replacement_revision = operation_id();
+        self.replacement_authority = operation_id();
     }
-    // An accepted step must retire a preview but does not by itself revoke
-    // a previously located match. Only that step can resume it at a boundary.
+    pub fn revoke_replacement(&mut self) {
+        self.revoke_match_authority();
+        self.invalidate_replacement_preview();
+    }
+    // Every accepted step carries the original *match* authority, not its
+    // preview generation. Queued steps may be withdrawn or reuse an incumbent.
+    // They never manufacture authority or renew a genuinely revoked match.
     fn suspend_replacement(&mut self) -> u64 {
         self.replacement_suspended = true;
-        self.replacement_revision = operation_id();
-        self.replacement_revision
+        self.invalidate_replacement_preview();
+        self.replacement_authority
     }
-    fn resume_boundary(&mut self, revision: u64) {
-        if self.replacement_revision == revision && self.replacement_suspended {
+    fn resume_preserved_hit(&mut self, authority: u64) {
+        if self.replacement_authority == authority && self.replacement_suspended {
             self.replacement_suspended = false;
+        }
+    }
+    fn revoke_unlocated_step(&mut self, authority: u64) {
+        if self.replacement_authority == authority {
+            self.revoke_replacement();
         }
     }
     pub fn changed(&mut self) {
@@ -180,8 +196,7 @@ impl Search {
         self.hit = None;
         // Reset the navigation origin even if a click simply focuses the
         // existing cell. Actual selection changes are recorded by Position.
-        self.replacement_authorized = false;
-        self.replacement_suspended = false;
+        self.revoke_match_authority();
         self.interrupt();
     }
     pub fn lose_focus(&mut self) {
@@ -285,9 +300,15 @@ pub(crate) struct Query {
     request: SearchRequest,
     offset: u64,
     page_of: Option<PageOrigin>,
-    replacement_suspension: u64,
+    replacement_authority: Option<u64>,
 }
 impl Query {
+    fn is_step(&self) -> bool {
+        matches!(
+            self.request,
+            SearchRequest::Next(_) | SearchRequest::Previous(_)
+        )
+    }
     fn source_valid(&self, t: &Tab) -> bool {
         !t.invalid && self.id == t.id && self.core == t.core_id && self.version == t.version
     }
@@ -298,10 +319,10 @@ impl Query {
             }
             _ => {
                 Self {
-                    replacement_suspension: 0,
+                    replacement_authority: None,
                     ..self
                 } == Self {
-                    replacement_suspension: 0,
+                    replacement_authority: None,
                     ..other
                 }
             }
@@ -419,7 +440,7 @@ impl Workspace {
             range: t.search.fixed.unwrap_or(t.position.bounds),
             request,
             offset,
-            replacement_suspension: 0,
+            replacement_authority: None,
             page_of: match request {
                 SearchRequest::Page { .. } => Some(
                     t.search
@@ -500,7 +521,8 @@ impl Workspace {
             return;
         }
         if self.queued.as_ref().and_then(Waiting::search_id) == Some(q.id) {
-            self.queued = None;
+            let previous = self.queued.take().unwrap();
+            self.withdraw_search_waiter(previous);
             // A → B → A: supersede the same-tab waiter and reuse A.
             if self.running_query(q) {
                 return;
@@ -508,12 +530,14 @@ impl Workspace {
         } else if self.waiting_full() {
             return;
         }
-        if matches!(
-            q.request,
-            SearchRequest::Next(_) | SearchRequest::Previous(_)
-        ) && let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id)
+        if q.is_step()
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id)
+            && q.intent == t.search.intent
+            && q.focus == t.search.focus
         {
-            q.replacement_suspension = t.search.suspend_replacement();
+            // A delayed confirmation after real navigation can still finish
+            // as a non-locating search, but does not own the newer match.
+            q.replacement_authority = Some(t.search.suspend_replacement());
         }
         if self.open_incumbent() {
             let t = self.tabs.iter().find(|t| t.id == q.id).unwrap();
@@ -530,6 +554,29 @@ impl Workspace {
             }
         } else {
             self.start_search(q, ctx)
+        }
+    }
+    pub(super) fn withdraw_search_waiter(&mut self, waiting: Waiting) {
+        let Action::Search(q) = waiting.action else {
+            return;
+        };
+        let Some(authority) = q.replacement_authority else {
+            return;
+        };
+        if self.searching.as_ref().is_some_and(|w| {
+            w.query.is_step()
+                && w.query.id == q.id
+                && w.query.replacement_authority == Some(authority)
+        }) {
+            return;
+        }
+        // No step using this authority actually started. Removing its only
+        // waiter can lift the suspension, but not after a real revocation.
+        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id) {
+            t.observe_position();
+            if q.valid(t) {
+                t.search.resume_preserved_hit(authority);
+            }
         }
     }
     pub(super) fn cancel_incumbent(&mut self) {
@@ -741,15 +788,22 @@ impl Workspace {
                     if notify {
                         t.show_match(ByteRange::from_len(a, r.length).unwrap())
                     } else {
-                        s.revoke_replacement();
+                        // A late result may revoke its own suspended origin,
+                        // never a later explicit location from a new authority.
+                        if let Some(authority) = q.replacement_authority {
+                            s.revoke_unlocated_step(authority);
+                        }
                         s.status = msg!(
                             "找到 · 0x{a:X}，未定位",
                             "Match · 0x{a:X}, cursor unchanged"
                         )
                     }
                 } else {
-                    if notify && s.hit.is_some() {
-                        s.resume_boundary(q.replacement_suspension);
+                    if notify
+                        && s.hit.is_some()
+                        && let Some(authority) = q.replacement_authority
+                    {
+                        s.resume_preserved_hit(authority);
                     }
                     s.status = end_message(matches!(q.request, SearchRequest::Previous(_)))
                 }
