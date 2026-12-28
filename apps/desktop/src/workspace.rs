@@ -111,8 +111,8 @@ impl ReadFailure {
 }
 mod compare;
 mod search;
+pub(crate) use compare::{CompareAcceptance, CompareState, Pair};
 use compare::{CompareCopyOrigin, ComparePrompt, CompareReading, Comparing};
-pub(crate) use compare::{CompareState, Pair};
 use search::{Action, Waiting};
 pub(crate) use search::{PageAction, Query};
 pub(crate) struct Tab {

@@ -800,6 +800,17 @@ impl App {
                 }
             }
         }
+        if self.ws.comparison_active()
+            && (self.ime
+                || self.modal()
+                || egui::Popup::is_any_open(ctx)
+                || !ctx.input(|i| i.focused)
+                || events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+        {
+            // A composition-commit frame still belongs to the IME even if
+            // its final state is no longer composing.
+            self.comparison_ui.grid.reset();
+        }
         if self.comparison_context_escape(ctx) {
             // Escape belongs only to the comparison menu this frame.
             return;
@@ -4423,6 +4434,247 @@ mod tests {
         }
     }
 
+    #[test]
+    fn comparison_owner_secondary_release_never_reconstructs_retired_target() {
+        for mode in 0..4 {
+            let (mut h, _, _) = comparison_gesture_pair(3);
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            h.key(Key::F7, Modifiers::NONE, None);
+            assert_eq!(h.app.ws.comparison().unwrap().last_rank(), Some(0));
+            let out = h.frame(vec![]);
+            let p = find_texts(&out, "FF")
+                .into_iter()
+                .filter(|p| p.x < 470.)
+                .min_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: p,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: Modifiers::NONE,
+            };
+            h.app.ws.test_clipboard(Some("CD"), false);
+            let counts = (
+                h.app.ws.clipboard_dispatches_for_test(),
+                h.app.ws.clipboard_writes_for_test(),
+            );
+            h.frame(vec![egui::Event::PointerMoved(p), button(true)]);
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+            match mode {
+                0 => h.key(Key::F7, Modifiers::NONE, None),
+                1 => h.key(Key::F7, Modifiers::SHIFT, None), // first rank boundary
+                2 => {
+                    h.frame(vec![
+                        comparison_gesture_key(Key::F7, Modifiers::NONE, true),
+                        comparison_gesture_key(Key::F7, Modifiers::SHIFT, true),
+                    ]);
+                }
+                _ => {
+                    h.app.ws.comparison.as_mut().unwrap().searches[0].text = "FF".into();
+                    h.key(Key::F3, Modifiers::NONE, None);
+                    comparison_gesture_idle(&mut h);
+                }
+            }
+            let state = |h: &EditUi| {
+                let c = h.app.ws.comparison().unwrap();
+                (
+                    c.view.cursor,
+                    c.view.side,
+                    c.view.selection,
+                    c.last_rank(),
+                    c.searches[0].hit,
+                )
+            };
+            let after = state(&h);
+            h.frame(vec![button(false)]);
+            h.frame(vec![]);
+            assert!(!egui::Popup::is_any_open(&h.ctx), "mode {mode}");
+            assert_eq!(state(&h), after, "mode {mode}");
+            assert_eq!(
+                (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test()
+                ),
+                counts
+            );
+            let out = comparison_context_right(&mut h, p);
+            assert!(find_text(&out, "Copy HEX").is_some());
+            h.click("Copy HEX");
+            comparison_gesture_idle(&mut h);
+            assert_eq!(
+                (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test()
+                ),
+                (counts.0 + 1, counts.1 + 1)
+            );
+            assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("FF"));
+        }
+    }
+    #[test]
+    fn comparison_owner_primary_header_and_scroll_release_require_original_authority() {
+        for target in 0..3 {
+            let (mut h, _, _) = comparison_gesture_pair(401);
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            h.key(Key::F7, Modifiers::NONE, None);
+            let out = h.frame(vec![]);
+            let c = h.app.ws.comparison().unwrap();
+            let p = match target {
+                0 => find_texts(&out, "FF")
+                    .into_iter()
+                    .filter(|p| p.x < 470.)
+                    .min_by(|a, b| a.x.total_cmp(&b.x))
+                    .unwrap(),
+                1 => find_text(&out, &format!("B  {}", c.view.labels[1])).unwrap(),
+                _ => {
+                    let r = h
+                        .ctx
+                        .read_response(crate::compare_grid::grid_id(0).with("scroll"))
+                        .unwrap()
+                        .rect;
+                    Pos2::new(r.center().x, r.bottom() - 3.)
+                }
+            };
+            h.frame(vec![
+                egui::Event::PointerMoved(p),
+                comparison_gesture_button(p, true),
+            ]);
+            h.key(Key::F7, Modifiers::NONE, None);
+            let state = |h: &EditUi| {
+                let c = h.app.ws.comparison().unwrap();
+                (
+                    c.view.cursor,
+                    c.view.side,
+                    c.view.selection,
+                    c.view.top,
+                    c.last_rank(),
+                )
+            };
+            let after = state(&h);
+            h.frame(vec![comparison_gesture_button(p, false)]);
+            h.frame(vec![]);
+            assert_eq!(state(&h), after, "target {target}");
+            // New click is valid and uses original geometry/ownership.
+            h.frame(vec![
+                egui::Event::PointerMoved(p),
+                comparison_gesture_button(p, true),
+            ]);
+            h.frame(vec![comparison_gesture_button(p, false)]);
+            h.frame(vec![]);
+            let recovered = state(&h);
+            match target {
+                0 => assert_eq!(recovered.0, Some(0)),
+                1 => assert_eq!(recovered.1, 1),
+                _ => assert!(recovered.3 > after.3),
+            }
+        }
+    }
+    #[test]
+    fn comparison_owner_same_frame_text_click_beats_grid_keys_and_preserves_navigation() {
+        for (key, mods) in [
+            (Key::Menu, Modifiers::NONE),
+            (Key::F10, Modifiers::SHIFT),
+            (Key::A, EditUi::ctrl()),
+            (Key::F7, Modifiers::NONE),
+        ] {
+            for key_first in [false, true] {
+                let (mut h, _, _) = comparison_gesture_pair(3);
+                h.key(Key::F7, Modifiers::NONE, None);
+                h.key(Key::F, EditUi::ctrl(), None);
+                h.frame(vec![]);
+                let c = h.app.ws.comparison().unwrap();
+                let field =
+                    egui::Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()));
+                h.app.focus_grid = true;
+                let out = h.frame(vec![]);
+                assert!(
+                    h.ctx
+                        .memory(|m| m.has_focus(crate::compare_grid::grid_id(0)))
+                );
+                let p = find_text(&out, "AA 55").unwrap();
+                let counts = (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test(),
+                );
+                let down = comparison_gesture_button(p, true);
+                let key_down = comparison_gesture_key(key, mods, true);
+                let mut events = vec![egui::Event::PointerMoved(p)];
+                events.extend(if key_first {
+                    [key_down, down]
+                } else {
+                    [down, key_down]
+                });
+                events.push(egui::Event::Text("AB".into()));
+                h.frame(events);
+                h.frame(vec![
+                    comparison_gesture_button(p, false),
+                    comparison_gesture_key(key, mods, false),
+                ]);
+                h.frame(vec![]);
+                assert!(h.ctx.memory(|m| m.has_focus(field)), "{key:?}/{key_first}");
+                assert!(!egui::Popup::is_any_open(&h.ctx));
+                let c = h.app.ws.comparison().unwrap();
+                assert_eq!(c.searches[0].text, "AB");
+                assert_eq!(c.last_rank(), Some(u64::from(key == Key::F7)));
+                assert_eq!(
+                    (
+                        h.app.ws.clipboard_dispatches_for_test(),
+                        h.app.ws.clipboard_writes_for_test()
+                    ),
+                    counts
+                );
+                assert_eq!(c.view.cursor, Some(if key == Key::F7 { 2 } else { 0 }));
+            }
+        }
+    }
+    #[test]
+    fn comparison_owner_new_text_focus_preserves_native_paste_not_grid_clipboard() {
+        for paste_first in [false, true] {
+            let (mut h, _, _) = comparison_gesture_pair(3);
+            h.key(Key::F, EditUi::ctrl(), None);
+            h.frame(vec![]);
+            let c = h.app.ws.comparison().unwrap();
+            let field = egui::Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()));
+            h.app.focus_grid = true;
+            let out = h.frame(vec![]);
+            let p = find_text(&out, "AA 55").unwrap();
+            let counts = (
+                h.app.ws.clipboard_dispatches_for_test(),
+                h.app.ws.clipboard_writes_for_test(),
+            );
+            let mut events = vec![egui::Event::PointerMoved(p)];
+            let paste = egui::Event::Paste("EE".into());
+            let down = comparison_gesture_button(p, true);
+            events.extend(if paste_first {
+                [paste, down]
+            } else {
+                [down, paste]
+            });
+            h.frame(events);
+            h.frame(vec![comparison_gesture_button(p, false)]);
+            for _ in 0..5 {
+                h.frame(vec![]);
+            }
+            comparison_gesture_idle(&mut h);
+            assert!(h.ctx.memory(|m| m.has_focus(field)));
+            assert_eq!(
+                h.app.ws.comparison().unwrap().searches[0].text,
+                "EE",
+                "paste_first={paste_first}"
+            );
+            assert_eq!(
+                (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test()
+                ),
+                counts
+            );
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+        }
+    }
+
     fn comparison_gesture_pair(n: usize) -> (EditUi, DocumentId, DocumentId) {
         let mut h = EditUi::new();
         let a = h.open("gesture-a.bin", &vec![0; n * 2], false);
@@ -4879,6 +5131,82 @@ mod tests {
         }
         h.click("Choose comparison files (Ctrl+M)");
         assert!(h.app.comparison_ui.pair.is_some());
+    }
+
+    #[test]
+    fn comparison_pair_confirmation_reuses_exact_queued_owner_through_modal() {
+        use crate::workspace::tests::hold_checked_open;
+        let mut h = EditUi::new();
+        let a = h.open("reuse-a.bin", &[0x11], false);
+        let b = h.open("reuse-b.bin", &[0x22], false);
+        let blocked = h.temp.0.join("reuse-incumbent.bin");
+        std::fs::write(&blocked, [0x33]).unwrap();
+        let release = hold_checked_open(&mut h.app.ws, &h.ctx, blocked, false);
+        let incumbent = h.app.ws.incumbent().unwrap();
+        h.key(Key::M, EditUi::ctrl(), None);
+        h.click("Wait then compare");
+        assert!(h.app.ws.comparison_active());
+        let pair = h.app.ws.comparison().unwrap().pair;
+        assert_eq!(pair.ids, [b, a]);
+        let rev = h.app.ws.comparison().unwrap().revision();
+        let queued = h.app.ws.queued.as_ref().unwrap().serial;
+        h.key(Key::M, EditUi::ctrl(), None);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, "Use current comparison").is_some());
+        assert!(find_text(&out, "Cancel current then compare").is_none());
+        h.click("Use current comparison");
+        assert!(h.app.comparison_ui.pair.is_none());
+        assert_eq!(h.app.ws.incumbent(), Some(incumbent));
+        assert_eq!(h.app.ws.queued.as_ref().map(|q| q.serial), Some(queued));
+        assert_eq!(h.app.ws.comparison().unwrap().revision(), rev);
+        h.key(Key::M, EditUi::ctrl(), None);
+        h.click("Swap A / B");
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, "Use current comparison").is_none());
+        assert_eq!(h.app.ws.queued.as_ref().map(|q| q.serial), Some(queued));
+        h.key(Key::Escape, Modifiers::NONE, None);
+        release.send(()).unwrap();
+        comparison_gesture_idle(&mut h);
+        assert!(h.app.ws.compare_valid());
+        assert_eq!(h.app.ws.comparison().unwrap().pair, pair);
+        assert_eq!(h.app.ws.comparison().unwrap().result_total(), Some(1));
+        eprintln!(
+            "P2 UI actual incumbent={incumbent}, same reservation={queued}, revision={rev}; changed order leaves original reservation, result one difference"
+        );
+    }
+    #[test]
+    fn comparison_pair_confirmation_reuses_initial_worker_before_result() {
+        let mut h = EditUi::new();
+        let a = h.open("reuse-active-a.bin", &[0x11], false);
+        let b = h.open("reuse-active-b.bin", &[0x22], false);
+        let pair = crate::workspace::Pair {
+            ids: [b, a],
+            bases: [0, 0],
+        };
+        let started = h.app.ws.accept_pair(pair, &h.ctx).unwrap();
+        let crate::workspace::CompareAcceptance::Started(job) = started else {
+            panic!("initial scan must start")
+        };
+        let release = h.app.ws.hold_initial_comparison_for_test(&h.ctx);
+        let rev = h.app.ws.comparison().unwrap().revision();
+        h.key(Key::M, EditUi::ctrl(), None);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, "Use current comparison").is_some());
+        assert!(find_text(&out, "Wait then compare").is_none());
+        assert!(find_text(&out, "Cancel current then compare").is_none());
+        h.click("Use current comparison");
+        assert!(h.app.comparison_ui.pair.is_none());
+        assert_eq!(h.app.ws.incumbent(), Some(job));
+        assert!(h.app.ws.queued.is_none());
+        assert_eq!(h.app.ws.comparison().unwrap().revision(), rev);
+        assert!(h.app.ws.comparison().unwrap().result_total().is_none());
+        release.send(()).unwrap();
+        comparison_gesture_idle(&mut h);
+        assert!(h.app.ws.compare_valid());
+        assert_eq!(h.app.ws.comparison().unwrap().result_total(), Some(1));
+        eprintln!(
+            "P1 UI uses current initial worker {job}, revision {rev}; no reservation or extra scan"
+        );
     }
 
     #[test]

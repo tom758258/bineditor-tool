@@ -12,11 +12,22 @@ pub(crate) struct Pair {
     pub ids: [DocumentId; 2],
     pub bases: [u64; 2],
 }
+// Acceptance owns its own dispatch or reservation. Reuse cannot authorize
+// cancellation of another request's work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CompareAcceptance {
+    Reused,
+    Started(u64),
+    Reserved { serial: u64, incumbent: Option<u64> },
+    FailedToStart,
+    Rejected,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SourceKey {
     id: DocumentId,
     core: u64,
     version: u64,
+    format: Format,
     base: u64,
     bounds: ByteRange,
     aligned: ByteRange,
@@ -35,6 +46,7 @@ impl SourceKey {
             id: t.id,
             core: t.core_id,
             version: t.version,
+            format: t.format,
             base,
             bounds,
             aligned,
@@ -44,6 +56,7 @@ impl SourceKey {
         self.id == t.id
             && self.core == t.core_id
             && self.version == t.version
+            && self.format == t.format
             && !t.invalid
             && self.bounds == t.position.bounds
     }
@@ -137,7 +150,10 @@ pub(crate) struct CompareState {
     verified: [bool; 2],
     freshness: u64,
     read_failed: [bool; 2],
-    suspended_read: [Option<CompareReadDemand>; 2],
+    // Desired logical work is independent of caches and worker availability.
+    // User pause belongs only to the logical generation that was cancelled.
+    desired_read: [Option<(u64, CompareReadDemand)>; 2],
+    suspended_read: [Option<u64>; 2],
     count_cache: [Option<(ByteRange, u64)>; 2],
     cursor_cache: [Option<(u64, Cell)>; 2],
     display_revision: u64,
@@ -172,6 +188,7 @@ impl CompareState {
             verified: [false, false],
             freshness: operation_id(),
             read_failed: [false, false],
+            desired_read: [None, None],
             suspended_read: [None, None],
             count_cache: [None, None],
             cursor_cache: [None, None],
@@ -244,6 +261,9 @@ impl CompareState {
             }
         };
     }
+    pub(crate) fn gesture_freshness(&self) -> u64 {
+        self.freshness
+    }
     pub(crate) fn gesture_navigation(&self) -> (Option<u64>, u64, u64) {
         (
             self.result.as_ref().map(|r| r.round()),
@@ -260,8 +280,59 @@ impl CompareState {
         self.view_cache = [None, None];
         self.count_cache = [None, None];
         self.cursor_cache = [None, None];
+        self.desired_read = [None, None];
         self.suspended_read = [None, None];
         self.refresh_summary();
+    }
+    fn logical_read(&self, side: usize) -> CompareReadDemand {
+        let key = self.keys[side];
+        let visible = self.view.visible_range(side);
+        let range = key
+            .original_range(visible)
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| ByteRange::new(key.bounds.start(), key.bounds.start()).unwrap());
+        let cursor = self
+            .view
+            .cursor
+            .and_then(|byte| key.original(byte))
+            .filter(|&byte| byte < range.start() || byte >= range.end());
+        let count = if self.view.side == side && key.format == Format::IntelHex {
+            self.view
+                .effective_selection()
+                .and_then(|s| key.original_range(s.range()))
+                .filter(|r| *r != key.bounds)
+        } else {
+            None
+        };
+        CompareReadDemand {
+            range,
+            count,
+            cursor,
+        }
+    }
+    fn reconcile_view_demands(&mut self) {
+        // Observe both sides even if cached, paused, borrowed or blocked
+        // by the scheduler; missing I/O is not the desired view identity.
+        let mut changed = false;
+        for side in 0..2 {
+            let demand = self.logical_read(side);
+            if self.desired_read[side].is_none_or(|(_, old)| old != demand) {
+                self.desired_read[side] = Some((operation_id(), demand));
+                self.suspended_read[side] = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_summary();
+        }
+    }
+    fn owns_read(&self, r: &CompareReading) -> bool {
+        self.page_id == r.page
+            && self.freshness == r.freshness
+            && self.keys[r.side] == r.key
+            && self.desired_read[r.side].is_some_and(|(generation, demand)| {
+                generation == r.generation && demand.range == r.demand.range
+            })
     }
     pub fn result_total(&self) -> Option<u64> {
         self.result
@@ -324,6 +395,7 @@ impl CompareState {
         };
         self.view.position_at(range.start());
         self.located = Some((rank, p));
+        self.reconcile_view_demands();
     }
 }
 
@@ -576,6 +648,7 @@ pub(super) struct CompareReading {
     side: usize,
     key: SourceKey,
     demand: CompareReadDemand,
+    generation: u64,
     label: Message,
     job: Task<(Document, CompareViewResult)>,
 }
@@ -652,14 +725,33 @@ impl Workspace {
             self.tab_label(pair.ids[1])
         )
     }
-    pub fn accept_pair(&mut self, pair: Pair, ctx: &egui::Context) -> Result<(), Error> {
+    fn pair_reusable_with_keys(&self, keys: [SourceKey; 2]) -> bool {
+        self.comparison.as_ref().is_some_and(|c| {
+            c.keys == keys
+                && (self.compare_round_valid()
+                    || self
+                        .request_for_compare(CompareAction::Full)
+                        .is_some_and(|q| self.compare_already_accepted(&q)))
+        })
+    }
+    pub fn pair_reusable(&self, pair: Pair) -> Result<bool, Error> {
+        let keys = self.pair_keys(pair)?;
+        Ok(!self.edit_blocked() && self.pair_reusable_with_keys(keys))
+    }
+    pub fn accept_pair(
+        &mut self,
+        pair: Pair,
+        ctx: &egui::Context,
+    ) -> Result<CompareAcceptance, Error> {
         let keys = self.pair_keys(pair)?;
         if self.edit_blocked() {
             return Err(Self::busy_error());
         }
-        if self.compare_round_valid() && self.comparison.as_ref().is_some_and(|c| c.pair == pair) {
+        // Compare canonical source identity before replacing the page or
+        // allocating new Full authority.
+        if self.pair_reusable_with_keys(keys) {
             self.enter_comparison();
-            return Ok(());
+            return Ok(CompareAcceptance::Reused);
         }
         if self.queued.is_some() {
             return Err(Self::busy_error());
@@ -694,8 +786,7 @@ impl Workspace {
         }
         self.comparison = Some(c);
         self.enter_comparison();
-        self.submit_compare_accepted(CompareAction::Full, ctx);
-        Ok(())
+        Ok(self.submit_compare_accepted(CompareAction::Full, ctx))
     }
     pub fn enter_comparison(&mut self) {
         let Some(c) = &self.comparison else { return };
@@ -744,8 +835,14 @@ impl Workspace {
                 c.view.hits[side] = None;
             }
         }
+        c.reconcile_view_demands();
         if c.view.selection_epoch != prior_selection {
             self.supersede_compare_copy();
+        }
+    }
+    pub fn reconcile_comparison_view(&mut self) {
+        if let Some(c) = &mut self.comparison {
+            c.reconcile_view_demands();
         }
     }
     pub fn compare_interrupt(&mut self) {
@@ -854,7 +951,9 @@ impl Workspace {
         };
         self.comparing.as_ref().is_some_and(|w| {
             !w.job.signal.cancelled()
-                && w.freshness == c.freshness
+                // Full data ownership is independent of viewport freshness;
+                // reentry still requires current source verification.
+                && (matches!(q.action, CompareAction::Full) || w.freshness == c.freshness)
                 && self.compare_request_valid(&w.request)
                 && w.request.owns_status(c)
                 && w.request.equivalent(q)
@@ -895,17 +994,26 @@ impl Workspace {
             self.accept_compare_request(q, ctx);
         }
     }
-    fn submit_compare_accepted(&mut self, action: CompareAction, ctx: &egui::Context) {
-        if let Some(q) = self.request_for_compare(action) {
-            self.accept_compare_request(q, ctx)
-        }
+    fn submit_compare_accepted(
+        &mut self,
+        action: CompareAction,
+        ctx: &egui::Context,
+    ) -> CompareAcceptance {
+        self.request_for_compare(action)
+            .map_or(CompareAcceptance::Rejected, |q| {
+                self.accept_compare_request(q, ctx)
+            })
     }
-    fn accept_compare_request(&mut self, mut q: CompareRequest, ctx: &egui::Context) {
-        if self.edit_blocked()
-            || !self.compare_request_valid(&q)
-            || self.compare_already_accepted(&q)
-        {
-            return;
+    fn accept_compare_request(
+        &mut self,
+        mut q: CompareRequest,
+        ctx: &egui::Context,
+    ) -> CompareAcceptance {
+        if self.edit_blocked() || !self.compare_request_valid(&q) {
+            return CompareAcceptance::Rejected;
+        }
+        if self.compare_already_accepted(&q) {
+            return CompareAcceptance::Reused;
         }
         if let Some(waiting) = &self.queued {
             if matches!(&waiting.action,Action::Compare(old) if old.same_purpose(&q)) {
@@ -916,7 +1024,7 @@ impl Workspace {
                     "已有等候工作，請先撤回",
                     "A job is waiting. Withdraw it first."
                 ));
-                return;
+                return CompareAcceptance::Rejected;
             }
         }
         // Only a newly accepted intent can supersede a predecessor. Merely
@@ -972,14 +1080,38 @@ impl Workspace {
             ids: q.keys.map(|k| k.id),
             bases: q.keys.map(|k| k.base),
         });
-        if self.open_incumbent() || self.compare_source_borrowed(&q) {
+        let incumbent = self.incumbent();
+        if incumbent.is_some() || self.compare_source_borrowed(&q) {
+            let serial = operation_id();
             self.queued = Some(Waiting {
-                serial: operation_id(),
+                serial,
                 path: label.into(),
                 action: Action::Compare(q),
             });
+            CompareAcceptance::Reserved { serial, incumbent }
         } else {
-            self.start_compare(q, ctx)
+            self.start_compare(q, ctx);
+            self.compare_job_id()
+                .map_or(CompareAcceptance::FailedToStart, CompareAcceptance::Started)
+        }
+    }
+    pub fn cancel_reserved_comparison_incumbent(
+        &mut self,
+        acceptance: CompareAcceptance,
+        expected: u64,
+    ) {
+        if let CompareAcceptance::Reserved {
+            serial,
+            incumbent: Some(owner),
+        } = acceptance
+            && owner == expected
+            && self.incumbent() == Some(expected)
+            && self.queued.as_ref().is_some_and(|w| {
+                w.serial == serial
+                    && matches!(&w.action, Action::Compare(q) if self.compare_request_valid(q))
+            })
+        {
+            self.cancel_incumbent();
         }
     }
     pub fn comparison_pending(&self) -> Option<u64> {
@@ -996,9 +1128,9 @@ impl Workspace {
             if !self.compare_request_valid(&p.request) || self.queued.is_some() {
                 return;
             }
-            self.accept_compare_request(p.request, ctx);
-            if cancel && self.queued.is_some() {
-                self.cancel_incumbent();
+            let accepted = self.accept_compare_request(p.request, ctx);
+            if cancel {
+                self.cancel_reserved_comparison_incumbent(accepted, p.incumbent);
             }
         }
     }
@@ -1351,6 +1483,7 @@ impl Workspace {
         c.location_revision = operation_id();
         c.view.position_hit(aligned);
         c.view.hits[side] = Some(aligned);
+        c.reconcile_view_demands();
         self.supersede_compare_copy();
     }
     fn invalidate_compare_side(&mut self, key: SourceKey, reason: Message) {
@@ -1470,6 +1603,7 @@ impl Workspace {
         }
     }
     pub(super) fn poll_compare(&mut self, ctx: &egui::Context) {
+        self.reconcile_comparison_view();
         if self.comparing.as_ref().is_some_and(|w| w.job.finished()) {
             let w = self.comparing.take().unwrap();
             let q = w.request;
@@ -1786,6 +1920,7 @@ impl Workspace {
                             s.status = msg!("找到 · 0x{a:X}", "Match · 0x{a:X}");
                             c.view.hits[side] = Some(aligned);
                             c.view.position_hit(aligned);
+                            c.reconcile_view_demands();
                             self.supersede_compare_copy();
                         }
                     } else {
@@ -1856,6 +1991,7 @@ impl Workspace {
         }
     }
     pub fn demand_comparison_view(&mut self, ctx: &egui::Context) {
+        self.reconcile_comparison_view();
         if !self.comparison_active()
             || self.edit_blocked()
             || self.reading.is_some()
@@ -1883,29 +2019,17 @@ impl Workspace {
             if c.read_failed[side] {
                 continue;
             }
-            let visible = c.view.visible_range(side);
-            let Some(range) = key
-                .original_range(visible)
-                .or_else(|| ByteRange::new(key.bounds.start(), key.bounds.start()).ok())
-            else {
+            let (generation, desired) = c.desired_read[side].expect("reconciled demand");
+            if c.suspended_read[side] == Some(generation) {
                 continue;
-            };
-            let cursor = c
-                .view
+            }
+            let range = desired.range;
+            let cursor = desired
                 .cursor
-                .and_then(|b| key.original(b))
-                .filter(|&b| b < range.start() || b >= range.end());
-            let cursor = cursor.filter(|&b| !c.cursor_cache[side].is_some_and(|(old, _)| old == b));
-            let count = if c.view.side == side && t.format == Format::IntelHex {
-                c.view
-                    .effective_selection()
-                    .and_then(|s| key.original_range(s.range()))
-                    .filter(|r| {
-                        *r != key.bounds && !c.count_cache[side].is_some_and(|(old, _)| old == *r)
-                    })
-            } else {
-                None
-            };
+                .filter(|&b| !c.cursor_cache[side].is_some_and(|(old, _)| old == b));
+            let count = desired
+                .count
+                .filter(|r| !c.count_cache[side].is_some_and(|(old, _)| old == *r));
             if c.verified[side]
                 && c.view_cache[side]
                     .as_ref()
@@ -1915,21 +2039,11 @@ impl Workspace {
             {
                 continue;
             }
-
             let demand = CompareReadDemand {
                 range,
                 count,
                 cursor,
             };
-            if let Some(suspended) = c.suspended_read[side] {
-                if suspended == demand {
-                    continue;
-                }
-                // A genuinely different demand may be served. A frame that
-                // only repaints the same demand may not undo the user cancel.
-                c.suspended_read[side] = None;
-                c.refresh_summary();
-            }
             if handing_off[side] {
                 continue;
             }
@@ -1970,6 +2084,7 @@ impl Workspace {
                         side,
                         key,
                         demand,
+                        generation,
                         label: t.source_label(),
                         job,
                     });
@@ -1997,6 +2112,7 @@ impl Workspace {
         }
         let r = self.comparison_reading.take().unwrap();
         let cancelled = r.job.signal.cancelled();
+        let owns_demand = self.comparison.as_ref().is_some_and(|c| c.owns_read(&r));
         match r.job.join.join() {
             Ok((doc, result)) => {
                 let same = self.tabs.iter().any(|t| r.key.matches(t));
@@ -2016,11 +2132,7 @@ impl Workspace {
                 }
                 match result {
                     Ok((view, count, cursor)) if same && !lost && !cancelled => {
-                        if let Some(c) = &mut self.comparison
-                            && c.page_id == r.page
-                            && c.freshness == r.freshness
-                            && c.keys[r.side] == r.key
-                        {
+                        if owns_demand && let Some(c) = &mut self.comparison {
                             c.verified[r.side] = true;
                             c.view_cache[r.side] = Some(view);
                             if count.is_some() {
@@ -2032,10 +2144,7 @@ impl Workspace {
                         }
                     }
                     Err(e) if !matches!(e, Error::Cancelled) => {
-                        if let Some(c) = &mut self.comparison
-                            && c.page_id == r.page
-                            && c.freshness == r.freshness
-                        {
+                        if owns_demand && let Some(c) = &mut self.comparison {
                             c.read_failed[r.side] = true;
                             c.needs_retry = true;
                             c.verified[r.side] = false;
@@ -2083,6 +2192,36 @@ impl Workspace {
                 ));
             }
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_initial_comparison_for_test(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> std::sync::mpsc::Sender<()> {
+        assert!(self.comparison_active());
+        assert!(self.comparison().unwrap().result_total().is_none());
+        let Comparing {
+            request,
+            job,
+            label,
+            freshness,
+        } = self.comparing.take().expect("initial Full");
+        assert!(matches!(request.action, CompareAction::Full));
+        let signal = job.signal.clone();
+        let result = job.join.join().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        let job = task_with_signal(ctx, "held-initial-comparison", signal, move |_| {
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            result
+        })
+        .unwrap();
+        self.comparing = Some(Comparing {
+            request,
+            job,
+            label,
+            freshness,
+        });
+        release
     }
     #[cfg(test)]
     pub(crate) fn hold_comparison_progress_for_test(
@@ -2237,9 +2376,6 @@ impl Workspace {
     pub(super) fn compare_job_id(&self) -> Option<u64> {
         self.comparing.as_ref().map(|w| w.job.signal.id)
     }
-    pub fn cancel_current_comparison_incumbent(&mut self) {
-        self.cancel_incumbent()
-    }
     pub(super) fn cancel_compare_job(&mut self) {
         if let Some(w) = &self.comparing {
             w.job.cancel()
@@ -2358,6 +2494,7 @@ impl Workspace {
         Some(target)
     }
     pub(super) fn cancel_compare_progress(&mut self, id: u64) -> bool {
+        self.reconcile_comparison_view();
         if let Some(w) = &self.comparing
             && w.job.signal.id == id
         {
@@ -2368,11 +2505,9 @@ impl Workspace {
             && r.job.signal.id == id
         {
             if let Some(c) = &mut self.comparison
-                && c.page_id == r.page
-                && c.freshness == r.freshness
-                && c.keys[r.side] == r.key
+                && c.owns_read(r)
             {
-                c.suspended_read[r.side] = Some(r.demand);
+                c.suspended_read[r.side] = Some(r.generation);
                 c.refresh_summary();
             }
             r.job.cancel();
@@ -5193,5 +5328,300 @@ mod tests {
         eprintln!(
             "read job={id} retained source invalidity despite injected primary Cancelled: {error}"
         );
+    }
+    #[test]
+    fn comparison_canonical_pair_acceptance_reuses_live_and_completed_intents() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "canonical-a.bin", &[1, 2, 3], false);
+        let b = open(&mut w, &ctx, &temp, "canonical-b.bin", &[1, 9, 3], false);
+        let c = open(&mut w, &ctx, &temp, "canonical-c.bin", &[3, 2, 1], false);
+        let ab = Pair {
+            ids: [a, b],
+            bases: [0, 0],
+        };
+        let ac = Pair {
+            ids: [a, c],
+            bases: [0, 0],
+        };
+        assert!(!w.pair_reusable(ab).unwrap());
+        let CompareAcceptance::Started(first) = w.accept_pair(ab, &ctx).unwrap() else {
+            panic!("initial Full must start")
+        };
+        let release = w.hold_initial_comparison_for_test(&ctx);
+        let revision = w.comparison().unwrap().revision;
+        let full = w.comparison().unwrap().full_revision;
+        let fresh = w.comparison().unwrap().freshness;
+        assert!(w.pair_reusable(ab).unwrap());
+        assert_eq!(w.accept_pair(ab, &ctx).unwrap(), CompareAcceptance::Reused);
+        assert_eq!(w.compare_job_id(), Some(first));
+        assert!(w.queued.is_none());
+        // True reentry changes verification freshness but not scan authority.
+        w.switch(c);
+        assert_eq!(w.accept_pair(ab, &ctx).unwrap(), CompareAcceptance::Reused);
+        assert_ne!(w.comparison().unwrap().freshness, fresh);
+        assert_eq!(w.comparison().unwrap().revision, revision);
+        assert_eq!(w.comparison().unwrap().full_revision, full);
+        w.compare_retry(&ctx);
+        assert!(w.comparison_pending().is_none() && w.queued.is_none());
+        assert_eq!(w.compare_job_id(), Some(first));
+
+        // Changed canonical keys are not equivalent. Reserve exactly once,
+        // then reuse the queued Full even though the queue is already full.
+        assert!(!w.pair_reusable(ac).unwrap());
+        let accepted = w.accept_pair(ac, &ctx).unwrap();
+        let CompareAcceptance::Reserved {
+            serial,
+            incumbent: Some(owner),
+        } = accepted
+        else {
+            panic!("changed pair must reserve behind original Full")
+        };
+        assert_eq!(owner, first);
+        let revision = w.comparison().unwrap().revision;
+        let full = w.comparison().unwrap().full_revision;
+        let reused = w.accept_pair(ac, &ctx).unwrap();
+        assert_eq!(reused, CompareAcceptance::Reused);
+        assert_eq!(w.queued.as_ref().unwrap().serial, serial);
+        assert_eq!(w.comparison().unwrap().revision, revision);
+        assert_eq!(w.comparison().unwrap().full_revision, full);
+        w.cancel_reserved_comparison_incumbent(reused, first);
+        assert!(!w.comparing.as_ref().unwrap().job.signal.cancelled());
+        assert!(
+            w.accept_pair(ab, &ctx).is_err(),
+            "unrelated pair must not replace occupied wait slot"
+        );
+        assert_eq!(w.queued.as_ref().unwrap().serial, serial);
+        w.cancel_reserved_comparison_incumbent(accepted, first.wrapping_add(1));
+        assert!(!w.comparing.as_ref().unwrap().job.signal.cancelled());
+        w.cancel_reserved_comparison_incumbent(accepted, first);
+        assert!(w.comparing.as_ref().unwrap().job.signal.cancelled());
+        release.send(()).unwrap();
+        pump(&mut w, &ctx, |w| !w.busy() && w.queued.is_none());
+        verify_views(&mut w, &ctx);
+        let round = w.comparison().unwrap().result.as_ref().unwrap().round();
+        assert_eq!(w.comparison().unwrap().pair, ac);
+        assert_eq!(w.accept_pair(ac, &ctx).unwrap(), CompareAcceptance::Reused);
+        assert_eq!(
+            w.comparison().unwrap().result.as_ref().unwrap().round(),
+            round
+        );
+        assert!(!w.busy());
+        // Explicit retry after successful Full actually starts a new scan.
+        w.compare_retry(&ctx);
+        assert!(w.compare_job_id().is_some());
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_ne!(
+            w.comparison().unwrap().result.as_ref().unwrap().round(),
+            round
+        );
+        assert!(w.tabs.iter().all(|t| t.doc.is_some() && !t.search_busy));
+        eprintln!(
+            "A1-A3 initial/reentry/retry-equivalent, reserved/reused/foreign rejection/cancel owner, completed/retry passed"
+        );
+    }
+
+    #[test]
+    fn comparison_canonical_cancel_failure_and_withdraw_are_not_live_intents() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "canonical-fail-a.bin", &[1], false);
+        let b = open(&mut w, &ctx, &temp, "canonical-fail-b.bin", &[2], false);
+        let pair = Pair {
+            ids: [a, b],
+            bases: [0, 0],
+        };
+        FAIL_START.with(|v| v.set(Some("compare-scan")));
+        assert_eq!(
+            w.accept_pair(pair, &ctx).unwrap(),
+            CompareAcceptance::FailedToStart
+        );
+        assert!(!w.pair_reusable(pair).unwrap());
+        let CompareAcceptance::Started(old) = w.accept_pair(pair, &ctx).unwrap() else {
+            panic!("failed scan must restart")
+        };
+        let release = w.hold_initial_comparison_for_test(&ctx);
+        w.cancel_compare_progress(old);
+        assert!(!w.pair_reusable(pair).unwrap());
+        let CompareAcceptance::Reserved {
+            serial,
+            incumbent: Some(owner),
+        } = w.accept_pair(pair, &ctx).unwrap()
+        else {
+            panic!("cancelled incumbent requires real reservation")
+        };
+        assert_eq!(owner, old);
+        w.withdraw(serial);
+        assert!(!w.pair_reusable(pair).unwrap());
+        assert!(w.comparison().unwrap().result.is_none());
+        release.send(()).unwrap();
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert!(!w.compare_round_valid());
+        assert!(!w.pair_reusable(pair).unwrap());
+        let CompareAcceptance::Started(next) = w.accept_pair(pair, &ctx).unwrap() else {
+            panic!("withdrawn Full cannot be reused")
+        };
+        assert_ne!(next, old);
+        pump(&mut w, &ctx, |w| !w.busy());
+        verify_views(&mut w, &ctx);
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
+        eprintln!("A2 failed/cancelled/withdrawn Full new acceptance and recovery passed");
+    }
+
+    #[test]
+    fn comparison_logical_view_cancel_cached_excursion_and_unchanged_repaint() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "demand-a.bin", &vec![0xa5; 1024], true);
+        let b = open(&mut w, &ctx, &temp, "demand-b.bin", &vec![0x88; 1024], true);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        let p0 = w.comparison().unwrap().desired_read;
+        w.comparison.as_mut().unwrap().view.choose(1, false);
+        w.reconcile_comparison_view();
+        assert_eq!(
+            w.comparison().unwrap().desired_read,
+            p0,
+            "same visible BIN range/cursor-in-range"
+        );
+        w.comparison.as_mut().unwrap().view.choose(256, false);
+        w.demand_comparison_view(&ctx);
+        let (id, side, demand_generation) = {
+            let r = w.comparison_reading.as_ref().unwrap();
+            (r.job.signal.id, r.side, r.generation)
+        };
+        assert_eq!(side, 0);
+        assert!(w.cancel_compare_progress(id));
+        pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+        assert_eq!(
+            w.comparison().unwrap().suspended_read[side],
+            Some(demand_generation)
+        );
+        for _ in 0..3 {
+            w.demand_comparison_view(&ctx);
+            assert!(w.comparison_reading.as_ref().is_none_or(|r| r.side != side));
+            pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+        }
+        assert_eq!(w.compare_cell(1, 256), Cell::Data(0x88));
+        assert_eq!(
+            w.comparison().unwrap().suspended_read[side],
+            Some(demand_generation)
+        );
+        // Return to A's still cached P0. A cache hit is a real demand
+        // transition, not an excuse to leave the suspended generation.
+        w.comparison.as_mut().unwrap().view.choose(0, false);
+        w.demand_comparison_view(&ctx);
+        assert!(w.comparison_reading.as_ref().is_none_or(|r| r.side != side));
+        assert!(w.comparison().unwrap().suspended_read[side].is_none());
+        assert_ne!(
+            w.comparison().unwrap().desired_read[side].unwrap().0,
+            demand_generation
+        );
+        pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+        compare_values(&w, 0, (Cell::Data(0xa5), Cell::Data(0x88)));
+        w.comparison.as_mut().unwrap().view.choose(256, false);
+        w.demand_comparison_view(&ctx);
+        let r = w.comparison_reading.as_ref().unwrap();
+        assert_eq!(r.side, side);
+        assert_ne!(r.job.signal.id, id);
+        assert_ne!(r.generation, demand_generation);
+        pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+        verify_views(&mut w, &ctx);
+        compare_values(&w, 256, (Cell::Data(0xa5), Cell::Data(0x88)));
+        assert!(w.tabs.iter().all(|t| t.doc.is_some()));
+        eprintln!(
+            "B1 cached excursion cleared exact pause; unchanged repaint and other side preserved"
+        );
+    }
+
+    #[test]
+    fn comparison_logical_view_changes_during_borrow_do_not_publish_stale_result_or_pause() {
+        for fail in [false, true] {
+            let ctx = egui::Context::default();
+            let temp = super::super::tests::Temp::new();
+            let mut w = Workspace::default();
+            let a = open(&mut w, &ctx, &temp, "borrow-a.bin", &vec![0xa5; 1024], true);
+            let b = open(&mut w, &ctx, &temp, "borrow-b.bin", &vec![0x88; 1024], true);
+            scan(
+                &mut w,
+                &ctx,
+                Pair {
+                    ids: [a, b],
+                    bases: [0, 0],
+                },
+            );
+            verify_views(&mut w, &ctx);
+            w.comparison.as_mut().unwrap().view.choose(256, false);
+            w.demand_comparison_view(&ctx);
+            let mut r = w.comparison_reading.take().unwrap();
+            let old = r.generation;
+            let side = r.side;
+            let id = r.job.signal.id;
+            let signal = r.job.signal.clone();
+            let mut result = r.job.join.join().unwrap();
+            if fail {
+                result.1 = Err(Error::Io {
+                    operation: "injected obsolete view",
+                    source: std::io::Error::other("old diagnostic"),
+                });
+            }
+            let (release, wait) = std::sync::mpsc::channel();
+            r.job = task_with_signal(&ctx, "held-logical-demand", signal, move |_| {
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                result
+            })
+            .unwrap();
+            w.comparison_reading = Some(r);
+            let former = w.comparison().unwrap().desired_read;
+            // A->B->A committed while the read slot remains borrowed.
+            // Both sides must observe both transitions, even without I/O.
+            w.comparison.as_mut().unwrap().view.choose(0, false);
+            w.demand_comparison_view(&ctx);
+            let middle = w.comparison().unwrap().desired_read;
+            w.comparison.as_mut().unwrap().view.choose(256, false);
+            w.demand_comparison_view(&ctx);
+            let current = w.comparison().unwrap().desired_read;
+            for i in 0..2 {
+                assert_ne!(former[i].unwrap().0, middle[i].unwrap().0);
+                assert_ne!(middle[i].unwrap().0, current[i].unwrap().0);
+                assert_eq!(former[i].unwrap().1, current[i].unwrap().1);
+            }
+            assert!(w.comparison_reading.as_ref().unwrap().generation == old);
+            if !fail {
+                assert!(w.cancel_compare_progress(id));
+            }
+            assert!(w.comparison().unwrap().suspended_read[side].is_none());
+            release.send(()).unwrap();
+            pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+            assert!(w.tabs.iter().all(|t| t.doc.is_some()));
+            assert!(!w.comparison().unwrap().read_failed[side]);
+            if fail {
+                assert!(w.failure.is_some(), "obsolete true diagnostic is retained");
+            }
+            // Old result cannot masquerade as current despite returning to
+            // same range. New source acquisition produces a new job.
+            w.demand_comparison_view(&ctx);
+            let r = w.comparison_reading.as_ref().unwrap();
+            assert_eq!(r.side, side);
+            assert_ne!(r.job.signal.id, id);
+            assert_eq!(r.generation, current[side].unwrap().0);
+            pump(&mut w, &ctx, |w| w.comparison_reading.is_none());
+            verify_views(&mut w, &ctx);
+            compare_values(&w, 256, (Cell::Data(0xa5), Cell::Data(0x88)));
+            eprintln!(
+                "B2/B3 busy excursion, obsolete {} result, exact new generation reacquired",
+                if fail { "failure" } else { "cancelled" }
+            );
+        }
     }
 }

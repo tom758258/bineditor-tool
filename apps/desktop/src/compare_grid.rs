@@ -300,9 +300,18 @@ struct Drag {
     last_scroll: f64,
     selection_epoch: u64,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridPress {
+    Data(usize),
+    Context(usize, ContextHit),
+    Side(usize),
+    Vertical(usize),
+    Horizontal,
+}
 #[derive(Default)]
 pub(crate) struct CompareGrid {
     drag: Option<Drag>,
+    press: Option<GridPress>,
     pub options: GridOptions,
 }
 /// Spatial result of a secondary click, independently of the old selection.
@@ -329,6 +338,7 @@ pub(crate) fn grid_id(side: usize) -> Id {
 impl CompareGrid {
     pub fn reset(&mut self) {
         self.drag = None;
+        self.press = None;
     }
     /// Reserve one complete data row (HEX, ASCII when enabled, address,
     /// pane title and headers) on *both* sides before a sibling panel uses
@@ -457,16 +467,27 @@ impl CompareGrid {
                 i.smooth_scroll_delta,
             )
         });
-        if !focused
-            || !interactive
-            || visible_rows == 0
-            || self.drag.is_some_and(|d| {
-                d.side != view.side
-                    || d.selection_epoch != view.selection_epoch
-                    || view.bounds[d.side].is_empty()
-            })
-        {
-            self.drag = None;
+        let (secondary_pressed, secondary_down, secondary_released) = ui.input(|i| {
+            (
+                i.pointer.secondary_pressed(),
+                i.pointer.secondary_down(),
+                i.pointer.secondary_released(),
+            )
+        });
+        if !focused || !interactive || visible_rows == 0 {
+            self.reset();
+        }
+        if self.drag.is_some_and(|d| {
+            d.side != view.side
+                || d.selection_epoch != view.selection_epoch
+                || view.bounds[d.side].is_empty()
+        }) {
+            self.reset();
+        }
+        // A new button press owns a new gesture. Release alone can't create
+        // an owner; an old secondary release must not reconstruct a target.
+        if pressed || secondary_pressed {
+            self.reset();
         }
         let mut context = None;
         let mut scroll_owned = [false; 2];
@@ -501,10 +522,11 @@ impl CompareGrid {
                     panes[side].min,
                     Pos2::new(panes[side].right(), layouts[side].rect.top()),
                 );
-                if ui
-                    .interact(label_rect, grid_id(side).with("side"), Sense::click())
-                    .clicked()
-                {
+                let label = ui.interact(label_rect, grid_id(side).with("side"), Sense::click());
+                if pressed && (label.is_pointer_button_down_on() || label.clicked()) {
+                    self.press = Some(GridPress::Side(side));
+                }
+                if label.clicked() && self.press == Some(GridPress::Side(side)) {
                     view.set_side(side);
                     responses[side].request_focus();
                     self.drag = None;
@@ -515,6 +537,7 @@ impl CompareGrid {
                 {
                     self.drag = None;
                     if let Some(byte) = hit {
+                        self.press = Some(GridPress::Data(side));
                         view.set_side(side);
                         if view.choose(byte, shift) {
                             let s = view.effective_selection().unwrap();
@@ -534,6 +557,7 @@ impl CompareGrid {
                     }
                 }
                 if responses[side].double_clicked()
+                    && self.press == Some(GridPress::Data(side))
                     && self.drag.is_some_and(|d| d.side == side)
                     && let Some(byte) = hit
                 {
@@ -545,9 +569,18 @@ impl CompareGrid {
                 // same geometry distinguishes a real position from a blank
                 // leading/trailing cell; an outside click never borrows the
                 // previous selection as its target.
+                let context_hit = pointer.and_then(|p| layouts[side].context_hit(p, view));
+                if secondary_pressed
+                    && (responses[side].is_pointer_button_down_on()
+                        || responses[side].secondary_clicked())
+                    && let Some(hit) = context_hit
+                {
+                    self.press = Some(GridPress::Context(side, hit));
+                }
                 if responses[side].secondary_clicked()
                     && let Some(anchor) = pointer
-                    && let Some(at) = layouts[side].context_hit(anchor, view)
+                    && let Some(at) = context_hit
+                    && self.press == Some(GridPress::Context(side, at))
                 {
                     view.set_side(side);
                     if let ContextHit::InUnion(byte) = at {
@@ -570,6 +603,7 @@ impl CompareGrid {
                 }
             }
             if let Some(mut drag) = self.drag.take()
+                && self.press == Some(GridPress::Data(drag.side))
                 && let Some(p) = pointer
             {
                 // A gesture belongs to its original side even when the
@@ -662,7 +696,15 @@ impl CompareGrid {
             let response = ui.interact(bar, grid_id(side).with("scroll"), Sense::click_and_drag());
             if interactive
                 && focused
+                && pressed
+                && (response.is_pointer_button_down_on() || response.clicked())
+            {
+                self.press = Some(GridPress::Vertical(side));
+            }
+            if interactive
+                && focused
                 && min < max
+                && self.press == Some(GridPress::Vertical(side))
                 && (response.dragged() || response.clicked())
                 && let Some(p) = response.interact_pointer_pos()
             {
@@ -677,16 +719,37 @@ impl CompareGrid {
             }
         }
         if max_x > 0. {
-            let old = view.horizontal;
-            ui.add_enabled(
-                interactive,
-                egui::Slider::new(&mut view.horizontal, 0.0..=max_x)
+            let mut proposed = view.horizontal;
+            let response = ui.add_enabled(
+                interactive && focused,
+                egui::Slider::new(&mut proposed, 0.0..=max_x)
                     .show_value(false)
                     .text(lang.text("水平", "Horizontal")),
             );
-            if old != view.horizontal {
+            if interactive
+                && focused
+                && pressed
+                && (response.is_pointer_button_down_on() || response.clicked())
+            {
+                self.press = Some(GridPress::Horizontal);
+            }
+            let keyboard = !down && !pressed && !released && response.has_focus();
+            if interactive
+                && focused
+                && (self.press == Some(GridPress::Horizontal) || keyboard)
+                && proposed != view.horizontal
+            {
+                view.horizontal = proposed;
                 view.manual();
             }
+        }
+        let held = match self.press {
+            Some(GridPress::Context(..)) => secondary_down && !secondary_released,
+            Some(_) => down && !released,
+            None => false,
+        };
+        if !held {
+            self.press = None;
         }
         for l in &mut layouts {
             l.offset = view.horizontal;

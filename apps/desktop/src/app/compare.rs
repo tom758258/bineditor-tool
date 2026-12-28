@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     compare_grid::{CompareGrid, ContextHit, grid_id},
-    workspace::Pair,
+    workspace::{CompareAcceptance, Pair},
 };
 use bineditor_tool_core::{SearchRequest, hex_pattern_length};
 
@@ -12,12 +12,30 @@ pub(super) struct PairDraft {
     error: Option<Message>,
     edit_epoch: u64,
 }
+impl PairDraft {
+    fn requested_pair(&self, ws: &Workspace) -> Option<Pair> {
+        let ids = [self.ids[0]?, self.ids[1]?];
+        if ids[0] == ids[1] {
+            return None;
+        }
+        let mut bases = [0; 2];
+        for side in 0..2 {
+            let t = ws.tabs.iter().find(|t| t.id == ids[side])?;
+            if t.format == Format::Binary {
+                bases[side] = model::parse(&self.bases[side], Radix::Hex).ok()?;
+            }
+        }
+        Some(Pair { ids, bases })
+    }
+}
 // A pointer press is a request for the original comparison target, not for
 // whichever source, list or pane happens to occupy the same widget on release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Gesture {
     page: DocumentId,
     revision: u64,
+    freshness: u64,
+    verified: bool,
     side: usize,
     selection: u64,
     manual: u64,
@@ -104,12 +122,18 @@ fn prospective_scope(
         epoch.wrapping_add(u64::from(previous != Some(target))),
     )
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GridAuthority {
+    gesture: Gesture,
+    navigation: (Option<u64>, u64, u64),
+}
 // The popup is an actual input owner, not a selection inferred from whichever
 // side happens to be active when it is drawn. Its geometric anchor is fixed
 // on opening, even when no pointer has ever existed.
 #[derive(Clone, Copy)]
 struct CompareContext {
     scope: Gesture,
+    navigation: (Option<u64>, u64, u64),
     anchor: egui::Pos2,
     hit: Option<ContextHit>, // None means a keyboard request for the focused side.
     id: egui::Id,
@@ -119,6 +143,7 @@ struct CompareContext {
 pub(super) struct Panel {
     pub pair: Option<PairDraft>,
     pub grid: CompareGrid,
+    grid_authority: Option<GridAuthority>,
     pub key: Option<(DocumentId, usize, u64, u64, Command)>,
     pair_serial: u64,
     page_epoch: u64,
@@ -143,7 +168,7 @@ impl App {
     fn close_comparison_context(&mut self, ctx: &egui::Context, restore: bool) {
         if let Some(menu) = self.comparison_ui.context.take() {
             egui::Popup::close_id(ctx, menu.id);
-            if restore && self.compare_gesture() == Some(menu.scope) && !self.modal() {
+            if restore && self.context_current(menu) && !self.modal() {
                 ctx.memory_mut(|m| m.request_focus(grid_id(menu.scope.side)));
                 self.focus_grid = true;
             }
@@ -152,8 +177,9 @@ impl App {
     }
     pub(super) fn prune_comparison_context(&mut self, ctx: &egui::Context) {
         if let Some(menu) = self.comparison_ui.context {
-            let valid = self.compare_gesture() == Some(menu.scope)
+            let valid = self.context_current(menu)
                 && !self.modal()
+                && !self.ime
                 && ctx.input(|i| i.focused);
             if !valid || !egui::Popup::is_id_open(ctx, menu.id) {
                 // Don't steal a deliberately moved focus when clicking a
@@ -171,7 +197,7 @@ impl App {
         if self
             .comparison_ui
             .context
-            .is_some_and(|m| self.compare_gesture() == Some(m.scope))
+            .is_some_and(|m| self.context_current(m))
             && self.fresh_escape(ctx)
         {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
@@ -248,6 +274,8 @@ impl App {
         Some(Gesture {
             page: c.page_id,
             revision: c.revision(),
+            freshness: c.gesture_freshness(),
+            verified: self.ws.compare_valid(),
             side: c.view.side,
             selection: c.view.selection_epoch,
             manual: c.view.manual_epoch,
@@ -256,6 +284,19 @@ impl App {
             input: self.comparison_ui.input_epoch,
             priority: self.comparison_ui.nav_priority,
         })
+    }
+    fn grid_authority(&self) -> Option<GridAuthority> {
+        Some(GridAuthority {
+            gesture: self.compare_gesture()?,
+            navigation: self.ws.comparison()?.gesture_navigation(),
+        })
+    }
+    fn context_current(&self, menu: CompareContext) -> bool {
+        self.grid_authority()
+            == Some(GridAuthority {
+                gesture: menu.scope,
+                navigation: menu.navigation,
+            })
     }
     // Advancing the scope revokes a held pointer even when a key is
     // processed in an earlier frame, or reaches a navigation boundary.
@@ -436,8 +477,12 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let ready = d.ids[0].is_some() && d.ids[1].is_some() && d.ids[0] != d.ids[1];
                 let incumbent = self.ws.incumbent();
+                let reusable = d
+                    .requested_pair(&self.ws)
+                    .is_some_and(|p| self.ws.pair_reusable(p).unwrap_or(false));
                 let action_scope = (
                     "pair-accept",
+                    reusable,
                     self.comparison_ui.pair_serial,
                     d.edit_epoch,
                     incumbent,
@@ -446,7 +491,16 @@ impl App {
                     self.gesture_epoch,
                 );
                 ui.push_id(action_scope, |ui| {
-                    if let Some(incumbent) = incumbent {
+                    if reusable {
+                        confirm = ui
+                            .add_enabled(
+                                !self.ime,
+                                egui::Button::new(
+                                    lang.text("沿用目前比較", "Use current comparison"),
+                                ),
+                            )
+                            .clicked();
+                    } else if let Some(incumbent) = incumbent {
                         confirm = ui
                             .add_enabled(
                                 ready && !self.ime && self.ws.queued.is_none(),
@@ -499,40 +553,31 @@ impl App {
             });
         }
         if confirm {
-            let ids = d.ids.map(Option::unwrap);
-            let mut bases = [0; 2];
-            let valid = (0..2).try_for_each(|i| {
-                if self
-                    .ws
-                    .tabs
-                    .iter()
-                    .any(|t| t.id == ids[i] && t.format == Format::Binary)
-                {
-                    bases[i] = model::parse(&d.bases[i], Radix::Hex).map_err(|_| ())?;
-                }
-                Ok::<_, ()>(())
-            });
-            if valid.is_err() {
-                d.error = Some(msg!("基址無效", "Invalid base address"))
-            } else {
-                match self.ws.accept_pair(Pair { ids, bases }, ctx) {
-                    Ok(()) => {
-                        if let Some(id) = cancel_incumbent
-                            && self.ws.incumbent() == Some(id)
-                            && self.ws.queued.is_some()
-                        {
-                            self.ws.cancel_current_comparison_incumbent();
+            if let Some(pair) = d.requested_pair(&self.ws) {
+                let was_comparison = self.ws.comparison_active();
+                match self.ws.accept_pair(pair, ctx) {
+                    Ok(CompareAcceptance::Rejected) => {
+                        d.error = Some(msg!("無法比較", "Cannot accept comparison request"));
+                    }
+                    Ok(accepted) => {
+                        if let Some(id) = cancel_incumbent {
+                            self.ws.cancel_reserved_comparison_incumbent(accepted, id);
                         }
-                        self.comparison_ui.grid.reset();
-                        self.focus_grid = true;
-                        self.search.open = false;
-                        self.comparison_ui.search_open = false;
+                        // Reuse retains the accepted comparison's own state.
+                        if accepted != CompareAcceptance::Reused {
+                            self.comparison_ui.grid.reset();
+                            self.search.open = false;
+                            self.comparison_ui.search_open = false;
+                        }
+                        if !was_comparison || accepted != CompareAcceptance::Reused {
+                            self.focus_grid = true;
+                        }
                         return;
                     }
-                    Err(e) => {
-                        d.error = Some(Message::error(&e));
-                    }
+                    Err(e) => d.error = Some(Message::error(&e)),
                 }
+            } else {
+                d.error = Some(msg!("基址無效", "Invalid base address"));
             }
         }
         self.comparison_ui.pair = Some(d);
@@ -756,24 +801,63 @@ impl App {
         };
         let id = c.page_id;
         let (side, revision, manual) = (c.view.side, c.revision(), c.view.manual_epoch);
-        let grid = ctx.memory(|m| {
-            m.has_focus(grid_id(c.view.side))
-                || (m.focused().is_none() && m.had_focus_last_frame(grid_id(c.view.side)))
+        if self.ime || events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+            self.comparison_ui.grid.reset();
+            return;
+        }
+        // Resolve this frame's actual text owner before consuming any grid
+        // clipboard or keyboard event. The preceding response is keyed by
+        // current page/side/revision and must be the visible topmost hit.
+        let field_id = Id::unique(("compare-pattern", id, side, revision));
+        let field_press = self
+            .comparison_ui
+            .search_open
+            .then(|| {
+                let response = ctx.read_response(field_id)?;
+                if !response.enabled() {
+                    return None;
+                }
+                events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        ..
+                    } if response
+                        .interact_rect
+                        .intersect(ctx.content_rect())
+                        .contains(*pos)
+                        && ctx.layer_id_at(*pos) == Some(response.layer_id) =>
+                    {
+                        Some(*pos)
+                    }
+                    _ => None,
+                })
+            })
+            .flatten();
+        let focus_claim = field_press.filter(|_| !ctx.memory(|m| m.has_focus(field_id)));
+        if field_press.is_some() {
+            ctx.memory_mut(|m| m.request_focus(field_id));
+            self.focus_grid = false;
+            self.comparison_ui.grid.reset();
+        }
+        let field = self.comparison_ui.search_open && ctx.memory(|m| m.has_focus(field_id));
+        // Tab can hand focus to a text control this frame. Preserve its
+        // events until egui resolves that transition, rather than treating
+        // a previous-frame grid focus as final authority.
+        let tab_transition = events.iter().any(|e| {
+            matches!(e,
+                egui::Event::Key {key:Key::Tab,pressed:true, modifiers,..} if !modifiers.ctrl
+            )
         });
-        let field = self.comparison_ui.search_open
+        let grid = !field
+            && !tab_transition
             && ctx.memory(|m| {
-                m.has_focus(Id::unique((
-                    "compare-pattern",
-                    id,
-                    c.view.side,
-                    c.revision(),
-                )))
+                m.has_focus(grid_id(side))
+                    || (m.focused().is_none() && m.had_focus_last_frame(grid_id(side)))
             });
         if field {
-            self.route_text_clipboard(ctx)
-        }
-        if self.ime || events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
-            return;
+            self.route_text_clipboard_with_focus_claim(ctx, focus_claim)
         }
         let keys = events
             .iter()
@@ -868,8 +952,8 @@ impl App {
                 (Key::F, true, false, false) => Some(Command::Find),
                 (Key::G, true, false, false) => Some(Command::Jump),
                 (Key::G, true, true, false) => Some(Command::Range),
-                (Key::A, true, false, false) if !field => Some(Command::All),
-                (Key::C, true, false, false) if !field => Some(Command::Copy),
+                (Key::A, true, false, false) if grid => Some(Command::All),
+                (Key::C, true, false, false) if grid => Some(Command::Copy),
                 (Key::F10, false, true, false) | (Key::Menu, false, false, false)
                     if grid && !field =>
                 {
@@ -895,6 +979,16 @@ impl App {
                 _ => None,
             };
             if action.is_some() {
+                if matches!(
+                    action,
+                    Some(Command::All | Command::Copy | Command::Context | Command::Move(..))
+                ) {
+                    // Even a boundary key revokes older pointer ownership.
+                    // Context opens with a fresh token; it is not a navigation
+                    // priority which would disable its own rendering.
+                    self.comparison_ui.input_epoch = self.comparison_ui.input_epoch.wrapping_add(1);
+                    self.comparison_ui.grid.reset();
+                }
                 if matches!(action, Some(Command::Move(..)))
                     && matches!(
                         k,
@@ -908,10 +1002,12 @@ impl App {
                 return;
             }
         }
-        if !field && grid && events.iter().any(|e| matches!(e, egui::Event::Copy)) {
+        if grid && events.iter().any(|e| matches!(e, egui::Event::Copy)) {
+            self.comparison_ui.input_epoch = self.comparison_ui.input_epoch.wrapping_add(1);
+            self.comparison_ui.grid.reset();
             self.comparison_ui.key = Some((id, side, revision, manual, Command::Copy));
         }
-        if !field {
+        if grid {
             ctx.input_mut(|i| {
                 i.events.retain(|e| {
                     !matches!(
@@ -926,9 +1022,18 @@ impl App {
         if let Some((id, side, revision, manual, command)) = self.comparison_ui.key.take()
             && self.ws.active == Some(id)
             && !self.modal()
+            && !self.ime
+            && !egui::Popup::is_any_open(ctx)
             && self.ws.comparison().is_some_and(|c| {
                 c.view.side == side && c.revision() == revision && c.view.manual_epoch == manual
             })
+            && (!matches!(
+                command,
+                Command::Context | Command::Move(..) | Command::All | Command::Copy
+            ) || ctx.memory(|m| {
+                m.has_focus(grid_id(side))
+                    || (m.focused().is_none() && m.had_focus_last_frame(grid_id(side)))
+            }))
         {
             self.execute(command, ctx)
         }
@@ -1039,6 +1144,10 @@ impl App {
         }
         let l = self.ws.lang;
         let ctx = ui.ctx().clone();
+        let authority = self.grid_authority();
+        if self.comparison_ui.grid_authority != authority {
+            self.comparison_ui.grid.reset();
+        }
         let scope = self.compare_gesture();
         let display_scope = self.semantic_scope(Purpose::DifferencePage);
         let row_scope = self.semantic_scope(Purpose::DifferenceRow);
@@ -1222,15 +1331,21 @@ impl App {
                     }
                 });
         }
-        let focus = interactive && std::mem::take(&mut self.focus_grid);
+        // Controls above the grid may have selected a different side in
+        // this frame. Their transition also retires an older grid press.
+        if view.side != side || view.selection_epoch != old.0 || view.manual_epoch != old.1 {
+            self.comparison_ui.grid.reset();
+        }
+        let grid_interactive = interactive && !self.ime && !egui::Popup::is_any_open(&ctx);
+        let focus = grid_interactive && std::mem::take(&mut self.focus_grid);
         let output = self.comparison_ui.grid.draw(
             l,
             ui,
             &mut view,
             |side, byte| self.ws.compare_cell(side, byte),
-            interactive,
+            grid_interactive,
         );
-        if focus || (interactive && side != view.side) {
+        if focus || (grid_interactive && side != view.side) {
             output.responses[view.side].request_focus()
         }
         self.comparison_ui.hover = output.hover;
@@ -1240,6 +1355,9 @@ impl App {
         // selection, and commands recheck the same committed view.
         self.ws.comparison.as_mut().unwrap().view = view;
         self.ws.compare_changed_manually(old.0, old.1, old.2);
+        // Only the grid's own committed movement updates its retained owner.
+        // Navigation/search/worker results after this point are external.
+        self.comparison_ui.grid_authority = self.grid_authority();
         self.prune_comparison_context(&ctx);
         let current_scope = self.compare_gesture().unwrap();
         let keyboard = self.comparison_ui.context_request.take() == Some(current_scope);
@@ -1261,6 +1379,7 @@ impl App {
                     self.comparison_ui.context_serial.wrapping_add(1);
                 self.comparison_ui.context = Some(CompareContext {
                     scope: current_scope,
+                    navigation: self.ws.comparison().unwrap().gesture_navigation(),
                     hit,
                     anchor,
                     id: egui::Id::unique(("comparison-context", self.comparison_ui.context_serial)),
@@ -1428,16 +1547,17 @@ impl App {
                     if side == 0 { "A" } else { "B" },
                     c.view.labels[side]
                 ));
-                let field = ui.add(
+                let field = transfer_dialog::show_field(
+                    ui,
                     egui::TextEdit::singleline(&mut s.text)
                         .id(id)
                         .hint_text("AA 55"),
                 );
                 if focus {
-                    field.request_focus();
+                    field.response.request_focus();
                     focus = false;
                 }
-                if field.changed() {
+                if field.response.changed() {
                     s.changed();
                     c.view.hits[side] = None;
                 }
