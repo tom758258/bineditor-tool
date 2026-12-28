@@ -997,14 +997,24 @@ fn replace_readonly_and_two_field_input_routing() {
 
 #[test]
 fn replace_preview_bilingual_narrow_labels_return_and_confirm() {
-    for (lang, format, name, data) in [
-        (Lang::En, "BIN", "narrow-%-same.bin", &[0xaa,0,0xaa][..]),
-        (Lang::Zh, "Intel HEX", "narrow-同名.hex", &b":01000000AA55\n:01000200AA53\n:00000001FF\n"[..]),
-    ] {
+    for lang in [Lang::En,Lang::Zh] {
+      for (format,name,data) in [
+        ("BIN","narrow-%-same.bin",&[0xaa,0,0xaa][..]),
+        ("Intel HEX","narrow-同名.hex",&b":01000000AA55\n:01000200AA53\n:00000001FF\n"[..]),
+      ] {
+       for insert in [false,true] {
         let mut h=EditUi::new();
-        h.screen=egui::vec2(680.,440.);
+        h.screen=if insert {egui::vec2(848.,550.)} else {egui::vec2(680.,440.)};
+        if insert { h.ctx.set_zoom_factor(1.25); }
         h.app.ws.set_language(lang);
         h.open(name,data,false);
+        if insert { h.key(Key::Insert,Modifiers::NONE,None); h.frame(vec![]); }
+        assert_eq!(h.tab().mode == EditMode::Insert,insert);
+        let out=h.frame(vec![]);
+        if insert && format=="Intel HEX" {
+            assert!(status_texts(&out).iter().any(|(text,_,_)|
+                text.contains(lang.text("格線插入", "Grid insertion"))));
+        }
         h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
         h.frame(vec![egui::Event::Text("AA".into())]);
         h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
@@ -1027,16 +1037,323 @@ fn replace_preview_bilingual_narrow_labels_return_and_confirm() {
         assert!(h.app.search.replace_plan.is_some());
         // Read all of the essential fields in their actual displayed order.
         for phrase in [format,lang.text("目前記憶體內容","Current memory contents"),
-            "P: AA → Q: BB", "n = 1 Bytes", lang.text("全檔:","Full file:"),
-            lang.text("筆數: 2","Matches: 2"),lang.text("首尾跨度:","First-to-last span:"),
-            lang.text("全部取代 2","Replace all 2")] {
+            lang.text("等長覆寫","Equal-length overwrite"),
+            lang.text("後段位址不移動","no address shift")] {
             visible(&mut h,phrase);
         }
-        h.key(Key::Escape,Modifiers::NONE,None);
+        if format=="Intel HEX" {
+            visible(&mut h,lang.text("空缺不變","gaps unchanged"));
+            visible(&mut h,lang.text("起始記錄不變","Start records unchanged"));
+        }
+        for phrase in ["P: AA → Q: BB","n = 1 Bytes",lang.text("全檔:","Full file:"),
+            lang.text("筆數: 2","Matches: 2"),lang.text("首尾跨度:","First-to-last span:")] {
+            visible(&mut h,phrase);
+        }
+        let confirm=visible(&mut h,lang.text("全部取代 2","Replace all 2"));
+        if insert {
+            status_click(&mut h,confirm);
+            phase3b_wait(&mut h,|h|!h.app.ws.busy());
+            assert_eq!(h.tab().cell(0),Cell::Data(0xbb));
+            assert_eq!(h.tab().cell(2),Cell::Data(0xbb));
+            assert_eq!(h.tab().cell(1),if format=="BIN" {Cell::Data(0)} else {Cell::Gap});
+        } else { h.key(Key::Escape,Modifiers::NONE,None); }
         assert!(h.app.search.replace_plan.is_none());
         assert_eq!(h.app.search.replacement,"BB");
-        assert_eq!(h.tab().content_version(),0);
-        assert_eq!(h.app.ws.history_summary().steps,0);
+        assert_eq!(h.tab().content_version(),u64::from(insert));
+        assert_eq!(h.app.ws.history_summary().steps,usize::from(insert));
         assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(),data);
+        eprintln!("preview {lang:?}/{format}/insert={insert} zoom={} readable",h.ctx.zoom_factor());
+       }
+      }
     }
+}
+
+
+#[test]
+fn replace_boundary_after_tab_switch_requires_fresh_location() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1200., 900.);
+    let b = h.open("current-b.bin", &[0x55], false);
+    let a = h.open("current-a.bin", &[0, 0xaa], false);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA".into())]);
+    h.key(Key::F3, Modifiers::NONE, None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let first = Some(ByteRange::new(1, 2).unwrap());
+    assert_eq!(h.tab().search.replacement_hit(), first);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    assert_eq!(h.tab().id, b);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    assert_eq!(h.tab().id, a);
+    assert!(h.tab().search.replacement_hit().is_none());
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("BB".into())]);
+    assert_eq!(h.app.search.replacement, "BB");
+    h.click("Replace current match");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().cell(1), Cell::Data(0xaa));
+    h.click("Next");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let auth = h.tab().search.replacement_hit().is_some();
+    eprintln!(
+        "post-boundary status={:?}, authorization={auth}",
+        h.tab().search.status.get(Lang::En)
+    );
+    h.click("Replace current match");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    let actual = (
+        auth,
+        h.tab().cell(1),
+        h.tab().content_version(),
+        h.app.ws.history_summary().steps,
+    );
+    assert_eq!(
+        std::fs::read(h.temp.0.join("current-a.bin")).unwrap(),
+        [0, 0xaa]
+    );
+    assert_eq!(actual, (false, Cell::Data(0xaa), 0, 0));
+    // A fresh successful location, not the boundary response, authorizes writing.
+    h.click("AA");
+    h.key(Key::F3, Modifiers { shift: true, ..Default::default() }, None);
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().search.replacement_hit(), first);
+    h.click("Replace current match");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.tab().cell(1), Cell::Data(0xbb));
+}
+
+#[test]
+fn replace_repeat_open_first_frame_keeps_its_own_text() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1200., 900.);
+    let b = h.open("repeat-b.bin", &[0xff, 0x11], false);
+    let bp = h.temp.0.join("repeat-b.bin");
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("11".into())]);
+    assert_eq!(h.tab().search.text, "11");
+    h.click("FF");
+    h.frame(vec![]);
+    let a = h.open("repeat-a.bin", &[0xfe, 0xaa], false);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA".into())]);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("BB".into())]);
+    assert_eq!(h.tab().search.text, "AA");
+    assert_eq!(h.app.search.replacement, "BB");
+    h.click("FE");
+    h.frame(vec![]);
+    assert!(h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    // Standard opening path after the picker, no injected worker or poll.
+    h.app.ws.launch_open(
+        OpenRequest::selected(bp.clone(), OpenOptions::default()).unwrap(),
+        &h.ctx,
+    );
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while h.app.ws.opening() {
+        h.frame(vec![]);
+        assert!(std::time::Instant::now() < until);
+    }
+    assert_ne!(a, b);
+    assert_eq!(h.tab().id, b);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    assert_eq!(h.tab().search.text, "11");
+    let q = h.app.search.replacement.clone();
+    h.click("Preview replace all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    let samples = h
+        .app
+        .search
+        .replace_plan
+        .as_ref()
+        .map(|(plan, _, _)| plan.preview().samples.clone());
+    eprintln!("repeat-open B: P=11 Q={q:?}, preview samples={samples:?}");
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(h.tab().cell(1), Cell::Data(0x11));
+    assert_eq!(std::fs::read(bp).unwrap(), [0xff, 0x11]);
+    assert!(
+        q.is_empty() && samples.is_none(),
+        "A replacement text became usable in B"
+    );
+    h.click("Search");
+    h.click("Replace HEX (Ctrl+H)");
+    h.frame(vec![]);
+    assert!(h.app.owns_replacement(&h.ctx));
+    h.frame(vec![egui::Event::Text("22".into())]);
+    h.click("Preview replace all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    assert_eq!(h.app.search.replace_plan.as_ref().unwrap().0.preview().samples, [(1, 0x11, 0x22)]);
+}
+
+#[test]
+fn replace_same_frame_tab_roundtrip_clears_text() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1200., 900.);
+    let b = h.open("sameframe-b.bin", &[0xff, 0xaa], false);
+    let a = h.open("sameframe-a.bin", &[0xfe, 0xaa], false);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA".into())]);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("BB".into())]);
+    assert_eq!(h.tab().search.text, "AA");
+    assert_eq!(h.app.search.replacement, "BB");
+    let pos = find_texts(&h.frame(vec![]), "sameframe-a.bin")
+        .into_iter()
+        .min_by(|a, b| a.y.total_cmp(&b.y))
+        .unwrap();
+    let mouse = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let key = |pressed| egui::Event::Key {
+        key: Key::Tab,
+        physical_key: Some(Key::Tab),
+        pressed,
+        repeat: false,
+        modifiers: EditUi::ctrl(),
+    };
+    h.frame(vec![egui::Event::PointerMoved(pos), mouse(true)]);
+    assert_eq!(h.tab().id, a);
+    let revision = |h: &EditUi, id| {
+        h.app
+            .ws
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .search
+            .replacement_revision()
+    };
+    let before = (revision(&h, a), revision(&h, b));
+    // Ctrl+Tab switches to B in keys(), mouse-up over A reselects it in tabs().
+    h.frame(vec![key(true), key(false), mouse(false)]);
+    h.frame(vec![]);
+    let after = (revision(&h, a), revision(&h, b));
+    eprintln!(
+        "same-frame before={before:?} after={after:?} active={} A={a} B={b} Q={:?}",
+        h.tab().id,
+        h.app.search.replacement
+    );
+    assert_eq!(h.tab().id, a);
+    assert_ne!(before.0, after.0, "A was not deactivated");
+    assert_ne!(before.1, after.1, "B was not deactivated");
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert!(
+        h.app.search.replacement.is_empty(),
+        "Q survived a real A-B-A switch"
+    );
+}
+
+fn replace_selection_return(same_frame: bool) {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1200., 1100.);
+    h.open("selection.bin", &[0xfe, 0xaa], false);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA".into())]);
+    h.key(Key::H, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("BB".into())]);
+    h.click("FE");
+    h.frame(vec![]);
+    h.click("Preview replace all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    assert!(h.app.search.replace_plan.is_some());
+    if !h.ctx.memory(|m| m.has_focus(grid::grid_id())) {
+        h.click("FE");
+        h.frame(vec![]);
+    }
+    assert!(h.ctx.memory(|m| m.has_focus(grid::grid_id())));
+    let start = h.app.search.replace_plan.as_ref().unwrap().2;
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 0);
+    let before = (
+        h.tab().search.control_key(),
+        h.tab().search.replacement_revision(),
+    );
+    let key = |key, pressed| egui::Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    if same_frame {
+        h.frame(vec![
+            key(Key::ArrowRight, true),
+            key(Key::ArrowRight, false),
+            key(Key::ArrowLeft, true),
+            key(Key::ArrowLeft, false),
+        ]);
+    } else {
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+        h.key(Key::ArrowLeft, Modifiers::NONE, None);
+    }
+    h.frame(vec![]);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 0);
+    let after = (
+        h.tab().search.control_key(),
+        h.tab().search.replacement_revision(),
+    );
+    assert_ne!(before.0, after.0, "navigation was not processed");
+    let old = h.app.search.replace_plan.as_ref().map(|p| p.2);
+    eprintln!(
+        "selection roundtrip same_frame={same_frame} before={before:?} after={after:?} start={start} ready={old:?}"
+    );
+    if old.is_some() {
+        for _ in 0..20 {
+            let out = h.frame(vec![]);
+            if find_text(&out, "Replace all 1").is_some() {
+                break;
+            }
+            let pos = find_text(&out, "Preview replace all").unwrap();
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -80.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        h.click("Replace all 1");
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    }
+    assert_eq!(
+        std::fs::read(h.temp.0.join("selection.bin")).unwrap(),
+        [0xfe, 0xaa]
+    );
+    assert_eq!(
+        (
+            old,
+            h.tab().cell(1),
+            h.tab().content_version(),
+            h.app.ws.history_summary().steps
+        ),
+        (None, Cell::Data(0xaa), 0, 0)
+    );
+}
+#[test]
+fn replace_same_frame_selection_roundtrip() {
+    replace_selection_return(true);
+}
+#[test]
+fn replace_separate_frames_selection_roundtrip() {
+    replace_selection_return(false);
 }

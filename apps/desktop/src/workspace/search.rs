@@ -8,6 +8,7 @@ pub(crate) struct Search {
     pub stale: bool,
     pub hit: Option<ByteRange>,
     replacement_authorized: bool,
+    replacement_suspended: bool,
     replacement_revision: u64,
     pub list: Option<List>,
     pub status: Message,
@@ -15,6 +16,7 @@ pub(crate) struct Search {
     intent: u64,
     focus: u64,
     selection: Option<Selection>,
+    selection_revision: u64,
     scroll: Option<(u64, f32)>,
 }
 pub(crate) struct List {
@@ -139,14 +141,28 @@ impl Search {
         (self.generation, self.intent)
     }
     pub fn replacement_hit(&self) -> Option<ByteRange> {
-        self.hit.filter(|_| self.replacement_authorized)
+        self.hit
+            .filter(|_| self.replacement_authorized && !self.replacement_suspended)
     }
     pub fn replacement_revision(&self) -> u64 {
         self.replacement_revision
     }
     pub fn revoke_replacement(&mut self) {
         self.replacement_authorized = false;
+        self.replacement_suspended = false;
         self.replacement_revision = operation_id();
+    }
+    // An accepted step must retire a preview but does not by itself revoke
+    // a previously located match. Only that step can resume it at a boundary.
+    fn suspend_replacement(&mut self) -> u64 {
+        self.replacement_suspended = true;
+        self.replacement_revision = operation_id();
+        self.replacement_revision
+    }
+    fn resume_boundary(&mut self, revision: u64) {
+        if self.replacement_revision == revision && self.replacement_suspended {
+            self.replacement_suspended = false;
+        }
     }
     pub fn changed(&mut self) {
         self.revoke_replacement();
@@ -162,6 +178,10 @@ impl Search {
     }
     pub fn reset_step(&mut self) {
         self.hit = None;
+        // Reset the navigation origin even if a click simply focuses the
+        // existing cell. Actual selection changes are recorded by Position.
+        self.replacement_authorized = false;
+        self.replacement_suspended = false;
         self.interrupt();
     }
     pub fn lose_focus(&mut self) {
@@ -176,10 +196,13 @@ impl Tab {
     pub fn observe_position(&mut self) {
         let s = &mut self.search;
         let scroll = (self.position.top, self.position.horizontal);
-        if self.position.selection != s.selection {
+        if self.position.selection != s.selection
+            || self.position.selection_revision() != s.selection_revision
+        {
             s.hit = None;
             s.revoke_replacement();
             s.selection = self.position.selection;
+            s.selection_revision = self.position.selection_revision();
             s.interrupt();
         }
         if s.scroll != Some(scroll) {
@@ -206,7 +229,9 @@ impl Tab {
         // A worker may finish while a second step awaits confirmation.
         // Remember its own motion without retiring the user's pending intent.
         self.search.selection = self.position.selection;
+        self.search.selection_revision = self.position.selection_revision();
         self.search.scroll = Some((self.position.top, self.position.horizontal));
+        self.search.revoke_replacement();
         self.search.hit = Some(range);
         self.search.replacement_authorized = true;
         self.search.status = msg!("找到 · 0x{:X}", "Match · 0x{:X}", range.start());
@@ -260,6 +285,7 @@ pub(crate) struct Query {
     request: SearchRequest,
     offset: u64,
     page_of: Option<PageOrigin>,
+    replacement_suspension: u64,
 }
 impl Query {
     fn source_valid(&self, t: &Tab) -> bool {
@@ -270,7 +296,15 @@ impl Query {
             (Some(a), Some(b)) => {
                 self.id == other.id && a.session == b.session && self.offset == other.offset
             }
-            _ => self == other,
+            _ => {
+                Self {
+                    replacement_suspension: 0,
+                    ..self
+                } == Self {
+                    replacement_suspension: 0,
+                    ..other
+                }
+            }
         }
     }
     fn consistent(self, result: &SearchResult, current: Option<&List>) -> bool {
@@ -385,6 +419,7 @@ impl Workspace {
             range: t.search.fixed.unwrap_or(t.position.bounds),
             request,
             offset,
+            replacement_suspension: 0,
             page_of: match request {
                 SearchRequest::Page { .. } => Some(
                     t.search
@@ -449,7 +484,7 @@ impl Workspace {
         }
         self.submit_search(q, replace, ctx)
     }
-    pub fn submit_search(&mut self, q: Query, replace: Option<u64>, ctx: &egui::Context) {
+    pub fn submit_search(&mut self, mut q: Query, replace: Option<u64>, ctx: &egui::Context) {
         if self.edit_blocked() || self.reject_stale(q) {
             return;
         }
@@ -478,7 +513,7 @@ impl Workspace {
             SearchRequest::Next(_) | SearchRequest::Previous(_)
         ) && let Some(t) = self.tabs.iter_mut().find(|t| t.id == q.id)
         {
-            t.search.revoke_replacement();
+            q.replacement_suspension = t.search.suspend_replacement();
         }
         if self.open_incumbent() {
             let t = self.tabs.iter().find(|t| t.id == q.id).unwrap();
@@ -714,7 +749,7 @@ impl Workspace {
                     }
                 } else {
                     if notify && s.hit.is_some() {
-                        s.replacement_authorized = true;
+                        s.resume_boundary(q.replacement_suspension);
                     }
                     s.status = end_message(matches!(q.request, SearchRequest::Previous(_)))
                 }

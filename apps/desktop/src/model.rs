@@ -39,6 +39,7 @@ pub(crate) struct Position {
     pub bounds: ByteRange,
     pub unit: AddressUnit,
     pub selection: Option<Selection>,
+    selection_revision: u64,
     pub top: u64,
     pub horizontal: f32,
     pub reveal_column: bool,
@@ -49,10 +50,22 @@ impl Position {
             bounds,
             unit: AddressUnit::Byte,
             selection: (!bounds.is_empty()).then(|| Selection::single(bounds.start())),
+            selection_revision: 0,
             top: bounds.start() / 16,
             horizontal: 0.0,
             reveal_column: false,
         }
+    }
+    /// Record every actual selection transition, including multiple input
+    /// events in one frame. Scrolling and layout changes are not selections.
+    pub fn set_selection(&mut self, selection: Option<Selection>) {
+        if self.selection != selection {
+            self.selection = selection;
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+        }
+    }
+    pub fn selection_revision(&self) -> u64 {
+        self.selection_revision
     }
     /// Adopt committed bounds before displaying any new selection or cursor.
     /// Clamp both endpoints independently to retain a reverse selection.
@@ -61,19 +74,19 @@ impl Position {
         self.bounds = bounds;
         self.top = self.top.clamp(self.first_row(), self.max_top(visible));
         if bounds.is_empty() {
-            self.selection = None;
+            self.set_selection(None);
             self.horizontal = 0.0;
             self.reveal_column = false;
             return;
         }
         let clamp = |byte: u64| byte.clamp(bounds.start(), bounds.end() - 1);
-        self.selection = Some(match self.selection {
+        self.set_selection(Some(match self.selection {
             Some(selection) => Selection {
                 anchor: clamp(selection.anchor),
                 cursor: clamp(selection.cursor),
             },
             None => Selection::single(bounds.start()),
-        });
+        }));
         // A newly nonempty document starts at its first real Byte.
         if previous.is_empty() {
             self.reveal(bounds.start(), visible);
@@ -124,21 +137,21 @@ impl Position {
         if !self.contains(byte) {
             return;
         }
-        self.selection = Some(Selection {
+        self.set_selection(Some(Selection {
             anchor: if extend {
                 self.selection.map_or(byte, |s| s.anchor)
             } else {
                 byte
             },
             cursor: byte,
-        });
+        }));
         self.reveal(byte, visible);
     }
     pub fn choose_selection(&mut self, selection: Selection, visible: u64) {
         if !self.contains(selection.anchor) || !self.contains(selection.cursor) {
             return;
         }
-        self.selection = Some(selection);
+        self.set_selection(Some(selection));
         self.reveal(selection.cursor, visible);
     }
     pub fn choose_range(&mut self, range: ByteRange, visible: u64) {
@@ -167,7 +180,7 @@ impl Position {
     }
     pub fn collapse(&mut self) {
         if let Some(s) = self.selection {
-            self.selection = Some(Selection::single(s.cursor))
+            self.set_selection(Some(Selection::single(s.cursor)))
         }
     }
     pub fn key(&mut self, m: Move, extend: bool, visible: u64) {

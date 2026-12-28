@@ -12,6 +12,7 @@ pub(super) struct Panel {
     replace_revision: u64,
     replace_validation: Option<(u64, u64, Message)>,
     replace_tab: Option<DocumentId>,
+    replace_tab_revision: u64,
     replace_key: Option<(EditTarget, u64, u64)>,
     pub(super) replace_pending: Option<u64>,
     discard_serial: Option<u64>,
@@ -64,12 +65,12 @@ impl App {
             && ctx.memory(|m| m.has_focus(self.replacement_id()))
     }
     pub(super) fn open_replace(&mut self) {
+        self.sync_replace_tab();
         if self.ws.edit_target().is_none() {
             return;
         }
         self.open_search();
         self.search.replace_open = true;
-        self.search.replace_tab = self.ws.active;
         self.search.replace_focus = self
             .ws
             .active_tab()
@@ -82,6 +83,8 @@ impl App {
         }
         self.search.replace_instance = self.search.replace_instance.wrapping_add(1);
         self.search.replacement.clear();
+        self.search.replace_focus = false;
+        self.paste_after_write = None;
         self.search.replace_plan = None;
         self.search.replace_validation = None;
         self.ws.retire_replace();
@@ -91,7 +94,17 @@ impl App {
         }
         self.ws.cancel_field_paste();
     }
+    pub(super) fn sync_replace_tab(&mut self) {
+        let revision = self.ws.tab_revision();
+        if self.search.replace_tab_revision != revision || self.search.replace_tab != self.ws.active
+        {
+            self.clear_replace();
+            self.search.replace_tab_revision = revision;
+            self.search.replace_tab = self.ws.active;
+        }
+    }
     pub(super) fn open_search(&mut self) {
+        self.sync_replace_tab();
         if self.ws.active_tab().is_some_and(|t| !t.invalid) {
             if !self.search.open {
                 self.search.instance = self.search.instance.wrapping_add(1)
@@ -244,13 +257,7 @@ impl App {
     }
     pub(super) fn search_window(&mut self, ctx: &egui::Context) {
         let l = self.ws.lang;
-        if self.search.replace_tab != self.ws.active {
-            self.clear_replace();
-            self.search.replace_tab = self.ws.active;
-            if let Some(t) = self.ws.active_tab_mut() {
-                t.search.revoke_replacement();
-            }
-        }
+        self.sync_replace_tab();
         if self.ws.active.is_none() {
             self.search.open = false
         }
@@ -553,14 +560,25 @@ impl App {
                                 if let Some((plan, n, _)) = &self.search.replace_plan {
                                     let p = plan.preview();
                                     ui.label(format!(
-                                        "{} · {} · {}",
+                                        "{} · {}",
                                         l.text("取代 HEX", "Replace HEX"),
                                         match t.format {
                                             bineditor_tool_core::Format::Binary => "BIN",
                                             _ => "Intel HEX",
-                                        },
-                                        l.text("目前記憶體內容", "Current memory contents")
+                                        }
                                     ));
+                                    ui.label(l.text("目前記憶體內容", "Current memory contents"));
+                                    ui.label(l.text(
+                                        "本次等長覆寫，後段位址不移動",
+                                        "Equal-length overwrite; no address shift",
+                                    ));
+                                    if t.format == bineditor_tool_core::Format::IntelHex {
+                                        ui.label(l.text(
+                                            "位址範圍及空缺不變",
+                                            "HEX bounds and gaps unchanged",
+                                        ));
+                                        ui.label(l.text("起始記錄不變", "Start records unchanged"));
+                                    }
                                     let excerpt = |text: &str| {
                                         let mut chars = text.chars();
                                         let mut shown: String = chars.by_ref().take(48).collect();

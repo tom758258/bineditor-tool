@@ -609,6 +609,7 @@ impl App {
         ctx.request_repaint();
     }
     fn execute(&mut self, command: Command, ctx: &egui::Context) {
+        self.sync_replace_tab();
         if self.modal() {
             return;
         }
@@ -3008,6 +3009,7 @@ impl App {
         } else {
             None
         };
+        self.sync_replace_tab();
         self.check_field_focus(&ctx);
         self.keys(&ctx);
         let previous = self.theme;
@@ -3015,6 +3017,7 @@ impl App {
             self.menu(ui, draft_at_press);
             self.tabs(ui)
         });
+        self.sync_replace_tab();
         // A released/canceled press cannot suppress a later, unrelated Undo.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.undo_draft_press = None;
@@ -3148,8 +3151,8 @@ impl App {
         }) {
             status_ui.label(tr!(
                 lang,
-                "後段位址 +1 · {}",
-                "Following addresses +1 · {}",
+                "格線插入：後段位址 +1 · {}",
+                "Grid insertion: Following addresses +1 · {}",
                 edit_dialog::hex_shift_warning(lang)
             ));
         }
@@ -3202,6 +3205,7 @@ impl App {
         }
         let correct_search = self.ws.poll(&ctx);
         self.poll_picker(&ctx);
+        self.sync_replace_tab();
         if correct_search.is_some_and(|id| self.ws.active == Some(id))
             && !self.modal()
             && focused
@@ -4315,7 +4319,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["取代 HEX 收起取代 搜尋格式 取代格式 長度不同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["取代 HEX 收起取代 搜尋格式 取代格式 長度不同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }

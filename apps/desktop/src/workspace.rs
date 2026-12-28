@@ -326,7 +326,7 @@ impl Tab {
             Placement::Resize(_) | Placement::Undo | Placement::Redo if result.changed => {
                 let end = self.position.bounds.end();
                 if self.position.bounds.is_empty() {
-                    self.position.selection = None;
+                    self.position.set_selection(None);
                 } else {
                     let start = result
                         .range
@@ -841,6 +841,7 @@ pub(crate) struct Workspace {
     pub active: Option<DocumentId>,
     next: u64,
     epoch: u64,
+    tab_revision: u64,
     opening: Option<Opening>,
     reading: Option<Reading>,
     edit_work: Option<EditWork>,
@@ -900,6 +901,9 @@ impl Workspace {
             })
             .collect()
     }
+    pub fn tab_revision(&self) -> u64 {
+        self.tab_revision
+    }
     pub fn switch(&mut self, id: DocumentId) {
         if self.active == Some(id) || !self.tabs.iter().any(|t| t.id == id) {
             return;
@@ -933,6 +937,7 @@ impl Workspace {
             old.demand = None;
         }
         self.active = Some(id);
+        self.tab_revision = self.tab_revision.wrapping_add(1);
         self.refresh_active();
     }
     pub fn retain_edit_focus(&mut self) {
@@ -2775,6 +2780,7 @@ impl Workspace {
                     self.tabs.remove(i);
                     if self.active == Some(id) {
                         self.active = None;
+                        self.tab_revision = self.tab_revision.wrapping_add(1);
                         self.epoch = self.epoch.wrapping_add(1);
                         if let Some(t) = self.tabs.get(i).or_else(|| self.tabs.last()) {
                             let id = t.id;
@@ -2788,7 +2794,9 @@ impl Workspace {
                     self.history.forget(t.core_id);
                 }
                 self.tabs.clear();
-                self.active = None;
+                if self.active.take().is_some() {
+                    self.tab_revision = self.tab_revision.wrapping_add(1);
+                }
                 self.epoch = self.epoch.wrapping_add(1);
                 self.queued = None;
                 self.format_prompt = None;
@@ -7070,6 +7078,126 @@ pub(crate) mod tests {
             w.submit_replace(w.edit_target().unwrap(), new_serial, new, n, &c)
                 .is_err()
         );
+    }
+    #[test]
+    fn replace_boundary_suspends_only_a_still_authorized_hit() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        for back in [false, true] {
+            for case in ["valid", "switched", "unlocated"] {
+                let mut w = Workspace::default();
+                let mut data = [0u8; 128];
+                data[1] = 0xaa;
+                if case == "unlocated" {
+                    data[3] = 0xaa;
+                }
+                let ap = tmp.file("boundary-a.bin", &data);
+                let bp = tmp.file("boundary-b.bin", &[0x55]);
+                open(&mut w, bp.clone(), OpenOptions::default(), &c);
+                let b = w.active.unwrap();
+                open(&mut w, ap.clone(), OpenOptions::default(), &c);
+                let a = w.active.unwrap();
+                w.active_tab_mut().unwrap().search.text = "AA".into();
+                w.active_tab_mut().unwrap().search.changed();
+                let request = if back {
+                    bineditor_tool_core::SearchRequest::Previous(127)
+                } else {
+                    bineditor_tool_core::SearchRequest::Next(0)
+                };
+                let q = w.query(request, 0).unwrap();
+                w.submit_search(q, None, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                let initial = w.active_tab().unwrap().search.replacement_hit().unwrap();
+                if case == "switched" {
+                    w.switch(b);
+                    w.switch(a);
+                }
+                if case == "unlocated" {
+                    let req = w.active_tab_mut().unwrap().step_request(back).unwrap();
+                    let q = w.query(req, 0).unwrap();
+                    w.submit_search(q, None, &c);
+                    w.active_tab_mut().unwrap().position.scroll(1, 1);
+                    pump(&mut w, &c, |w| !w.busy());
+                    assert!(
+                        w.active_tab()
+                            .unwrap()
+                            .search
+                            .status
+                            .get(Lang::En)
+                            .contains("cursor unchanged")
+                    );
+                }
+                let boundary = if case == "unlocated" { !back } else { back };
+                let req = w.active_tab_mut().unwrap().step_request(boundary).unwrap();
+                let q = w.query(req, 0).unwrap();
+                w.submit_search(q, None, &c);
+                assert!(w.active_tab().unwrap().search.replacement_hit().is_none());
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(
+                    w.active_tab().unwrap().search.replacement_hit().is_some(),
+                    case == "valid"
+                );
+                let accepted = w.start_replace(true, "BB".into(), &c).is_ok();
+                assert_eq!(accepted, case == "valid");
+                pump(&mut w, &c, |w| !w.busy());
+                if !accepted {
+                    let t = w.active_tab().unwrap();
+                    assert_eq!(t.version, 0);
+                    assert!(!t.modified());
+                    assert_eq!(t.cell(initial.start()), Cell::Data(0xaa));
+                    assert_eq!(w.history_summary().steps, 0);
+                    let q = w.query(request, 0).unwrap();
+                    w.submit_search(q, None, &c);
+                    pump(&mut w, &c, |w| !w.busy());
+                    assert_eq!(
+                        w.active_tab().unwrap().search.replacement_hit(),
+                        Some(initial)
+                    );
+                    w.start_replace(true, "BB".into(), &c).unwrap();
+                    pump(&mut w, &c, |w| !w.busy());
+                }
+                assert_eq!(
+                    w.active_tab().unwrap().cell(initial.start()),
+                    Cell::Data(0xbb)
+                );
+                assert_eq!(w.active_tab().unwrap().version, 1);
+                assert_eq!(w.history_summary().steps, 1);
+                assert_eq!(fs::read(ap).unwrap(), data);
+                assert_eq!(fs::read(bp).unwrap(), [0x55]);
+            }
+        }
+    }
+
+    #[test]
+    fn replace_pending_preview_rejects_selection_roundtrip_without_frame_observation() {
+        let c = egui::Context::default();
+        let tmp = Temp::new();
+        let path = tmp.file("selection-roundtrip.bin", &[0xfe, 0xaa]);
+        let mut w = Workspace::default();
+        open(&mut w, path.clone(), OpenOptions::default(), &c);
+        w.active_tab_mut().unwrap().search.text = "AA".into();
+        let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+        wait_for_edit_finished(&w);
+        // A→B→A selection changes before the next observer runs.
+        let t = w.active_tab_mut().unwrap();
+        let before = t.position.selection;
+        t.position.choose(1, false, 1);
+        t.position.choose(0, false, 1);
+        assert_eq!(t.position.selection, before);
+        pump(&mut w, &c, |w| !w.editing());
+        assert!(w.take_replace(serial).is_none());
+        assert_eq!(w.active_tab().unwrap().version, 0);
+        assert_eq!(w.history_summary().steps, 0);
+        let serial = w.start_replace(false, "BB".into(), &c).unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        let p = w.take_replace(serial).unwrap();
+        let n = w.replace_evictions(&p).unwrap();
+        w.submit_replace(w.edit_target().unwrap(), serial, p, n, &c)
+            .unwrap();
+        pump(&mut w, &c, |w| !w.editing());
+        assert_eq!(w.active_tab().unwrap().cell(1), Cell::Data(0xbb));
+        assert_eq!(w.history_summary().steps, 1);
+        assert_eq!(fs::read(path).unwrap(), [0xfe, 0xaa]);
     }
     #[test]
     fn replace_background_history_navigation_roundtrips_do_not_relocate() {
