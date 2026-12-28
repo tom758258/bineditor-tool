@@ -1380,3 +1380,162 @@ fn replace_mode_roundtrip_retires_preview_and_keeps_q() {
         assert_eq!(std::fs::read(h.temp.0.join("mode-preview.bin")).unwrap(),[0xfe,0xaa]);
     }
 }
+
+fn replacement_control(h: &mut EditUi, caption: &str) -> Pos2 {
+    let delta = if caption == "Replace all 2" { -55.0 } else { 55.0 };
+    for _ in 0..55 {
+        let out = h.frame(vec![]);
+        if status_readable_line(&out, caption).is_some() {
+            // Wait for the existing scroll motion before using a hit position.
+            for _ in 0..15 { h.frame(vec![]); }
+            if let Some(pos) = status_readable_line(&h.frame(vec![]), caption) { return pos; }
+        }
+        let title = *find_texts(&out, "Find HEX").last().unwrap();
+        h.frame(vec![
+            egui::Event::PointerMoved(title + egui::vec2(0.,110.)),
+            egui::Event::MouseWheel {
+                unit:egui::MouseWheelUnit::Point,
+                delta:egui::vec2(0.,delta),
+                phase:egui::TouchPhase::Move,
+                source:egui::MouseWheelSource::Unknown,
+                modifiers:Modifiers::NONE,
+            },
+        ]);
+    }
+    panic!("unreachable replacement control: {caption}")
+}
+
+fn settle_replacement(h:&mut EditUi) {
+    phase3b_wait(h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    h.frame(vec![]);
+}
+
+fn click_replacement_control(h:&mut EditUi,caption:&str) {
+    let pos=replacement_control(h,caption);
+    status_click(h,pos);
+    settle_replacement(h);
+}
+
+#[test]
+fn replace_step_and_held_action() {
+    // Both physical event orders, the earlier-frame step, and an ordinary
+    // click must share the same three operation boundaries.
+    for action in ["single","preview","confirm"] {
+        for back in [false,true] {
+            for order in ["click","split","key_first","release_first"] {
+                let mut h=EditUi::new();h.screen=egui::vec2(1280.,1050.);
+                let bytes=[0xaa,0,0xaa];
+                h.open("held.bin",&bytes,false);
+                h.key(Key::F,EditUi::ctrl(),None);h.frame(vec![]);
+                h.frame(vec![egui::Event::Text("AA".into())]);
+                for _ in 0..if back {2}else{1} {
+                    h.key(Key::F3,Modifiers::NONE,None);settle_replacement(&mut h);
+                }
+                let start=if back {2}else{0};let next=2-start;
+                assert_eq!(h.tab().search.replacement_hit(),Some(ByteRange::new(start,start+1).unwrap()));
+                h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);
+                h.frame(vec![egui::Event::Text("BB".into())]);
+                let mut old=None;
+                let caption=match action {
+                    "single"=>"Replace current match",
+                    "preview"=>"Preview replace all",
+                    _=>{
+                        click_replacement_control(&mut h,"Preview replace all");
+                        let plan=h.app.search.replace_plan.as_ref().unwrap();
+                        old=Some(plan.2);assert_eq!(plan.0.preview().hits,2);
+                        "Replace all 2"
+                    }
+                };
+                let pos=replacement_control(&mut h,caption);
+                let mods=Modifiers{shift:back,..Modifiers::NONE};
+                let mouse=|pressed,modifiers|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers};
+                let key=|pressed|egui::Event::Key{key:Key::F3,physical_key:Some(Key::F3),pressed,repeat:false,modifiers:mods};
+                h.frame(vec![egui::Event::PointerMoved(pos),mouse(true,Modifiers::NONE)]);
+                assert!(!h.app.ws.busy());assert_eq!(h.app.ws.history_summary().steps,0);
+                match order {
+                    "click"=>{h.frame(vec![mouse(false,Modifiers::NONE)]);}
+                    "split"=>{h.frame(vec![key(true)]);h.frame(vec![mouse(false,mods)]);}
+                    "key_first"=>{h.frame(vec![key(true),key(false),mouse(false,mods)]);}
+                    "release_first"=>{h.frame(vec![mouse(false,Modifiers::NONE),key(true)]);}
+                    _=>unreachable!(),
+                }
+                let sent=h.app.search.replace_pending.is_some();
+                let deferred=h.app.search.pending.is_some();
+                if order!="click" {h.frame(vec![key(false)]);}
+                settle_replacement(&mut h);
+                if order=="click" {
+                    if action=="preview" {
+                        assert_eq!(h.app.search.replace_plan.as_ref().unwrap().0.preview().hits,2);
+                        phase3b_data(&h,&bytes);assert_eq!(h.tab().content_version(),0);
+                        assert!(!h.tab().modified());assert_eq!(h.app.ws.history_summary().steps,0);
+                    } else {
+                        let expected=if action=="confirm" {[0xbb,0,0xbb]}else if back {[0xaa,0,0xbb]}else{[0xbb,0,0xaa]};
+                        phase3b_data(&h,&expected);assert_eq!(h.tab().content_version(),1);
+                        assert!(h.tab().modified());assert_eq!(h.app.ws.history_summary().steps,1);
+                    }
+                } else {
+                    phase3b_data(&h,&bytes);
+                    assert_eq!(h.tab().content_version(),0);assert_eq!(h.app.ws.history_summary().steps,0);assert!(!h.tab().modified());
+                    assert!(!sent && !deferred && h.app.search.replace_plan.is_none());
+                    assert!(h.app.ws.queued.is_none());
+                    assert_eq!(h.tab().search.replacement_hit(),Some(ByteRange::new(next,next+1).unwrap()));
+                    assert_eq!(h.tab().position.selection.unwrap().cursor,next);
+                    assert_eq!(h.app.search.replacement,"BB");
+                    // New explicit clicks still work; the old gesture cannot revive.
+                    for _ in 0..3 {h.frame(vec![]);}
+                    phase3b_data(&h,&bytes);
+                    assert_eq!(h.app.ws.history_summary().steps,0);
+                    if action=="single" {
+                        click_replacement_control(&mut h,"Replace current match");
+                        phase3b_data(&h,&if back {[0xbb,0,0xaa]}else{[0xaa,0,0xbb]});
+                    } else {
+                        click_replacement_control(&mut h,"Preview replace all");
+                        let p=h.app.search.replace_plan.as_ref().unwrap();assert_ne!(Some(p.2),old);assert_eq!(p.0.preview().hits,2);
+                        assert_eq!(h.tab().content_version(),0);assert_eq!(h.app.ws.history_summary().steps,0);
+                        click_replacement_control(&mut h,"Replace all 2");
+                        phase3b_data(&h,&[0xbb,0,0xbb]);
+                    }
+                    assert_eq!(h.tab().content_version(),1);assert_eq!(h.app.ws.history_summary().steps,1);
+                    assert!(h.tab().modified());assert!(h.tab().search.replacement_hit().is_none());
+                    assert!(h.app.search.replace_plan.is_none());
+                }
+                assert_eq!(h.app.search.replacement,"BB");
+                assert_eq!(std::fs::read(h.temp.0.join("held.bin")).unwrap(),bytes);
+                eprintln!("{action} reverse={back} order={order} PASS");
+            }
+        }
+    }
+}
+
+#[test]
+fn replace_step_boundary_and_unrouted_modifier_control() {
+    // Shift+F3 before address zero is a routed step with no query to dispatch.
+    // Ctrl/Alt+F3 do not generate a step and must not newly block a normal click.
+    for (step,mods) in [
+        (true,Modifiers{shift:true,..Modifiers::NONE}),
+        (false,Modifiers{ctrl:true,command:true,..Modifiers::NONE}),
+        (false,Modifiers{alt:true,..Modifiers::NONE}),
+    ] {
+        let mut h=EditUi::new();h.screen=egui::vec2(1280.,1050.);
+        h.open("boundary-held.bin",&[0xaa],false);
+        h.key(Key::F,EditUi::ctrl(),None);h.frame(vec![]);h.frame(vec![egui::Event::Text("AA".into())]);
+        h.key(Key::F3,Modifiers::NONE,None);settle_replacement(&mut h);
+        h.key(Key::H,EditUi::ctrl(),None);h.frame(vec![]);h.frame(vec![egui::Event::Text("BB".into())]);
+        let pos=replacement_control(&mut h,"Replace current match");
+        let mouse=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+        let key=|pressed|egui::Event::Key{key:Key::F3,physical_key:Some(Key::F3),pressed,repeat:false,modifiers:mods};
+        h.frame(vec![egui::Event::PointerMoved(pos),mouse(true)]);
+        h.frame(vec![mouse(false),key(true),key(false)]);settle_replacement(&mut h);
+        if step {
+            phase3b_data(&h,&[0xaa]);assert_eq!(h.app.ws.history_summary().steps,0);assert_eq!(h.tab().content_version(),0);
+            assert!(!h.tab().modified());assert!(h.app.ws.queued.is_none());
+            assert!(h.tab().search.status.get(Lang::En).contains("No previous"));
+            assert_eq!(h.tab().search.replacement_hit(),Some(ByteRange::new(0,1).unwrap()));
+            click_replacement_control(&mut h,"Replace current match");
+        }
+        phase3b_data(&h,&[0xbb]);assert_eq!(h.app.ws.history_summary().steps,1);assert_eq!(h.tab().content_version(),1);
+        assert!(h.tab().modified());assert_eq!(h.app.search.replacement,"BB");
+        assert_eq!(std::fs::read(h.temp.0.join("boundary-held.bin")).unwrap(),[0xaa]);
+    }
+}

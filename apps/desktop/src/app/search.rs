@@ -513,7 +513,10 @@ impl App {
                                 "Work in progress. Retry when finished.",
                             ));
                         }
+                        // A step already routed in this frame takes priority over
+                        // an unaccepted replacement gesture, regardless of event order.
                         let enabled = available
+                            && self.search.step.is_none()
                             && valid
                             && can_submit
                             && !s.stale
