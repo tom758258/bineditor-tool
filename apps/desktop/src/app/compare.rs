@@ -10,6 +10,21 @@ pub(super) struct PairDraft {
     bases: [String; 2],
     pub suspended: bool,
     error: Option<Message>,
+    edit_epoch: u64,
+}
+// A pointer press is a request for the original comparison target, not for
+// whichever source, list or pane happens to occupy the same widget on release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct Gesture {
+    page: DocumentId,
+    revision: u64,
+    side: usize,
+    selection: u64,
+    manual: u64,
+    tabs: u64,
+    focus: u64,
+    input: u64,
+    priority: bool,
 }
 #[derive(Default)]
 pub(super) struct Panel {
@@ -20,11 +35,42 @@ pub(super) struct Panel {
     page_epoch: u64,
     suppress_pointer: bool,
     nav_priority: bool,
+    input_epoch: u64,
     pub(super) search_open: bool,
     search_focus: bool,
     hover: Option<(usize, u64)>,
 }
 impl App {
+    pub(super) fn begin_comparison_frame(&mut self) {
+        self.comparison_ui.key = None;
+        self.comparison_ui.nav_priority = false;
+    }
+    pub(super) fn compare_gesture(&self) -> Option<Gesture> {
+        let c = self
+            .ws
+            .comparison()
+            .filter(|_| self.ws.comparison_active())?;
+        Some(Gesture {
+            page: c.page_id,
+            revision: c.revision(),
+            side: c.view.side,
+            selection: c.view.selection_epoch,
+            manual: c.view.manual_epoch,
+            tabs: self.ws.tab_revision(),
+            focus: self.gesture_epoch,
+            input: self.comparison_ui.input_epoch,
+            priority: self.comparison_ui.nav_priority,
+        })
+    }
+    // Advancing the scope revokes a held pointer even when a key is
+    // processed in an earlier frame, or reaches a navigation boundary.
+    fn compare_keyboard_priority(&mut self) {
+        self.comparison_ui.nav_priority = true;
+        self.comparison_ui.input_epoch = self.comparison_ui.input_epoch.wrapping_add(1);
+    }
+    pub(super) fn compare_pointer_allowed(&self) -> bool {
+        !self.comparison_ui.nav_priority
+    }
     pub(super) fn open_pair(&mut self, preselected: Option<DocumentId>) {
         let old = self
             .ws
@@ -54,6 +100,7 @@ impl App {
             bases,
             suspended: false,
             error: None,
+            edit_epoch: 0,
         });
     }
     pub(super) fn pair_window(&mut self, ctx: &egui::Context) {
@@ -81,6 +128,7 @@ impl App {
         let mut cancel_incumbent = None;
         let mut cancel = false;
         let mut open = None;
+        let original_ids = d.ids;
         for i in 0..2 {
             if d.ids[i].is_some_and(|id| !self.ws.tabs.iter().any(|t| t.id == id)) {
                 d.ids[i] = None;
@@ -97,6 +145,9 @@ impl App {
                 .iter()
                 .find(|t| Some(t.id) != d.ids[0])
                 .map(|t| t.id);
+        }
+        if original_ids != d.ids {
+            d.edit_epoch = d.edit_epoch.wrapping_add(1);
         }
         egui::Modal::new(Id::unique((
             "comparison-pair",
@@ -135,6 +186,7 @@ impl App {
                                     d.ids[side] = Some(t.id);
                                     d.bases[side] = "0".into();
                                     d.error = None;
+                                    d.edit_epoch = d.edit_epoch.wrapping_add(1);
                                 }
                             }
                         });
@@ -168,7 +220,9 @@ impl App {
                                     "BIN 比較基址 (HEX Byte)",
                                     "BIN comparison base (HEX Byte)",
                                 ));
-                                edit_dialog::singleline(ui, &mut d.bases[side]);
+                                if edit_dialog::singleline(ui, &mut d.bases[side]).changed() {
+                                    d.edit_epoch = d.edit_epoch.wrapping_add(1);
+                                }
                             });
                         } else {
                             ui.label(lang.text("絕對位址", "Absolute addresses"));
@@ -179,39 +233,52 @@ impl App {
             if ui.button(lang.text("交換 A / B", "Swap A / B")).clicked() {
                 d.ids.swap(0, 1);
                 d.bases.swap(0, 1);
+                d.edit_epoch = d.edit_epoch.wrapping_add(1);
             }
             if let Some(e) = &d.error {
                 ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
             ui.horizontal_wrapped(|ui| {
                 let ready = d.ids[0].is_some() && d.ids[1].is_some() && d.ids[0] != d.ids[1];
-                if let Some(incumbent) = self.ws.incumbent() {
-                    confirm = ui
-                        .add_enabled(
-                            ready && !self.ime && self.ws.queued.is_none(),
-                            egui::Button::new(lang.text("等待後比較", "Wait then compare")),
-                        )
-                        .clicked();
-                    if ui
-                        .add_enabled(
-                            ready && !self.ime && self.ws.can_replace(),
-                            egui::Button::new(
-                                lang.text("取消目前，再比較", "Cancel current then compare"),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        confirm = true;
-                        cancel_incumbent = Some(incumbent);
+                let incumbent = self.ws.incumbent();
+                let action_scope = (
+                    "pair-accept",
+                    self.comparison_ui.pair_serial,
+                    d.edit_epoch,
+                    incumbent,
+                    self.ws.queued.as_ref().map(|q| q.serial),
+                    self.ws.tab_revision(),
+                    self.gesture_epoch,
+                );
+                ui.push_id(action_scope, |ui| {
+                    if let Some(incumbent) = incumbent {
+                        confirm = ui
+                            .add_enabled(
+                                ready && !self.ime && self.ws.queued.is_none(),
+                                egui::Button::new(lang.text("等待後比較", "Wait then compare")),
+                            )
+                            .clicked();
+                        if ui
+                            .add_enabled(
+                                ready && !self.ime && self.ws.can_replace(),
+                                egui::Button::new(
+                                    lang.text("取消目前，再比較", "Cancel current then compare"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                            cancel_incumbent = Some(incumbent);
+                        }
+                    } else {
+                        confirm = ui
+                            .add_enabled(
+                                ready && !self.ime,
+                                egui::Button::new(lang.text("開始比較", "Start comparison")),
+                            )
+                            .clicked();
                     }
-                } else {
-                    confirm = ui
-                        .add_enabled(
-                            ready && !self.ime,
-                            egui::Button::new(lang.text("開始比較", "Start comparison")),
-                        )
-                        .clicked();
-                }
+                });
 
                 if ui
                     .button(lang.text("開啟其他檔案", "Open other file"))
@@ -279,7 +346,14 @@ impl App {
         let l = self.ws.lang;
         let mut answer = None;
         let incumbent = self.ws.comparison_pending();
-        egui::Modal::new(Id::unique(("comparison-wait", incumbent))).show(ctx, |ui| {
+        egui::Modal::new(Id::unique((
+            "comparison-wait",
+            incumbent,
+            self.ws.incumbent(),
+            self.ws.queued.as_ref().map(|q| q.serial),
+            self.gesture_epoch,
+        )))
+        .show(ctx, |ui| {
             ui.heading(l.text("工作進行中", "Work in progress"));
             for (_, label) in self.ws.work_labels(None).0 {
                 ui.label(label);
@@ -481,7 +555,6 @@ impl App {
             })
     }
     pub(super) fn compare_keys(&mut self, ctx: &egui::Context, events: &[egui::Event]) {
-        self.comparison_ui.nav_priority = false;
         let Some(c) = self.ws.comparison() else {
             return;
         };
@@ -520,11 +593,45 @@ impl App {
             })
             .collect::<Vec<_>>();
         if self.fresh_escape(ctx) {
+            self.compare_keyboard_priority();
             if self.comparison_ui.search_open {
                 self.comparison_ui.search_open = false;
                 self.focus_grid = true
             } else {
                 self.comparison_ui.key = Some((id, side, revision, manual, Command::CompareReturn))
+            }
+            return;
+        }
+        // Page/target-changing keys own the frame before any queued
+        // navigation or held comparison command. Select by purpose rather
+        // than the event array ordering. Opposite cycle keys cancel each
+        // other, and never fall back to an older pointer action.
+        let transition = |key| {
+            keys.iter()
+                .any(|(k, r, m)| *k == key && !*r && m.ctrl && !m.shift)
+        };
+        let cycles = keys
+            .iter()
+            .filter(|(k, r, m)| *k == Key::Tab && !*r && m.ctrl)
+            .map(|(_, _, m)| m.shift);
+        let directions = cycles.collect::<Vec<_>>();
+        if transition(Key::W) || !directions.is_empty() || transition(Key::M) {
+            self.compare_keyboard_priority();
+            let command = if transition(Key::W) {
+                Some(Command::Close(Close::Page(id)))
+            } else if let Some(&back) = directions.first() {
+                directions
+                    .iter()
+                    .all(|&b| b == back)
+                    .then_some(Command::Cycle(back))
+            } else {
+                Some(Command::ComparePick)
+            };
+            self.comparison_ui.key = command.map(|cmd| (id, side, revision, manual, cmd));
+            for &(k, r, m) in &keys {
+                if !r && m.ctrl && matches!(k, Key::Tab | Key::W | Key::M) {
+                    ctx.input_mut(|i| i.consume_key(m, k));
+                }
             }
             return;
         }
@@ -539,7 +646,7 @@ impl App {
             .map(|(_, _, m)| m.shift)
             .collect::<Vec<_>>();
         if !f7.is_empty() || !f3.is_empty() {
-            self.comparison_ui.nav_priority = true;
+            self.compare_keyboard_priority();
             let (v, diff) = if !f7.is_empty() {
                 (f7, true)
             } else {
@@ -562,9 +669,6 @@ impl App {
         }
         for (k, repeat, m) in keys {
             let action = match (k, m.ctrl, m.shift, repeat) {
-                (Key::Tab, true, back, false) => Some(Command::Cycle(back)),
-                (Key::W, true, false, false) => Some(Command::Close(Close::Page(id))),
-                (Key::M, true, false, false) => Some(Command::ComparePick),
                 (Key::F, true, false, false) => Some(Command::Find),
                 (Key::G, true, false, false) => Some(Command::Jump),
                 (Key::G, true, true, false) => Some(Command::Range),
@@ -602,12 +706,6 @@ impl App {
                     ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 }
                 ctx.input_mut(|i| i.consume_key(m, k));
-                if matches!(
-                    action,
-                    Some(Command::Cycle(_) | Command::Close(_) | Command::ComparePick)
-                ) {
-                    self.comparison_ui.nav_priority = true;
-                }
                 self.comparison_ui.key = action.map(|a| (id, side, revision, manual, a));
                 return;
             }
@@ -636,26 +734,33 @@ impl App {
         {
             self.execute(command, ctx)
         }
-        self.comparison_ui.nav_priority = false;
-    }
-    pub(super) fn compare_menu_suppressed(&self, command: Command) -> bool {
-        self.ws.comparison_active()
-            && self.comparison_ui.nav_priority
-            && matches!(
-                command,
-                Command::CompareDifference(_)
-                    | Command::Step(_)
-                    | Command::Copy
-                    | Command::All
-                    | Command::Jump
-                    | Command::Range
-                    | Command::Find
-                    | Command::Context
-            )
+        // Keep priority until the next frame, including when a deferred key
+        // was dispatched before rendering the remainder of this frame.
     }
     pub(super) fn compare_toolbar(&mut self, ui: &mut egui::Ui) -> Option<Command> {
         let l = self.ws.lang;
         let mut command = None;
+        let scope = self.compare_gesture();
+        let allowed = self.compare_pointer_allowed();
+        // A scoped button is a child Ui, so egui's horizontal_wrapped layout
+        // cannot know its size until the child is complete. Move to the next
+        // row before creating it instead of wrapping the label to individual
+        // glyphs or leaving an inaccessible control off the right edge.
+        let prepare_button = |ui: &mut egui::Ui, label: &str| {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let text = ui.fonts_mut(|f| {
+                f.layout_no_wrap(label.into(), font, egui::Color32::WHITE)
+                    .size()
+                    .x
+            });
+            let width =
+                (text + 2. * ui.spacing().button_padding.x).max(ui.spacing().interact_size.x) + 2.;
+            if ui.available_size_before_wrap().x < width
+                && ui.next_widget_position().x > ui.max_rect().left() + 1.
+            {
+                ui.end_row();
+            }
+        };
         for (label, c, enabled) in [
             (
                 l.text("返回編輯", "Return to editing"),
@@ -688,32 +793,34 @@ impl App {
                 true,
             ),
         ] {
-            let scope = self.ws.comparison().map(|c| {
-                (
-                    c.page_id,
-                    c.revision(),
-                    c.view.side,
-                    c.view.selection_epoch,
-                    self.ws.tab_revision(),
-                    self.gesture_epoch,
-                )
-            });
+            prepare_button(ui, label);
             if ui
                 .push_id((scope, label), |ui| {
-                    ui.add_enabled(enabled, egui::Button::new(label))
+                    ui.add_enabled(
+                        enabled && allowed,
+                        egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend),
+                    )
                 })
                 .inner
                 .clicked()
-                && !self.compare_menu_suppressed(c)
+                && allowed
             {
                 command = Some(c)
             }
         }
+        prepare_button(ui, l.text("搜尋 HEX", "Find HEX"));
         if ui
-            .button(l.text("搜尋 HEX", "Find HEX"))
-            .on_hover_text("Ctrl+F")
+            .push_id((scope, "find"), |ui| {
+                ui.add_enabled(
+                    allowed,
+                    egui::Button::new(l.text("搜尋 HEX", "Find HEX"))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                )
+                .on_hover_text("Ctrl+F")
+            })
+            .inner
             .clicked()
-            && !self.compare_menu_suppressed(Command::Find)
+            && allowed
         {
             command = Some(Command::Find);
         }
@@ -727,12 +834,14 @@ impl App {
             self.comparison_ui.suppress_pointer =
                 ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
         }
-        let interactive = interactive && !self.comparison_ui.suppress_pointer;
+        let interactive =
+            interactive && !self.comparison_ui.suppress_pointer && self.compare_pointer_allowed();
         if self.comparison_ui.suppress_pointer && !ui.input(|i| i.pointer.any_down()) {
             self.comparison_ui.suppress_pointer = false;
         }
         let l = self.ws.lang;
         let ctx = ui.ctx().clone();
+        let scope = self.compare_gesture();
         let c = self.ws.comparison().unwrap();
         let (side, revision) = (c.view.side, c.revision());
         let mut action = None;
@@ -743,37 +852,42 @@ impl App {
         );
         let mut view = c.view.clone();
         view.show_differences = self.ws.compare_valid();
-        ui.horizontal_wrapped(|ui| {
-            for s in 0..2 {
-                if ui
-                    .add_enabled(
-                        interactive,
-                        egui::Button::new(if s == 0 { "A" } else { "B" }).selected(view.side == s),
-                    )
-                    .clicked()
-                {
-                    view.set_side(s);
-                }
-            }
-            ui.label(l.text("唯讀", "Read-only"));
-            egui::ComboBox::from_id_salt("compare-address-unit")
-                .selected_text(format!("{} B", view.unit.bytes()))
-                .show_ui(ui, |ui| {
-                    for (unit, label) in unit_options(l) {
-                        ui.selectable_value(&mut view.unit, unit, label);
+        ui.push_id(("comparison-controls", scope), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for s in 0..2 {
+                    if ui
+                        .add_enabled(
+                            interactive,
+                            egui::Button::new(if s == 0 { "A" } else { "B" })
+                                .selected(view.side == s),
+                        )
+                        .clicked()
+                    {
+                        view.set_side(s);
                     }
-                });
-            if c.needs_retry
-                && ui
-                    .add_enabled(
-                        interactive,
-                        egui::Button::new(l.text("重新比較", "Compare again")),
-                    )
-                    .clicked()
-            {
-                action = Some(Command::ComparePick)
-            }
-            ui.label(c.status.get(l));
+                }
+                ui.label(l.text("唯讀", "Read-only"));
+                egui::ComboBox::from_id_salt("compare-address-unit")
+                    .selected_text(format!("{} B", view.unit.bytes()))
+                    .show_ui(ui, |ui| {
+                        for (unit, label) in unit_options(l) {
+                            ui.selectable_value(&mut view.unit, unit, label);
+                        }
+                    });
+                if c.needs_retry
+                    && ui
+                        .add_enabled(
+                            interactive,
+                            egui::Button::new(l.text("重新比較", "Compare again")),
+                        )
+                        .clicked()
+                {
+                    action = Some(Command::ComparePick)
+                }
+                let status = c.status.get(l);
+                ui.add(egui::Label::new(status).truncate())
+                    .on_hover_text(status);
+            })
         });
         for (s, id) in c.pair.ids.into_iter().enumerate() {
             if let Some(t) = self.ws.tabs.iter().find(|t| t.id == id) {
@@ -796,13 +910,40 @@ impl App {
         }
         let mut flip = None;
         let mut locate = None;
+        self.comparison_ui.grid.options = self.view.clone();
+        let min_grid = self.comparison_ui.grid.minimum_height(ui, &view);
+
         if c.list_open {
+            let panel_max = ((ui.available_height() - min_grid - 8.)
+                .min(ui.available_height() * 0.55))
+            .max(60.);
             egui::Panel::bottom("difference-list")
                 .resizable(true)
-                .min_size(70.)
-                .default_size(125.)
-                .max_size(ui.available_height() * 0.55)
+                .min_size(60.)
+                .default_size(
+                    (if ui.available_height() < 350. {
+                        60_f32
+                    } else {
+                        125_f32
+                    })
+                    .min(panel_max),
+                )
+                .max_size(panel_max)
                 .show(ui, |ui| {
+                    // Own precisely the allocated panel rectangle. The
+                    // header and scrolling body must not expand its min_rect:
+                    // on a short window that would relocate the bottom panel
+                    // outside the parent and leave the list occluded.
+                    let rect = ui.available_rect_before_wrap();
+                    ui.allocate_space(rect.size());
+                    let mut body = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("difference-list-body")
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    body.shrink_clip_rect(rect);
+                    let ui = &mut body;
                     let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
                     let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
                     ui.horizontal_wrapped(|ui| {
@@ -819,56 +960,52 @@ impl App {
                                     total
                                 )
                             });
-                            if ui
-                                .add_enabled(
-                                    interactive && offset > 0,
-                                    egui::Button::new(l.text("上一頁", "Previous page")),
-                                )
-                                .clicked()
-                            {
-                                flip = Some(true)
-                            }
-                            if ui
-                                .add_enabled(
-                                    interactive && offset.saturating_add(200) < total,
-                                    egui::Button::new(l.text("下一頁", "Next page")),
-                                )
-                                .clicked()
-                            {
-                                flip = Some(false)
-                            }
+                            ui.push_id(("difference-page-controls", scope, offset), |ui| {
+                                for (back, enabled, label) in [
+                                    (true, offset > 0, l.text("上一頁", "Previous page")),
+                                    (
+                                        false,
+                                        offset.saturating_add(200) < total,
+                                        l.text("下一頁", "Next page"),
+                                    ),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            interactive && enabled,
+                                            egui::Button::new(label),
+                                        )
+                                        .clicked()
+                                    {
+                                        flip = Some(back);
+                                    }
+                                }
+                            });
                         }
                     });
                     if let Some((offset, ranges)) = current {
+                        let list_height = ui.available_height().max(0.);
                         egui::ScrollArea::vertical()
+                            .max_height(list_height)
+                            .auto_shrink([false, false])
                             .id_salt(("compare-page", revision, offset))
                             .show_rows(ui, 18., ranges.len(), |ui, rows| {
                                 for i in rows {
                                     let r = ranges[i];
                                     let rank = offset + i as u64;
                                     if ui
-                                        .push_id(
-                                            (
-                                                revision,
-                                                offset,
-                                                rank,
-                                                view.side,
-                                                view.selection_epoch,
-                                            ),
-                                            |ui| {
-                                                ui.add_enabled(
-                                                    interactive,
-                                                    egui::Button::new(format!(
-                                                        "{}   0x{:X} – 0x{:X}   {} B",
-                                                        rank + 1,
-                                                        r.start(),
-                                                        r.end() - 1,
-                                                        r.len()
-                                                    ))
-                                                    .selected(c.last_rank() == Some(rank)),
-                                                )
-                                            },
-                                        )
+                                        .push_id((scope, offset, rank), |ui| {
+                                            ui.add_enabled(
+                                                interactive,
+                                                egui::Button::new(format!(
+                                                    "{}   0x{:X} – 0x{:X}   {} B",
+                                                    rank + 1,
+                                                    r.start(),
+                                                    r.end() - 1,
+                                                    r.len()
+                                                ))
+                                                .selected(c.last_rank() == Some(rank)),
+                                            )
+                                        })
                                         .inner
                                         .clicked()
                                     {
@@ -879,7 +1016,6 @@ impl App {
                     }
                 });
         }
-        self.comparison_ui.grid.options = self.view.clone();
         let focus = interactive && std::mem::take(&mut self.focus_grid);
         let output = self.comparison_ui.grid.draw(
             l,
@@ -948,7 +1084,10 @@ impl App {
                     ),
                 ] {
                     if ui
-                        .add_enabled(interactive && allowed, egui::Button::new(label))
+                        .push_id((scope, label), |ui| {
+                            ui.add_enabled(interactive && allowed, egui::Button::new(label))
+                        })
+                        .inner
                         .clicked()
                     {
                         context = Some(cmd);
@@ -961,7 +1100,7 @@ impl App {
         self.ws.compare_changed_manually(old.0, old.1, old.2);
         let changed = side != self.ws.comparison().unwrap().view.side
             || old.0 != self.ws.comparison().unwrap().view.selection_epoch;
-        if interactive && !changed && !self.comparison_ui.nav_priority {
+        if interactive && !changed && self.compare_pointer_allowed() {
             if let Some(back) = flip {
                 self.ws.compare_flip(back, &ctx)
             }
@@ -972,7 +1111,7 @@ impl App {
                 self.execute(c, &ctx)
             }
         }
-        if action.is_some() {
+        if interactive && !changed && self.compare_pointer_allowed() && action.is_some() {
             self.ws.compare_retry(&ctx)
         }
     }
@@ -985,8 +1124,8 @@ impl App {
         let mut query = None;
         let mut page = None;
         let mut locate = None;
-        let can_query = !self.modal() && !self.ime;
-        let tab_epoch = self.ws.tab_revision();
+        let can_query = !self.modal() && !self.ime && self.compare_pointer_allowed();
+        let scope = self.compare_gesture();
         let Some(c) = self.ws.comparison.as_mut() else {
             return;
         };
@@ -1021,85 +1160,109 @@ impl App {
                     c.view.hits[side] = None;
                 }
                 let valid = !s.stale_scope && hex_pattern_length(&s.text).is_ok();
-                ui.horizontal(|ui| {
-                    if ui
-                        .radio(s.fixed.is_none(), l.text("全檔", "All bytes"))
-                        .clicked()
-                    {
-                        s.fixed = None;
-                        s.stale_scope = false;
-                        s.changed();
-                        c.view.hits[side] = None;
-                    }
-                    if ui
-                        .add_enabled(
-                            target.is_some(),
-                            egui::Button::new(l.text("固定選區", "Fixed selection"))
-                                .selected(s.fixed.is_some()),
-                        )
-                        .clicked()
-                    {
-                        s.fixed = target;
-                        s.stale_scope = false;
-                        s.changed();
-                        c.view.hits[side] = None;
-                    }
+                let selector_scope = (scope, s.gesture_revision());
+                ui.push_id(("search-scope", selector_scope), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                can_query,
+                                egui::RadioButton::new(
+                                    s.fixed.is_none(),
+                                    l.text("全檔", "All bytes"),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            s.fixed = None;
+                            s.stale_scope = false;
+                            s.changed();
+                            c.view.hits[side] = None;
+                        }
+                        if ui
+                            .add_enabled(
+                                can_query && target.is_some(),
+                                egui::Button::new(l.text("固定選區", "Fixed selection"))
+                                    .selected(s.fixed.is_some()),
+                            )
+                            .clicked()
+                        {
+                            s.fixed = target;
+                            s.stale_scope = false;
+                            s.changed();
+                            c.view.hits[side] = None;
+                        }
+                    })
                 });
                 if let Some(r) = s.fixed {
                     ui.label(format!("0x{:X} – 0x{:X}", r.start(), r.end() - 1));
                 }
-                ui.horizontal_wrapped(|ui| {
-                    for (text, command) in [
-                        (l.text("上一筆", "Previous"), Command::Step(true)),
-                        (l.text("下一筆", "Next"), Command::Step(false)),
-                    ] {
+                let query_scope = (
+                    scope,
+                    s.gesture_revision(),
+                    s.hit.map(|r| (r.start(), r.end())),
+                );
+                ui.push_id(("search-commands", query_scope), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (text, command) in [
+                            (l.text("上一筆", "Previous"), Command::Step(true)),
+                            (l.text("下一筆", "Next"), Command::Step(false)),
+                        ] {
+                            if ui
+                                .add_enabled(can_query && valid, egui::Button::new(text))
+                                .clicked()
+                            {
+                                query = Some(command)
+                            }
+                        }
                         if ui
-                            .add_enabled(can_query && valid, egui::Button::new(text))
+                            .add_enabled(
+                                can_query && valid,
+                                egui::Button::new(l.text("列出全部", "List all")),
+                            )
                             .clicked()
                         {
-                            query = Some(command)
+                            query = Some(Command::Find)
                         }
-                    }
-                    if ui
-                        .add_enabled(
-                            can_query && valid,
-                            egui::Button::new(l.text("列出全部", "List all")),
-                        )
-                        .clicked()
-                    {
-                        query = Some(Command::Find)
-                    }
+                    })
                 });
                 ui.label(s.status.get(lang));
                 if let Some(list) = s.list.as_ref() {
-                    ui.horizontal(|ui| {
-                        for (label, a) in [
-                            (l.text("首頁", "First"), crate::workspace::PageAction::First),
-                            (
-                                l.text("上一頁", "Previous page"),
-                                crate::workspace::PageAction::Back,
-                            ),
-                            (
-                                l.text("下一頁", "Next page"),
-                                crate::workspace::PageAction::More,
-                            ),
-                            (l.text("末頁", "Last"), crate::workspace::PageAction::Last),
-                        ] {
-                            if ui.button(label).clicked() {
-                                page = Some(a)
-                            }
-                        }
-                        ui.label(format!(
-                            "{}/{} · {}",
-                            list.offset / 128 + 1,
-                            if list.total == 0 {
-                                1
-                            } else {
-                                (list.total - 1) / 128 + 1
-                            },
-                            list.total
-                        ));
-                    });
+                    ui.push_id(
+                        ("search-page-controls", query_scope, list.id, list.offset),
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                for (label, a) in [
+                                    (l.text("首頁", "First"), crate::workspace::PageAction::First),
+                                    (
+                                        l.text("上一頁", "Previous page"),
+                                        crate::workspace::PageAction::Back,
+                                    ),
+                                    (
+                                        l.text("下一頁", "Next page"),
+                                        crate::workspace::PageAction::More,
+                                    ),
+                                    (l.text("末頁", "Last"), crate::workspace::PageAction::Last),
+                                ] {
+                                    if ui
+                                        .add_enabled(can_query, egui::Button::new(label))
+                                        .clicked()
+                                    {
+                                        page = Some(a)
+                                    }
+                                }
+                                ui.label(format!(
+                                    "{}/{} · {}",
+                                    list.offset / 128 + 1,
+                                    if list.total == 0 {
+                                        1
+                                    } else {
+                                        (list.total - 1) / 128 + 1
+                                    },
+                                    list.total
+                                ));
+                            })
+                        },
+                    );
                     egui::ScrollArea::vertical()
                         .id_salt((origin, list.id))
                         .max_height(180.)
@@ -1107,22 +1270,15 @@ impl App {
                             for i in rows {
                                 if let Some(at) = list.starts[i].checked_add(c.pair.bases[side])
                                     && ui
-                                        .push_id(
-                                            (
-                                                origin,
-                                                list.id,
-                                                i,
-                                                c.view.selection_epoch,
-                                                tab_epoch,
-                                                self.gesture_epoch,
-                                            ),
-                                            |ui| {
-                                                ui.button(format!(
+                                        .push_id((query_scope, list.id, i), |ui| {
+                                            ui.add_enabled(
+                                                can_query,
+                                                egui::Button::new(format!(
                                                     "{} · 0x{at:X}",
                                                     list.offset + i as u64 + 1
-                                                ))
-                                            },
-                                        )
+                                                )),
+                                            )
+                                        })
                                         .inner
                                         .clicked()
                                 {
@@ -1138,7 +1294,8 @@ impl App {
             .ws
             .comparison()
             .is_some_and(|c| (c.page_id, c.revision(), c.view.side) == origin)
-            && !self.comparison_ui.nav_priority
+            && self.compare_pointer_allowed()
+            && self.compare_gesture() == scope
             && open
         {
             if let Some(command) = query {

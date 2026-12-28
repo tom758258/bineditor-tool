@@ -318,6 +318,13 @@ impl CompareGrid {
     pub fn reset(&mut self) {
         self.drag = None;
     }
+    /// Reserve one complete data row (HEX, ASCII when enabled, address,
+    /// pane title and headers) on *both* sides before a sibling panel uses
+    /// the remaining height. Uses exactly the drawing geometry below.
+    pub fn minimum_height(&self, ui: &egui::Ui, view: &CompareView) -> f32 {
+        let g = GridGeometry::measure(ui, view, &self.options, &FontId::monospace(14.0));
+        g.minimum_height(view.stacked)
+    }
     pub fn draw(
         &mut self,
         lang: Lang,
@@ -328,46 +335,28 @@ impl CompareGrid {
     ) -> GridOutput {
         let before = (view.top, view.horizontal, view.selection_epoch);
         let font = FontId::monospace(14.0);
-        let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(7.0);
-        let unit = view.unit.bytes();
-        let digits = format!("{:X}", view.union_bounds().end().saturating_sub(1) / unit)
-            .len()
-            .max(8);
-        let left = (digits as f32 + 2.) * cw + 6.;
-        // A narrower pane drops spare padding first, then moves ASCII below.
-        let available = ui.available_size_before_wrap();
-        let spacing = 6.;
-        let width = if view.stacked {
-            available.x
-        } else {
-            (available.x - spacing) * 0.5
-        }
-        .max(1.);
-        let height = if view.stacked {
-            (available.y - 24. - spacing) * 0.5
-        } else {
-            available.y - 24.
-        }
-        .max(1.);
-        let cell = cw * 2. + if width < 500. { 1. } else { 6. };
-        let ascii_cell = cw + 1.;
-        let gap = if width < 500. { 1. } else { 3. };
-        let hex_width = 16. * cell + (16 / unit - 1) as f32 * gap;
-        let body_width = (width - 18.).max(1.);
-        let below = self.options.ascii && left + hex_width + 8. + 16. * ascii_cell > body_width;
-        let line = 20.;
-        let header = if self.options.columns {
-            if unit > 1 && self.options.sub_columns {
-                35.
-            } else {
-                20.
-            }
-        } else {
-            0.
-        };
-        let title = 20.;
-        let row_height = if below { line * 2. } else { line };
-        let visible_rows = ((height - title - header) / row_height).floor().max(1.) as u64;
+        let geometry = GridGeometry::measure(ui, view, &self.options, &font);
+        let GridGeometry {
+            width,
+            body_width,
+            left,
+            cell,
+            ascii_cell,
+            gap,
+            unit,
+            digits,
+            line,
+            header,
+            title,
+            row_height,
+            below,
+            spacing,
+            controls: _,
+        } = geometry;
+        let height = geometry.pane_height(ui.available_height(), view.stacked);
+        // Read only whole visible rows. Do not claim a row that is clipped
+        // by a sibling panel or by the window being smaller than supported.
+        let visible_rows = ((height - title - header) / row_height).floor().max(0.) as u64;
         let was_visible = view.cursor.is_some_and(|b| {
             b / 16 >= view.top && b / 16 < view.top.saturating_add(view.visible_rows)
         });
@@ -458,6 +447,7 @@ impl CompareGrid {
         });
         if !focused
             || !interactive
+            || visible_rows == 0
             || self.drag.is_some_and(|d| {
                 d.side != view.side
                     || d.selection_epoch != view.selection_epoch
@@ -575,7 +565,7 @@ impl CompareGrid {
                             view.top
                         } else {
                             view.top
-                                .saturating_add(view.visible_rows - 1)
+                                .saturating_add(view.visible_rows.saturating_sub(1))
                                 .min(view.last_row())
                         };
                         Some(row.saturating_mul(16).saturating_add(drag.col))
@@ -803,6 +793,113 @@ impl CompareGrid {
     }
 }
 
+/// Shared size calculation for actual drawing and the caller's panel budget.
+#[derive(Clone, Copy)]
+struct GridGeometry {
+    width: f32,
+    body_width: f32,
+    left: f32,
+    cell: f32,
+    ascii_cell: f32,
+    gap: f32,
+    unit: u64,
+    digits: usize,
+    line: f32,
+    header: f32,
+    title: f32,
+    row_height: f32,
+    below: bool,
+    spacing: f32,
+    controls: f32,
+}
+impl GridGeometry {
+    // Keep room for the optional horizontal slider and sibling spacing.
+    const CONTROLS: f32 = 24.;
+    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, font: &FontId) -> Self {
+        let cw = ui.fonts_mut(|f| f.glyph_width(font, '0')).max(7.0);
+        let unit = view.unit.bytes();
+        let digits = format!("{:X}", view.union_bounds().end().saturating_sub(1) / unit)
+            .len()
+            .max(8);
+        let left = (digits as f32 + 2.) * cw + 6.;
+        let available = ui.available_width();
+        let spacing = 6.;
+        let width = if view.stacked {
+            available
+        } else {
+            (available - spacing) * 0.5
+        }
+        .max(1.);
+        // On a short window even a wide stacked pane needs compact padding
+        // so the ASCII can remain beside HEX instead of using a second row.
+        // The 14pt data font is retained; short windows use compact row metrics for readability.
+        let compact = width < 500. || ui.ctx().content_rect().height() <= 500.;
+        let cell = cw * 2. + if compact { 1. } else { 6. };
+        let ascii_cell = cw + 1.;
+        let gap = if compact { 1. } else { 3. };
+        let hex_width = 16. * cell + (16 / unit - 1) as f32 * gap;
+        let body_width = (width - 18.).max(1.);
+        let below = options.ascii && left + hex_width + 8. + 16. * ascii_cell > body_width;
+        let short = ui.ctx().content_rect().height() <= 500.;
+        let line = if short { 18. } else { 20. };
+        let header = if options.columns {
+            if unit > 1 && options.sub_columns {
+                if short { 32. } else { 35. }
+            } else {
+                if short { 18. } else { 20. }
+            }
+        } else {
+            0.
+        };
+        let title = if short { 18. } else { 20. };
+        let row_height = if below { line * 2. } else { line };
+        let data_width = if options.ascii && !below {
+            hex_width + 8. + 16. * ascii_cell
+        } else {
+            hex_width
+        };
+        let controls = if data_width > (body_width - left).max(1.) {
+            Self::CONTROLS
+        } else {
+            0.
+        };
+        Self {
+            width,
+            body_width,
+            left,
+            cell,
+            ascii_cell,
+            gap,
+            unit,
+            digits,
+            line,
+            header,
+            title,
+            row_height,
+            below,
+            spacing,
+            controls,
+        }
+    }
+    fn minimum_height(self, stacked: bool) -> f32 {
+        let pane = self.title + self.header + self.row_height;
+        self.controls
+            + if stacked {
+                pane * 2. + self.spacing
+            } else {
+                pane
+            }
+    }
+    fn pane_height(self, available: f32, stacked: bool) -> f32 {
+        if stacked {
+            (available - self.controls - self.spacing) * 0.5
+        } else {
+            available - self.controls
+        }
+        .max(1.)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     rect: Rect,
@@ -945,7 +1042,15 @@ fn paint(
     p.rect_filled(l.rect, 0., v.extreme_bg_color);
     if options.columns {
         p.text(
-            Pos2::new(l.rect.left() + 3., l.rect.top() + 10.),
+            Pos2::new(
+                l.rect.left() + 3.,
+                l.rect.top()
+                    + if l.unit > 1 && options.sub_columns {
+                        l.header * 0.285714
+                    } else {
+                        l.header / 2.
+                    },
+            ),
             Align2::LEFT_CENTER,
             lang.text("位址", "Address"),
             font.clone(),
@@ -955,7 +1060,15 @@ fn paint(
             let x = l.hex_x(col);
             if col % l.unit == 0 {
                 data.text(
-                    Pos2::new(x + l.cell / 2., l.rect.top() + 10.),
+                    Pos2::new(
+                        x + l.cell / 2.,
+                        l.rect.top()
+                            + if l.unit > 1 && options.sub_columns {
+                                l.header * 0.285714
+                            } else {
+                                l.header / 2.
+                            },
+                    ),
                     Align2::CENTER_CENTER,
                     format!("+{:X}", col / l.unit),
                     font.clone(),
@@ -964,7 +1077,7 @@ fn paint(
             }
             if l.unit > 1 && options.sub_columns {
                 data.text(
-                    Pos2::new(x + l.cell / 2., l.rect.top() + 25.),
+                    Pos2::new(x + l.cell / 2., l.rect.top() + l.header * 0.714286),
                     Align2::CENTER_CENTER,
                     format!("{col:X}"),
                     font.clone(),
@@ -974,7 +1087,15 @@ fn paint(
         }
         if l.ascii && !l.below {
             data.text(
-                Pos2::new(l.ascii_x(0), l.rect.top() + 10.),
+                Pos2::new(
+                    l.ascii_x(0),
+                    l.rect.top()
+                        + if l.unit > 1 && options.sub_columns {
+                            l.header * 0.285714
+                        } else {
+                            l.header / 2.
+                        },
+                ),
                 Align2::LEFT_CENTER,
                 "ASCII",
                 font.clone(),
@@ -1230,13 +1351,19 @@ mod tests {
             let at = |s: usize, col: u32, row: u32| {
                 let pane = rects[s];
                 let width = pane.width() + 18.;
-                let cell = cw * 2. + if width < 500. { 1. } else { 6. };
-                let gap = if width < 500. { 1. } else { 3. };
+                let compact = width < 500. || size.y <= 500.;
+                let cell = cw * 2. + if compact { 1. } else { 6. };
+                let gap = if compact { 1. } else { 3. };
                 let below =
                     10. * cw + 6. + 16. * cell + 15. * gap + 8. + 16. * (cw + 1.) > pane.width();
                 Pos2::new(
                     pane.left() + 10. * cw + 6. + col as f32 * (cell + gap) + cell / 2.,
-                    pane.top() + 20. + row as f32 * if below { 40. } else { 20. } + 10.,
+                    pane.top()
+                        + if size.y <= 500. {
+                            18. + row as f32 * if below { 36. } else { 18. } + 9.
+                        } else {
+                            20. + row as f32 * if below { 40. } else { 20. } + 10.
+                        },
                 )
             };
             let b = at(1, 2, 0);
@@ -1300,6 +1427,91 @@ mod tests {
                 &mut grid,
             );
             assert!(v.top > 0, "scrolling second pane advances both panes");
+        }
+    }
+    #[test]
+    fn viewport_budget_matches_actual_complete_rows_and_recovers() {
+        use egui::RawInput;
+        let ctx = egui::Context::default();
+        crate::app::configure_fonts(&ctx);
+        let mut v = CompareView::new([r(0, 16_384); 2]);
+        let mut grid = CompareGrid::default();
+        let mut tick = 0.;
+        for stacked in [false, true] {
+            v.stacked = stacked;
+            for unit in [
+                AddressUnit::Byte,
+                AddressUnit::TwoBytes,
+                AddressUnit::FourBytes,
+            ] {
+                v.unit = unit;
+                for fits in [false, true] {
+                    tick += 0.06;
+                    let mut read = 0usize;
+                    let mut out = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(680., 440.),
+                            )),
+                            time: Some(tick),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let need = grid.minimum_height(ui, &v);
+                            // The surrounding panel leaves either exactly the
+                            // promised height, or too little for a full data row.
+                            let mut rect = ui.available_rect_before_wrap();
+                            rect.max.y = rect.min.y + if fits { need } else { need - 3. };
+                            let mut child = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            child.shrink_clip_rect(rect);
+                            let measured = grid.minimum_height(&child, &v);
+                            assert_eq!(measured, need);
+                            grid.draw(
+                                Lang::En,
+                                &mut child,
+                                &mut v,
+                                |_, _| {
+                                    read += 1;
+                                    Cell::Data(0)
+                                },
+                                true,
+                            );
+                        },
+                    );
+                    out.textures_delta.clear();
+                    assert_eq!(v.visible_rows, u64::from(fits));
+                    assert_eq!(read, if fits { 32 } else { 0 });
+                    if fits {
+                        fn address_full(shape: &egui::Shape, clip: Rect) -> usize {
+                            match shape {
+                                egui::Shape::Text(t) if t.galley.text() == "0x00000000" => {
+                                    usize::from(
+                                        clip.contains_rect(
+                                            t.galley.rect.translate(t.pos.to_vec2()),
+                                        ),
+                                    )
+                                }
+                                egui::Shape::Vec(xs) => {
+                                    xs.iter().map(|s| address_full(s, clip)).sum()
+                                }
+                                _ => 0,
+                            }
+                        }
+                        assert_eq!(
+                            out.shapes
+                                .iter()
+                                .map(|s| address_full(&s.shape, s.clip_rect))
+                                .sum::<usize>(),
+                            2
+                        );
+                    }
+                }
+            }
         }
     }
 }

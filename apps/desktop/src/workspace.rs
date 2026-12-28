@@ -982,6 +982,10 @@ impl Workspace {
         }
     }
     pub fn refresh_active(&mut self) {
+        if self.comparison_active() {
+            self.compare_interrupt();
+            return;
+        }
         if let Some(id) = self.active_tab().filter(|t| !t.invalid).map(|t| t.id) {
             self.promote_read(id);
             self.active_tab_mut().unwrap().refresh()

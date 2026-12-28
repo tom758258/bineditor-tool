@@ -455,8 +455,19 @@ impl Workspace {
             t.doc = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         drop(slot);
+        // The Core can retain the primary read error or cancellation while
+        // its final verification also proves the source invalid. Check the
+        // returned Document, not merely the top-level Result variant.
+        let source_invalid = self.tabs.iter().any(|t| {
+            t.id == target.id
+                && t.version == target.version
+                && t.doc.as_ref().is_some_and(Document::source_invalid)
+        });
         let text = match result {
-            Err(Error::Cancelled) => return self.success(msg!("已取消", "Cancelled")),
+            Err(Error::Cancelled) if !source_invalid => {
+                return self.success(msg!("已取消", "Cancelled"));
+            }
+            Ok(_) if source_invalid => return self.copy_failure(target, Error::SourceChanged),
             Err(e) => return self.copy_failure(target, e),
             Ok(_) if signal.cancelled() || self.copy_target() != Some(target) => {
                 return self.success(msg!("已取消", "Cancelled"));
@@ -508,15 +519,30 @@ impl Workspace {
     }
 
     pub(super) fn copy_failure(&mut self, target: EditTarget, e: Error) {
-        if matches!(e, Error::SourceChanged | Error::SourceCheck(_))
-            && self.tabs.iter().any(|t| t.id == target.id)
+        let source_invalid = self.tabs.iter().any(|t| {
+            t.id == target.id
+                && t.version == target.version
+                && (matches!(e, Error::SourceChanged | Error::SourceCheck(_))
+                    || t.doc.as_ref().is_some_and(Document::source_invalid))
+        });
+        let reason = if source_invalid && !matches!(e, Error::SourceChanged | Error::SourceCheck(_))
         {
+            msg!(
+                lang,
+                "{} · 來源失效，請關閉再開",
+                "{} · Source invalid. Close and reopen.",
+                lang.error(&e)
+            )
+        } else {
+            message(&e)
+        };
+        if source_invalid {
             self.promote_read(target.id);
             let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
             t.invalidate();
-            t.error = Some(ReadFailure::Reported(message(&e)));
+            t.error = Some(ReadFailure::Reported(reason.clone()));
         }
-        self.report_copy_failure(self.target_failure(target, message(&e)));
+        self.report_copy_failure(self.target_failure(target, reason));
     }
 
     pub(super) fn report_copy_failure(&mut self, error: Message) {
