@@ -89,6 +89,16 @@ impl SearchSource {
         }
     }
 
+    /// Read-only structural interval at an in-bounds address; no file read,
+    /// allocation, cache change, or inference about the contained byte values.
+    pub(super) fn coverage_at(&self, at: u64) -> (ByteRange, bool) {
+        match &self.data {
+            Data::Sparse(s) => s.coverage_at(at),
+            Data::Edited(s) => s.coverage_at(at),
+            _ => (self.bounds, true),
+        }
+    }
+
     pub(super) fn read_chunk<'a>(
         &'a self,
         chunk: ByteRange,

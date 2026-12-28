@@ -845,23 +845,30 @@ fn compare_resource_rejections_and_synthetic_count_overflow() {
     impossible.info.defined = u64::MAX;
     let f = compare(impossible, src(&b, 0), &mut NoControl).unwrap_err();
     assert!(matches!(f.primary.unwrap().error, Error::Overflow));
-    let mut scan = Scan {
-        ranges: vec![],
-        count: u32::MAX as u64,
-        frontier: 0,
-        pending: Some(range(0, 1)),
-        processed: 0,
-        reverse: false,
-        limit: 0,
-        domain: Domain::new(range(0, 1), range(0, 0)),
-        expected: None,
-        contradiction: false,
-    };
-    scan.finish_run().unwrap();
-    assert_eq!(scan.count, u32::MAX as u64 + 1);
-    scan.count = u64::MAX;
-    scan.pending = Some(range(0, 1));
-    assert!(matches!(scan.finish_run(), Err(Error::Overflow)));
+    let sources = [src(&a, 0), src(&b, 0)];
+    for count in [u32::MAX as u64, u64::MAX] {
+        let cursor = Cursor::new(Geometry { sources: &sources }, 0, false, None).unwrap();
+        let mut scan = Scan {
+            ranges: vec![],
+            proofs: vec![],
+            cursor,
+            pending_enter: None,
+            count,
+            frontier: 0,
+            pending: Some(range(0, 1)),
+            processed: 0,
+            reverse: false,
+            limit: 0,
+            expected: None,
+            contradiction: false,
+        };
+        if count == u64::MAX {
+            assert!(matches!(scan.finish_run(), Err(Error::Overflow)));
+        } else {
+            scan.finish_run().unwrap();
+            assert_eq!(scan.count, u32::MAX as u64 + 1);
+        }
+    }
 }
 #[test]
 fn compare_cancel_between_opens_and_known_invalid() {
@@ -1130,6 +1137,7 @@ fn compare_rejects_invalid_page_parameters_before_reading() {
     ] {
         for problem in 0..8 {
             let mut invalid = ComparePage {
+                proofs: page.proofs.clone(),
                 round: page.round,
                 offset: page.offset,
                 ranges: page.ranges.clone(),
@@ -1177,6 +1185,7 @@ fn compare_rejects_invalid_page_parameters_before_reading() {
     // replaced by the original. A later page touching the next known page
     // is also an invalid request, not a source contradiction.
     let mut wrong_first = ComparePage {
+        proofs: p1.proofs.clone(),
         round: p1.round,
         offset: 0,
         ranges: p1.ranges.clone(),
@@ -1185,6 +1194,7 @@ fn compare_rejects_invalid_page_parameters_before_reading() {
     reject(&wrong_first, Next, None, InvalidRequest);
     reject(&p2, Previous, Some(&wrong_first), InvalidRequest);
     let mut touching = ComparePage {
+        proofs: p2.proofs.clone(),
         round: p2.round,
         offset: p2.offset,
         ranges: p2.ranges.clone(),
@@ -1355,11 +1365,13 @@ fn compare_domain_capacity_matches_byte_oracle_and_u64_edges() {
     let total = offset + 201;
     let d = Domain::new(range(0, 2 * total), range(0, 0));
     let first = ComparePage {
+        proofs: vec![],
         round: 1,
         offset: 0,
         ranges: (0..200).map(|i| range(2 * i, 2 * i + 1)).collect(),
     };
     let middle = ComparePage {
+        proofs: vec![],
         round: 1,
         offset,
         ranges: (offset..offset + 200)
@@ -1367,6 +1379,7 @@ fn compare_domain_capacity_matches_byte_oracle_and_u64_edges() {
             .collect(),
     };
     let last = ComparePage {
+        proofs: vec![],
         round: 1,
         offset: offset + 200,
         ranges: vec![range(2 * (offset + 200), 2 * (offset + 200) + 1)],
@@ -1979,4 +1992,93 @@ fn compare_contiguous_single_source_tail_bounds_after_rescan() {
         assert_eq!(cmp(left, right).total(), result.total());
     }
     TEST_BLOCK.with(|v| v.set(None));
+}
+
+#[test]
+fn compare_exact_current_coverage_and_large_ordinal_proof() {
+    let t = Temp::new();
+    // A current E document may split one continuous coverage region across
+    // Original/Owned runs; locating it must merge the structural presence.
+    let mut e = hex(&t, "edited.hex", &[(0, 0), (1, 0), (3, 0), (4, 0)], false);
+    let mut h = History::default();
+    edit(&mut h, &mut e, 2, 255, EditMode::Overwrite);
+    edit(&mut h, &mut e, 1, 255, EditMode::Overwrite);
+    let check = |d: &Document, filled: bool| {
+        let source = src(d, 0);
+        for at in 0..5u64 {
+            let (r, has) = source.data.coverage_at(at);
+            let expected = if filled {
+                (range(0, 5), true)
+            } else if at < 2 {
+                (range(0, 2), true)
+            } else if at == 2 {
+                (range(2, 3), false)
+            } else {
+                (range(3, 5), true)
+            };
+            assert_eq!((r, has), expected);
+        }
+    };
+    check(&e, true);
+    replay(&mut h, &mut e, false);
+    replay(&mut h, &mut e, false);
+    check(&e, false);
+    replay(&mut h, &mut e, true);
+    check(&e, true);
+    let offset = (u32::MAX as u64 / 200 + 1) * 200;
+    let total = offset + 201;
+    let end = 2 * total;
+    let make = |offset: u64, len: u64| {
+        let ranges = (offset..offset + len)
+            .map(|i| range(2 * i, 2 * i + 1))
+            .collect::<Vec<_>>();
+        let (_, proofs) = geometry::synthetic_overlapping_free(end, &ranges);
+        ComparePage {
+            round: 1,
+            offset,
+            ranges,
+            proofs,
+        }
+    };
+    let (geometry, _) = geometry::synthetic_overlapping_free(end, &[]);
+    let first = make(0, 200);
+    let middle = make(offset, 200);
+    let last = make(offset + 200, 1);
+    for page in [&first, &middle, &last] {
+        assert!(page_fits(
+            geometry,
+            total,
+            page.offset,
+            &page.ranges,
+            &page.proofs
+        ));
+    }
+    assert!(pages_fit(geometry, &first, &middle) && pages_fit(geometry, &middle, &last));
+    let plan = PagePlan {
+        size: 1,
+        remaining: 1,
+        terminal: true,
+        offset: last.offset,
+        total,
+        geometry,
+        first: &first,
+        current: &middle,
+        known_target: Some(&last),
+    };
+    assert!(plan.observed(0, last.ranges[0], last.proofs[0], true, false));
+    assert!(!plan.observed(1, last.ranges[0], last.proofs[0], true, false));
+    let plan = PagePlan {
+        size: 200,
+        remaining: last.offset,
+        terminal: false,
+        offset,
+        total,
+        geometry,
+        first: &first,
+        current: &last,
+        known_target: Some(&middle),
+    };
+    assert!(plan.observed(0, middle.ranges[199], middle.proofs[199], true, true));
+    assert!(plan.observed(199, middle.ranges[0], middle.proofs[0], true, true));
+    assert!(!plan.observed(199, middle.ranges[1], middle.proofs[1], true, true));
 }

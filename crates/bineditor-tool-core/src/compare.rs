@@ -4,6 +4,9 @@
 // would require another infallible allocation when reporting allocation failure.
 #![allow(clippy::result_large_err)]
 use super::*;
+#[path = "compare_geometry.rs"]
+mod geometry;
+use geometry::{Cursor, Cut, Fold, Geometry, RunProof};
 use search::ReadChunk;
 use std::{fs::File, sync::atomic::AtomicBool};
 
@@ -224,6 +227,7 @@ pub struct ComparePage {
     round: u64,
     offset: u64,
     ranges: Vec<ByteRange>,
+    proofs: Vec<RunProof>,
 }
 impl ComparePage {
     pub fn round(&self) -> u64 {
@@ -242,6 +246,7 @@ pub struct Comparison {
     sources: [CompareSourceInfo; 2],
     total: u64,
     first: Option<ComparePage>,
+    geometry: Fold,
     invalidated: AtomicBool,
 }
 impl Comparison {
@@ -264,17 +269,17 @@ impl Comparison {
     // Validate every supplied page before deriving a scan range, including
     // calls at either navigation edge. A malformed cursor is a caller/program
     // error, not evidence that either source changed.
-    fn validate_page(
-        &self,
-        page: &ComparePage,
-        first: &ComparePage,
-        domain: Domain,
-    ) -> Result<(), CompareFailure> {
+    fn validate_page(&self, page: &ComparePage, first: &ComparePage) -> Result<(), CompareFailure> {
         if page.round != self.round {
             return Err(CompareFailure::new(CompareFailureKind::Stale));
         }
-        if !domain.page_fits(self.total, page.offset, &page.ranges)
-            || !domain.pages_fit(first, page)
+        if !page_fits(
+            self.geometry,
+            self.total,
+            page.offset,
+            &page.ranges,
+            &page.proofs,
+        ) || !pages_fit(self.geometry, first, page)
         {
             return Err(CompareFailure::new(CompareFailureKind::InvalidRequest));
         }
@@ -315,15 +320,14 @@ impl Comparison {
         }
         let invalid = || CompareFailure::new(CompareFailureKind::InvalidRequest);
         let whole = span(&sources);
-        let domain = Domain::from_sources(&sources);
         let first = self.first.as_ref().ok_or_else(invalid)?;
         if first.offset != 0 || first.round != self.round {
             return Err(invalid());
         }
-        self.validate_page(first, first, domain)?;
-        self.validate_page(current, first, domain)?;
+        self.validate_page(first, first)?;
+        self.validate_page(current, first)?;
         if let Some(target) = known_target {
-            self.validate_page(target, first, domain)?;
+            self.validate_page(target, first)?;
         }
         let reverse = direction == CompareDirection::Previous;
         let offset = if reverse {
@@ -343,7 +347,7 @@ impl Comparison {
             };
         };
         if let Some(target) = known_target
-            && (target.offset != offset || !domain.pages_fit(current, target))
+            && (target.offset != offset || !pages_fit(self.geometry, current, target))
         {
             return Err(invalid());
         }
@@ -373,13 +377,13 @@ impl Comparison {
             ScanRequest {
                 range,
                 reverse,
-                expected: Some(PageExpected {
+                expected: Some(PagePlan {
                     size,
                     remaining,
                     terminal,
                     offset,
                     total: self.total,
-                    domain,
+                    geometry: self.geometry,
                     first,
                     current,
                     known_target,
@@ -393,6 +397,7 @@ impl Comparison {
                 round: self.round,
                 offset,
                 ranges: scan.ranges,
+                proofs: scan.proofs,
             })),
             Err(failure) => {
                 if failure.discard {
@@ -434,6 +439,22 @@ pub fn compare(
         c,
     )?;
     debug_assert_eq!(scan.processed, count);
+    // Full scan uses the same exact proof before publishing the initial
+    // result. A disagreement here is an internal consistency error, not an
+    // inferred physical source change.
+    let valid = if scan.count == 0 {
+        Cut::start(scan.geometry).allows(Cut::end(scan.geometry), false, false, false, false, 0)
+    } else {
+        page_fits(scan.geometry, scan.count, 0, &scan.ranges, &scan.proofs)
+    };
+    if !valid {
+        return Err(CompareFailure::operation(
+            Error::InvalidRange,
+            None,
+            None,
+            Stage::ReadRange,
+        ));
+    }
     let round = NEXT_COMPARISON_ID
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .map(|v| v + 1)
@@ -442,12 +463,14 @@ pub fn compare(
         round,
         offset: 0,
         ranges: scan.ranges,
+        proofs: scan.proofs,
     });
     Ok(Comparison {
         round,
         sources: [sources[0].info, sources[1].info],
         total: scan.count,
         first,
+        geometry: scan.geometry,
         invalidated: AtomicBool::new(false),
     })
 }
@@ -471,25 +494,26 @@ fn intersect(a: ByteRange, b: ByteRange) -> Option<ByteRange> {
     let end = a.end.min(b.end);
     (start < end).then_some(ByteRange { start, end })
 }
+// Historical bounds-only model, retained only for previous mathematical test evidence.
 // Model only facts available without reading data. Every source has at most
 // four boundaries (HEX endpoints are defined, but its interior may have holes).
 // The resulting ten boundaries describe at most nine constant-state intervals.
 // This is not a difference index; it is a conservative feasibility model.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CellKind {
     Equal,
     Different,
     Free,
 }
+#[cfg(test)]
 #[derive(Clone, Copy)]
 struct Domain {
     parts: [(ByteRange, CellKind); 9],
     len: usize,
 }
+#[cfg(test)]
 impl Domain {
-    fn from_sources(sources: &[CompareSource; 2]) -> Self {
-        Self::from_bounds(sources.each_ref().map(|s| (s.info.aligned, s.info.format)))
-    }
     fn from_bounds(sources: [(ByteRange, Format); 2]) -> Self {
         Self::build(sources.map(|(r, f)| (r, Some(f))))
     }
@@ -786,6 +810,8 @@ fn next_edge(s: &CompareSource, range: ByteRange, reverse: bool) -> Option<u64> 
     )?;
     (!r.is_empty()).then(|| base + if reverse { r.end } else { r.start })
 }
+#[cfg(test)]
+#[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct PageExpected<'a> {
     size: u64,
@@ -798,6 +824,8 @@ struct PageExpected<'a> {
     current: &'a ComparePage,
     known_target: Option<&'a ComparePage>,
 }
+#[cfg(test)]
+#[allow(dead_code)]
 impl PageExpected<'_> {
     fn ordinal(self, completed: u64, reverse: bool) -> Option<u64> {
         if reverse {
@@ -900,17 +928,252 @@ impl PageExpected<'_> {
             })
     }
 }
+// Exact anchor and gap constraints on the same fixed-position geometry.
+// Known complete endpoints require a real equal separator; an open endpoint
+// only bounds its observed extent and can extend until the first equality.
+fn between_fit(
+    geometry: Fold,
+    left: Option<RunProof>,
+    right: Option<RunProof>,
+    missing: u64,
+    left_open: bool,
+    right_open: bool,
+) -> bool {
+    let a = left.map_or(Cut::start(geometry), |p| p.end);
+    let b = right.map_or(Cut::end(geometry), |p| p.start);
+    if a.at > b.at || (left.is_some() && right.is_some() && a.at == b.at) {
+        return false;
+    }
+    let lzero = left.is_some() && !left_open && a.at < u64::MAX;
+    let rzero = right.is_some() && !right_open && b.at > 0;
+    if right_open {
+        a.allows(b, true, true, rzero, lzero, missing)
+    } else {
+        a.allows(b, false, left.is_some(), lzero, rzero, missing)
+    }
+}
+fn page_fits(
+    geometry: Fold,
+    total: u64,
+    offset: u64,
+    ranges: &[ByteRange],
+    proofs: &[RunProof],
+) -> bool {
+    if offset >= total
+        || !offset.is_multiple_of(COMPARISON_PAGE as u64)
+        || ranges.len() as u64 != (total - offset).min(COMPARISON_PAGE as u64)
+        || ranges.len() != proofs.len()
+        || ranges.iter().zip(proofs).any(|(&r, &p)| !p.matches(r))
+    {
+        return false;
+    }
+    let Some((&first, &last)) = proofs.first().zip(proofs.last()) else {
+        return false;
+    };
+    proofs
+        .windows(2)
+        .all(|p| between_fit(geometry, Some(p[0]), Some(p[1]), 0, false, false))
+        && between_fit(geometry, None, Some(first), offset, false, false)
+        && between_fit(
+            geometry,
+            Some(last),
+            None,
+            total - offset - ranges.len() as u64,
+            false,
+            false,
+        )
+}
+fn pages_fit(geometry: Fold, a: &ComparePage, b: &ComparePage) -> bool {
+    if a.offset == b.offset {
+        return a.ranges == b.ranges && a.proofs == b.proofs;
+    }
+    let (l, r) = if a.offset < b.offset { (a, b) } else { (b, a) };
+    let Some(missing) = r
+        .offset
+        .checked_sub(l.offset)
+        .and_then(|v| v.checked_sub(l.ranges.len() as u64))
+    else {
+        return false;
+    };
+    between_fit(
+        geometry,
+        l.proofs.last().copied(),
+        r.proofs.first().copied(),
+        missing,
+        false,
+        false,
+    )
+}
+#[derive(Clone, Copy)]
+struct PagePlan<'a> {
+    size: u64,
+    remaining: u64,
+    terminal: bool,
+    offset: u64,
+    total: u64,
+    geometry: Fold,
+    first: &'a ComparePage,
+    current: &'a ComparePage,
+    known_target: Option<&'a ComparePage>,
+}
+impl<'a> PagePlan<'a> {
+    fn pages(self) -> impl Iterator<Item = &'a ComparePage> {
+        [Some(self.first), Some(self.current), self.known_target]
+            .into_iter()
+            .flatten()
+    }
+    fn ordinal(self, completed: u64, reverse: bool) -> Option<u64> {
+        if reverse {
+            self.current.offset.checked_sub(completed)?.checked_sub(1)
+        } else {
+            self.offset.checked_add(completed)
+        }
+    }
+    fn pending_anchor(self, completed: u64, reverse: bool) -> Option<RunProof> {
+        let ordinal = self.ordinal(completed, reverse)?;
+        self.pages().find_map(|page| {
+            page.proofs
+                .get(usize::try_from(ordinal.checked_sub(page.offset)?).ok()?)
+                .copied()
+        })
+    }
+    fn observed(
+        self,
+        completed: u64,
+        r: ByteRange,
+        proof: RunProof,
+        complete: bool,
+        reverse: bool,
+    ) -> bool {
+        let Some(ordinal) = self.ordinal(completed, reverse) else {
+            return false;
+        };
+        if ordinal >= self.total
+            || !proof.matches(r)
+            || !between_fit(
+                self.geometry,
+                None,
+                Some(proof),
+                ordinal,
+                false,
+                !complete && reverse,
+            )
+            || !between_fit(
+                self.geometry,
+                Some(proof),
+                None,
+                self.total - ordinal - 1,
+                !complete && !reverse,
+                false,
+            )
+        {
+            return false;
+        }
+        self.pages().all(|page| {
+            if ordinal < page.offset {
+                return between_fit(
+                    self.geometry,
+                    Some(proof),
+                    page.proofs.first().copied(),
+                    page.offset - ordinal - 1,
+                    !complete && !reverse,
+                    false,
+                );
+            }
+            let relative = ordinal - page.offset;
+            if relative < page.ranges.len() as u64 {
+                let known = page.ranges[relative as usize];
+                return if complete {
+                    r == known
+                } else if reverse {
+                    r.end == known.end && r.start >= known.start
+                } else {
+                    r.start == known.start && r.end <= known.end
+                };
+            }
+            between_fit(
+                self.geometry,
+                page.proofs.last().copied(),
+                Some(proof),
+                relative - page.ranges.len() as u64,
+                false,
+                !complete && reverse,
+            )
+        })
+    }
+    // The frontier and nearest still-unseen anchor partition the evidence.
+    // Other retained gaps were validated before I/O, so this constrains the
+    // same sequence rather than allocating independent capacities per page.
+    fn unseen_fit(
+        self,
+        observed: u64,
+        frontier: Cut,
+        reverse: bool,
+        pending: bool,
+        first_zero: bool,
+    ) -> bool {
+        let next = if reverse {
+            self.current.offset.checked_sub(observed)
+        } else {
+            self.offset.checked_add(observed)
+        };
+        let Some(next) = next else {
+            return false;
+        };
+        self.pages().all(|page| {
+            let Some(page_end) = page.offset.checked_add(page.ranges.len() as u64) else {
+                return false;
+            };
+            if reverse {
+                if next <= page.offset {
+                    return true;
+                }
+                let index = next.min(page_end) - 1;
+                let anchor = page.proofs[(index - page.offset) as usize];
+                if anchor.end.at > frontier.at {
+                    return false;
+                }
+                let gap = frontier.at != anchor.end.at;
+                if !gap && pending {
+                    return false;
+                }
+                anchor
+                    .end
+                    .allows(frontier, true, pending, first_zero, gap, next - 1 - index)
+            } else {
+                if next >= page_end {
+                    return true;
+                }
+                let index = next.max(page.offset);
+                let anchor = page.proofs[(index - page.offset) as usize];
+                if anchor.start.at < frontier.at {
+                    return false;
+                }
+                let gap = anchor.start.at != frontier.at;
+                if !gap && pending {
+                    return false;
+                }
+                frontier.allows(anchor.start, false, pending, first_zero, gap, index - next)
+            }
+        })
+    }
+}
 struct ScanRequest<'a> {
     range: ByteRange,
     reverse: bool,
-    expected: Option<PageExpected<'a>>,
+    expected: Option<PagePlan<'a>>,
 }
 struct ScanResult {
+    proofs: Vec<RunProof>,
+    geometry: Fold,
     ranges: Vec<ByteRange>,
     count: u64,
     processed: u64,
 }
-struct Scan<'a> {
+struct Scan<'a, 's> {
+    proofs: Vec<RunProof>,
+    cursor: Cursor<'s>,
+    pending_enter: Option<Cut>,
     ranges: Vec<ByteRange>,
     count: u64,
     processed: u64,
@@ -919,23 +1182,48 @@ struct Scan<'a> {
     pending: Option<ByteRange>,
     reverse: bool,
     limit: usize,
-    domain: Domain,
-    expected: Option<PageExpected<'a>>,
+    expected: Option<PagePlan<'a>>,
     contradiction: bool,
 }
-impl Scan<'_> {
+impl Scan<'_, '_> {
+    fn pending_proof(&mut self, r: ByteRange) -> Result<RunProof, Error> {
+        let enter = self.pending_enter.ok_or(Error::InvalidRange)?;
+        let exit = self
+            .cursor
+            .cut(if self.reverse { r.start } else { r.end })
+            .ok_or(Error::InvalidRange)?;
+        Ok(if self.reverse {
+            RunProof {
+                start: exit,
+                end: enter,
+            }
+        } else {
+            RunProof {
+                start: enter,
+                end: exit,
+            }
+        })
+    }
     fn finish_run(&mut self) -> Result<(), Error> {
         if let Some(r) = self.pending.take() {
-            if !self.domain.contains(r) {
+            let count = self.count.checked_add(1).ok_or(Error::Overflow)?;
+            if self.pending_enter.is_some() {
+                let proof = self.pending_proof(r)?;
+                if !proof.matches(r) {
+                    return Err(Error::InvalidRange);
+                }
+                if let Some(p) = self.expected {
+                    self.contradiction |= !p.observed(self.count, r, proof, true, self.reverse);
+                }
+                if self.ranges.len() < self.limit {
+                    self.ranges.push(r);
+                    self.proofs.push(proof);
+                }
+            } else if self.ranges.len() < self.limit || self.expected.is_some() {
                 return Err(Error::InvalidRange);
             }
-            if let Some(p) = self.expected {
-                self.contradiction |= !p.observed(self.count, r, true, self.reverse);
-            }
-            self.count = self.count.checked_add(1).ok_or(Error::Overflow)?;
-            if self.ranges.len() < self.limit {
-                self.ranges.push(r);
-            }
+            self.pending_enter = None;
+            self.count = count;
         }
         Ok(())
     }
@@ -950,6 +1238,13 @@ impl Scan<'_> {
                 return Ok(());
             }
             self.finish_run()?;
+        }
+        if self.expected.is_some() || self.ranges.len() < self.limit {
+            self.pending_enter = Some(
+                self.cursor
+                    .cut(if self.reverse { range.end } else { range.start })
+                    .ok_or(Error::InvalidRange)?,
+            );
         }
         self.pending = Some(range);
         Ok(())
@@ -977,76 +1272,73 @@ impl Scan<'_> {
             }
         }
     }
-    // Only data actually processed by compare_window can supply a proof.
-    // A pending difference already establishes another run, even if its
-    // other endpoint is not known yet.
-    fn proven(&self) -> Result<bool, Error> {
-        if let Some(r) = self.pending {
-            if !self.domain.contains(r) {
-                return Err(Error::InvalidRange);
-            }
-            if let Some(p) = self.expected
-                && !p.observed(self.count, r, false, self.reverse)
-            {
-                return Ok(true);
-            }
-        }
-        Ok(self.contradiction)
-    }
-    // The remaining interval must begin at the logical proof frontier,
-    // including when cancellation interrupts a window. Prefetched but
-    // unprocessed bytes do not reduce its capacity.
+    // Check the logically processed prefix only. A geometry summary is not
+    // byte evidence: it constrains unknown future values, never delivers them.
     fn frontier_contradicts(
-        &self,
-        mut remaining: ByteRange,
+        &mut self,
+        _remaining: ByteRange,
         reached_edge: bool,
     ) -> Result<bool, Error> {
-        if self.proven()? {
+        if self.contradiction {
             return Ok(true);
         }
         let Some(p) = self.expected else {
+            self.cursor
+                .advance(self.frontier)
+                .ok_or(Error::InvalidRange)?;
             return Ok(false);
         };
-        let observed = u128::from(self.count) + u128::from(self.pending.is_some());
-        if observed > u128::from(p.remaining) {
+        if let Some(r) = self.pending {
+            let proof = self.pending_proof(r)?;
+            if !p.observed(self.count, r, proof, false, self.reverse) {
+                return Ok(true);
+            }
+        }
+        let observed = self
+            .count
+            .checked_add(u64::from(self.pending.is_some()))
+            .ok_or(Error::Overflow)?;
+        if observed > p.remaining {
             return Ok(true);
         }
         if reached_edge {
-            return Ok(observed != u128::from(p.remaining));
+            return Ok(observed != p.remaining);
         }
-        let mut pending = self.pending.is_some();
+        let mut frontier = self.cursor.cut(self.frontier).ok_or(Error::InvalidRange)?;
+        let pending = self.pending.is_some();
+        let mut first_zero = false;
         if pending && let Some(anchor) = p.pending_anchor(self.count, self.reverse) {
-            // Constrain the previously retained run and its closing gap.
-            // Do not advance the real logical frontier or progress counter.
-            if self.reverse {
-                if anchor.start < remaining.start || anchor.start > remaining.end {
-                    return Ok(true);
-                }
-                remaining.end = anchor.start;
-                if !remaining.is_empty() {
-                    if !self.domain.can_equal(remaining.end - 1) {
-                        return Ok(true);
-                    }
-                    remaining.end -= 1;
-                }
+            // Known run's unseen extent must stay different; enforce its far
+            // equal separator virtually, without moving the real scan.
+            let edge = if self.reverse {
+                anchor.start
             } else {
-                if anchor.end < remaining.start || anchor.end > remaining.end {
-                    return Ok(true);
-                }
-                remaining.start = anchor.end;
-                if !remaining.is_empty() {
-                    if !self.domain.can_equal(remaining.start) {
-                        return Ok(true);
-                    }
-                    remaining.start += 1;
-                }
+                anchor.end
+            };
+            if (self.reverse && edge.at > frontier.at) || (!self.reverse && edge.at < frontier.at) {
+                return Ok(true);
             }
-            pending = false;
+            frontier = edge;
+            first_zero = if self.reverse {
+                edge.at != 0
+            } else {
+                edge.at != u64::MAX
+            };
         }
-        let (lo, hi) = self.domain.run_bounds(remaining, self.reverse, pending);
-        let needed = u128::from(p.remaining) - observed;
-        Ok(!(lo..=hi).contains(&needed)
-            || !p.unseen_fit(observed as u64, remaining, self.reverse, pending))
+        let needed = p.remaining - observed;
+        let fits = if self.reverse {
+            Cut::start(p.geometry).allows(frontier, true, pending, first_zero, false, needed)
+        } else {
+            frontier.allows(
+                Cut::end(p.geometry),
+                false,
+                pending,
+                first_zero,
+                false,
+                needed,
+            )
+        };
+        Ok(!fits || !p.unseen_fit(observed, frontier, self.reverse, pending, first_zero))
     }
 
     fn processed(&mut self, n: u64) -> Result<(), Error> {
@@ -1126,7 +1418,7 @@ fn consume(segment: &mut Option<Segment<'_>>, start: u64, end: u64, reverse: boo
     }
 }
 fn compare_window(
-    scan: &mut Scan<'_>,
+    scan: &mut Scan<'_, '_>,
     a: &Option<ReadChunk<'_>>,
     b: &Option<ReadChunk<'_>>,
     sources: &[CompareSource; 2],
@@ -1266,7 +1558,27 @@ fn scan(
     let block = TEST_BLOCK.with(|v| v.get().unwrap_or(block).min(block));
     let mut buffers = [Vec::new(), Vec::new()];
     let mut budget = Budget::new(RESULT_BUDGET);
+    let frontier = if request.reverse {
+        request.range.end
+    } else {
+        request.range.start
+    };
+    let seed = request.expected.map(|p| {
+        (
+            if request.reverse {
+                p.current.proofs[0].start
+            } else {
+                p.current.proofs.last().unwrap().end
+            },
+            p.geometry,
+        )
+    });
+    let cursor = Cursor::new(Geometry { sources }, frontier, request.reverse, seed)
+        .ok_or_else(|| op(Error::InvalidRange))?;
     let mut scan = Scan {
+        proofs: Vec::new(),
+        cursor,
+        pending_enter: None,
         ranges: Vec::new(),
         count: 0,
         processed: 0,
@@ -1281,12 +1593,12 @@ fn scan(
             .expected
             .as_ref()
             .map_or(COMPARISON_PAGE, |p| p.size as usize),
-        domain: Domain::from_sources(sources),
         expected: request.expected,
         contradiction: false,
     };
     check_cancel(c).map_err(op)?;
     budget.reserve(&mut scan.ranges, scan.limit).map_err(op)?;
+    budget.reserve(&mut scan.proofs, scan.limit).map_err(op)?;
     for (i, buf) in buffers.iter_mut().enumerate() {
         if files[i].is_some() {
             check_cancel(c).map_err(op)?;
@@ -1406,12 +1718,13 @@ fn scan(
     }
     if request.reverse {
         scan.ranges.reverse();
+        scan.proofs.reverse();
     }
     if let Some(p) = request.expected {
         if scan
             .frontier_contradicts(remaining, reached_edge)
             .map_err(op)?
-            || !p.domain.page_fits(p.total, p.offset, &scan.ranges)
+            || !page_fits(p.geometry, p.total, p.offset, &scan.ranges, &scan.proofs)
         {
             // Only a legal request with a successfully observed contradiction
             // can reach this classification.
@@ -1426,7 +1739,13 @@ fn scan(
             Stage::ReadRange,
         ));
     }
+    let geometry = scan
+        .cursor
+        .complete()
+        .ok_or_else(|| op(Error::InvalidRange))?;
     Ok(ScanResult {
+        geometry,
+        proofs: scan.proofs,
         ranges: scan.ranges,
         count: scan.count,
         processed: scan.processed,
