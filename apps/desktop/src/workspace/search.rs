@@ -38,9 +38,9 @@ pub(crate) enum PageAction {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PageOrigin {
+pub(super) struct PageOrigin {
     session: u64,
-    total: u64,
+    pub(super) total: u64,
     length: u64,
     offset: u64,
     first: u64,
@@ -59,7 +59,7 @@ fn valid_batch(starts: &[u64], offset: u64, total: u64, length: u64, range: Byte
 }
 
 impl List {
-    fn origin(&self, range: ByteRange) -> Option<PageOrigin> {
+    pub(super) fn origin(&self, range: ByteRange) -> Option<PageOrigin> {
         if !valid_batch(&self.starts, self.offset, self.total, self.length, range) {
             return None;
         }
@@ -81,6 +81,9 @@ impl List {
     }
 }
 impl PageOrigin {
+    pub(super) fn same_session(self, other: Self) -> bool {
+        self.session == other.session
+    }
     fn target(self, action: PageAction, range: ByteRange) -> Option<(SearchRequest, u64)> {
         use PageAction::*;
         let (offset, reverse, start) = match action {
@@ -387,6 +390,7 @@ pub(crate) struct Waiting {
 pub(super) enum Action {
     Open(OpenRequest),
     Search(Query),
+    Compare(super::compare::CompareRequest),
 }
 impl Waiting {
     pub(super) fn open(r: OpenRequest) -> Self {
@@ -405,6 +409,13 @@ impl Waiting {
 }
 impl Workspace {
     pub fn waiting_label(&self, r: &Waiting, full: bool) -> String {
+        if matches!(r.action, Action::Compare(_)) {
+            return format!(
+                "{} · {}",
+                self.lang.text("等候比較", "Waiting to compare"),
+                source_text(&r.path)
+            );
+        }
         if let Some(id) = r.search_id()
             && let Some(t) = self.tabs.iter().find(|t| t.id == id)
         {
@@ -557,8 +568,13 @@ impl Workspace {
         }
     }
     pub(super) fn withdraw_search_waiter(&mut self, waiting: Waiting) {
-        let Action::Search(q) = waiting.action else {
-            return;
+        let q = match waiting.action {
+            Action::Search(q) => q,
+            Action::Compare(q) => {
+                self.withdraw_comparison(q);
+                return;
+            }
+            Action::Open(_) => return,
         };
         let Some(authority) = q.replacement_authority else {
             return;
@@ -580,7 +596,9 @@ impl Workspace {
         }
     }
     pub(super) fn cancel_incumbent(&mut self) {
-        if let Some(w) = &self.searching {
+        if self.comparing.is_some() {
+            self.cancel_compare_job();
+        } else if let Some(w) = &self.searching {
             w.job.cancel()
         } else if self.pending_copy.is_some() {
             self.supersede_copy()
@@ -817,5 +835,45 @@ impl Workspace {
             self.success(t.search.status.clone());
         }
         None
+    }
+}
+
+// Both document and comparison search pages use the same consistency rules.
+pub(super) fn compare_batch_consistent(
+    request: SearchRequest,
+    offset: u64,
+    range: ByteRange,
+    page_of: Option<PageOrigin>,
+    result: &SearchResult,
+    current: Option<&List>,
+) -> bool {
+    let q = Query {
+        id: 0,
+        core: 0,
+        version: 0,
+        generation: 0,
+        intent: 0,
+        focus: 0,
+        range,
+        request,
+        offset,
+        page_of,
+        replacement_authority: None,
+    };
+    q.consistent(result, current)
+}
+pub(super) fn make_compare_list(
+    page_of: Option<PageOrigin>,
+    offset: u64,
+    r: SearchResult,
+    total: u64,
+) -> List {
+    List {
+        session: page_of.map_or_else(operation_id, |o| o.session),
+        id: operation_id(),
+        starts: r.starts,
+        total,
+        offset,
+        length: r.length,
     }
 }

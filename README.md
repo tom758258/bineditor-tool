@@ -198,7 +198,7 @@ Search includes unsaved edits and works on read-only documents. Gaps never match
 FF. Searching leaves data, history, files and the clipboard unchanged. Closing
 the movable search window leaves a running search cancellable from the status bar.
 
-### Core read-only comparison
+### Read-only document comparison
 
 Core compares two distinct current documents (including unsaved edits). BIN
 bases are independent byte offsets; Intel HEX uses absolute addresses.
@@ -208,11 +208,11 @@ range boundaries in either direction. Independent bounded reads preserve the
 visible cache and verify both paged sources before returning results. Failed
 or cancelled work returns no partial page. Results do not hold editable data
 snapshots. Metadata checks cannot guarantee atomic snapshots of external files.
-The Desktop comparison interface is not available yet.
+The Desktop comparison page selects two open documents, supports synchronized side-by-side or stacked views, a 200-range difference list, previous/next difference navigation, and independent per-side HEX search and copy. It remains read-only; returning to editing preserves the documents. See the [Desktop guide](docs/desktop/USER_GUIDE.md#read-only-comparison).
 
 ## Limitations
 
-Grid cut, Desktop comparison, saving and exporting, persistent settings,
+Grid cut, saving and exporting, persistent settings,
 Help, packaging and release acceptance remain later phases. The workspace does not
 write sources or persist tabs/settings. Native dialog behavior depends on the
 platform; the embedded UI font covers shipped labels, while arbitrary path

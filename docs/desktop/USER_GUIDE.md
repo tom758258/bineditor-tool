@@ -381,8 +381,53 @@ checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
 
 The window starts empty. Grid cut,
-comparison, saving, exporting and persistent settings are not provided yet.
+saving, exporting and persistent settings are not provided yet.
 
 ### Replace HEX
 
 In an editable BIN or Intel HEX document, choose Search → Replace HEX (Ctrl+H). Enter equally long complete HEX byte patterns. Locate a match first to replace it once, or preview all replacements within the whole file or fixed selection and confirm once. From AA AA AA, replacing AA AA with 11 22 gives 11 22 AA for all, or AA 11 22 for the second match alone. Holes are not bytes. Replacement always overwrites equal-length bytes, even in grid Insert mode: later addresses do not move, and Intel HEX address bounds, gaps and start records remain unchanged. Each successful batch is one memory-only undoable change; fixed ranges must be explicitly renewed after editing. Replacement text remains while the same document and replacement panel stay open, but old matches and previews cannot be reused. Moving the selection away and back still invalidates an unconfirmed preview; a boundary search cannot restore a revoked match. If you start Previous or Next while holding a replacement or preview confirmation button, finish the search and click again; the earlier gesture is not submitted. Collapse replacement, close search or switch documents to clear the replacement text. Read-only documents cannot replace.
+
+## Read-only comparison
+
+Use **Compare → Choose comparison files (Ctrl+M)**, the Compare toolbar button,
+or a document tab's context menu. Open two documents first (the chooser also
+offers ordinary and read-only opening). With two documents the other document
+is preselected; with three or more, choose B explicitly. Different physical
+documents can have identical content. Comparison uses each current in-memory
+version, including unsaved edits. Each BIN base is an absolute hexadecimal Byte
+address, default 0; Intel HEX uses its absolute addresses. Swapping the sides
+also swaps their BIN bases. Invalid addresses and the same document are rejected.
+
+The comparison tab is independent of the editing tabs. Choose left/right or
+stacked layout, and select the active A or B side or click a cell. The views
+scroll together in aligned Byte coordinates; display units remain 1, 2, or 4
+Bytes. Undefined gaps and out-of-range cells are distinct from real FF values.
+Orange underlines identify definite differences; pending reads are not data.
+The **Difference list** is collapsible, resizable, and contains at most 200
+complete ranges per page, with inclusive end addresses and actual Byte lengths.
+Flip the list without moving the cursor, or click a range to locate its start.
+**F7** moves to the next difference and **Shift+F7** to the previous one,
+without wrapping. The first forward command selects the first difference.
+The independent **F3/Shift+F3** search continuation is not changed by difference
+navigation.
+
+**Ctrl+F** opens the comparison search window on the active side. Search all
+Bytes or fix the scope to the actual selection before searching. Results are
+displayed in aligned coordinates; list-all shows at most 128 matches per page.
+Use **Ctrl+G** for Go to, **Ctrl+Shift+G** for a range, or **Ctrl+A** for the
+active side's whole span. A difference can be outside the active side;
+it does not switch sides or make that side's old selection current.
+**Ctrl+C** copies the actual selected side, low to high, as spaced uppercase
+HEX. Gaps, outside positions, and more than 4 MiB are rejected as a whole.
+
+Direct Byte editing, paste, transfer, resizing, replace and undo/redo are
+not available on the comparison tab. Text inputs still support normal text
+operations. Return to editing or press Escape after closing any foreground
+window to keep the comparison. Ctrl+W on the comparison closes only it.
+Confirmed closure of either source closes its comparison; returning leaves
+the source and comparison available. A changed source version or BIN base
+requires a new comparison. A paged-file source shown as invalid must be
+closed and reopened. Cancellation retains no partial result; use retry
+when offered. Shared background work protects only its actual source(s), and
+the single waiting position does not capture a stale source copy. No source
+is modified on disk. Comparison export and merge are not yet available.

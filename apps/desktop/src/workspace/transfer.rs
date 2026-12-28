@@ -372,6 +372,9 @@ impl Workspace {
     }
 
     pub fn copy_target(&self) -> Option<EditTarget> {
+        if self.comparison_active() {
+            return self.compare_copy_target(false);
+        }
         self.active_tab()
             .filter(|t| {
                 !self.edit_blocked()
@@ -402,12 +405,15 @@ impl Workspace {
             }));
             return;
         }
+        self.record_compare_copy_origin();
         self.continue_copy(target, ctx);
     }
     pub(super) fn continue_copy(&mut self, target: EditTarget, ctx: &egui::Context) {
         let range = target.selection.unwrap().range();
         let serial = self.next_id();
-        let tab = self.active_tab_mut().unwrap();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == target.id) else {
+            return;
+        };
         let Some(doc) = tab.doc.as_ref() else {
             // The visible reader temporarily owns the read-only document.
             self.pending_copy = Some((operation_id(), target));
@@ -459,7 +465,7 @@ impl Workspace {
         };
         // The encoded result may have waited for a frame. Recheck paged
         // sources after acceptance, immediately before the OS handoff.
-        let tab = self.active_tab().unwrap();
+        let tab = self.tabs.iter().find(|t| t.id == target.id).unwrap();
         let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
         let clipboard = self.clipboard.clone();
         if let Ok(mut p) = signal.progress.lock() {
@@ -486,7 +492,11 @@ impl Workspace {
         });
         match job {
             Ok(job) => {
-                self.active_tab_mut().unwrap().edit_busy = true;
+                self.tabs
+                    .iter_mut()
+                    .find(|t| t.id == target.id)
+                    .unwrap()
+                    .edit_busy = true;
                 self.edit_work = Some(EditWork {
                     serial: self.next_id(),
                     kind: EditWorkKind::Publish { target },

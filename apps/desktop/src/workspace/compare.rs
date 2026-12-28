@@ -1,0 +1,2949 @@
+//! Read-only comparison is a page, not an alias of either editable tab.
+use super::*;
+use crate::compare_grid::CompareView;
+use bineditor_tool_core::{
+    CompareDirection, CompareFailure, ComparePage, CompareSide, Comparison, SearchFailure,
+    SearchRequest, SearchResult, compare,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Pair {
+    pub ids: [DocumentId; 2],
+    pub bases: [u64; 2],
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SourceKey {
+    id: DocumentId,
+    core: u64,
+    version: u64,
+    base: u64,
+    bounds: ByteRange,
+    aligned: ByteRange,
+}
+impl SourceKey {
+    fn new(t: &Tab, base: u64) -> Result<Self, Error> {
+        if t.invalid || (t.format == Format::IntelHex && base != 0) {
+            return Err(Error::InvalidRange);
+        }
+        let bounds = t.position.bounds;
+        let aligned = ByteRange::new(
+            bounds.start().checked_add(base).ok_or(Error::Overflow)?,
+            bounds.end().checked_add(base).ok_or(Error::Overflow)?,
+        )?;
+        Ok(Self {
+            id: t.id,
+            core: t.core_id,
+            version: t.version,
+            base,
+            bounds,
+            aligned,
+        })
+    }
+    fn matches(self, t: &Tab) -> bool {
+        self.id == t.id
+            && self.core == t.core_id
+            && self.version == t.version
+            && !t.invalid
+            && self.bounds == t.position.bounds
+    }
+    pub fn original(self, byte: u64) -> Option<u64> {
+        (byte >= self.aligned.start() && byte < self.aligned.end())
+            .then(|| byte.checked_sub(self.base))
+            .flatten()
+    }
+    pub fn original_range(self, r: ByteRange) -> Option<ByteRange> {
+        if r.start() < self.aligned.start() || r.end() > self.aligned.end() {
+            return None;
+        }
+        ByteRange::new(
+            r.start().checked_sub(self.base)?,
+            r.end().checked_sub(self.base)?,
+        )
+        .ok()
+    }
+    pub fn aligned_range(self, r: ByteRange) -> Option<ByteRange> {
+        if r.start() < self.bounds.start() || r.end() > self.bounds.end() {
+            return None;
+        }
+        ByteRange::new(
+            r.start().checked_add(self.base)?,
+            r.end().checked_add(self.base)?,
+        )
+        .ok()
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum PageRef {
+    First,
+    Other(Arc<ComparePage>),
+}
+impl PageRef {
+    fn get<'a>(&'a self, result: &'a Comparison) -> &'a ComparePage {
+        match self {
+            Self::First => result.first().expect("nonempty comparison"),
+            Self::Other(p) => p,
+        }
+    }
+    fn offset(&self, result: &Comparison) -> u64 {
+        self.get(result).offset()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CompareSearch {
+    pub text: String,
+    pub fixed: Option<ByteRange>,
+    pub hit: Option<ByteRange>,
+    pub stale_scope: bool,
+    pub list: Option<search::List>,
+    pub status: Message,
+    generation: u64,
+    list_revision: u64,
+}
+impl CompareSearch {
+    pub fn changed(&mut self) {
+        self.generation = operation_id();
+        self.list_revision = operation_id();
+        self.hit = None;
+        self.list = None;
+        self.status = Message::default();
+    }
+}
+
+pub(crate) struct CompareState {
+    pub page_id: DocumentId,
+    pub pair: Pair,
+    keys: [SourceKey; 2],
+    pub return_to: Option<DocumentId>,
+    revision: u64,
+    pub view: CompareView,
+    result: Option<Arc<Comparison>>,
+    displayed: Option<PageRef>,
+    located: Option<(u64, PageRef)>,
+    previous: Option<PageRef>,
+    pub list_open: bool,
+    pub searches: [CompareSearch; 2],
+    pub status: Message,
+    pub needs_retry: bool,
+    recompute: bool,
+    view_cache: [Option<View>; 2],
+    verified: [bool; 2],
+    read_failed: [bool; 2],
+    count_cache: [Option<(ByteRange, u64)>; 2],
+    cursor_cache: [Option<(u64, Cell)>; 2],
+    display_revision: u64,
+    location_revision: u64,
+}
+impl CompareState {
+    fn new(
+        page_id: DocumentId,
+        pair: Pair,
+        keys: [SourceKey; 2],
+        return_to: Option<DocumentId>,
+    ) -> Self {
+        Self {
+            page_id,
+            pair,
+            keys,
+            return_to,
+            revision: operation_id(),
+            view: CompareView::new(keys.map(|s| s.aligned)),
+            result: None,
+            displayed: None,
+            located: None,
+            previous: None,
+            list_open: true,
+            searches: Default::default(),
+            status: msg!("等待比較", "Waiting to compare"),
+            needs_retry: false,
+            recompute: false,
+            view_cache: [None, None],
+            verified: [false, false],
+            read_failed: [false, false],
+            count_cache: [None, None],
+            cursor_cache: [None, None],
+            display_revision: operation_id(),
+            location_revision: operation_id(),
+        }
+    }
+    fn clear_round(&mut self) {
+        self.result = None;
+        self.displayed = None;
+        self.located = None;
+        self.previous = None;
+        self.searches.iter_mut().for_each(|s| {
+            let fixed = s.fixed.is_some() || s.stale_scope;
+            s.changed();
+            s.fixed = None;
+            s.stale_scope = fixed;
+            if fixed {
+                s.status = msg!(
+                    "資料已變更，請重新選擇搜尋範圍",
+                    "Data changed. Select search scope again."
+                );
+            }
+        });
+        self.view.hits = [None, None];
+        self.view_cache = [None, None];
+        self.verified = [false, false];
+        self.read_failed = [false, false];
+        self.count_cache = [None, None];
+        self.cursor_cache = [None, None];
+        self.revision = operation_id();
+        self.display_revision = operation_id();
+        self.location_revision = operation_id();
+    }
+    pub fn result_total(&self) -> Option<u64> {
+        self.result
+            .as_ref()
+            .filter(|r| !r.invalidated())
+            .map(|r| r.total())
+    }
+    pub fn shown_page(&self) -> Option<(u64, &[ByteRange])> {
+        let r = self.result.as_ref().filter(|r| !r.invalidated())?;
+        let p = self.displayed.as_ref()?.get(r);
+        Some((p.offset(), p.ranges()))
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn last_rank(&self) -> Option<u64> {
+        self.located.as_ref().map(|(n, _)| *n)
+    }
+    pub fn base(&self, side: usize) -> u64 {
+        self.keys[side].base
+    }
+    pub fn original_address(&self, side: usize, byte: u64) -> Option<u64> {
+        if let Some(r) = self.result.as_ref() {
+            r.sources()[side].to_original(byte)
+        } else {
+            self.keys[side].original(byte)
+        }
+    }
+    pub fn source_ready(&self, side: usize) -> bool {
+        self.verified[side]
+    }
+    fn known_page(&self, offset: u64) -> Option<PageRef> {
+        let r = self.result.as_ref()?;
+        if offset == 0 && r.first().is_some() {
+            return Some(PageRef::First);
+        }
+        self.displayed
+            .iter()
+            .chain(self.previous.iter())
+            .chain(self.located.iter().map(|(_, p)| p))
+            .find(|p| p.offset(r) == offset)
+            .cloned()
+    }
+    fn adopt_page(&mut self, p: PageRef) {
+        self.previous = self.displayed.replace(p);
+    }
+    fn locate(&mut self, rank: u64, p: PageRef) {
+        let Some(r) = self.result.as_ref() else {
+            return;
+        };
+        let page = p.get(r);
+        let Some(range) = rank
+            .checked_sub(page.offset())
+            .and_then(|i| page.ranges().get(i as usize))
+        else {
+            return;
+        };
+        self.view.position_at(range.start());
+        self.located = Some((rank, p.clone()));
+        self.adopt_page(p);
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum CompareAction {
+    Full,
+    Page {
+        round: Arc<Comparison>,
+        from: PageRef,
+        direction: CompareDirection,
+        target: u64,
+        locate: Option<u64>,
+        display_revision: u64,
+        location_revision: u64,
+        manual_epoch: u64,
+    },
+    Search {
+        side: usize,
+        query: SearchRequest,
+        offset: u64,
+        range: ByteRange,
+        text: String,
+        origin: Option<search::PageOrigin>,
+        generation: u64,
+        list_revision: u64,
+        location_revision: u64,
+        manual_epoch: u64,
+    },
+}
+#[derive(Clone)]
+pub(super) struct CompareRequest {
+    page: DocumentId,
+    revision: u64,
+    keys: [SourceKey; 2],
+    action: CompareAction,
+}
+impl CompareRequest {
+    pub(super) fn related(&self, id: DocumentId) -> bool {
+        self.page == id || self.keys.iter().any(|k| k.id == id)
+    }
+    fn same_purpose(&self, other: &Self) -> bool {
+        if self.page != other.page || self.revision != other.revision {
+            return false;
+        }
+        match (&self.action, &other.action) {
+            (CompareAction::Page { locate: a, .. }, CompareAction::Page { locate: b, .. }) => {
+                a.is_some() == b.is_some()
+            }
+            (
+                CompareAction::Search {
+                    side: a, query: qa, ..
+                },
+                CompareAction::Search {
+                    side: b, query: qb, ..
+                },
+            ) => {
+                a == b
+                    && matches!(qa, SearchRequest::Next(_) | SearchRequest::Previous(_))
+                        == matches!(qb, SearchRequest::Next(_) | SearchRequest::Previous(_))
+            }
+            _ => false,
+        }
+    }
+    fn protects(&self, id: DocumentId) -> bool {
+        match &self.action {
+            CompareAction::Search { side, .. } => self.keys[*side].id == id,
+            _ => self.keys.iter().any(|k| k.id == id),
+        }
+    }
+    fn label(&self, l: Lang) -> &'static str {
+        if matches!(self.action, CompareAction::Search { .. }) {
+            l.text("搜尋比較側", "Search comparison side")
+        } else {
+            l.text("比較", "Compare")
+        }
+    }
+}
+enum CompareResult {
+    Full(Result<Comparison, CompareFailure>),
+    Page(Result<Option<ComparePage>, CompareFailure>),
+    Search(Result<SearchResult, SearchFailure>),
+}
+#[derive(Clone, Copy)]
+pub(super) struct CompareCopyOrigin {
+    page: DocumentId,
+    revision: u64,
+    keys: [SourceKey; 2],
+    selection_epoch: u64,
+    side: usize,
+}
+impl CompareCopyOrigin {
+    fn related(self, id: DocumentId) -> bool {
+        self.page == id || self.keys.iter().any(|k| k.id == id)
+    }
+    fn matches(self, c: &CompareState) -> bool {
+        self.page == c.page_id
+            && self.revision == c.revision
+            && self.keys == c.keys
+            && self.selection_epoch == c.view.selection_epoch
+            && self.side == c.view.side
+    }
+}
+pub(super) struct ComparePrompt {
+    request: CompareRequest,
+    incumbent: u64,
+}
+pub(super) struct Comparing {
+    request: CompareRequest,
+    job: Task<CompareResult>,
+    label: String,
+}
+type CompareViewResult = Result<(View, Option<(ByteRange, u64)>, Option<(u64, Cell)>), Error>;
+pub(super) struct CompareReading {
+    page: DocumentId,
+    revision: u64,
+    side: usize,
+    key: SourceKey,
+    job: Task<(Document, CompareViewResult)>,
+}
+impl Workspace {
+    pub fn comparison_active(&self) -> bool {
+        self.comparison
+            .as_ref()
+            .is_some_and(|c| self.active == Some(c.page_id))
+    }
+    pub fn comparison(&self) -> Option<&CompareState> {
+        self.comparison.as_ref()
+    }
+    fn compare_round_valid(&self) -> bool {
+        self.comparison.as_ref().is_some_and(|c| {
+            c.result_total().is_some()
+                && c.keys
+                    .iter()
+                    .all(|k| self.tabs.iter().any(|t| k.matches(t)))
+        })
+    }
+    pub fn compare_valid(&self) -> bool {
+        self.compare_round_valid()
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.verified.iter().all(|v| *v))
+    }
+    pub fn compare_selection_defined(&self) -> Option<u64> {
+        let c = self.comparison.as_ref()?;
+        let side = c.view.side;
+        let key = c.keys[side];
+        let range = key.original_range(c.view.effective_selection()?.range())?;
+        let t = self.tabs.iter().find(|t| key.matches(t))?;
+        if t.format == Format::Binary {
+            return Some(range.len());
+        }
+        if range == key.bounds {
+            return Some(t.defined);
+        }
+        if let Some(doc) = t.doc.as_ref().filter(|d| d.can_edit()) {
+            return doc.defined_in(range, &mut NoControl).ok();
+        }
+        c.count_cache[side]
+            .filter(|(r, _)| *r == range)
+            .map(|(_, n)| n)
+    }
+    fn pair_keys(&self, pair: Pair) -> Result<[SourceKey; 2], Error> {
+        let a = self
+            .tabs
+            .iter()
+            .find(|t| t.id == pair.ids[0])
+            .ok_or(Error::InvalidRange)?;
+        let b = self
+            .tabs
+            .iter()
+            .find(|t| t.id == pair.ids[1])
+            .ok_or(Error::InvalidRange)?;
+        if a.id == b.id || a.core_id == b.core_id {
+            return Err(Error::InvalidRange);
+        }
+        Ok([
+            SourceKey::new(a, pair.bases[0])?,
+            SourceKey::new(b, pair.bases[1])?,
+        ])
+    }
+    pub fn compare_labels(&self, pair: Pair) -> String {
+        format!(
+            "A: {} / B: {}",
+            self.tab_label(pair.ids[0]),
+            self.tab_label(pair.ids[1])
+        )
+    }
+    pub fn accept_pair(&mut self, pair: Pair, ctx: &egui::Context) -> Result<(), Error> {
+        let keys = self.pair_keys(pair)?;
+        if self.edit_blocked() {
+            return Err(Self::busy_error());
+        }
+        if self.compare_round_valid() && self.comparison.as_ref().is_some_and(|c| c.pair == pair) {
+            self.enter_comparison();
+            return Ok(());
+        }
+        if self.queued.is_some() {
+            return Err(Self::busy_error());
+        }
+        self.supersede_copy();
+        let old = self.comparison.take();
+        let id = old.as_ref().map_or_else(|| self.next_id(), |c| c.page_id);
+        let returning = old.as_ref().and_then(|c| c.return_to);
+        let mut c = CompareState::new(id, pair, keys, returning);
+        if let Some(old) = old {
+            c.list_open = old.list_open;
+            if old.pair.ids == pair.ids || old.pair.ids == [pair.ids[1], pair.ids[0]] {
+                c.view.unit = old.view.unit;
+                c.view.stacked = old.view.stacked;
+                c.view.horizontal = old.view.horizontal;
+                let side = old.view.side;
+                let j = usize::from(old.pair.ids[side] == pair.ids[1]);
+                c.view.side = j;
+                let cursor = old.view.cursor.and_then(|v| {
+                    if old.pair.ids == pair.ids {
+                        old.keys[side]
+                            .original(v)
+                            .and_then(|p| p.checked_add(keys[j].base))
+                    } else {
+                        Some(v)
+                    }
+                });
+                if let Some(v) = cursor {
+                    c.view.position_at(v);
+                }
+            }
+        }
+        self.comparison = Some(c);
+        self.enter_comparison();
+        self.submit_compare_accepted(CompareAction::Full, ctx);
+        Ok(())
+    }
+    pub fn enter_comparison(&mut self) {
+        let Some(c) = &self.comparison else { return };
+        if self.active == Some(c.page_id) {
+            return;
+        }
+        let id = c.page_id;
+        let returning = self.active;
+        self.depart_page();
+        let c = self.comparison.as_mut().unwrap();
+        c.return_to = returning;
+        c.location_revision = operation_id();
+        c.verified = [false, false];
+        c.view_cache = [None, None];
+        c.read_failed = [false, false];
+        c.count_cache = [None, None];
+        c.cursor_cache = [None, None];
+        self.active = Some(id);
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+    }
+    pub fn leave_comparison(&mut self) {
+        let Some(c) = self.comparison.as_ref() else {
+            return;
+        };
+        let id = c
+            .return_to
+            .filter(|id| self.tabs.iter().any(|t| t.id == *id))
+            .unwrap_or(c.pair.ids[0]);
+        self.switch(id);
+    }
+    pub fn compare_changed_manually(
+        &mut self,
+        prior_selection: u64,
+        prior_manual: u64,
+        locations: [u64; 2],
+    ) {
+        let Some(c) = self.comparison.as_mut() else {
+            return;
+        };
+        if c.view.manual_epoch != prior_manual {
+            c.location_revision = operation_id();
+        }
+        for side in 0..2 {
+            if c.view.location_epoch[side] != locations[side] {
+                c.searches[side].hit = None;
+                c.view.hits[side] = None;
+            }
+        }
+        if c.view.selection_epoch != prior_selection {
+            self.supersede_copy();
+        }
+    }
+    pub fn compare_interrupt(&mut self) {
+        if let Some(c) = &mut self.comparison {
+            c.location_revision = operation_id();
+            c.verified = [false, false];
+            c.view_cache = [None, None];
+        }
+        if let Some(r) = &self.comparison_reading {
+            r.job.cancel();
+        }
+        self.supersede_copy();
+    }
+    pub fn compare_cell(&self, side: usize, byte: u64) -> Cell {
+        let Some(c) = self.comparison.as_ref() else {
+            return Cell::Outside;
+        };
+        let k = c.keys[side];
+        let Some(orig) = k.original(byte) else {
+            return Cell::Outside;
+        };
+        let Some(t) = self
+            .tabs
+            .iter()
+            .find(|t| k.id == t.id && t.core_id == k.core)
+        else {
+            return Cell::Unavailable;
+        };
+        if !k.matches(t) {
+            return Cell::Unavailable;
+        }
+        if let Some(doc) = t.doc.as_ref().filter(|d| d.can_edit()) {
+            return doc.editable_byte(orig).map_or(Cell::Gap, Cell::Data);
+        }
+        if c.read_failed[side] {
+            return Cell::Unavailable;
+        }
+        if !c.verified[side] {
+            return Cell::Pending;
+        }
+        let cell = c.view_cache[side]
+            .as_ref()
+            .map_or(Cell::Pending, |v| v.cell(orig));
+        if cell == Cell::Pending {
+            c.cursor_cache[side]
+                .filter(|(b, _)| *b == orig)
+                .map_or(cell, |(_, v)| v)
+        } else {
+            cell
+        }
+    }
+    pub(super) fn compare_request_valid(&self, q: &CompareRequest) -> bool {
+        self.comparison.as_ref().is_some_and(|c| {
+            c.page_id == q.page
+                && c.revision == q.revision
+                && c.keys == q.keys
+                && q.keys
+                    .iter()
+                    .all(|k| self.tabs.iter().any(|t| k.matches(t)))
+                && match &q.action {
+                    CompareAction::Page { round, .. } => c
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| Arc::ptr_eq(r, round) && !r.invalidated()),
+                    CompareAction::Search {
+                        side,
+                        generation,
+                        origin,
+                        range,
+                        ..
+                    } => {
+                        c.searches[*side].generation == *generation
+                            && c.result_total().is_some()
+                            && origin.is_none_or(|p| {
+                                c.searches[*side]
+                                    .list
+                                    .as_ref()
+                                    .and_then(|l| l.origin(*range))
+                                    .is_some_and(|o| o.same_session(p))
+                            })
+                    }
+                    _ => true,
+                }
+        })
+    }
+    fn request_for_compare(&self, action: CompareAction) -> Option<CompareRequest> {
+        let c = self.comparison.as_ref()?;
+        Some(CompareRequest {
+            page: c.page_id,
+            revision: c.revision,
+            keys: c.keys,
+            action,
+        })
+    }
+    fn submit_compare(&mut self, action: CompareAction, ctx: &egui::Context) {
+        let Some(q) = self.request_for_compare(action) else {
+            return;
+        };
+        if self.edit_blocked() || !self.compare_request_valid(&q) {
+            return;
+        }
+        if let Some(waiting) = &self.queued {
+            if matches!(&waiting.action,Action::Compare(old) if old.same_purpose(&q)) {
+                self.accept_compare_request(q, ctx);
+            } else {
+                self.record_failure(msg!(
+                    "已有等候工作，請先撤回",
+                    "A job is waiting. Withdraw it first."
+                ));
+            }
+            return;
+        }
+        if let Some(incumbent) = self.incumbent() {
+            self.compare_prompt = Some(ComparePrompt {
+                request: q,
+                incumbent,
+            });
+        } else {
+            self.accept_compare_request(q, ctx);
+        }
+    }
+    fn submit_compare_accepted(&mut self, action: CompareAction, ctx: &egui::Context) {
+        if let Some(q) = self.request_for_compare(action) {
+            self.accept_compare_request(q, ctx)
+        }
+    }
+    fn accept_compare_request(&mut self, mut q: CompareRequest, ctx: &egui::Context) {
+        if self.edit_blocked() || !self.compare_request_valid(&q) {
+            return;
+        }
+        if let Some(waiting) = &self.queued {
+            if matches!(&waiting.action,Action::Compare(old) if old.same_purpose(&q)) {
+                self.queued = None;
+            } else {
+                self.record_failure(msg!(
+                    "已有等候工作，請先撤回",
+                    "A job is waiting. Withdraw it first."
+                ));
+                return;
+            }
+        }
+        // Only a newly accepted intent can supersede a predecessor. Merely
+        // opening and returning from a busy question does not revoke it.
+        let c = self.comparison.as_mut().unwrap();
+        match &mut q.action {
+            CompareAction::Page {
+                locate,
+                display_revision,
+                location_revision,
+                ..
+            } => {
+                c.display_revision = operation_id();
+                *display_revision = c.display_revision;
+                if locate.is_some() {
+                    c.location_revision = operation_id();
+                    *location_revision = c.location_revision;
+                }
+            }
+            CompareAction::Search {
+                side,
+                query,
+                location_revision,
+                list_revision,
+                ..
+            } => {
+                if matches!(query, SearchRequest::All | SearchRequest::Page { .. }) {
+                    c.searches[*side].list_revision = operation_id();
+                    *list_revision = c.searches[*side].list_revision;
+                } else {
+                    c.location_revision = operation_id();
+                    *location_revision = c.location_revision;
+                }
+            }
+            _ => {}
+        }
+        let label = self.compare_labels(Pair {
+            ids: q.keys.map(|k| k.id),
+            bases: q.keys.map(|k| k.base),
+        });
+        if self.open_incumbent() || self.compare_source_borrowed(&q) {
+            self.queued = Some(Waiting {
+                serial: operation_id(),
+                path: label.into(),
+                action: Action::Compare(q),
+            });
+        } else {
+            self.start_compare(q, ctx)
+        }
+    }
+    pub fn comparison_pending(&self) -> Option<u64> {
+        self.compare_prompt.as_ref().map(|p| p.incumbent)
+    }
+    pub fn answer_compare(&mut self, choice: Option<bool>, ctx: &egui::Context) {
+        let Some(p) = self.compare_prompt.take() else {
+            return;
+        };
+        if let Some(cancel) = choice {
+            if cancel && (self.incumbent() != Some(p.incumbent) || !self.can_replace()) {
+                return;
+            }
+            if !self.compare_request_valid(&p.request) || self.queued.is_some() {
+                return;
+            }
+            self.accept_compare_request(p.request, ctx);
+            if cancel && self.queued.is_some() {
+                self.cancel_incumbent();
+            }
+        }
+    }
+    pub(super) fn compare_source_borrowed(&self, q: &CompareRequest) -> bool {
+        q.keys
+            .iter()
+            .any(|k| q.protects(k.id) && self.tabs.iter().any(|t| k.matches(t) && t.doc.is_none()))
+    }
+    pub(super) fn compare_can_start_waiter(&self) -> bool {
+        match self.queued.as_ref().map(|r| &r.action) {
+            Some(Action::Compare(q)) => {
+                !self.compare_request_valid(q) || !self.compare_source_borrowed(q)
+            }
+            _ => true,
+        }
+    }
+    pub(super) fn start_compare(&mut self, q: CompareRequest, ctx: &egui::Context) {
+        if !self.compare_request_valid(&q) {
+            self.record_failure(msg!(
+                "等候比較的目標已變更",
+                "Waiting comparison target changed"
+            ));
+            return;
+        }
+        let key = q.keys;
+        let label = self.compare_labels(Pair {
+            ids: key.map(|k| k.id),
+            bases: key.map(|k| k.base),
+        });
+        let result = (|| -> Result<_, Error> {
+            let lookup = |side: usize| {
+                self.tabs
+                    .iter()
+                    .find(|t| key[side].matches(t))
+                    .and_then(|t| t.doc.as_ref())
+                    .ok_or(Error::InvalidRange)
+            };
+            match &q.action {
+                CompareAction::Search {
+                    side,
+                    query,
+                    range,
+                    text,
+                    ..
+                } => {
+                    let source = lookup(*side)?.search_source();
+                    let (query, range, text) = (*query, *range, text.clone());
+                    Ok(task(ctx, "compare-search", move |c| {
+                        CompareResult::Search(source.search(range, &text, query, c))
+                    }))
+                }
+                CompareAction::Full => {
+                    let a = lookup(0)?.compare_source(key[0].base)?;
+                    let b = lookup(1)?.compare_source(key[1].base)?;
+                    Ok(task(ctx, "compare-scan", move |c| {
+                        CompareResult::Full(compare(a, b, c))
+                    }))
+                }
+                CompareAction::Page {
+                    round,
+                    from,
+                    direction,
+                    target,
+                    ..
+                } => {
+                    let a = lookup(0)?.compare_source(key[0].base)?;
+                    let b = lookup(1)?.compare_source(key[1].base)?;
+                    let known = self.comparison.as_ref().and_then(|s| s.known_page(*target));
+                    let (round, from, direction) = (round.clone(), from.clone(), *direction);
+                    Ok(task(ctx, "compare-page", move |c| {
+                        CompareResult::Page(round.page_checked(
+                            a,
+                            b,
+                            from.get(&round),
+                            direction,
+                            known.as_ref().map(|p| p.get(&round)),
+                            c,
+                        ))
+                    }))
+                }
+            }
+        })();
+        match result {
+            Ok(Ok(job)) => {
+                self.tabs
+                    .iter_mut()
+                    .filter(|t| q.protects(t.id))
+                    .for_each(|t| t.search_busy = true);
+                self.comparing = Some(Comparing {
+                    job,
+                    request: q,
+                    label,
+                });
+            }
+            _ => {
+                if let Some(c) = &mut self.comparison {
+                    c.needs_retry = true;
+                    c.status = msg!(
+                        "無法開始比較工作，請重試",
+                        "Cannot start comparison work. Retry."
+                    )
+                }
+                self.record_failure(msg!("無法開始比較工作", "Cannot start comparison work"));
+            }
+        }
+    }
+    pub fn compare_retry(&mut self, ctx: &egui::Context) {
+        if self.compare_round_valid()
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.read_failed.iter().any(|v| *v))
+        {
+            let c = self.comparison.as_mut().unwrap();
+            c.read_failed = [false, false];
+            c.verified = [false, false];
+            c.view_cache = [None, None];
+            c.needs_retry = false;
+            self.demand_comparison_view(ctx);
+            return;
+        }
+        if let Some(c) = &mut self.comparison {
+            c.needs_retry = false;
+            c.recompute = false;
+            c.read_failed = [false, false];
+            c.view_cache = [None, None];
+            c.verified = [false, false];
+        }
+        self.submit_compare(CompareAction::Full, ctx);
+    }
+    pub fn compare_nav(&mut self, back: bool, ctx: &egui::Context) {
+        if !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        let r = c.result.as_ref().unwrap();
+        let rank = match c.located.as_ref() {
+            None if back => None,
+            None if r.total() > 0 => Some(0),
+            Some((n, _)) if back => n.checked_sub(1),
+            Some((n, _)) => n.checked_add(1).filter(|v| *v < r.total()),
+            _ => None,
+        };
+        let Some(rank) = rank else {
+            c.status = if back {
+                msg!("沒有上一段差異", "No previous difference")
+            } else {
+                msg!("沒有下一段差異", "No next difference")
+            };
+            return;
+        };
+        let from = c
+            .located
+            .as_ref()
+            .map_or(PageRef::First, |(_, p)| p.clone());
+        let target = rank / 200 * 200;
+        if from.offset(r) == target {
+            c.location_revision = operation_id();
+            c.display_revision = operation_id();
+            c.locate(rank, from);
+            self.supersede_copy();
+            return;
+        }
+        let action = CompareAction::Page {
+            round: r.clone(),
+            from,
+            direction: if back {
+                CompareDirection::Previous
+            } else {
+                CompareDirection::Next
+            },
+            target,
+            locate: Some(rank),
+            display_revision: c.display_revision,
+            location_revision: c.location_revision,
+            manual_epoch: c.view.manual_epoch,
+        };
+        self.submit_compare(action, ctx);
+    }
+    pub fn compare_flip(&mut self, back: bool, ctx: &egui::Context) {
+        if !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        let r = c.result.as_ref().unwrap();
+        let Some(from) = c.displayed.clone() else {
+            return;
+        };
+        let offset = from.offset(r);
+        let target = if back {
+            offset.checked_sub(200)
+        } else {
+            offset.checked_add(200).filter(|v| *v < r.total())
+        };
+        let Some(target) = target else { return };
+        let action = CompareAction::Page {
+            round: r.clone(),
+            from,
+            direction: if back {
+                CompareDirection::Previous
+            } else {
+                CompareDirection::Next
+            },
+            target,
+            locate: None,
+            display_revision: c.display_revision,
+            location_revision: c.location_revision,
+            manual_epoch: c.view.manual_epoch,
+        };
+        self.submit_compare(action, ctx);
+    }
+    pub fn compare_locate(&mut self, rank: u64) {
+        if !self.comparison_active() || !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        let Some(p) = c.displayed.clone() else { return };
+        let r = c.result.as_ref().unwrap();
+        if rank < p.offset(r) || rank - p.offset(r) >= p.get(r).ranges().len() as u64 {
+            return;
+        }
+        c.location_revision = operation_id();
+        c.display_revision = operation_id();
+        c.locate(rank, p);
+        self.supersede_copy();
+    }
+    pub fn compare_search_step(&mut self, back: bool, ctx: &egui::Context) {
+        if !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        let side = c.view.side;
+        let k = c.keys[side];
+        let s = &mut c.searches[side];
+        if s.stale_scope {
+            return;
+        }
+        let Some(range) = s
+            .fixed
+            .or(Some(k.aligned))
+            .and_then(|r| k.original_range(r))
+            .filter(|r| !r.is_empty())
+        else {
+            return;
+        };
+        let p = if let Some(hit) = s.hit {
+            if back {
+                hit.start().checked_sub(1)
+            } else {
+                hit.start().checked_add(1)
+            }
+        } else if s.fixed.is_some() {
+            Some(if back { range.end() - 1 } else { range.start() })
+        } else {
+            let cur = c.view.cursor.unwrap_or(k.aligned.start());
+            if cur < k.aligned.start() {
+                (!back).then_some(range.start())
+            } else if cur >= k.aligned.end() {
+                back.then_some(range.end() - 1)
+            } else {
+                k.original(cur)
+            }
+        };
+        let Some(p) = p else {
+            s.status = if back {
+                msg!("沒有上一筆", "No previous match")
+            } else {
+                msg!("沒有下一筆", "No next match")
+            };
+            return;
+        };
+        let query = if back {
+            SearchRequest::Previous(p)
+        } else {
+            SearchRequest::Next(p)
+        };
+        self.compare_search_submit(query, 0, ctx);
+    }
+    pub fn compare_search_page(&mut self, action: PageAction, ctx: &egui::Context) {
+        let Some(c) = self.comparison.as_ref() else {
+            return;
+        };
+        let s = &c.searches[c.view.side];
+        let k = c.keys[c.view.side];
+        let Some(range) = k.original_range(s.fixed.unwrap_or(k.aligned)) else {
+            return;
+        };
+        if let Some((q, offset)) = s.list.as_ref().and_then(|l| l.page_target(action, range)) {
+            self.compare_search_submit(q, offset, ctx)
+        }
+    }
+    pub fn compare_search_submit(
+        &mut self,
+        query: SearchRequest,
+        offset: u64,
+        ctx: &egui::Context,
+    ) {
+        if !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        let side = c.view.side;
+        let k = c.keys[side];
+        let s = &c.searches[side];
+        if s.stale_scope {
+            return;
+        }
+        let Some(range) = k.original_range(s.fixed.unwrap_or(k.aligned)) else {
+            return;
+        };
+        let origin = match query {
+            SearchRequest::Page { .. } => s.list.as_ref().and_then(|l| l.origin(range)),
+            _ => None,
+        };
+        if matches!(query, SearchRequest::Page { .. }) && origin.is_none() {
+            return;
+        }
+        let action = CompareAction::Search {
+            side,
+            query,
+            offset,
+            range,
+            text: s.text.clone(),
+            origin,
+            generation: s.generation,
+            list_revision: s.list_revision,
+            location_revision: c.location_revision,
+            manual_epoch: c.view.manual_epoch,
+        };
+        self.submit_compare(action, ctx);
+    }
+    pub fn compare_search_locate(&mut self, side: usize, list_id: u64, index: usize) {
+        if !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        if side != c.view.side {
+            return;
+        }
+        let s = &mut c.searches[side];
+        let Some(l) = s.list.as_ref().filter(|l| l.id == list_id) else {
+            return;
+        };
+        let Some(range) = l
+            .starts
+            .get(index)
+            .and_then(|&start| ByteRange::from_len(start, l.length).ok())
+        else {
+            return;
+        };
+        let Some(aligned) = c.keys[side].aligned_range(range) else {
+            return;
+        };
+        s.hit = Some(range);
+        c.location_revision = operation_id();
+        c.view.position_hit(aligned);
+        c.view.hits[side] = Some(aligned);
+        self.supersede_copy();
+    }
+    fn invalidate_compare_side(&mut self, key: SourceKey, reason: Message) {
+        if !self
+            .tabs
+            .iter()
+            .any(|t| t.id == key.id && t.core_id == key.core && t.storage == StorageKind::Paged)
+        {
+            return;
+        }
+        self.promote_read(key.id);
+        let t = self.tabs.iter_mut().find(|t| t.id == key.id).unwrap();
+        t.invalidate();
+        t.error = Some(ReadFailure::Reported(reason));
+        if let Some(r) = &self.reading
+            && r.key.id == key.id
+        {
+            r.job.cancel()
+        }
+        if let Some(r) = &self.comparison_reading
+            && r.key.id == key.id
+        {
+            r.job.cancel()
+        }
+        self.supersede_copy();
+    }
+    fn compare_failure(&mut self, q: &CompareRequest, e: CompareFailure) {
+        let ordinary_cancel = e
+            .primary
+            .as_ref()
+            .is_some_and(|p| matches!(p.error, Error::Cancelled))
+            && e.verification.iter().all(Option::is_none)
+            && !e.discard;
+        if e.discard
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.page_id == q.page && c.revision == q.revision)
+        {
+            let c = self.comparison.as_mut().unwrap();
+            c.clear_round();
+            c.needs_retry = true;
+            c.status = msg!(
+                "比較結果矛盾，請重新比較",
+                "Comparison inconsistent. Compare again."
+            );
+        }
+        let reopen = e.reopen;
+        for (side, reopen) in reopen.into_iter().enumerate() {
+            if reopen {
+                self.invalidate_compare_side(
+                    q.keys[side],
+                    msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                )
+            }
+        }
+        if let Some(c) = &mut self.comparison
+            && c.page_id == q.page
+            && c.revision == q.revision
+        {
+            c.status = if ordinary_cancel {
+                msg!("比較已取消", "Comparison cancelled")
+            } else {
+                msg!("比較失敗，請重試", "Comparison failed. Retry.")
+            };
+            c.needs_retry = c.result_total().is_none();
+        }
+        if !ordinary_cancel {
+            if let Some(p) = e.primary {
+                let label = match p.side {
+                    Some(CompareSide::A) => self.tab_label(q.keys[0].id),
+                    Some(CompareSide::B) => self.tab_label(q.keys[1].id),
+                    None => String::new(),
+                };
+                if !matches!(p.error, Error::Cancelled) {
+                    self.unseen_transfer_failure(msg!(
+                        lang,
+                        "比較失敗 · {label} · {:?} · {}",
+                        "Comparison failed · {label} · {:?} · {}",
+                        p.stage,
+                        lang.error(&p.error)
+                    ))
+                }
+            }
+            for (i, e) in e.verification.into_iter().enumerate() {
+                if let Some(e) = e {
+                    let label = self.tab_label(q.keys[i].id);
+                    self.unseen_transfer_failure(msg!(
+                        lang,
+                        "查驗來源失敗 · {label} · {}",
+                        "Source verification failed · {label} · {}",
+                        lang.error(&e)
+                    ))
+                }
+            }
+            if e.discard {
+                self.unseen_transfer_failure(msg!(
+                    "比較結果矛盾，請重新比較",
+                    "Comparison inconsistent. Compare again."
+                ))
+            }
+        }
+    }
+    pub(super) fn poll_compare(&mut self, ctx: &egui::Context) {
+        if self.comparing.as_ref().is_some_and(|w| w.job.finished()) {
+            let w = self.comparing.take().unwrap();
+            let q = w.request;
+            let cancelled = w.job.signal.cancelled();
+            self.tabs
+                .iter_mut()
+                .filter(|t| q.protects(t.id))
+                .for_each(|t| t.search_busy = false);
+            let active = self.comparison_active() && !self.edit_blocked();
+            let valid = self.compare_request_valid(&q);
+            match w.job.join.join() {
+                Ok(CompareResult::Full(Err(e)) | CompareResult::Page(Err(e))) => {
+                    self.compare_failure(&q, e)
+                }
+                Ok(CompareResult::Full(Ok(r))) if valid && !cancelled => {
+                    let sources = r.sources();
+                    if !sources.into_iter().zip(q.keys).all(|(source, key)| {
+                        source.id() == key.core
+                            && source.version() == key.version
+                            && source.bin_base() == key.base
+                            && source.bounds() == key.bounds
+                            && source.aligned_bounds() == key.aligned
+                    }) {
+                        self.unseen_transfer_failure(msg!(
+                            "比較來源不符",
+                            "Comparison source mismatch"
+                        ));
+                        if let Some(c) = &mut self.comparison {
+                            c.needs_retry = true;
+                        }
+                        return;
+                    }
+                    let c = self.comparison.as_mut().unwrap();
+                    let n = r.total();
+                    c.displayed = r.first().map(|_| PageRef::First);
+                    c.result = Some(Arc::new(r));
+                    c.verified = [true, true];
+                    c.status = if n == 0 {
+                        msg!("無差異", "No differences")
+                    } else {
+                        msg!("共 {n} 段差異", "{n} differences")
+                    };
+                    c.needs_retry = false;
+                    c.recompute = false;
+                }
+                Ok(CompareResult::Page(Ok(Some(p)))) if valid && !cancelled => {
+                    let c = self.comparison.as_mut().unwrap();
+                    if let CompareAction::Page {
+                        target,
+                        locate,
+                        display_revision,
+                        location_revision,
+                        manual_epoch,
+                        ..
+                    } = q.action
+                        && p.offset() == target
+                    {
+                        let r = PageRef::Other(Arc::new(p));
+                        if active
+                            && let Some(rank) = locate
+                            && c.location_revision == location_revision
+                            && c.view.manual_epoch == manual_epoch
+                        {
+                            c.locate(rank, r);
+                            self.supersede_copy();
+                        } else if c.display_revision == display_revision {
+                            c.adopt_page(r)
+                        }
+                    }
+                }
+                Ok(CompareResult::Search(r)) => {
+                    self.collect_compare_search(q, r, valid, cancelled, active)
+                }
+                Err(_) => {
+                    self.unseen_transfer_failure(msg!(
+                        "比較工作異常結束",
+                        "Comparison worker ended unexpectedly"
+                    ));
+                    if let Some(c) = &mut self.comparison {
+                        c.needs_retry = c.result_total().is_none();
+                    }
+                }
+                _ => {
+                    if valid
+                        && cancelled
+                        && let Some(c) = &mut self.comparison
+                    {
+                        c.status = msg!("已取消", "Cancelled");
+                        c.needs_retry = c.result_total().is_none();
+                    }
+                }
+            }
+        }
+        self.poll_compare_read();
+        self.reconcile_comparison(ctx);
+        self.check_visible_comparison();
+    }
+    fn check_visible_comparison(&mut self) {
+        if !self.comparison_active() || !self.compare_valid() {
+            return;
+        }
+        let c = self.comparison.as_ref().unwrap();
+        let r = c.result.as_ref().unwrap();
+        let mut pages: Vec<&ComparePage> = r.first().into_iter().collect();
+        for p in c
+            .displayed
+            .iter()
+            .chain(c.previous.iter())
+            .chain(c.located.iter().map(|(_, p)| p))
+        {
+            let p = p.get(r);
+            if !pages.iter().any(|q| q.offset() == p.offset()) {
+                pages.push(p)
+            }
+        }
+        pages.sort_by_key(|p| p.offset());
+        let visible = c.view.union_bounds();
+        let lo = c.view.top.saturating_mul(16).max(visible.start());
+        let hi = c
+            .view
+            .top
+            .saturating_add(c.view.visible_rows)
+            .saturating_mul(16)
+            .min(visible.end());
+        let value = |cell: Cell| match cell {
+            Cell::Data(b) => Some(Some(b)),
+            Cell::Gap | Cell::Outside => Some(None),
+            _ => None,
+        };
+        let contradiction = (lo..hi).any(|b| {
+            let (Some(a), Some(z)) = (
+                value(self.compare_cell(0, b)),
+                value(self.compare_cell(1, b)),
+            ) else {
+                return false;
+            };
+            let different = bineditor_tool_core::cells_differ(a, z);
+            if r.total() == 0 {
+                return different;
+            }
+            pages.iter().any(|p| {
+                let ranges = p.ranges();
+                if ranges.iter().any(|r| r.start() <= b && b < r.end()) {
+                    return !different;
+                }
+                let known_equal = (p.offset() == 0 && b < ranges[0].start())
+                    || (p.offset() + ranges.len() as u64 == r.total()
+                        && b >= ranges.last().unwrap().end())
+                    || ranges
+                        .windows(2)
+                        .any(|w| w[0].end() <= b && b < w[1].start());
+                known_equal && different
+            }) || different
+                && pages.windows(2).any(|w| {
+                    w[0].offset() + w[0].ranges().len() as u64 == w[1].offset()
+                        && w[0].ranges().last().unwrap().end() <= b
+                        && b < w[1].ranges()[0].start()
+                })
+        });
+        if contradiction {
+            let c = self.comparison.as_mut().unwrap();
+            c.clear_round();
+            c.needs_retry = true;
+            c.status = msg!(
+                "可見資料與比較結果矛盾，請重新比較",
+                "Visible data conflict with comparison. Compare again."
+            );
+            if let Some(w) = &self.comparing {
+                w.job.cancel()
+            }
+            self.supersede_copy();
+            self.unseen_transfer_failure(msg!(
+                "可見資料與比較結果矛盾",
+                "Visible data conflict with comparison"
+            ));
+        }
+    }
+    fn collect_compare_search(
+        &mut self,
+        q: CompareRequest,
+        result: Result<SearchResult, SearchFailure>,
+        valid: bool,
+        cancelled: bool,
+        active: bool,
+    ) {
+        let CompareAction::Search {
+            side,
+            query,
+            offset,
+            range,
+            origin,
+            list_revision,
+            location_revision,
+            manual_epoch,
+            ..
+        } = q.action
+        else {
+            return;
+        };
+        let k = q.keys[side];
+        match result {
+            Err(e) => {
+                if matches!(e.error, Error::SourceChanged | Error::SourceCheck(_))
+                    || e.verification.is_some()
+                {
+                    self.invalidate_compare_side(
+                        k,
+                        msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                    );
+                }
+                if !matches!(e.error, Error::Cancelled) {
+                    let label = self.tab_label(k.id);
+                    self.unseen_transfer_failure(msg!(
+                        lang,
+                        "搜尋失敗 · {label} · {}",
+                        "Search failed · {label} · {}",
+                        lang.error(&e.error)
+                    ));
+                }
+                if let Some(e) = e.verification {
+                    let label = self.tab_label(k.id);
+                    self.unseen_transfer_failure(msg!(
+                        lang,
+                        "查驗失敗 · {label} · {}",
+                        "Verification failed · {label} · {}",
+                        lang.error(&e)
+                    ));
+                }
+            }
+            Ok(r) => {
+                let consistent = search::compare_batch_consistent(
+                    query,
+                    offset,
+                    range,
+                    origin,
+                    &r,
+                    self.comparison
+                        .as_ref()
+                        .and_then(|c| c.searches[side].list.as_ref()),
+                );
+                if !consistent {
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|t| t.core_id == k.core && t.storage == StorageKind::Paged)
+                    {
+                        self.invalidate_compare_side(
+                            k,
+                            msg!(
+                                "搜尋結果與來源不符，請關閉再開",
+                                "Search inconsistent. Close and reopen."
+                            ),
+                        )
+                    } else if valid && let Some(c) = &mut self.comparison {
+                        c.searches[side].changed();
+                    }
+                    self.unseen_transfer_failure(msg!(
+                        "搜尋結果矛盾",
+                        "Search result inconsistent"
+                    ));
+                    return;
+                }
+                if !valid || cancelled {
+                    return;
+                }
+                let c = self.comparison.as_mut().unwrap();
+                let s = &mut c.searches[side];
+                if matches!(query, SearchRequest::All | SearchRequest::Page { .. }) {
+                    if s.list_revision != list_revision {
+                        return;
+                    }
+                    let total = origin.map(|o| o.total).or(r.total).unwrap();
+                    s.list = Some(search::make_compare_list(origin, offset, r, total));
+                    s.status = msg!("共 {total} 筆", "{total} matches");
+                } else if let Some(&a) = r.starts.first() {
+                    if active
+                        && c.view.side == side
+                        && c.location_revision == location_revision
+                        && c.view.manual_epoch == manual_epoch
+                    {
+                        let original = ByteRange::from_len(a, r.length).unwrap();
+                        if let Some(aligned) = k.aligned_range(original) {
+                            s.hit = Some(original);
+                            let a = aligned.start();
+                            s.status = msg!("找到 · 0x{a:X}", "Match · 0x{a:X}");
+                            c.view.hits[side] = Some(aligned);
+                            c.view.position_hit(aligned);
+                            self.supersede_copy();
+                        }
+                    } else {
+                        s.status = msg!("找到，未定位", "Match found, cursor unchanged")
+                    }
+                } else {
+                    s.status = if matches!(query, SearchRequest::Previous(_)) {
+                        msg!("沒有上一筆", "No previous match")
+                    } else {
+                        msg!("沒有下一筆", "No next match")
+                    }
+                }
+            }
+        }
+    }
+    fn reconcile_comparison(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.comparison else { return };
+        let current = self.pair_keys(c.pair);
+        match current {
+            Err(_) => {
+                if c.result.is_some() || !c.needs_retry {
+                    let c = self.comparison.as_mut().unwrap();
+                    c.clear_round();
+                    c.needs_retry = true;
+                    c.recompute = false;
+                    c.status = msg!("來源失效，請關閉再開", "Source invalid. Close and reopen.");
+                    self.supersede_copy();
+                    if let Some(w) = &self.comparing {
+                        w.job.cancel()
+                    }
+                }
+            }
+            Ok(keys) if keys != c.keys => {
+                let c = self.comparison.as_mut().unwrap();
+                c.keys = keys;
+                c.view.set_bounds(keys.map(|k| k.aligned));
+                c.clear_round();
+                c.status = msg!("內容已變更，需重新比較", "Content changed. Compare again.");
+                c.recompute = true;
+                c.needs_retry = false;
+                self.supersede_copy();
+                if let Some(w) = &self.comparing {
+                    w.job.cancel()
+                }
+            }
+            Ok(_) if c.result.as_ref().is_some_and(|r| r.invalidated()) => {
+                let c = self.comparison.as_mut().unwrap();
+                c.clear_round();
+                c.needs_retry = true;
+                self.supersede_copy();
+            }
+            _ => {}
+        }
+        if self.comparison_active()
+            && self.comparison.as_ref().is_some_and(|c| c.recompute)
+            && !self.open_incumbent()
+            && self.queued.is_none()
+            && !self.edit_blocked()
+        {
+            self.comparison.as_mut().unwrap().recompute = false;
+            self.submit_compare(CompareAction::Full, ctx);
+        }
+    }
+    pub fn demand_comparison_view(&mut self, ctx: &egui::Context) {
+        if !self.comparison_active()
+            || self.edit_blocked()
+            || self.reading.is_some()
+            || self.comparison_reading.is_some()
+            || self.pending_copy.is_some()
+        {
+            return;
+        }
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|w| matches!(w.action, Action::Compare(_)))
+        {
+            return;
+        }
+        let c = self.comparison.as_mut().unwrap();
+        for side in 0..2 {
+            let key = c.keys[side];
+            let Some(t) = self.tabs.iter_mut().find(|t| key.matches(t)) else {
+                continue;
+            };
+            if t.can_edit() {
+                c.verified[side] = true;
+                continue;
+            }
+            if c.read_failed[side] {
+                continue;
+            }
+            let visible = c.view.visible_range(side);
+            let Some(range) = key
+                .original_range(visible)
+                .or_else(|| ByteRange::new(key.bounds.start(), key.bounds.start()).ok())
+            else {
+                continue;
+            };
+            let cursor = c
+                .view
+                .cursor
+                .and_then(|b| key.original(b))
+                .filter(|&b| b < range.start() || b >= range.end());
+            let cursor = cursor.filter(|&b| !c.cursor_cache[side].is_some_and(|(old, _)| old == b));
+            let count = if c.view.side == side && t.format == Format::IntelHex {
+                c.view
+                    .effective_selection()
+                    .and_then(|s| key.original_range(s.range()))
+                    .filter(|r| {
+                        *r != key.bounds && !c.count_cache[side].is_some_and(|(old, _)| old == *r)
+                    })
+            } else {
+                None
+            };
+            if c.verified[side]
+                && c.view_cache[side]
+                    .as_ref()
+                    .is_some_and(|v| v.range == range)
+                && cursor.is_none()
+                && count.is_none()
+            {
+                continue;
+            }
+
+            let Some(doc) = t.doc.take() else { continue };
+            let slot = Arc::new(Mutex::new(Some(doc)));
+            let worker = slot.clone();
+            match task(ctx, "compare-visible", move |control| {
+                let mut doc = worker.lock().unwrap().take().unwrap();
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    doc.read_with_control(range, ReadMode::Visible, control)
+                        .and_then(|f| {
+                            let view = View::from_fragments(range, f);
+                            let count = count
+                                .map(|r| doc.defined_in(r, control).map(|n| (r, n)))
+                                .transpose()?;
+                            let cursor = cursor
+                                .map(|b| {
+                                    let r = ByteRange::from_len(b, 1)?;
+                                    doc.read_with_control(r, ReadMode::Visible, control)
+                                        .map(|f| (b, View::from_fragments(r, f).cell(b)))
+                                })
+                                .transpose()?;
+                            Ok((view, count, cursor))
+                        })
+                }))
+                .unwrap_or_else(|_| {
+                    Err(Error::Io {
+                        operation: "comparison visible reader panic",
+                        source: std::io::Error::other("worker panic"),
+                    })
+                });
+                (doc, r)
+            }) {
+                Ok(job) => {
+                    self.comparison_reading = Some(CompareReading {
+                        page: c.page_id,
+                        revision: c.revision,
+                        side,
+                        key,
+                        job,
+                    });
+                    break;
+                }
+                Err(e) => {
+                    t.doc = slot.lock().unwrap().take();
+                    c.read_failed[side] = true;
+                    c.needs_retry = true;
+                    c.verified[side] = false;
+                    self.record_failure(msg!("無法開始讀取：{e}", "Cannot start read: {e}"));
+                    break;
+                }
+            }
+        }
+    }
+    fn poll_compare_read(&mut self) {
+        if !self
+            .comparison_reading
+            .as_ref()
+            .is_some_and(|r| r.job.finished())
+        {
+            return;
+        }
+        let r = self.comparison_reading.take().unwrap();
+        let cancelled = r.job.signal.cancelled();
+        match r.job.join.join() {
+            Ok((doc, result)) => {
+                let same = self.tabs.iter().any(|t| r.key.matches(t));
+                let lost = doc.source_invalid()
+                    || matches!(result, Err(Error::SourceChanged | Error::SourceCheck(_)));
+                if same && lost {
+                    self.invalidate_compare_side(
+                        r.key,
+                        msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                    );
+                } else if let Some(t) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| r.key.matches(t) && t.doc.is_none())
+                {
+                    t.doc = Some(doc)
+                }
+                match result {
+                    Ok((view, count, cursor)) if same && !lost && !cancelled => {
+                        if let Some(c) = &mut self.comparison
+                            && c.page_id == r.page
+                            && c.revision == r.revision
+                            && c.keys[r.side] == r.key
+                        {
+                            c.verified[r.side] = true;
+                            c.view_cache[r.side] = Some(view);
+                            if count.is_some() {
+                                c.count_cache[r.side] = count;
+                            }
+                            if cursor.is_some() {
+                                c.cursor_cache[r.side] = cursor;
+                            }
+                        }
+                    }
+                    Err(e) if !matches!(e, Error::Cancelled) => {
+                        if let Some(c) = &mut self.comparison
+                            && c.page_id == r.page
+                            && c.revision == r.revision
+                        {
+                            c.read_failed[r.side] = true;
+                            c.needs_retry = true;
+                            c.verified[r.side] = false;
+                            c.view_cache[r.side] = None;
+                        }
+                        let label = self.tab_label(r.key.id);
+                        self.unseen_transfer_failure(msg!(
+                            lang,
+                            "讀取失敗 · {label} · {}",
+                            "Read failed · {label} · {}",
+                            lang.error(&e)
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => {
+                self.invalidate_compare_side(
+                    r.key,
+                    msg!(
+                        "讀取工作異常結束，請關閉再開",
+                        "Read worker ended unexpectedly. Close and reopen."
+                    ),
+                );
+                self.unseen_transfer_failure(msg!(
+                    "讀取工作異常結束",
+                    "Read worker ended unexpectedly"
+                ));
+            }
+        }
+    }
+    pub(super) fn compare_progress(&self, now: Instant) -> Option<ProgressReport> {
+        let (signal, operation, source) = if let Some(w) = &self.comparing {
+            (&w.job.signal, w.request.label(self.lang), w.label.clone())
+        } else if let Some(r) = &self.comparison_reading {
+            (
+                &r.job.signal,
+                self.lang.text("讀取中", "Reading"),
+                self.tab_label(r.key.id),
+            )
+        } else {
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(signal.since);
+        if elapsed < Duration::from_millis(300) && !signal.cancelled() {
+            return None;
+        }
+        Some(ProgressReport {
+            id: signal.id,
+            serial: None,
+            operation,
+            cancellable: true,
+            opening: false,
+            editing: false,
+            source,
+            full_path: None,
+            value: signal.progress.try_lock().ok().and_then(|p| *p),
+            elapsed,
+            cancelling: signal.cancelled(),
+        })
+    }
+    pub(super) fn withdraw_comparison(&mut self, q: CompareRequest) {
+        if self
+            .comparison
+            .as_ref()
+            .is_some_and(|c| c.page_id == q.page && c.revision == q.revision)
+        {
+            let c = self.comparison.as_mut().unwrap();
+            if matches!(q.action, CompareAction::Full) {
+                c.needs_retry = true;
+                c.status = msg!("比較已撤回", "Comparison withdrawn");
+            }
+        }
+    }
+    pub(super) fn compare_job_id(&self) -> Option<u64> {
+        self.comparing.as_ref().map(|w| w.job.signal.id)
+    }
+    pub fn cancel_current_comparison_incumbent(&mut self) {
+        self.cancel_incumbent()
+    }
+    pub(super) fn cancel_compare_job(&mut self) {
+        if let Some(w) = &self.comparing {
+            w.job.cancel()
+        }
+    }
+    pub(super) fn compare_close_related(&self, id: DocumentId) -> bool {
+        self.comparison
+            .as_ref()
+            .is_some_and(|c| c.page_id == id || c.pair.ids.contains(&id))
+    }
+    pub(super) fn compare_close_busy(&self, which: Close) -> bool {
+        let related = |q: &CompareRequest| !matches!(which,Close::Page(id) if !q.related(id));
+        self.comparing.as_ref().is_some_and(|w| related(&w.request))
+            || self
+                .comparison_reading
+                .as_ref()
+                .is_some_and(|r| !matches!(which,Close::Page(id) if id!=r.page&&id!=r.key.id))
+            || self
+                .queued
+                .as_ref()
+                .is_some_and(|w| matches!(&w.action,Action::Compare(q) if related(q)))
+    }
+    pub(super) fn close_compare_work(&mut self, which: Close, cancel: bool) {
+        let related = |q: &CompareRequest| !matches!(which,Close::Page(id) if !q.related(id));
+        if self
+            .compare_prompt
+            .as_ref()
+            .is_some_and(|p| related(&p.request))
+        {
+            self.compare_prompt = None;
+        }
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|w| matches!(&w.action,Action::Compare(q) if related(q)))
+        {
+            self.queued = None;
+        }
+        if cancel && self.comparing.as_ref().is_some_and(|w| related(&w.request)) {
+            self.cancel_compare_job()
+        }
+        if cancel
+            && let Some(r) = &self.comparison_reading
+            && !matches!(which,Close::Page(id) if id!=r.page&&id!=r.key.id)
+        {
+            r.job.cancel()
+        }
+        if !matches!(which,Close::Page(id) if !self.compare_close_related(id) && !self.compare_copy_close_related(id))
+        {
+            self.supersede_copy();
+        }
+    }
+    pub(super) fn remove_comparison_if_related(&mut self, which: Close) {
+        if !matches!(which,Close::Page(id) if !self.compare_close_related(id)) {
+            if self.comparison_active() {
+                self.leave_comparison()
+            }
+            self.comparison = None;
+        }
+    }
+    pub(super) fn compare_copy_target(&self, allow_busy: bool) -> Option<EditTarget> {
+        if !self.comparison_active()
+            || !self.compare_valid()
+            || (!allow_busy && self.edit_blocked())
+        {
+            return None;
+        }
+        let c = self.comparison.as_ref()?;
+        if allow_busy && self.comparison_copy.is_some_and(|o| !o.matches(c)) {
+            return None;
+        }
+        let k = c.keys[c.view.side];
+        let sel = c.view.effective_selection()?;
+        if !c.verified.iter().all(|&v| v) {
+            return None;
+        }
+        let t = self.tabs.iter().find(|t| {
+            k.matches(t) && (allow_busy || !t.edit_busy) && !t.search_busy && t.error.is_none()
+        })?;
+        let mut target = Self::target_of(t);
+        target.selection = Some(Selection {
+            anchor: k.original(sel.anchor)?,
+            cursor: k.original(sel.cursor)?,
+        });
+        Some(target)
+    }
+    pub(super) fn cancel_compare_progress(&mut self, id: u64) -> bool {
+        if let Some(w) = &self.comparing
+            && w.job.signal.id == id
+        {
+            w.job.cancel();
+            return true;
+        }
+        if let Some(r) = &self.comparison_reading
+            && r.job.signal.id == id
+        {
+            r.job.cancel();
+            return true;
+        }
+        false
+    }
+    pub(super) fn compare_waiter_needs(&self, id: DocumentId) -> bool {
+        self.queued
+            .as_ref()
+            .is_some_and(|w| matches!(&w.action,Action::Compare(q) if q.protects(id)))
+    }
+    pub(super) fn compare_read_borrowed(&self, id: DocumentId) -> bool {
+        self.comparison_reading
+            .as_ref()
+            .is_some_and(|r| r.key.id == id)
+    }
+    pub(super) fn compare_copy_close_related(&self, id: DocumentId) -> bool {
+        self.comparison_copy.is_some_and(|o| o.related(id))
+    }
+    pub(super) fn compare_copy_waiting_close(&self, which: Close) -> bool {
+        self.comparison_copy
+            .is_some_and(|o| !matches!(which,Close::Page(id) if !o.related(id)))
+            && self.grid_copy_pending()
+    }
+    pub(super) fn record_compare_copy_origin(&mut self) {
+        self.comparison_copy = self
+            .comparison
+            .as_ref()
+            .filter(|c| self.active == Some(c.page_id))
+            .map(|c| CompareCopyOrigin {
+                page: c.page_id,
+                revision: c.revision,
+                keys: c.keys,
+                side: c.view.side,
+                selection_epoch: c.view.selection_epoch,
+            });
+    }
+    pub(super) fn retire_compare_copy_origin(&mut self) {
+        if !self.grid_copy_pending() {
+            self.comparison_copy = None
+        }
+    }
+    pub(super) fn copy_target_for_publish(&self) -> Option<EditTarget> {
+        if let Some(origin) = self.comparison_copy {
+            if !self.comparison_active()
+                || !self.comparison.as_ref().is_some_and(|c| origin.matches(c))
+            {
+                return None;
+            }
+            return self.compare_copy_target(true);
+        }
+        if self.comparison_active() {
+            return None;
+        }
+        {
+            self.active_tab()
+                .filter(|t| !t.invalid && t.error.is_none())
+                .map(Self::target_of)
+        }
+    }
+    pub(super) fn compare_work_labels(&self, which: Option<Close>) -> (Vec<(u64, String)>, bool) {
+        let mut labels = Vec::new();
+        let mut can = false;
+        if let Some(w) = &self.comparing
+            && !matches!(which,Some(Close::Page(id)) if !w.request.related(id))
+        {
+            labels.push((
+                w.job.signal.id,
+                format!("{} · {}", w.request.label(self.lang), w.label),
+            ));
+            can |= !w.job.signal.cancelled();
+        }
+        if which.is_some()
+            && let Some(w) = &self.queued
+            && matches!(&w.action,Action::Compare(q) if !matches!(which,Some(Close::Page(id)) if !q.related(id)))
+        {
+            labels.push((
+                w.serial,
+                format!(
+                    "{} · {}",
+                    self.lang.text("等候比較", "Waiting to compare"),
+                    source_text(&w.path)
+                ),
+            ));
+        }
+        if let Some(r) = &self.comparison_reading
+            && !matches!(which,Some(Close::Page(id)) if id!=r.page&&id!=r.key.id)
+        {
+            labels.push((
+                r.job.signal.id,
+                format!(
+                    "{} · {}",
+                    self.lang.text("讀取比較側", "Read comparison side"),
+                    self.tab_label(r.key.id)
+                ),
+            ));
+            can |= !r.job.signal.cancelled();
+        }
+        (labels, can)
+    }
+    pub(super) fn compare_cancelled(&self) -> bool {
+        self.comparing
+            .as_ref()
+            .is_some_and(|w| w.job.signal.cancelled())
+    }
+    pub(super) fn drop_compare(&mut self) {
+        if let Some(w) = self.comparing.take() {
+            w.job.cancel();
+            let _ = w.job.join.join();
+        }
+        if let Some(w) = self.comparison_reading.take() {
+            w.job.cancel();
+            let _ = w.job.join.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    fn pump(w: &mut Workspace, ctx: &egui::Context, ready: impl Fn(&Workspace) -> bool) {
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            w.poll(ctx);
+            if ready(w) {
+                return;
+            }
+            assert!(Instant::now() < until, "comparison worker not reaped");
+            thread::sleep(Duration::from_millis(1))
+        }
+    }
+    fn open(
+        w: &mut Workspace,
+        ctx: &egui::Context,
+        temp: &super::super::tests::Temp,
+        name: &str,
+        bytes: &[u8],
+        read_only: bool,
+    ) -> u64 {
+        let path = temp.0.join(name);
+        fs::write(&path, bytes).unwrap();
+        w.launch_open(
+            OpenRequest::new(
+                path,
+                OpenOptions {
+                    read_only,
+                    ..Default::default()
+                },
+            ),
+            ctx,
+        );
+        pump(w, ctx, |w| !w.opening());
+        w.active.unwrap()
+    }
+    fn scan(w: &mut Workspace, ctx: &egui::Context, pair: Pair) {
+        w.accept_pair(pair, ctx).unwrap();
+        pump(w, ctx, |w| !w.busy() && w.queued.is_none());
+        assert!(
+            w.compare_round_valid(),
+            "{:?}",
+            w.failure.as_ref().map(|e| e.get(Lang::En))
+        );
+    }
+    fn compare_values(w: &Workspace, offset: u64, expected: (Cell, Cell)) {
+        assert_eq!(
+            (w.compare_cell(0, offset), w.compare_cell(1, offset)),
+            expected
+        )
+    }
+    fn verify_views(w: &mut Workspace, c: &egui::Context) {
+        for _ in 0..4 {
+            w.demand_comparison_view(c);
+            pump(w, c, |s| !s.busy());
+        }
+        assert!(w.compare_valid(), "both comparison sides ready");
+    }
+    #[test]
+    fn comparison_current_memory_independent_page_and_close() {
+        // F, E01/E04/E09/E10/E11/E21/E22/E34/E37.
+        let c = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(
+            &mut w,
+            &c,
+            &temp,
+            "a.bin",
+            &[0x10, 0x20, 0x30, 0x40, 0x50, 0x60],
+            false,
+        );
+        let b = open(
+            &mut w,
+            &c,
+            &temp,
+            "b.bin",
+            &[0x10, 0xaa, 0xbb, 0x40, 0xff, 0x60],
+            false,
+        );
+        let other = open(&mut w, &c, &temp, "other.bin", &[0x05], false);
+        let a_original = w.tabs[0].position.selection;
+        let b_original = w.tabs[1].position.selection;
+        scan(
+            &mut w,
+            &c,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        let page = w.active.unwrap();
+        assert!(![a, b, other].contains(&page));
+        assert!(w.active_tab().is_none());
+        assert!(w.edit_target().is_none());
+        assert_eq!(
+            w.comparison().unwrap().shown_page().unwrap().1,
+            &[
+                ByteRange::inclusive(1, 2).unwrap(),
+                ByteRange::inclusive(4, 4).unwrap()
+            ]
+        );
+        verify_views(&mut w, &c);
+        w.compare_nav(true, &c);
+        assert_eq!(w.comparison().unwrap().last_rank(), None);
+        w.compare_nav(false, &c);
+        assert_eq!(w.comparison().unwrap().view.cursor, Some(1));
+        w.compare_nav(false, &c);
+        assert_eq!(w.comparison().unwrap().view.cursor, Some(4));
+        w.compare_nav(false, &c);
+        assert_eq!(w.comparison().unwrap().view.cursor, Some(4));
+        w.compare_nav(true, &c);
+        assert_eq!(w.comparison().unwrap().view.cursor, Some(1));
+        {
+            let v = &mut w.comparison.as_mut().unwrap().view;
+            v.set_side(1);
+            v.choose_range(ByteRange::inclusive(1, 2).unwrap());
+        }
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("AA BB"));
+        assert!(!w.type_byte(1, 0x99, 1, &c));
+        assert_eq!(w.tabs[0].position.selection, a_original);
+        assert_eq!(w.tabs[1].position.selection, b_original);
+        w.leave_comparison();
+        assert_eq!(w.active, Some(other));
+        w.switch(a);
+        let t = w.active_tab_mut().unwrap();
+        t.position.choose(1, false, t.visible_rows);
+        assert!(w.type_byte(1, 0xAA, 2, &c));
+        assert!(!w.compare_round_valid());
+        w.enter_comparison();
+        pump(&mut w, &c, |w| w.compare_round_valid() && !w.busy());
+        let ranges = w.comparison().unwrap().shown_page().unwrap().1;
+        assert_eq!(
+            ranges,
+            &[
+                ByteRange::inclusive(2, 2).unwrap(),
+                ByteRange::inclusive(4, 4).unwrap()
+            ]
+        );
+        assert_eq!(
+            fs::read(temp.0.join("a.bin")).unwrap(),
+            [0x10, 0x20, 0x30, 0x40, 0x50, 0x60]
+        );
+        w.request_close(Close::Page(a));
+        assert_eq!(w.close_prompt, Some(Close::Page(a)));
+        w.answer_close(None);
+        assert!(w.comparison_active());
+        w.request_close(Close::Page(a));
+        w.answer_close(Some(false));
+        pump(&mut w, &c, |w| w.discard_prompt.is_some());
+        w.answer_discard(false);
+        assert!(w.comparison_active());
+        w.request_close(Close::Page(page));
+        pump(&mut w, &c, |w| w.comparison().is_none());
+        assert_eq!(w.tabs.len(), 3);
+    }
+    #[test]
+    fn comparison_base_sparse_gaps_empty_and_high_boundary() {
+        let c = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &c, &temp, "a.bin", &[0x10, 0xaa, 0xff], false);
+        let b = open(
+            &mut w,
+            &c,
+            &temp,
+            "b.hex",
+            b":0110030010DC\n:02100500FFBB2F\n:00000001FF\n",
+            false,
+        );
+        scan(
+            &mut w,
+            &c,
+            Pair {
+                ids: [a, b],
+                bases: [0x1003, 0],
+            },
+        );
+        verify_views(&mut w, &c);
+        assert_eq!(
+            w.comparison().unwrap().shown_page().unwrap().1,
+            &[
+                ByteRange::inclusive(0x1004, 0x1004).unwrap(),
+                ByteRange::inclusive(0x1006, 0x1006).unwrap()
+            ]
+        );
+        compare_values(&w, 0x1004, (Cell::Data(0xaa), Cell::Gap));
+        compare_values(&w, 0x1006, (Cell::Outside, Cell::Data(0xbb)));
+        w.compare_nav(false, &c);
+        w.compare_nav(false, &c);
+        assert!(w.copy_target().is_none());
+        assert!(
+            w.accept_pair(
+                Pair {
+                    ids: [a, a],
+                    bases: [0, 1]
+                },
+                &c
+            )
+            .is_err()
+        );
+        assert!(
+            w.accept_pair(
+                Pair {
+                    ids: [a, b],
+                    bases: [u64::MAX - 2, 0]
+                },
+                &c
+            )
+            .is_err()
+        );
+        assert_eq!(w.comparison().unwrap().pair.bases, [0x1003, 0]);
+        scan(
+            &mut w,
+            &c,
+            Pair {
+                ids: [b, a],
+                bases: [0, u64::MAX - 3],
+            },
+        );
+        assert_eq!(w.comparison().unwrap().view.bounds[1].end(), u64::MAX);
+        let v = &mut w.comparison.as_mut().unwrap().view;
+        v.set_side(1);
+        assert!(
+            v.choose_range(
+                v.bounds[1]
+                    .displayed_groups(
+                        AddressUnit::FourBytes,
+                        (u64::MAX - 1) / 4,
+                        (u64::MAX - 1) / 4
+                    )
+                    .unwrap()
+            )
+        );
+        assert_eq!(v.effective_selection().unwrap().range().len(), 3);
+    }
+    #[test]
+    fn comparison_page_boundaries_and_independent_search_continuations() {
+        let c = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        for n in [0, 1, 199, 200, 201, 399, 400, 401] {
+            let mut w = Workspace::default();
+            let data = vec![0; 2 * n];
+            let changed = (0..n).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+            let a = open(&mut w, &c, &temp, &format!("a{n}.bin"), &data, false);
+            let b = open(&mut w, &c, &temp, &format!("b{n}.bin"), &changed, false);
+            scan(
+                &mut w,
+                &c,
+                Pair {
+                    ids: [a, b],
+                    bases: [0x1003, 0x1003],
+                },
+            );
+            assert_eq!(w.comparison().unwrap().result_total(), Some(n as u64));
+            for offset in (0..n).step_by(200) {
+                let (o, r) = w.comparison().unwrap().shown_page().unwrap();
+                assert_eq!(o, offset as u64);
+                assert_eq!(r.len(), (n - offset).min(200));
+                for (i, r) in r.iter().enumerate() {
+                    assert_eq!(r.start(), 0x1003 + 2 * (offset + i) as u64);
+                    assert_eq!(r.len(), 1)
+                }
+                if offset + 200 < n {
+                    w.compare_flip(false, &c);
+                    pump(&mut w, &c, |w| !w.busy());
+                }
+            }
+            for offset in (0..n).step_by(200).rev() {
+                assert_eq!(
+                    w.comparison().unwrap().shown_page().unwrap().0,
+                    offset as u64
+                );
+                if offset > 0 {
+                    w.compare_flip(true, &c);
+                    pump(&mut w, &c, |w| !w.busy());
+                }
+            }
+            if n == 401 {
+                let s = &mut w.comparison.as_mut().unwrap();
+                s.view.set_side(1);
+                s.searches[1].text = "FF".into();
+                w.compare_search_submit(SearchRequest::All, 0, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(
+                    w.comparison().unwrap().searches[1]
+                        .list
+                        .as_ref()
+                        .unwrap()
+                        .total,
+                    401
+                );
+                w.compare_search_page(PageAction::More, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                let id = w.comparison().unwrap().searches[1]
+                    .list
+                    .as_ref()
+                    .unwrap()
+                    .id;
+                w.compare_search_locate(1, id, 0);
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1103));
+                w.compare_flip(false, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                w.compare_locate(399);
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1321));
+                w.compare_search_step(false, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1105));
+                w.compare_nav(false, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1323));
+                w.compare_search_step(true, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1103));
+                w.compare_nav(true, &c);
+                pump(&mut w, &c, |w| !w.busy());
+                assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1321));
+            }
+        }
+    }
+    #[test]
+    fn comparison_source_work_protection_cancel_wait_and_restart() {
+        let c = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &c, &temp, "a.bin", &[1, 2, 3], false);
+        let b = open(&mut w, &c, &temp, "b.bin", &[1, 9, 3], false);
+        let other = open(&mut w, &c, &temp, "c.bin", &[2], false);
+        w.accept_pair(
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+            &c,
+        )
+        .unwrap();
+        assert!(
+            w.tabs
+                .iter()
+                .filter(|t| t.id == a || t.id == b)
+                .all(|t| !t.editable())
+        );
+        w.switch(a);
+        assert!(!w.type_byte(0, 9, 0, &c));
+        w.switch(b);
+        assert!(!w.type_byte(0, 9, 0, &c));
+        w.switch(other);
+        assert!(w.type_byte(0, 8, 0, &c));
+        w.cancel_compare_job();
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.comparison().unwrap().needs_retry);
+        assert!(
+            w.tabs
+                .iter()
+                .filter(|t| t.id == a || t.id == b)
+                .all(|t| t.editable())
+        );
+        w.enter_comparison();
+        w.compare_retry(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
+        // Independent physical paths of readonly visible requests, including
+        // source borrowed before full comparison can acquire both snapshots.
+        let d = open(&mut w, &c, &temp, "d.bin", &[5, 6, 7], true);
+        w.demand_view(4, &c);
+        let e = open(&mut w, &c, &temp, "e.bin", &[8, 6, 7], true);
+        w.switch(d);
+        w.demand_view(4, &c);
+        w.accept_pair(
+            Pair {
+                ids: [d, e],
+                bases: [0, 0],
+            },
+            &c,
+        )
+        .unwrap();
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        verify_views(&mut w, &c);
+        compare_values(&w, 0, (Cell::Data(5), Cell::Data(8)));
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
+    }
+    /// Independent 4x4 small-source comparison with real opens and cross-page
+    /// scanning, not a test of the format label alone.
+    #[test]
+    fn comparison_all_small_source_pairings_cross_pages() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let a = vec![0; 802];
+        let b = (0..401).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+        fn hex(bytes: &[u8]) -> Vec<u8> {
+            let mut out = String::new();
+            for (n, line) in bytes.chunks(16).enumerate() {
+                let address = (0x1003 + n * 16) as u16;
+                let mut record = vec![line.len() as u8, (address >> 8) as u8, address as u8, 0];
+                record.extend(line);
+                let sum = record.iter().fold(0u8, |s, &b| s.wrapping_add(b));
+                record.push(0u8.wrapping_sub(sum));
+                use std::fmt::Write;
+                out.push(':');
+                for byte in record {
+                    write!(&mut out, "{byte:02X}").unwrap();
+                }
+                out.push('\n');
+            }
+            out.push_str(
+                ":00000001FF
+",
+            );
+            out.into_bytes()
+        }
+        let ha = hex(&a);
+        let hb = hex(&b);
+        for left in 0..4 {
+            for right in 0..4 {
+                let mut w = Workspace::default();
+                for (which, kind, bin, hex) in [
+                    ("a", left, a.as_slice(), ha.as_slice()),
+                    ("b", right, b.as_slice(), hb.as_slice()),
+                ] {
+                    let (ext, data) = if kind < 2 { ("bin", bin) } else { ("hex", hex) };
+                    open(
+                        &mut w,
+                        &ctx,
+                        &temp,
+                        &format!("{which}-{left}-{right}.{ext}"),
+                        data,
+                        kind % 2 == 1,
+                    );
+                }
+                let pair = Pair {
+                    ids: [w.tabs[0].id, w.tabs[1].id],
+                    bases: [
+                        if left < 2 { 0x1003 } else { 0 },
+                        if right < 2 { 0x1003 } else { 0 },
+                    ],
+                };
+                for swap in [false, true] {
+                    let pair = if swap {
+                        Pair {
+                            ids: [pair.ids[1], pair.ids[0]],
+                            bases: [pair.bases[1], pair.bases[0]],
+                        }
+                    } else {
+                        pair
+                    };
+                    scan(&mut w, &ctx, pair);
+                    verify_views(&mut w, &ctx);
+                    for (index, offset) in [0, 200, 400, 200, 0].into_iter().enumerate() {
+                        let c = w.comparison().unwrap();
+                        let (o, r) = c.shown_page().unwrap();
+                        assert_eq!(o, offset);
+                        assert_eq!(r.len() as u64, (401 - offset).min(200));
+                        assert!(
+                            r.iter()
+                                .enumerate()
+                                .all(|(i, r)| r.start() == 0x1003 + 2 * (offset + i as u64)
+                                    && r.len() == 1)
+                        );
+                        if index < 4 {
+                            w.compare_flip(index >= 2, &ctx);
+                        } else {
+                            continue;
+                        }
+                        pump(&mut w, &ctx, |w| !w.busy());
+                    }
+                    verify_views(&mut w, &ctx);
+                    compare_values(
+                        &w,
+                        0x1003,
+                        if swap {
+                            (Cell::Data(0xff), Cell::Data(0))
+                        } else {
+                            (Cell::Data(0), Cell::Data(0xff))
+                        },
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn comparison_faults_start_cancel_visible_conflict_and_recovery() {
+        let c = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &c, &temp, "a.bin", &[1, 2, 3], true);
+        let b = open(&mut w, &c, &temp, "b.bin", &[1, 9, 3], true);
+        let pair = Pair {
+            ids: [a, b],
+            bases: [0, 0],
+        };
+        FAIL_START.with(|v| v.set(Some("compare-scan")));
+        w.accept_pair(pair, &c).unwrap();
+        assert!(!w.busy());
+        assert!(w.comparison().unwrap().needs_retry);
+        assert!(w.tabs.iter().all(|t| t.doc.is_some() && !t.search_busy));
+        w.compare_retry(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        verify_views(&mut w, &c);
+        let first = w.comparison().unwrap().result.as_ref().unwrap().round();
+        // Inject a definitely inconsistent visible result, not a source
+        // identity failure. Reopen must not be falsely required.
+        {
+            let c = w.comparison.as_mut().unwrap();
+            c.view_cache[1] = Some(View::from_fragments(
+                ByteRange::new(0, 3).unwrap(),
+                vec![Fragment::Data {
+                    start: 0,
+                    bytes: vec![1, 2, 3],
+                }],
+            ));
+        }
+        w.check_visible_comparison();
+        assert!(w.comparison().unwrap().needs_retry);
+        assert!(w.tabs.iter().all(|t| !t.invalid));
+        assert!(w.comparison().unwrap().result_total().is_none());
+        w.compare_retry(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        verify_views(&mut w, &c);
+        assert_ne!(
+            w.comparison().unwrap().result.as_ref().unwrap().round(),
+            first
+        );
+        compare_values(&w, 1, (Cell::Data(2), Cell::Data(9)));
+        // A source acquisition failure cannot borrow or lose the other side;
+        // retry starts a new comparison with the same selected documents.
+        w.compare_interrupt();
+        FAIL_START.with(|v| v.set(Some("compare-visible")));
+        w.demand_comparison_view(&c);
+        assert!(!w.busy());
+        assert!(w.tabs.iter().all(|t| t.doc.is_some()));
+        assert!(w.comparison().unwrap().needs_retry);
+        w.compare_retry(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        verify_views(&mut w, &c);
+    }
+    #[test]
+    fn comparison_copy_pending_close_return_and_stale_pair() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[0xa5, 0x77], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[0x88, 0x66], false);
+        let other = open(&mut w, &ctx, &temp, "c.bin", &[0xc0], false);
+        let pair = Pair {
+            ids: [a, b],
+            bases: [0, 0],
+        };
+        scan(&mut w, &ctx, pair);
+        w.test_clipboard(Some("CD"), false);
+        // Wait only for encoding; do not poll its publication yet.
+        w.copy(&ctx);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !w.edit_work.as_ref().unwrap().job.finished() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+        w.request_close(Close::Page(b));
+        assert!(w.close_prompt.is_some());
+        w.poll(&ctx);
+        assert_eq!(w.clipboard_text().as_deref(), Some("CD"));
+        w.answer_close(None);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("A5"));
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        let c = w.comparison.as_mut().unwrap();
+        let prior = (
+            c.view.selection_epoch,
+            c.view.manual_epoch,
+            c.view.location_epoch,
+        );
+        c.view.choose(1, false);
+        c.view.choose(0, false);
+        w.compare_changed_manually(prior.0, prior.1, prior.2);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("CD"));
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        w.request_close(Close::Page(other));
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("A5"));
+        assert!(w.comparison_active());
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        w.request_close(Close::Page(b));
+        w.answer_close(Some(false));
+        pump(&mut w, &ctx, |w| !w.busy() && w.comparison.is_none());
+        assert_eq!(w.clipboard_text().as_deref(), Some("CD"));
+    }
+
+    #[test]
+    fn comparison_sparse_span_search_and_copy_gap_rejection() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(
+            &mut w,
+            &ctx,
+            &temp,
+            "a.hex",
+            b":01000000AA55\n:02000004FFFFFC\n:01FFFF00FF02\n:00000001FF\n",
+            true,
+        );
+        let b = open(
+            &mut w,
+            &ctx,
+            &temp,
+            "b.hex",
+            b":01000000AA55\n:00000001FF\n",
+            false,
+        );
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        assert_eq!(
+            w.comparison().unwrap().view.union_bounds().len(),
+            0x1_0000_0000
+        );
+        assert_eq!(
+            w.comparison().unwrap().shown_page().unwrap().1,
+            [ByteRange::from_len(0xffff_ffff, 1).unwrap()]
+        );
+        let c = w.comparison.as_mut().unwrap();
+        c.searches[0].text = "AA FF".into();
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .total,
+            0
+        );
+        let c = w.comparison.as_mut().unwrap();
+        c.searches[0].text = "FF".into();
+        c.searches[0].changed();
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        let list = w.comparison().unwrap().searches[0].list.as_ref().unwrap();
+        assert_eq!(list.starts, [0xffff_ffff]);
+        let id = list.id;
+        w.compare_search_locate(0, id, 0);
+        verify_views(&mut w, &ctx);
+        compare_values(&w, 0xffff_ffff, (Cell::Data(0xff), Cell::Outside));
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("FF"));
+        let c = w.comparison.as_mut().unwrap();
+        c.view
+            .choose_range(ByteRange::inclusive(0xffff_fffe, 0xffff_ffff).unwrap());
+        verify_views(&mut w, &ctx);
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("CD"));
+    }
+    #[test]
+    fn comparison_single_side_search_and_source_edit_revoke_late_result() {
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[1, 2, 3], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[1, 9, 3], false);
+        let c_id = open(&mut w, &ctx, &temp, "c.bin", &[7], false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        let c = w.comparison.as_mut().unwrap();
+        c.view.set_side(1);
+        c.searches[1].text = "09".into();
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        assert!(w.tabs.iter().find(|t| t.id == a).unwrap().editable());
+        assert!(!w.tabs.iter().find(|t| t.id == b).unwrap().editable());
+        w.switch(c_id);
+        assert!(w.type_byte(0, 8, 1, &ctx));
+        w.switch(a);
+        assert!(w.type_byte(0, 5, 1, &ctx));
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert!(w.comparison().unwrap().result.is_none());
+        assert!(w.comparison().unwrap().searches[1].list.is_none());
+        assert_eq!(w.active, Some(a));
+        w.enter_comparison();
+        pump(&mut w, &ctx, |w| w.compare_round_valid() && !w.busy());
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
+        assert_eq!(
+            w.comparison().unwrap().shown_page().unwrap().1,
+            [ByteRange::inclusive(0, 1).unwrap()]
+        );
+        assert!(w.comparison().unwrap().searches[1].list.is_none());
+        assert!(w.tabs.iter().all(|t| t.editable()));
+    }
+    #[test]
+    fn comparison_both_diagnostics_and_late_cancel_are_retained() {
+        use bineditor_tool_core::{CompareFailureKind, CompareIssue, Stage};
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[1, 2, 3], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[1, 9, 3], false);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        let q = w.request_for_compare(CompareAction::Full).unwrap();
+        let late = task(&ctx, "controlled-compare-failure", |_| {
+            CompareResult::Full(Err(CompareFailure {
+                kind: CompareFailureKind::Contradiction,
+                primary: Some(CompareIssue {
+                    side: Some(CompareSide::A),
+                    address: Some(1),
+                    stage: Stage::ReadRange,
+                    error: Error::Io {
+                        operation: "controlled primary",
+                        source: std::io::Error::from_raw_os_error(13),
+                    },
+                }),
+                verification: [
+                    None,
+                    Some(Error::SourceCheck(std::io::Error::from_raw_os_error(5))),
+                ],
+                reopen: [false, false],
+                discard: true,
+            }))
+        })
+        .unwrap();
+        late.cancel();
+        w.comparing = Some(Comparing {
+            request: q,
+            job: late,
+            label: "A/B".into(),
+        });
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert!(w.comparison().unwrap().result_total().is_none());
+        assert!(w.comparison().unwrap().needs_retry);
+        assert!(!w.tabs.iter().any(|t| t.invalid));
+        let error = w.failure.as_ref().unwrap().get(Lang::En);
+        assert!(
+            error.contains("controlled primary") && error.contains("b.bin"),
+            "{error}"
+        );
+        w.compare_retry(&ctx);
+        pump(&mut w, &ctx, |w| !w.busy());
+        assert_eq!(w.comparison().unwrap().result_total(), Some(1));
+    }
+    #[test]
+    #[ignore = "physical paged BINs above four GiB; manual bounded sparse-file case"]
+    fn comparison_actual_two_paged_bins_above_4gib() {
+        use std::io::{Seek, SeekFrom, Write};
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let size = 0x1_0000_0011u64;
+        #[cfg(unix)]
+        fn sha(path: &Path) -> String {
+            let out = std::process::Command::new("sha256sum")
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_owned()
+        }
+        #[cfg(unix)]
+        let mut hashes: Vec<String> = Vec::new();
+        let wait = |w: &mut Workspace, predicate: fn(&Workspace) -> bool| {
+            let end = Instant::now() + Duration::from_secs(180);
+            loop {
+                w.poll(&ctx);
+                if predicate(w) {
+                    break;
+                }
+                assert!(Instant::now() < end, "large comparison timed out");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for (name, byte) in [("a.bin", 0x55), ("b.bin", 0x56)] {
+            let path = temp.0.join(name);
+            let mut f = fs::File::create(&path).unwrap();
+            f.set_len(size).unwrap();
+            f.seek(SeekFrom::Start(0xffff_ffff)).unwrap();
+            f.write_all(&[0xaa, byte]).unwrap();
+            drop(f);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let m = fs::metadata(&path).unwrap();
+                assert!(m.blocks() * 512 < 1024 * 1024);
+                eprintln!("{name}: logical={} allocated={}", m.len(), m.blocks() * 512);
+                hashes.push(sha(&path));
+                eprintln!("before {name} SHA-256 {}", hashes.last().unwrap());
+            }
+            let begin = Instant::now();
+            w.launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+            wait(&mut w, |w| !w.opening());
+            eprintln!("open {name}: {:?}", begin.elapsed());
+        }
+        let pair = Pair {
+            ids: [w.tabs[0].id, w.tabs[1].id],
+            bases: [0, 0],
+        };
+        let start = Instant::now();
+        w.accept_pair(pair, &ctx).unwrap();
+        wait(&mut w, |w| !w.busy());
+        eprintln!("compare: {:?}", start.elapsed());
+        assert_eq!(
+            w.comparison().unwrap().shown_page().unwrap().1,
+            &[ByteRange::from_len(0x1_0000_0000, 1).unwrap()]
+        );
+        w.compare_nav(false, &ctx);
+        assert_eq!(w.comparison().unwrap().view.cursor, Some(0x1_0000_0000));
+        for _ in 0..4 {
+            w.demand_comparison_view(&ctx);
+            wait(&mut w, |w| !w.busy());
+        }
+        compare_values(&w, 0x1_0000_0000, (Cell::Data(0x55), Cell::Data(0x56)));
+        // A genuine on-disk reread across the 32-bit boundary.
+        let c = w.comparison.as_mut().unwrap();
+        c.view
+            .choose_range(ByteRange::inclusive(0xffff_ffff, 0x1_0000_0000).unwrap());
+        c.searches[0].text = "AA 55".into();
+        c.searches[0].fixed = Some(ByteRange::inclusive(0xffff_ffff, 0x1_0000_0000).unwrap());
+        w.compare_search_submit(SearchRequest::All, 0, &ctx);
+        wait(&mut w, |w| !w.busy());
+        assert_eq!(
+            w.comparison().unwrap().searches[0]
+                .list
+                .as_ref()
+                .unwrap()
+                .starts,
+            [0xffff_ffff]
+        );
+        w.test_clipboard(Some("CD"), false);
+        w.copy(&ctx);
+        wait(&mut w, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("AA 55"));
+        #[cfg(unix)]
+        for (i, name) in ["a.bin", "b.bin"].into_iter().enumerate() {
+            let after = sha(&temp.0.join(name));
+            assert_eq!(after, hashes[i]);
+            eprintln!("after {name} SHA-256 {after}");
+        }
+        // A second real pair has 401 low-address isolated differences and
+        // the high-address difference; 200+200+2 in both directions.
+        w.request_close(Close::Page(w.comparison().unwrap().page_id));
+        wait(&mut w, |w| w.comparison().is_none());
+        for (name, byte) in [("a2.bin", 0x55), ("b2.bin", 0x56)] {
+            let path = temp.0.join(name);
+            let mut f = fs::File::create(&path).unwrap();
+            f.set_len(size).unwrap();
+            f.seek(SeekFrom::Start(0xffff_ffff)).unwrap();
+            f.write_all(&[0xaa, byte]).unwrap();
+            if name == "b2.bin" {
+                f.seek(SeekFrom::Start(0)).unwrap();
+                let data = (0..401).flat_map(|_| [0xff, 0]).collect::<Vec<_>>();
+                f.write_all(&data).unwrap();
+            }
+            drop(f);
+            w.launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+            wait(&mut w, |w| !w.opening());
+        }
+        let second = Pair {
+            ids: [w.tabs[2].id, w.tabs[3].id],
+            bases: [0, 0],
+        };
+        w.accept_pair(second, &ctx).unwrap();
+        wait(&mut w, |w| !w.busy());
+        assert_eq!(w.comparison().unwrap().result_total(), Some(402));
+        for (i, offset) in [0, 200, 400, 200, 0].into_iter().enumerate() {
+            let (o, r) = w.comparison().unwrap().shown_page().unwrap();
+            assert_eq!(o, offset);
+            assert_eq!(r.len() as u64, (402 - offset).min(200));
+            for (n, r) in r.iter().enumerate() {
+                let rank = offset + n as u64;
+                assert_eq!(
+                    r.start(),
+                    if rank == 401 { 0x1_0000_0000 } else { rank * 2 }
+                );
+                assert_eq!(r.len(), 1);
+            }
+            if i < 4 {
+                w.compare_flip(i >= 2, &ctx);
+                wait(&mut w, |w| !w.busy());
+            }
+        }
+        eprintln!("physical 402 ranges 200+200+2 and reverse passed");
+        // Re-entry must verify both sources even when B is entirely outside
+        // the viewport; change the comparison base to leave B offscreen.
+        w.accept_pair(
+            Pair {
+                ids: pair.ids,
+                bases: [0, 0x2_0000_0000],
+            },
+            &ctx,
+        )
+        .unwrap();
+        wait(&mut w, |w| !w.busy());
+        w.comparison.as_mut().unwrap().view.position_at(0);
+        w.leave_comparison();
+        let b = temp.0.join("b.bin");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&b)
+            .unwrap()
+            .set_len(size - 1)
+            .unwrap();
+        w.enter_comparison();
+        for _ in 0..4 {
+            w.demand_comparison_view(&ctx);
+            wait(&mut w, |w| !w.busy());
+        }
+        assert!(w.tabs[1].invalid);
+        assert!(!w.tabs[0].invalid);
+        assert!(!w.compare_round_valid());
+    }
+}
