@@ -295,8 +295,8 @@ To replace the fixed range, choose **Use current selection** again. An edit
 clears the results and requires a fresh fixed range. Reopen a paged BIN if
 its identity or metadata checks fail. Same-length changes with restored
 timestamps may escape detection.
-If a page has fewer matches than expected, the list is cleared. Search again
-or reopen the file to refresh the data.
+If a page has fewer matches than expected in a paged BIN, the editor hides
+the old data and results. Close and reopen the file before searching again.
 
 When busy, return, wait to search, or cancel the current job first when allowed.
 A new search can replace a waiting search on the same tab. While the worker

@@ -60,6 +60,10 @@ impl Tab {
         }
     }
     pub fn locate(&mut self, range: ByteRange) {
+        self.search.interrupt();
+        self.show_match(range);
+    }
+    fn show_match(&mut self, range: ByteRange) {
         self.position.choose_selection(
             Selection {
                 anchor: range.end() - 1,
@@ -71,10 +75,17 @@ impl Tab {
         self.tail_stop = false;
         self.outside_input_blocked = false;
         self.hex_input = true;
-        self.observe_position();
-        self.search.interrupt();
+        // A worker may finish while a second step awaits confirmation.
+        // Remember its own motion without retiring the user's pending intent.
+        self.search.selection = self.position.selection;
+        self.search.scroll = Some((self.position.top, self.position.horizontal));
         self.search.hit = Some(range);
         self.search.status = msg!("找到 · 0x{:X}", "Match · 0x{:X}", range.start());
+    }
+    pub fn match_column_revealed(&mut self) {
+        if self.search.hit.is_some() && self.search.selection == self.position.selection {
+            self.search.scroll = Some((self.position.top, self.position.horizontal));
+        }
     }
     pub fn step_request(&mut self, back: bool) -> Option<SearchRequest> {
         self.observe_position();
@@ -201,14 +212,21 @@ impl Workspace {
             request,
             offset,
             page_of: match request {
-                SearchRequest::Page { .. } => Some(t.search.list.as_ref()?.id),
+                SearchRequest::Page { limit, .. } => {
+                    let list = t.search.list.as_ref()?;
+                    let page = bineditor_tool_core::SEARCH_PAGE as u64;
+                    if !offset.is_multiple_of(page)
+                        || offset >= list.total
+                        || limit as u64 != (list.total - offset).min(page)
+                    {
+                        return None;
+                    }
+                    Some(list.id)
+                }
                 _ => None,
             },
         };
-        if self
-            .searching
-            .as_ref()
-            .is_some_and(|w| w.query == q && !w.job.signal.cancelled())
+        if self.running_query(q) && self.queued.as_ref().and_then(Waiting::search_id) != Some(q.id)
         {
             return None;
         }
@@ -225,6 +243,11 @@ impl Workspace {
         }
         Some(q)
     }
+    fn running_query(&self, q: Query) -> bool {
+        self.searching
+            .as_ref()
+            .is_some_and(|w| w.query == q && !w.job.signal.cancelled())
+    }
     pub fn submit_search(&mut self, q: Query, replace: Option<u64>, ctx: &egui::Context) {
         if self.edit_blocked() || !self.tabs.iter().any(|t| q.valid(t)) {
             return;
@@ -233,7 +256,11 @@ impl Workspace {
             return;
         }
         if self.queued.as_ref().and_then(Waiting::search_id) == Some(q.id) {
-            self.queued = None
+            self.queued = None;
+            // A → B → A: supersede the same-tab waiter and reuse A.
+            if self.running_query(q) {
+                return;
+            }
         } else if self.waiting_full() {
             return;
         }
@@ -320,6 +347,24 @@ impl Workspace {
             w.job.cancel()
         }
     }
+    fn invalidate_search_source(&mut self, id: DocumentId) {
+        let t = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
+        let pending = t.report_read_failure();
+        t.invalidate();
+        t.error = Some(ReadFailure::Reported(msg!(
+            "來源失效，請關閉再開",
+            "Source invalid. Close and reopen."
+        )));
+        if let Some(r) = &self.reading
+            && r.key.id == id
+        {
+            r.job.cancel()
+        }
+        if let Some(error) = pending {
+            self.unseen_transfer_failure(error)
+        }
+        self.retire_search();
+    }
     pub(super) fn collect_search(&mut self) -> Option<DocumentId> {
         if let Some(t) = self.active_tab_mut() {
             t.observe_position()
@@ -339,8 +384,9 @@ impl Workspace {
         t.search_busy = false;
         let source = t.source_label();
         let valid = q.valid(t);
-        // A queued step owns the next jump. Moving now would look like a
-        // manual selection to that step. Withdrawal leaves the first jump intact.
+        let paged_source = t.storage == StorageKind::Paged && q.source_valid(t);
+        // Only the last accepted step should move the cursor. Withdrawal
+        // leaves the first jump intact.
         let next_step = matches!(&self.queued, Some(Waiting { action: Action::Search(next), .. })
             if next.valid(t) && matches!(next.request, SearchRequest::Next(_) | SearchRequest::Previous(_)));
         let notify = jump && !next_step && t.search.intent == q.intent;
@@ -384,22 +430,7 @@ impl Workspace {
                 let invalid = matches!(error, Error::SourceChanged | Error::SourceCheck(_))
                     || verification.is_some();
                 if invalid {
-                    // invalidate clears the tab message. Preserve an independent
-                    // visible read failure unless close already reported it.
-                    let pending = t.report_read_failure();
-                    t.invalidate();
-                    t.error = Some(ReadFailure::Reported(msg!(
-                        "來源失效，請關閉再開",
-                        "Source invalid. Close and reopen."
-                    )));
-                    if let Some(r) = &self.reading
-                        && r.key.id == q.id
-                    {
-                        r.job.cancel()
-                    }
-                    if let Some(error) = pending {
-                        self.unseen_transfer_failure(error)
-                    }
+                    self.invalidate_search_source(q.id);
                 } else if valid {
                     s.status = msg!("搜尋失敗，請重試", "Search failed. Retry.")
                 }
@@ -412,6 +443,22 @@ impl Workspace {
                         lang.error(&e)
                     ))
                 }
+            }
+            // Page limits are the exact counts promised by the original list.
+            // A completed short page contradicts the cached view even if a
+            // newer query or late cancellation has retired the result itself.
+            Ok(Ok(r))
+                if paged_source
+                    && matches!(q.request,
+                SearchRequest::Page { limit, .. } if r.starts.len() != limit) =>
+            {
+                self.invalidate_search_source(q.id);
+                self.unseen_transfer_failure(msg!(
+                    lang,
+                    "{} · 搜尋結果與來源不符，請關閉再開",
+                    "{} · Search results conflict with the source. Close and reopen.",
+                    source.get(lang)
+                ));
             }
             Ok(Ok(_)) if !valid => {}
             Ok(Ok(_)) if cancelled => s.status = msg!("已取消搜尋", "Search cancelled"),
@@ -429,10 +476,7 @@ impl Workspace {
                         || r.starts.len() as u64 != total.saturating_sub(q.offset).min(page)
                     {
                         s.changed();
-                        s.status = msg!(
-                            "結果已變更，請重新搜尋或重開檔案",
-                            "Results changed. Search again or reopen the file."
-                        );
+                        s.status = msg!("結果已變更，請重新搜尋", "Results changed. Search again.");
                     } else {
                         s.status = if total == 0 {
                             msg!("找不到", "No matches")
@@ -451,7 +495,7 @@ impl Workspace {
                     }
                 } else if let Some(&a) = r.starts.first() {
                     if notify {
-                        t.locate(ByteRange::from_len(a, r.length).unwrap())
+                        t.show_match(ByteRange::from_len(a, r.length).unwrap())
                     } else {
                         s.status = msg!("找到 · 0x{a:X}", "Match · 0x{a:X}")
                     }

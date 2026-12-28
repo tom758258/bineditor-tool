@@ -843,3 +843,36 @@ fn search_controls_reject_interrupted_clicks() {
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     assert_eq!(h.tab().search.hit.unwrap().start(), 1);
 }
+
+#[test]
+fn search_row_selection_keeps_the_visible_batch() {
+    let mut h = EditUi::new();
+    h.open("rows.bin", &[0xaa; 128], false);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("aa".into())]);
+    h.frame(vec![]);
+    h.click("List all");
+    phase3b_wait(&mut h, |h| !h.app.ws.busy());
+    h.frame(vec![]);
+    let anchor = status_readable_line(&h.frame(vec![]), "0x2   (").unwrap();
+    h.frame(vec![
+        egui::Event::PointerMoved(anchor),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -480.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..30 {
+        h.frame(vec![]);
+    }
+    let pos = status_readable_line(&h.frame(vec![]), "0x16   (").unwrap();
+    for _ in 0..2 {
+        status_click(&mut h, pos);
+        h.frame(vec![]);
+        assert_eq!(h.tab().search.hit.unwrap().start(), 22);
+        assert!(status_readable_line(&h.frame(vec![]), "0x16   (").is_some());
+    }
+}

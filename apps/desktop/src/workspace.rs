@@ -1164,9 +1164,12 @@ impl Workspace {
     }
     pub(crate) fn record_failure(&mut self, error: Message) {
         if self.exit_pending() {
-            Self::append_failure(&mut self.exit_failure, &error);
+            // Returning from the prompt discards the exit report, not the
+            // unread events used to build the next one.
+            self.unseen_transfer_failure(error);
+        } else {
+            self.append_status_error(&error);
         }
-        self.append_status_error(&error);
     }
     fn append_status_error(&mut self, error: &Message) -> Offsets {
         // A new occurrence invalidates a held Dismiss, even for identical text.
@@ -2362,7 +2365,7 @@ impl Workspace {
             .filter_map(Tab::report_read_failure)
             .collect();
         for error in completed_errors {
-            self.record_failure(error);
+            self.unseen_transfer_failure(error);
         }
         if matches!(which, Close::All | Close::Exit) {
             self.queued = None;
@@ -2619,11 +2622,7 @@ impl Workspace {
                 let _ = reading.job.join.join();
             }
             if let Some(error) = read_report {
-                if closing_tab {
-                    self.record_failure(error);
-                } else {
-                    self.unseen_transfer_failure(error);
-                }
+                self.unseen_transfer_failure(error);
             }
         }
         // The UI has now routed the input collected before the last error
@@ -3522,23 +3521,36 @@ pub(crate) mod tests {
         use bineditor_tool_core::SearchRequest::*;
         let c = egui::Context::default();
         for back in [true, false] {
-            let mut w = Workspace::default();
-            w.new_bin(4, vec![0xaa, 0], AddressUnit::Byte, &c).unwrap();
-            let t = w.active_tab_mut().unwrap();
-            t.position.choose(1, false, 1);
-            t.search.text = "aa".into();
-            for dir in [back, !back] {
-                let r = w.active_tab_mut().unwrap().step_request(dir).unwrap();
-                let q = w.query(r, 0).unwrap();
-                w.submit_search(q, None, &c);
+            for (confirm_late, repeat_first) in [(false, false), (true, false), (false, true)] {
+                let mut w = Workspace::default();
+                w.new_bin(4, vec![0xaa, 0], AddressUnit::Byte, &c).unwrap();
+                let t = w.active_tab_mut().unwrap();
+                t.position.choose(1, false, 1);
+                t.search.text = "aa".into();
+                let step = |w: &mut Workspace, dir| {
+                    let r = w.active_tab_mut().unwrap().step_request(dir).unwrap();
+                    w.query(r, 0).unwrap()
+                };
+                let first = step(&mut w, back);
+                w.submit_search(first, None, &c);
+                let second = step(&mut w, !back);
+                if confirm_late {
+                    pump(&mut w, &c, |w| !w.busy());
+                }
+                w.submit_search(second, None, &c);
+                assert_eq!(w.queued.is_some(), !confirm_late);
+                if repeat_first {
+                    let third = step(&mut w, back);
+                    w.submit_search(third, None, &c);
+                    assert!(w.queued.is_none());
+                }
+                pump(&mut w, &c, |w| !w.busy());
+                let t = w.active_tab_mut().unwrap();
+                let a = if back ^ repeat_first { 2 } else { 0 };
+                assert_eq!(t.position.selection.unwrap().cursor, a);
+                assert_eq!(t.search.hit.unwrap().start(), a);
+                assert_eq!(t.step_request(false), Some(Next(a + 1)));
             }
-            assert!(w.queued.is_some());
-            pump(&mut w, &c, |w| !w.busy());
-            let t = w.active_tab_mut().unwrap();
-            let a = if back { 2 } else { 0 };
-            assert_eq!(t.position.selection.unwrap().cursor, a);
-            assert_eq!(t.search.hit.unwrap().start(), a);
-            assert_eq!(t.step_request(false), Some(Next(a + 1)));
         }
     }
     #[test]
@@ -3627,6 +3639,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unread_failures_survive_return_from_exit_until_presented() {
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(1, vec![1], AddressUnit::Byte, &c).unwrap();
+        let (release, _) = w.hold_visible_read_for_test(&c);
+        w.request_close(Close::Exit);
+        w.record_failure("open failed".into());
+        w.unseen_transfer_failure("read failed".into());
+        w.unseen_transfer_failure("search failed".into());
+        w.answer_close(None);
+        w.status_presented(0..3);
+        w.request_close(Close::Exit);
+        assert_eq!(w.exit_failure, w.failure);
+        w.answer_close(None);
+        w.status_presented(0..usize::MAX);
+        w.request_close(Close::Exit);
+        assert!(w.exit_failure.is_none());
+        w.answer_close(None);
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+    }
+
+    #[test]
     #[ignore = "physical paged BIN above the editing limit"]
     fn search_rejects_completed_hit_after_failed_view_verification() {
         let tmp = Temp::new();
@@ -3684,6 +3719,55 @@ pub(crate) mod tests {
         assert!(t.invalid && t.search.hit.is_none());
         assert_eq!(t.position.selection.unwrap().cursor, 0);
         assert!(t.error.as_ref().unwrap().get(Lang::En).contains("1048576"));
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn search_page_conflict_retires_cached_and_pending_views() {
+        use bineditor_tool_core::SearchRequest::*;
+        let tmp = Temp::new();
+        let path = tmp.file("paged.bin", &[0xaa; 129]);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(EDIT_LIMIT + 1)
+            .unwrap();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        open(&mut w, path, Default::default(), &c);
+        let t = w.active_tab_mut().unwrap();
+        t.search.text = "aa".into();
+        t.search.fixed = Some(ByteRange::new(0, 129).unwrap());
+        view(&mut w, &c, 12);
+        assert_eq!(w.active_tab().unwrap().cell(128), Cell::Data(0xaa));
+        let all = w.query(All, 0).unwrap();
+        w.submit_search(all, None, &c);
+        pump(&mut w, &c, |w| !w.busy());
+        let (release, cancelled) = w.hold_visible_read_for_test(&c);
+        // Force an empty response where the original count promises one more hit.
+        let page = w
+            .query(
+                Page {
+                    start: 129,
+                    reverse: false,
+                    limit: 1,
+                },
+                128,
+            )
+            .unwrap();
+        w.submit_search(page, None, &c);
+        let next = w.query(Next(0), 0).unwrap();
+        w.submit_search(next, None, &c);
+        pump(&mut w, &c, |w| !w.searching());
+        assert!(cancelled() && w.queued.is_none());
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+        let t = w.active_tab().unwrap();
+        assert!(t.invalid && t.search.list.is_none() && t.search.hit.is_none());
+        assert_eq!(t.cell(128), Cell::Unavailable);
+        assert_eq!(t.status_cell(128), Cell::Unavailable);
+        assert!(w.query(All, 0).is_none());
     }
 
     fn data(t: &Tab) -> Vec<u8> {

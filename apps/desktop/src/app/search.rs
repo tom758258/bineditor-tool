@@ -355,35 +355,40 @@ impl App {
                                     }
                                 }
                             });
-                            egui::ScrollArea::vertical().max_height(150.).show_rows(
-                                ui,
-                                ui.spacing().interact_size.y,
-                                list.starts.len(),
-                                |ui, rows| {
-                                    for i in rows {
-                                        let a = list.starts[i];
-                                        let d = t.position.unit.display_address(a);
-                                        let label = format!(
-                                            "{}   0x{a:X}   ({:X}+{})",
-                                            list.offset + i as u64 + 1,
-                                            d.address,
-                                            d.offset
-                                        );
-                                        if ui
-                                            .push_id(a, |ui| {
-                                                ui.selectable_label(
-                                                    s.hit.is_some_and(|h| h.start() == a),
-                                                    label,
-                                                )
-                                            })
-                                            .inner
-                                            .clicked()
-                                        {
-                                            locate = ByteRange::from_len(a, list.length).ok()
+                            // A row click changes the selection, not the batch.
+                            // Keep the scroll state stable and guard each gesture separately.
+                            let batch = Id::unique(("search-results", id, list.id));
+                            ui.scope_builder(egui::UiBuilder::new().scope_id(batch), |ui| {
+                                egui::ScrollArea::vertical().max_height(150.).show_rows(
+                                    ui,
+                                    ui.spacing().interact_size.y,
+                                    list.starts.len(),
+                                    |ui, rows| {
+                                        for i in rows {
+                                            let a = list.starts[i];
+                                            let d = t.position.unit.display_address(a);
+                                            let label = format!(
+                                                "{}   0x{a:X}   ({:X}+{})",
+                                                list.offset + i as u64 + 1,
+                                                d.address,
+                                                d.offset
+                                            );
+                                            if ui
+                                                .push_id((controls, a), |ui| {
+                                                    ui.selectable_label(
+                                                        s.hit.is_some_and(|h| h.start() == a),
+                                                        label,
+                                                    )
+                                                })
+                                                .inner
+                                                .clicked()
+                                            {
+                                                locate = ByteRange::from_len(a, list.length).ok()
+                                            }
                                         }
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
                         });
                     }
                 });

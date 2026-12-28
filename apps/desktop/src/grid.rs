@@ -232,6 +232,7 @@ pub(crate) fn draw(
         } else if x + cell > tab.position.horizontal + available {
             tab.position.horizontal = (x + cell - available).clamp(0.0, max_x);
         }
+        tab.match_column_revealed();
     }
     layout.offset = tab.position.horizontal;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
