@@ -500,6 +500,7 @@ enum Storage {
 pub struct Document {
     id: u64,
     version: u64,
+    pub(crate) output_invalid: std::sync::atomic::AtomicBool,
     original: Arc<Originals>,
     format: Format,
     source: Option<SourceInfo>,
@@ -545,6 +546,7 @@ impl Document {
                 return Ok(Self {
                     id: document_id()?,
                     version: 0,
+                    output_invalid: false.into(),
                     original: Arc::new(Originals::new(0)?),
                     format,
                     source: Some(source),
@@ -588,6 +590,9 @@ impl Document {
         source.verify(&file)?;
         cancellation?;
         source.set_fingerprint(digest);
+        // LastWriteTime alone cannot detect an in-place rewrite during parsing.
+        #[cfg(windows)]
+        source.verify_content(control)?;
         let permission = if defined > limits.edit {
             Permission::CapacityReadOnly
         } else if options.read_only {
@@ -598,6 +603,7 @@ impl Document {
         Ok(Self {
             id: document_id()?,
             version: 0,
+            output_invalid: false.into(),
             original: Arc::new(Originals::new(
                 if format == Format::Binary && permission == Permission::Editable {
                     defined
@@ -658,6 +664,7 @@ impl Document {
         Ok(Self {
             id: document_id()?,
             version: 0,
+            output_invalid: false.into(),
             original: Arc::new(original),
             format: Format::Binary,
             source: None,
@@ -688,6 +695,12 @@ impl Document {
     /// Count defined bytes in a checked interval without copying data or gaps.
     pub fn defined_in(&self, range: ByteRange, control: &mut dyn Control) -> Result<u64, Error> {
         range.within(self.bounds)?;
+        if self
+            .output_invalid
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::SourceChanged);
+        }
         check_cancel(control)?;
         match &self.storage {
             Storage::Sparse(s) if range != self.bounds => s.count_defined(range, control),
@@ -761,7 +774,9 @@ impl Document {
     /// A paged read can fail before its final source check also fails.
     /// The read error remains primary, but the document can no longer be used.
     pub fn source_invalid(&self) -> bool {
-        matches!(&self.storage, Storage::Paged(p) if p.invalid())
+        self.output_invalid
+            .load(std::sync::atomic::Ordering::Acquire)
+            || matches!(&self.storage, Storage::Paged(p) if p.invalid())
     }
 
     pub fn read_stats(&self) -> ReadStats {
@@ -785,6 +800,12 @@ impl Document {
         control: &mut dyn Control,
     ) -> Result<Vec<Fragment>, Error> {
         range.within(self.bounds)?;
+        if self
+            .output_invalid
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(Error::SourceChanged);
+        }
         // Paged documents own the source checks around every callback, even
         // when cancellation occurs at the very start of a request.
         if let Storage::Paged(p) = &mut self.storage {

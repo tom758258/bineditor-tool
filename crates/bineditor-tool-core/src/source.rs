@@ -13,7 +13,7 @@ pub struct FileIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Snapshot {
+pub(crate) struct Snapshot {
     identity: FileIdentity,
     len: u64,
     modified: SystemTime,
@@ -22,7 +22,7 @@ struct Snapshot {
 }
 
 #[cfg(unix)]
-fn identity(file: &File) -> std::io::Result<FileIdentity> {
+pub(crate) fn identity(file: &File) -> std::io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok(FileIdentity {
@@ -32,7 +32,7 @@ fn identity(file: &File) -> std::io::Result<FileIdentity> {
 }
 
 #[cfg(windows)]
-fn identity(file: &File) -> std::io::Result<FileIdentity> {
+pub(crate) fn identity(file: &File) -> std::io::Result<FileIdentity> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
@@ -91,7 +91,7 @@ fn require_regular(metadata: &fs::Metadata) -> std::io::Result<()> {
     }
 }
 
-fn snapshot(file: &File) -> std::io::Result<Snapshot> {
+pub(crate) fn snapshot(file: &File) -> std::io::Result<Snapshot> {
     let metadata = file.metadata()?;
     require_regular(&metadata)?;
     #[cfg(unix)]
@@ -126,9 +126,16 @@ pub struct SourceInfo {
     path: PathBuf,
     canonical_path: PathBuf,
     baseline: Snapshot,
+    pub(crate) entry: std::sync::Arc<Entry>,
     fingerprint: Option<[u8; 32]>,
 }
 
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub parent: Option<FileIdentity>,
+    pub created: Option<SystemTime>,
+    pub ordinary: bool,
+}
 impl SourceInfo {
     /// Lightweight identity and metadata check, without parsing or retaining a handle.
     pub fn probe(path: impl AsRef<Path>) -> Result<Self, Error> {
@@ -142,11 +149,17 @@ impl SourceInfo {
 
     pub(crate) fn open(path: &Path) -> Result<(File, Self), Error> {
         let path = std::path::absolute(path).map_err(|e| Error::io("resolve path", e))?;
+        let parent = path.parent().and_then(|p| directory_id(p).ok());
         let file = open_regular(&path, &mut OpenOptions::new())
             .map_err(|e| Error::io("open source", e))?;
         let baseline = snapshot(&file).map_err(|e| Error::io("identify source", e))?;
         let canonical_path = fs::canonicalize(&path).map_err(|e| Error::io("resolve source", e))?;
         let info = Self {
+            entry: std::sync::Arc::new(Entry {
+                parent,
+                created: file.metadata().ok().and_then(|m| m.created().ok()),
+                ordinary: fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()),
+            }),
             path,
             canonical_path,
             baseline,
@@ -157,6 +170,17 @@ impl SourceInfo {
     }
 
     pub(crate) fn verify(&self, file: &File) -> Result<(), Error> {
+        if let Some(id) = self.entry.parent
+            && self
+                .path
+                .parent()
+                .map(directory_id)
+                .transpose()
+                .map_err(Error::SourceCheck)?
+                != Some(id)
+        {
+            return Err(Error::SourceChanged);
+        }
         let query = |f: &File| snapshot(f).map_err(Error::SourceCheck);
         if query(file)? != self.baseline {
             return Err(Error::SourceChanged);
@@ -253,4 +277,29 @@ impl SourceInfo {
     pub(crate) fn set_fingerprint(&mut self, digest: [u8; 32]) {
         self.fingerprint = Some(digest);
     }
+}
+
+pub(crate) fn directory(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .access_mode(0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    Ok(file)
+}
+pub(crate) fn directory_id(path: &Path) -> std::io::Result<FileIdentity> {
+    identity(&directory(path)?)
 }

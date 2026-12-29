@@ -190,6 +190,7 @@ mod tests {
 mod binary;
 mod document;
 mod intel_hex;
+pub mod safe_output;
 mod source;
 
 #[cfg(test)]
