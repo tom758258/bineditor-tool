@@ -83,7 +83,7 @@ impl CompareView {
             .get(side)
             .is_some_and(|b| byte >= b.start() && byte < b.end())
     }
-    fn selection_for(&self, side: usize) -> Option<Selection> {
+    pub fn selection_for(&self, side: usize) -> Option<Selection> {
         let byte = self.cursor.filter(|&b| self.contains(side, b))?;
         Some(
             self.selection[side]

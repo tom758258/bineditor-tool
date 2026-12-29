@@ -430,10 +430,13 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. Reloading does not write the source.
 
-The window starts empty. Grid cut,
-comparison export and persistent settings are not provided yet.
+The window starts empty. Grid cut and persistent settings are not provided yet.
 
 ### Export and recovery
+
+In a comparison, select bytes on A or B. File and Ctrl+E start with the active side. The grid menu uses the side and data byte you clicked, keeping the range if you clicked inside it. The export uses current in-memory bytes, including unsaved edits. Check the source path and both byte ranges. A BIN file uses its original offset for Intel HEX output by default, even when the comparison base differs. Intel HEX uses absolute addresses.
+
+Switching sides in the dialog keeps only the folder and verification choice. It resets the name and format to the new source defaults, clears the start and restores FF fill. Preview again and confirm. Neither side can be overwritten. The active side and selections stay in place.
 
 1. Select bytes on a regular, new or read-only tab. Choose **File → Export selection** or press **Ctrl+E**. You can also right-click a data byte or use Shift+F10 or the Menu key in the grid. Right-clicking outside the selection selects that address. At an undefined address you can still search, go to an address or select a range. Copy and export are unavailable from that menu. For a selection spanning gaps, use File or Ctrl+E.
 2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with FF by default. Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
@@ -489,4 +492,4 @@ requires a new comparison. A paged-file source shown as invalid must be
 reloaded. Cancellation retains no partial result; use retry
 when offered. Shared background work protects only its actual source(s), and
 the single waiting position does not capture a stale source copy. No source
-is modified on disk. Comparison export and merge are not yet available.
+is modified on disk. Comparison does not allow editing, replacement or merging.

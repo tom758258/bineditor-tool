@@ -134,7 +134,7 @@ impl CompareSearch {
 pub(crate) struct CompareState {
     pub page_id: DocumentId,
     pub pair: Pair,
-    keys: [SourceKey; 2],
+    pub(super) keys: [SourceKey; 2],
     pub return_to: Option<DocumentId>,
     revision: u64,
     pub view: CompareView,
@@ -668,12 +668,23 @@ impl Workspace {
     pub fn comparison(&self) -> Option<&CompareState> {
         self.comparison.as_ref()
     }
-    fn compare_round_valid(&self) -> bool {
+    pub(super) fn compare_round_valid(&self) -> bool {
         self.comparison.as_ref().is_some_and(|c| {
             c.result_total().is_some()
                 && c.keys
                     .iter()
                     .all(|k| self.tabs.iter().any(|t| k.matches(t)))
+        })
+    }
+    pub(super) fn comparison_rechecking(&self) -> bool {
+        self.comparison.as_ref().is_some_and(|c| {
+            c.read_failed == [false; 2]
+                && !c.suspended_read.iter().any(Option::is_some)
+                && (!c.current_verification()
+                    || self
+                        .tabs
+                        .iter()
+                        .any(|t| c.pair.ids.contains(&t.id) && t.check != 0))
         })
     }
     fn checking_pair(&self) -> bool {
@@ -696,10 +707,12 @@ impl Workspace {
         self.compare_defined_for_view(&c.view)
     }
     fn compare_defined_for_view(&self, view: &CompareView) -> Option<u64> {
+        self.compare_defined(view.side, view.effective_selection()?.range())
+    }
+    pub(super) fn compare_defined(&self, side: usize, aligned: ByteRange) -> Option<u64> {
         let c = self.comparison.as_ref()?;
-        let side = view.side;
         let key = c.keys[side];
-        let range = key.original_range(view.effective_selection()?.range())?;
+        let range = key.original_range(aligned)?;
         let t = self.tabs.iter().find(|t| key.matches(t))?;
         if t.format == Format::Binary {
             return Some(range.len());
@@ -2549,6 +2562,7 @@ impl Workspace {
             && self.queued.as_ref().is_some_and(|w| {
                 matches!(&w.action,Action::Compare(q)
                 if q.protects(id) && self.compare_request_valid(q))
+                || matches!(&w.action, Action::Export(s) if s.key.tab == id && self.current_export(s.key))
             })
     }
     pub(super) fn yield_reads_for_compare_waiter(&mut self) {
@@ -2745,6 +2759,53 @@ mod tests {
         }
         assert!(w.compare_valid(), "both comparison sides ready");
     }
+    #[test]
+    fn comparison_export_borrowed_side_waits_and_reconfirms() {
+        use super::super::export::Spec;
+        let ctx = egui::Context::default();
+        let temp = super::super::tests::Temp::new();
+        let mut w = Workspace::default();
+        let a = open(&mut w, &ctx, &temp, "a.bin", &[8, 9], false);
+        let b = open(&mut w, &ctx, &temp, "b.bin", &[4, 5], true);
+        scan(
+            &mut w,
+            &ctx,
+            Pair {
+                ids: [a, b],
+                bases: [0, 0],
+            },
+        );
+        verify_views(&mut w, &ctx);
+        let s = Spec {
+            key: w.export_side(1).unwrap(),
+            target: bineditor_tool_core::output::Target::Binary(None),
+            path: temp.0.join("out.bin"),
+            verify: true,
+            serial: operation_id(),
+        };
+        w.comparison.as_mut().unwrap().view_cache[1] = None;
+        w.demand_comparison_view(&ctx);
+        assert!(w.export_borrowed(s.key));
+        w.preview_export(s.clone(), None, &ctx);
+        assert!(w.queued.is_some());
+        pump(&mut w, &ctx, |w| !w.busy() && w.queued.is_none());
+        assert_eq!(w.output.ready.as_ref().unwrap().0, s);
+        assert!(!s.path.exists());
+        w.send_export(&s, &ctx);
+        let page = w.active.unwrap();
+        for id in [page, a, b] {
+            w.request_close(Close::Page(id));
+            assert!(w.close_prompt.is_some());
+            w.answer_close(None);
+        }
+        w.request_close(Close::Page(page));
+        w.answer_close(Some(false));
+        pump(&mut w, &ctx, |w| !w.busy() && !w.closing());
+        assert_eq!(fs::read(&s.path).unwrap(), [4]);
+        assert!(w.comparison.is_none());
+        assert_eq!(w.tabs.len(), 2);
+    }
+
     #[test]
     fn comparison_current_memory_independent_page_and_close() {
         // F, E01/E04/E09/E10/E11/E21/E22/E34/E37.

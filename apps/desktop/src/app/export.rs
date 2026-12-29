@@ -149,8 +149,8 @@ impl App {
     pub(super) fn begin_export(&mut self) {
         let Some(key) = self.ws.export_key() else {
             self.ws.record_failure(msg!(
-                "請在一般或唯讀分頁選取有效資料",
-                "Select available data in a regular or read-only tab"
+                "請在目前分頁或比較作用側選取有效資料",
+                "Select available data on this tab or the active comparison side"
             ));
             return;
         };
@@ -167,7 +167,7 @@ impl App {
         self.ws.output.ready = None;
         self.export.draft = Some(Draft::new(
             Some(key),
-            self.ws.active_tab().unwrap().format == Format::IntelHex,
+            self.ws.export_tab(key).unwrap().format == Format::IntelHex,
         ))
     }
     pub(super) fn output_modal(&self) -> bool {
@@ -382,6 +382,21 @@ impl App {
     fn export_form(&mut self, ctx: &egui::Context, esc: bool) {
         let l = self.ws.lang;
         let mut d = self.export.draft.take().unwrap();
+        if let Some(old) = d.key {
+            let Some(current) = self.ws.refresh_draft(old) else {
+                self.ws.output.ready = None;
+                self.ws.record_failure(msg!(
+                    "來源或選區已變，請重新發起",
+                    "Source or selection changed. Start again"
+                ));
+                return;
+            };
+            if current != old {
+                d.key = Some(current);
+                d.serial = operation_id();
+                self.ws.output.ready = None;
+            }
+        }
         if let Some(key) = d.key
             && self.ws.export_checking(key)
         {
@@ -395,7 +410,7 @@ impl App {
             }
             return;
         }
-        if d.key.is_some() && d.key != self.ws.export_key() {
+        if d.key.is_some_and(|k| !self.ws.current_export(k)) {
             self.ws.output.ready = None;
             self.ws.record_failure(msg!(
                 "來源或選區已變，請重新發起",
@@ -413,12 +428,20 @@ impl App {
         let inspect = rescue && self.export.rescue.is_none();
         // lost_focus can still describe the previous Enter on the next frame.
         // Only the field that owned this press should transfer focus.
-        let enter = edit_dialog::fresh_key(ctx, Key::Enter);
+        let pressed = ctx.input(|i| i.key_pressed(Key::Enter));
+        let enter = edit_dialog::fresh_key(ctx, Key::Enter)
+            && !self.ime
+            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let comparing = d.key.and_then(|k| k.comparison).is_some();
         let owner = ctx.memory(|m| m.focused());
         let mut changed = false;
         egui::Modal::new(Id::unique("selection-output")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
-            ui.set_height((ctx.content_rect().height() * 0.8).min(480.));
+            ui.set_height((ctx.content_rect().height() * 0.8).min(if comparing {
+                600.
+            } else {
+                480.
+            }));
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| {
@@ -429,7 +452,60 @@ impl App {
                     } else {
                         label(l)
                     });
-                    if !rescue && let Some(t) = self.ws.active_tab() {
+                    if comparing {
+                        ui.horizontal_wrapped(|ui| {
+                            for (side, label) in
+                                [l.text("匯出 A", "Export A"), l.text("匯出 B", "Export B")]
+                                    .into_iter()
+                                    .enumerate()
+                            {
+                                let key = self.ws.export_side(side);
+                                let selected = key.is_some() && key == d.key;
+                                if ui
+                                    .add_enabled(
+                                        key.is_some(),
+                                        egui::RadioButton::new(selected, label),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                    && let Some(k) = key
+                                {
+                                    let mut next = Draft::new(
+                                        Some(k),
+                                        self.ws.export_tab(k).unwrap().format == Format::IntelHex,
+                                    );
+                                    next.dir = d.dir.take();
+                                    next.verify = d.verify;
+                                    d = next;
+                                    changed = true;
+                                }
+                                if key.is_none() {
+                                    ui.label(l.text(
+                                        "無有效選區，請返回重選",
+                                        "No data selected. Go back to reselect.",
+                                    ));
+                                }
+                            }
+                            ui.label(l.text(
+                                "換側重設檔名、格式、起點與填值",
+                                "Switching resets name, format, start and fill",
+                            ));
+                        });
+                        let k = d.key.unwrap();
+                        let c = k.comparison.unwrap();
+                        ui.label(tr!(
+                            l,
+                            "{} · 目前記憶體 · 比較 {:X}–{:X} · 來源 {:X}–{:X} ({} B)",
+                            "{} · In memory · Comparison {:X}–{:X} · Source {:X}–{:X} ({} B)",
+                            ["A", "B"][c.side],
+                            c.aligned.start(),
+                            c.aligned.end() - 1,
+                            k.range.start(),
+                            k.range.end() - 1,
+                            k.range.len()
+                        ));
+                    }
+                    if let Some(t) = d.key.and_then(|k| self.ws.export_tab(k)) {
                         ui.label(t.source_label().get(l));
                         if let Some(note) = t.external_notice(l) {
                             ui.label(note);
@@ -443,7 +519,7 @@ impl App {
                     ui.label(l.text("檔名（格式獨立）", "File name (independent of format)"));
                     let mut field = ui.text_edit_singleline(&mut d.name);
                     changed |= field.changed();
-                    let mut focus = owner == Some(field.id) && enter;
+                    let mut focus = owner.filter(|id| pressed && *id == field.id);
                     if !rescue {
                         ui.horizontal(|ui| {
                             changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
@@ -460,7 +536,9 @@ impl App {
                             ui.text_edit_singleline(&mut d.fill)
                         };
                         changed |= field.changed();
-                        focus |= owner == Some(field.id) && enter;
+                        if pressed && owner == Some(field.id) {
+                            focus = owner;
+                        }
                         changed |= ui
                             .checkbox(&mut d.verify, l.text("寫入後驗證", "Verify after writing"))
                             .changed();
@@ -516,10 +594,15 @@ impl App {
                     };
                     ui.push_id((d.serial, ready.is_some(), incumbent), |ui| {
                         let b = ui.add_enabled(valid, egui::Button::new(action));
-                        if focus && valid {
-                            b.request_focus()
+                        if let Some(id) = focus {
+                            if enter && valid && !changed {
+                                b.request_focus()
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(id));
+                            }
+                        } else {
+                            submit = b.clicked();
                         }
-                        submit = b.clicked() && !focus;
                         if !rescue
                             && valid
                             && self.ws.can_replace()
@@ -535,12 +618,16 @@ impl App {
                     });
                 });
         });
+        if comparing && (back || submit && !changed) {
+            self.focus_grid = true;
+        }
         if back {
             self.ws.output.ready = None;
             self.export.rescue = None;
             return;
         }
         if pick {
+            self.ws.output.ready = None;
             self.pick_folder(d.serial, ctx)
         } else if submit
             && !changed
