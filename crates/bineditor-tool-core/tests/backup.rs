@@ -98,12 +98,23 @@ fn rotation_and_scope() {
     fs::write(&p, b"E").unwrap();
     ok(run(&clean, save(&clean), |_| {}));
     pair(&t, b'C', b'E');
-    let d = edit(&p, b'D');
-    ok(run(
-        &d,
-        job(&d, Intent::Save, Target::Binary(None), false, true),
-        |_| {},
-    ));
+    // Bind the later export to the published source. The previous file's
+    // identity can be recycled for the newly created Save As destination.
+    let mut d = edit(&p, b'D');
+    let request = job(&d, Intent::Save, Target::Binary(None), false, true);
+    let result = Session::default().save(
+        &mut d,
+        &mut History::default(),
+        request,
+        &Reservations::default(),
+        &mut Watch(|_| {}),
+    );
+    assert!(matches!(result.document, Adoption::Installed));
+    assert_eq!(
+        d.source_opt().unwrap().identity(),
+        result.disk.observed.target.as_ref().unwrap().id
+    );
+    ok(result.disk);
     pair(&t, b'D', b'E');
     let a = t.path("a");
     t.write("a.bak", b"S");
