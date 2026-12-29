@@ -917,9 +917,6 @@ impl App {
             )
         });
         let shortcut = !pointer_pressed && !has_plain_tab && !tab_command;
-        // Save buttons and dismissed dialogs can leave no focused widget.
-        // Route document commands without taking focus from a text field.
-        let document_shortcut = shortcut && (grid || !ctx.egui_wants_keyboard_input());
         if grid && shortcut {
             let clipboard = ctx.input_mut(|i| {
                 let at = i.events.iter().position(|e| {
@@ -1022,31 +1019,35 @@ impl App {
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
-                        (Key::E, false) if document_shortcut => Some(Command::Export),
+                        (Key::E, false)
+                            if shortcut && (grid || !ctx.egui_wants_keyboard_input()) =>
+                        {
+                            Some(Command::Export)
+                        }
                         (Key::I, false) if shortcut => Some(Command::Import),
                         (Key::C, false) if grid && shortcut => Some(Command::Copy),
                         (Key::V, false) if grid && shortcut => Some(Command::Paste),
                         (Key::N, false) => Some(Command::New),
                         (Key::R, false) => Some(Command::Repeat(EditKind::Overwrite)),
-                        (Key::S, _) if document_shortcut => self.ws.active_tab().map(|t| {
-                            Command::Save(
-                                t.id,
-                                if shift {
-                                    SaveMode::Copy
-                                } else {
-                                    SaveMode::Normal
-                                },
-                            )
-                        }),
+                        (Key::S, _) if shortcut && (grid || !ctx.egui_wants_keyboard_input()) => {
+                            self.ws.active_tab().map(|t| {
+                                Command::Save(
+                                    t.id,
+                                    if shift {
+                                        SaveMode::Copy
+                                    } else {
+                                        SaveMode::Normal
+                                    },
+                                )
+                            })
+                        }
                         (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
                         (Key::Tab, _) => Some(Command::Cycle(shift)),
                         (Key::G, false) => Some(Command::Jump),
                         (Key::G, true) => Some(Command::Range),
                         (Key::A, false) if grid => Some(Command::All),
-                        (Key::Z, false) if document_shortcut => Some(Command::Undo),
-                        (Key::Y, false) | (Key::Z, true) if document_shortcut => {
-                            Some(Command::Redo)
-                        }
+                        (Key::Z, false) if grid => Some(Command::Undo),
+                        (Key::Y, false) | (Key::Z, true) if grid => Some(Command::Redo),
                         _ => None,
                     }
                 } else {
@@ -3920,15 +3921,28 @@ impl App {
                 }
             });
         }
-        if view_selected
-            && let Some(owner) = self.menu_grid_owner.take()
-            && self.ws.active == Some(owner)
+        // A save action can release focus after the grid has been drawn.
+        // Consume the request this frame, never when a worker completes.
+        let save_return = std::mem::take(&mut self.export.return_focus)
+            && active_before == self.ws.active
+            && self.ws.active_tab().is_some()
+            && !self.ws.comparison_active()
+            && focused;
+        if (save_return
+            || (view_selected
+                && self
+                    .menu_grid_owner
+                    .take()
+                    .is_some_and(|owner| self.ws.active == Some(owner))))
             && !self.modal()
             && !egui::Popup::is_any_open(&ctx)
         {
             ctx.memory_mut(|m| {
                 if m.focused().is_none() {
                     m.request_focus(grid::grid_id());
+                    // The previous modal layer still suppresses the grid on
+                    // its first draw. Restore it there too, before the next key.
+                    self.focus_grid |= save_return && !interactive;
                 }
             });
         }

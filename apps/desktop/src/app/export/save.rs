@@ -51,6 +51,7 @@ impl App {
         if mode == Mode::Normal {
             if t.path.is_some() {
                 self.ws.plan_save(k, None, ctx);
+                self.export.return_focus = true;
                 return;
             }
             mode = Mode::Copy;
@@ -238,6 +239,7 @@ impl App {
         } else if ready.is_none() {
             self.export.save = Some((k, mode, serial))
         }
+        self.export.return_focus = back || submit;
         true
     }
     fn begin_or_plan(&mut self, k: Save, to: Option<PathBuf>, mode: Mode, ctx: &egui::Context) {

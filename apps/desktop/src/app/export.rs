@@ -16,6 +16,7 @@ pub(super) fn label(l: Lang) -> &'static str {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    pub(super) return_focus: bool,
     save: Option<(Save, save::Mode, u64)>,
     confirm: Option<u64>,
     draft: Option<Draft>,
@@ -312,12 +313,16 @@ impl App {
                     }
                 });
                 drop(m);
+                let saving = w.save.is_some();
                 if cancel {
                     w.cancel()
                 } else if !esc && let Some(route) = route {
                     self.ws.redirect_save(id, route)
                 } else if let Some(yes) = reply {
                     self.ws.answer_output(id, yes)
+                }
+                if saving && (cancel || reply.is_some()) {
+                    self.export.return_focus = true;
                 }
                 return true;
             }
