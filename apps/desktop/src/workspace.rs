@@ -1,5 +1,5 @@
 //! The workspace transfers the Core document to one visible-read worker at a time.
-//! Results are adopted only for their exact tab and current request. No source writes.
+//! Results are adopted only for their exact tab and current request. Saves use a separate immutable snapshot.
 use crate::i18n::{Lang, Message};
 use crate::model::{Position, Selection};
 use bineditor_tool_core::{
@@ -118,6 +118,7 @@ pub(crate) use search::{PageAction, Query};
 pub(crate) mod export;
 mod external;
 pub(crate) struct Tab {
+    pub pending_save: Option<export::save::Pending>,
     external_epoch: u64,
     external: external::Status,
     requested_read_only: bool,
@@ -154,6 +155,7 @@ impl Tab {
     fn new(id: DocumentId, doc: Document) -> Self {
         Self {
             id,
+            pending_save: None,
             external_epoch: 0,
             external: Default::default(),
             requested_read_only: doc.permission() == Permission::RequestedReadOnly,
@@ -281,6 +283,7 @@ impl Tab {
     }
     fn edit_committed(&mut self, result: EditResult, placement: &Placement) {
         if result.changed {
+            self.pending_save = None;
             let doc = self.doc.as_ref().expect("editable document");
             self.search.edited();
             self.version = doc.version();
@@ -389,10 +392,10 @@ impl Tab {
             Permission::Editable => match (self.mode, self.modified()) {
                 (EditMode::Overwrite, true) => lang.text("覆寫 · 修改", "Overwrite · Modified"),
                 (EditMode::Overwrite, false) => {
-                    lang.text("覆寫 · 僅在記憶體", "Overwrite · Memory only")
+                    lang.text("覆寫 · 未修改", "Overwrite · Unmodified")
                 }
                 (EditMode::Insert, true) => lang.text("插入 · 修改", "Insert · Modified"),
-                (EditMode::Insert, false) => lang.text("插入 · 僅在記憶體", "Insert · Memory only"),
+                (EditMode::Insert, false) => lang.text("插入 · 未修改", "Insert · Unmodified"),
             },
             Permission::RequestedReadOnly => lang.text("指定唯讀", "Requested read-only"),
             Permission::CapacityReadOnly => {
@@ -1098,6 +1101,10 @@ impl Workspace {
     pub fn waiting_full(&mut self) -> bool {
         let Some(r) = &self.queued else { return false };
         let name = source_text(&r.path);
+        if matches!(r.action, Action::Save(..)) {
+            self.record_failure(msg!("已有等候儲存 {name}", "Save already waiting {name}"));
+            return true;
+        }
         if matches!(r.action, Action::Export(_)) {
             self.record_failure(msg!("已有等候匯出 {name}", "Export already waiting {name}"));
             return true;
@@ -2754,12 +2761,10 @@ impl Workspace {
             .collect()
     }
     pub fn answer_discard(&mut self, discard: bool) {
-        if let Some(which) = self.discard_prompt.take() {
-            if discard {
-                self.remove_closed(which);
-            } else if which == Close::Exit {
-                self.clear_exit_report();
-            }
+        if discard {
+            self.next_file(true)
+        } else {
+            self.stop_batch()
         }
     }
     pub fn request_close(&mut self, which: Close) {
@@ -2788,6 +2793,10 @@ impl Workspace {
             }
         }
 
+        if matches!(&self.queued,Some(Waiting{action:Action::Save(k,_),..}) if !matches!(which,Close::Page(id) if id!=k.id))
+        {
+            self.queued = None
+        }
         if matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if !matches!(which,Close::Page(id) if id!=s.key.tab))
         {
             self.queued = None;
@@ -2885,7 +2894,7 @@ impl Workspace {
     fn finish_close(&mut self, which: Close) {
         self.closing = None;
         if !self.dirty_names(which).is_empty() {
-            self.discard_prompt = Some(which);
+            self.begin_batch(which);
         } else {
             self.remove_closed(which);
         }
@@ -3173,6 +3182,8 @@ impl Workspace {
         }
         self.yield_reads_for_compare_waiter();
         if !self.open_incumbent()
+            && self.output.saves.ready.is_none()
+            && self.output.saves.follow.is_none()
             && !self.closing()
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
@@ -3182,6 +3193,7 @@ impl Workspace {
         {
             match r.action {
                 Action::Export(s) => self.start_export_preview(s, ctx),
+                Action::Save(k, to) => self.start_save(k, to, true, ctx),
                 Action::Open(r) => self.start_open(r, self.epoch, ctx),
                 Action::Search(q) => self.start_search(q, ctx),
                 Action::Compare(q) => self.start_compare(q, ctx),
@@ -3523,7 +3535,11 @@ impl Workspace {
                 w.id(),
                 format!(
                     "{} · {}",
-                    l.text("匯出或恢復", "Export or recovery"),
+                    if w.save.is_some() {
+                        l.text("儲存", "Save")
+                    } else {
+                        l.text("匯出或恢復", "Export or recovery")
+                    },
                     source_text(&w.path)
                 ),
             ));
@@ -5976,6 +5992,8 @@ pub(crate) mod tests {
         assert_eq!(w.tabs.len(), 2);
         assert!(w.tabs.iter().all(Tab::modified));
         w.request_close(Close::All);
+        w.answer_discard(true);
+        assert_eq!(w.tabs.len(), 2);
         w.answer_discard(true);
         assert_eq!(fs::read(a).unwrap(), [0]);
         assert_eq!(fs::read(b).unwrap(), [0]);

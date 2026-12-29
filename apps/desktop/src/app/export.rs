@@ -1,4 +1,6 @@
 use super::*;
+pub(super) mod save;
+use crate::workspace::export::save::{Route, Save};
 use crate::workspace::{
     export::{ActionRequest, Activity, Key as Origin, Spec},
     operation_id,
@@ -14,6 +16,8 @@ pub(super) fn label(l: Lang) -> &'static str {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    save: Option<(Save, save::Mode, u64)>,
+    confirm: Option<u64>,
     draft: Option<Draft>,
     folder: Option<(u64, JoinHandle<Option<PathBuf>>)>,
     delete: Option<Option<Role>>,
@@ -166,7 +170,10 @@ impl App {
         ))
     }
     pub(super) fn output_modal(&self) -> bool {
-        self.export.draft.is_some()
+        self.export.save.is_some()
+            || self.ws.output.saves.ready.is_some()
+            || self.ws.output.saves.follow.is_some()
+            || self.export.draft.is_some()
             || self.export.folder.is_some()
             || self.ws.output.ready.is_some()
             || !self.ws.output.found.is_empty() && !self.ws.open_incumbent()
@@ -178,6 +185,9 @@ impl App {
                 .is_some_and(|w| w.monitor.lock().unwrap().prompt.is_some())
     }
     pub(super) fn leave_output(&mut self) -> bool {
+        self.export.save = None;
+        self.ws.output.saves.ready = None;
+        self.ws.output.saves.follow = None;
         self.export.draft = None;
         self.export.delete = None;
         self.export.rescue = None;
@@ -214,7 +224,9 @@ impl App {
     }
     pub(super) fn output_dialog(&mut self, ctx: &egui::Context, esc: bool) -> bool {
         let l = self.ws.lang;
-        if self.ws.close_prompt.is_some() || self.ws.discard_prompt.is_some() {
+        if self.ws.close_prompt.is_some()
+            || self.ws.discard_prompt.is_some() && !self.ws.output.saves.batch.saving
+        {
             return false;
         }
         if let Some(w) = &self.ws.output.running {
@@ -223,9 +235,16 @@ impl App {
                 let id = q.id;
                 let mut reply = esc.then_some(false);
                 let mut cancel = false;
+                let mut route = None;
+                let external = matches!(q.reason, Reason::External | Reason::Recreate);
+                let mut confirm = self.export.confirm == Some(id);
                 egui::Modal::new(Id::unique(("output-question", id))).show(ctx, |ui| {
                     ui.set_max_width(500.);
-                    ui.heading(if q.reason == Reason::Overwrite {
+                    ui.heading(if q.reason == Reason::External {
+                        l.text("原檔已變更", "Original changed")
+                    } else if q.reason == Reason::Recreate {
+                        l.text("原檔已消失", "Original missing")
+                    } else if q.reason == Reason::Overwrite {
                         l.text("覆寫這個版本？", "Overwrite this version?")
                     } else {
                         l.text(
@@ -242,13 +261,45 @@ impl App {
                             &v.digest[..8]
                         ));
                     }
-                    ui.label(source_text(&w.path));
+                    if external
+                        && let Some(t) = self.ws.tabs.iter().find(|t| Some(t.id) == w.target())
+                    {
+                        ui.label(if t.modified() {
+                            l.text("有未存修改", "Unsaved edits")
+                        } else {
+                            l.text("無未存修改", "No unsaved edits")
+                        });
+                        if ui.button(l.text("另存新檔", "Save As")).clicked() {
+                            route = Some(Route::Copy)
+                        }
+                        if q.reason == Reason::External
+                            && ui
+                                .button(l.text("重新載入原檔", "Reload original"))
+                                .clicked()
+                        {
+                            route = Some(Route::Reload)
+                        }
+                        if !confirm
+                            && ui
+                                .button(if q.reason == Reason::External {
+                                    l.text("仍要覆蓋…", "Overwrite anyway…")
+                                } else {
+                                    l.text("重新建立…", "Recreate…")
+                                })
+                                .clicked()
+                        {
+                            self.export.confirm = Some(id)
+                        }
+                    } else {
+                        confirm = true
+                    }
                     if ui.button(l.text("返回", "Back")).clicked() {
                         reply = Some(false)
                     }
-                    if ui
-                        .button(l.text("確認此版本", "Confirm this version"))
-                        .clicked()
+                    if confirm
+                        && ui
+                            .button(l.text("確認此版本", "Confirm this version"))
+                            .clicked()
                         && !esc
                         && !edit_dialog::repeated_confirmation(ctx)
                         && !self.ime
@@ -263,11 +314,33 @@ impl App {
                 drop(m);
                 if cancel {
                     w.cancel()
+                } else if !esc && let Some(route) = route {
+                    self.ws.redirect_save(id, route)
                 } else if let Some(yes) = reply {
                     self.ws.answer_output(id, yes)
                 }
                 return true;
             }
+        }
+        if self.export.folder.is_some() {
+            return true;
+        }
+        if self.save_dialog(ctx, esc) {
+            return true;
+        }
+        if self.ws.output.saves.batch.saving && self.ws.output.saves.batch.warning.is_none() {
+            if let Some(w) = &self.ws.output.running
+                && w.show_progress()
+                && w.can_cancel()
+            {
+                egui::Modal::new(Id::unique(("closing-save", w.id()))).show(ctx, |ui| {
+                    ui.label(source_text(&w.path));
+                    if ui.button(l.text("取消儲存", "Cancel save")).clicked() {
+                        w.cancel()
+                    }
+                });
+            }
+            return true;
         }
         if self.ws.closing()
             || self.ws.format_prompt.is_some()
@@ -276,9 +349,6 @@ impl App {
             || self.picker.is_some()
         {
             return false;
-        }
-        if self.export.folder.is_some() {
-            return true;
         }
         if self.export.draft.is_none()
             && let Some((s, _)) = &self.ws.output.ready
@@ -457,21 +527,7 @@ impl App {
             return;
         }
         if pick {
-            let repaint = ctx.clone();
-            match thread::Builder::new()
-                .name("output-folder".into())
-                .spawn(move || {
-                    let result = rfd::FileDialog::new()
-                        .set_title(l.text("選擇資料夾", "Choose folder"))
-                        .pick_folder();
-                    repaint.request_repaint();
-                    result
-                }) {
-                Ok(j) => self.export.folder = Some((d.serial, j)),
-                Err(e) => self
-                    .ws
-                    .record_failure(msg!("無法選取資料夾 {e}", "Cannot select folder {e}")),
-            }
+            self.pick_folder(d.serial, ctx)
         } else if submit
             && !changed
             && !self.ime
@@ -505,6 +561,24 @@ impl App {
             return;
         }
         self.export.draft = Some(d)
+    }
+    fn pick_folder(&mut self, serial: u64, ctx: &egui::Context) {
+        let l = self.ws.lang;
+        let repaint = ctx.clone();
+        match thread::Builder::new()
+            .name("output-folder".into())
+            .spawn(move || {
+                let result = rfd::FileDialog::new()
+                    .set_title(l.text("選擇資料夾", "Choose folder"))
+                    .pick_folder();
+                repaint.request_repaint();
+                result
+            }) {
+            Ok(j) => self.export.folder = Some((serial, j)),
+            Err(e) => self
+                .ws
+                .record_failure(msg!("無法選取資料夾 {e}", "Cannot select folder {e}")),
+        }
     }
     fn recovery_form(&mut self, ctx: &egui::Context, esc: bool) {
         let l = self.ws.lang;
@@ -644,12 +718,7 @@ impl App {
             }
             return;
         }
-        if let Some(t) = self
-            .ws
-            .tabs
-            .iter()
-            .find(|t| Some(t.id) == w.key.map(|k| k.tab))
-        {
+        if let Some(t) = self.ws.tabs.iter().find(|t| Some(t.id) == w.target()) {
             ui.label(t.source_label().get(l));
         }
         ui.label(source_text(&w.path));
@@ -681,6 +750,9 @@ fn role_name(l: Lang, r: Role) -> &'static str {
 }
 #[cfg(test)]
 impl Panel {
+    pub(super) fn filename(&mut self, name: &str) {
+        self.draft.as_mut().unwrap().name = name.into()
+    }
     pub(super) fn choose(&mut self, p: PathBuf) {
         self.draft.as_mut().unwrap().dir = Some(p)
     }

@@ -279,6 +279,12 @@ impl Workspace {
         }
     }
     pub fn request_reload(&mut self, id: DocumentId, ctx: &egui::Context) {
+        self.prepare_reload(id, false, ctx)
+    }
+    pub(super) fn request_save_reload(&mut self, id: DocumentId, ctx: &egui::Context) {
+        self.prepare_reload(id, true, ctx)
+    }
+    fn prepare_reload(&mut self, id: DocumentId, confirm: bool, ctx: &egui::Context) {
         let Some(t) = self.active_tab().filter(|t| t.id == id && t.can_reload()) else {
             return;
         };
@@ -298,7 +304,7 @@ impl Workspace {
         };
         let dirty = t.modified();
         self.break_group();
-        if dirty {
+        if dirty || confirm {
             self.reload_prompt = Some(request)
         } else {
             self.start_reload(request, ctx)

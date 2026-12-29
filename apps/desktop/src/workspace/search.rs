@@ -395,6 +395,7 @@ pub(crate) struct Waiting {
     pub(super) action: Action,
 }
 pub(super) enum Action {
+    Save(super::export::save::Save, Option<PathBuf>),
     Export(super::export::Spec),
     Open(OpenRequest),
     Search(Query),
@@ -417,6 +418,13 @@ impl Waiting {
 }
 impl Workspace {
     pub fn waiting_label(&self, r: &Waiting, full: bool) -> String {
+        if matches!(r.action, Action::Save(..)) {
+            return format!(
+                "{} · {}",
+                self.lang.text("等候儲存", "Waiting to save"),
+                source_text(&r.path)
+            );
+        }
         if matches!(r.action, Action::Export(_)) {
             return format!(
                 "{} · {}",
@@ -589,7 +597,7 @@ impl Workspace {
                 self.withdraw_comparison(q);
                 return;
             }
-            Action::Export(_) | Action::Open(_) => return,
+            Action::Save(..) | Action::Export(_) | Action::Open(_) => return,
         };
         let Some(authority) = q.replacement_authority else {
             return;

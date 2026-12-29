@@ -162,7 +162,7 @@ fn language_sparse_summary_first_viewport() {
                         "全檔定義：0x2 (2)",
                         "覆寫",
                         "未修改",
-                        "尚無法儲存",
+                        "Ctrl+S",
                     ],
                 );
             } else {
@@ -176,7 +176,7 @@ fn language_sparse_summary_first_viewport() {
                         "File defined: 0x2 (2)",
                         "Overwrite",
                         "Unmodified",
-                        "Save unavailable",
+                        "Ctrl+S",
                     ],
                 );
             }

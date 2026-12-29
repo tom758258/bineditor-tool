@@ -95,38 +95,101 @@ impl Session {
         if adopt {
             history.break_group()
         }
+        let (disk, pending) = self.publish_save(doc, request, reserved, observer, adopt);
+        let document = pending.map_or(Adoption::Unchanged, |p| {
+            p.check(false).install(doc, history)
+        });
+        SaveResult { disk, document }
+    }
+    fn publish_save(
+        &mut self,
+        doc: &Document,
+        request: Request,
+        reserved: &Reservations,
+        observer: &mut dyn Observer,
+        adopt: bool,
+    ) -> (Report, Option<Box<PendingSave>>) {
+        let preview = *request.plan.preview();
         let (disk, model) = self.run_write(doc, request, reserved, observer, adopt);
-        let document = if matches!(disk.state, State::Success | State::SuccessWithWarning)
+        let pending = if matches!(disk.state, State::Success | State::SuccessWithWarning)
             && disk.problem.is_none()
             && adopt
         {
-            Box::new(PendingSave {
+            Some(Box::new(PendingSave {
                 origin: preview.origin,
                 path: disk.destination.clone(),
                 version: disk.observed.target.clone().expect("verified target"),
                 model: model.expect("prepared before publication"),
-            })
-            .install(doc, history, false)
+            }))
         } else {
-            Adoption::Unchanged
+            None
         };
-        SaveResult { disk, document }
+        (disk, pending)
+    }
+}
+
+/// Immutable compatible output. The caller reserves the original and all
+/// other sources until collection, keeping the live edit history on the UI.
+pub struct SaveWork(Document, Request);
+impl Document {
+    pub fn save_work(&self, request: Request) -> Result<SaveWork> {
+        let p = request.plan.preview();
+        if p.scope != Scope::Whole
+            || p.effect != Effect::Compatible
+            || !self.can_edit()
+            || matches!(request.intent, Intent::Export(_))
+        {
+            return Err(Problem::InvalidIntent);
+        }
+        self.accept_output(request.plan).map_err(Problem::Plan)?;
+        Ok(SaveWork(
+            self.output_snapshot().map_err(Problem::Plan)?,
+            request,
+        ))
+    }
+}
+impl SaveWork {
+    pub fn cancellation(&self) -> Cancellation {
+        self.1.cancellation()
+    }
+    pub fn run(
+        self,
+        session: &mut Session,
+        reserved: &Reservations,
+        observer: &mut dyn Observer,
+    ) -> (Report, Option<Handoff>) {
+        let (disk, p) = session.publish_save(&self.0, self.1, reserved, observer, true);
+        (disk, p.map(|v| v.check(false)))
+    }
+}
+pub struct Handoff(Box<PendingSave>, Result<(File, SourceInfo)>);
+impl Handoff {
+    pub fn install(self, doc: &mut Document, history: &mut History) -> Adoption {
+        let Self(p, checked) = self;
+        if doc.id() != p.origin.id || doc.version() != p.origin.version {
+            return Adoption::Pending {
+                reason: Error::StaleEdit.into(),
+                retry: p,
+            };
+        }
+        match checked {
+            Err(reason) => Adoption::Pending { reason, retry: p },
+            Ok((file, info)) => {
+                doc.install_saved(p.model, info, file, history);
+                Adoption::Installed
+            }
+        }
     }
 }
 impl PendingSave {
     pub fn retry(self: Box<Self>, doc: &mut Document, history: &mut History) -> Adoption {
-        self.install(doc, history, true)
+        self.recheck().install(doc, history)
     }
-    fn install(
-        self: Box<Self>,
-        doc: &mut Document,
-        history: &mut History,
-        retry: bool,
-    ) -> Adoption {
+    pub fn recheck(self: Box<Self>) -> Handoff {
+        self.check(true)
+    }
+    fn check(self: Box<Self>, retry: bool) -> Handoff {
         let check = || -> Result<_> {
-            if doc.id() != self.origin.id || doc.version() != self.origin.version {
-                return Err(Error::StaleEdit.into());
-            }
             #[cfg(test)]
             if FAIL_OPEN.replace(false) {
                 return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
@@ -149,16 +212,8 @@ impl PendingSave {
             exact(&self.path, Some(&self.version.stamp))?;
             Ok((file, info))
         };
-        match check() {
-            Err(reason) => Adoption::Pending {
-                reason,
-                retry: self,
-            },
-            Ok((file, info)) => {
-                doc.install_saved(self.model, info, file, history);
-                Adoption::Installed
-            }
-        }
+        let result = check();
+        Handoff(self, result)
     }
 }
 
@@ -247,6 +302,47 @@ mod tests {
             eprintln!(
                 "controlled limit={limit} model={:?} bytes=11 FF 22",
                 doc.storage_kind()
+            );
+        }
+    }
+    #[test]
+    fn compatible_save_handoff_checks_revision_and_never_republishes() {
+        for edit in [true, false] {
+            let t = Temp::new();
+            let p = t.write("work.bin", [7, 1]);
+            let mut d = Document::open(&p, Default::default()).unwrap();
+            let id = d.id();
+            let mut h = History::default();
+            h.overwrite(&mut d, id, 0, 0, 8, 0).unwrap();
+            let plan = d
+                .output_request(Scope::Whole, Target::Binary(None))
+                .unwrap()
+                .plan(&mut |_| false)
+                .unwrap();
+            let work = d
+                .save_work(Request::new(plan, Intent::Save, Default::default()))
+                .unwrap();
+            FAIL_OPEN.set(true);
+            let mut count = Count::default();
+            let (disk, next) = work.run(&mut Session::default(), &Default::default(), &mut count);
+            assert_eq!(disk.state, State::Success);
+            assert_eq!(fs::read(&p).unwrap(), [8, 1]);
+            let Adoption::Pending { retry, .. } = next.unwrap().install(&mut d, &mut h) else {
+                panic!("expected pending")
+            };
+            assert!(d.modified());
+            let checked = retry.recheck();
+            if edit {
+                h.overwrite(&mut d, id, 1, 1, 2, 1).unwrap();
+            }
+            let result = checked.install(&mut d, &mut h);
+            assert_eq!(matches!(result, Adoption::Installed), !edit);
+            assert_eq!(d.modified(), edit);
+            assert_eq!(count.0, 1);
+            assert_eq!(fs::read(&p).unwrap(), [8, 1]);
+            assert_eq!(
+                SourceInfo::probe(&p).unwrap().identity(),
+                disk.observed.target.unwrap().id
             );
         }
     }

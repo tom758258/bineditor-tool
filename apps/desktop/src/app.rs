@@ -11,6 +11,7 @@ use bineditor_tool_core::{
 };
 mod edit_dialog;
 mod export;
+use export::save::Mode as SaveMode;
 mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
@@ -151,8 +152,8 @@ fn edit_labels(lang: Lang) -> [&'static str; 2] {
 }
 fn memory_notice(lang: Lang) -> &'static str {
     lang.text(
-        "僅在記憶體編輯，尚無法儲存",
-        "Memory edits only. Saving is unavailable.",
+        "全部處理完成後再捨棄修改",
+        "Discard takes effect only after all decisions.",
     )
 }
 fn command_labels(lang: Lang) -> [&'static str; 8] {
@@ -193,6 +194,8 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Save(u64, SaveMode),
+    RetrySave,
     Export,
     Find,
     Replace,
@@ -656,6 +659,12 @@ impl App {
             | Command::CompareDifference(_)
             | Command::CompareLayout
             | Command::CompareList => {}
+            Command::RetrySave => self.ws.retry_save(ctx),
+            Command::Save(id, mode) => {
+                if let Some(k) = self.ws.save_key(id) {
+                    self.begin_save(k, mode, ctx)
+                }
+            }
             Command::Export => self.begin_export(),
             Command::Find => self.open_search(),
             Command::Replace => self.open_replace(),
@@ -1020,9 +1029,17 @@ impl App {
                         (Key::V, false) if grid && shortcut => Some(Command::Paste),
                         (Key::N, false) => Some(Command::New),
                         (Key::R, false) => Some(Command::Repeat(EditKind::Overwrite)),
-                        (Key::S, _) => {
-                            self.ws.success(msg!("尚無法儲存", "Save unavailable"));
-                            None
+                        (Key::S, _) if shortcut && (grid || !ctx.egui_wants_keyboard_input()) => {
+                            self.ws.active_tab().map(|t| {
+                                Command::Save(
+                                    t.id,
+                                    if shift {
+                                        SaveMode::Copy
+                                    } else {
+                                        SaveMode::Normal
+                                    },
+                                )
+                            })
                         }
                         (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
                         (Key::Tab, _) => Some(Command::Cycle(shift)),
@@ -1569,6 +1586,54 @@ impl App {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
                 let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
+                    let save = self.ws.active.and_then(|id| self.ws.save_key(id));
+                    for (mode, label) in [
+                        (
+                            SaveMode::Normal,
+                            lang.text("儲存 (Ctrl+S)", "Save (Ctrl+S)"),
+                        ),
+                        (
+                            SaveMode::Copy,
+                            lang.text("另存新檔 (Ctrl+Shift+S)", "Save As (Ctrl+Shift+S)"),
+                        ),
+                        (
+                            SaveMode::Options,
+                            lang.text("本次儲存選項", "Save options for this file"),
+                        ),
+                    ] {
+                        if ui
+                            .push_id((command_scope, save, mode), |ui| {
+                                ui.add_enabled(save.is_some(), egui::Button::new(label))
+                            })
+                            .inner
+                            .clicked()
+                            && let Some(k) = save
+                        {
+                            command = Some(Command::Save(k.id, mode));
+                            ui.close()
+                        }
+                    }
+                    if let Some((k, r, _)) =
+                        self.ws.active_tab().and_then(|t| t.pending_save.as_ref())
+                        && ui
+                            .push_id(("retry-save", command_scope, k), |ui| {
+                                ui.add_enabled(
+                                    !self.ws.open_incumbent()
+                                        && self.ws.queued.is_none()
+                                        && self.ws.active_tab().is_some_and(|t| k.matches(t)),
+                                    egui::Button::new(format!(
+                                        "{} · {}",
+                                        lang.text("只重試接納", "Retry adoption only"),
+                                        source_text(&r.destination)
+                                    )),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                    {
+                        command = Some(Command::RetrySave);
+                        ui.close()
+                    }
                     let key = self.ws.export_key();
                     if ui
                         .push_id(("export", key), |ui| {
@@ -1901,6 +1966,18 @@ impl App {
                 {
                     command = Some(Command::New);
                 }
+                let save = self.ws.active.and_then(|id| self.ws.save_key(id));
+                if ui
+                    .push_id(("save", command_scope, save), |ui| {
+                        ui.add_enabled(save.is_some(), egui::Button::new(lang.text("儲存", "Save")))
+                    })
+                    .inner
+                    .on_hover_text("Ctrl+S")
+                    .clicked()
+                    && let Some(k) = save
+                {
+                    command = Some(Command::Save(k.id, SaveMode::Normal))
+                }
                 if ui
                     .button(lang.text("開啟", "Open"))
                     .on_hover_text(command_labels(lang)[0])
@@ -2046,6 +2123,7 @@ impl App {
         let mut select = None;
         let mut close = None;
         let mut choose_pair = None;
+        let mut save = None;
         let mut compare_return = false;
         let enabled = (!self.modal() || self.transfer.is_some() && !self.ime)
             && self.compare_pointer_allowed();
@@ -2091,6 +2169,31 @@ impl App {
                                     close = Some(t.id)
                                 }
                                 r.context_menu(|ui| {
+                                    ui.set_max_width(420.);
+                                    ui.label(t.source_label().get(lang));
+                                    let key = self.ws.save_key(t.id);
+                                    for (mode, label) in [
+                                        (SaveMode::Normal, lang.text("儲存此頁", "Save this tab")),
+                                        (
+                                            SaveMode::Copy,
+                                            lang.text("此頁另存新檔", "Save this tab as"),
+                                        ),
+                                    ] {
+                                        if ui
+                                            .push_id((command_scope, key, mode), |ui| {
+                                                ui.add_enabled(
+                                                    key.is_some(),
+                                                    egui::Button::new(label),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            save = key.map(|k| (k, mode));
+                                            ui.close()
+                                        }
+                                    }
+
                                     if ui
                                         .push_id(("comparison-pair", command_scope), |ui| {
                                             ui.button(
@@ -2177,6 +2280,10 @@ impl App {
             && let Some(mut dialog) = self.transfer.take()
         {
             dialog.cancel(&mut self.ws);
+        }
+        if let Some((k, mode)) = save {
+            self.cancel_edit();
+            self.begin_save(k, mode, ui.ctx())
         }
         if let Some(id) = choose_pair {
             self.open_pair(Some(id));
@@ -2493,8 +2600,8 @@ impl App {
                     } else {
                         lang.text(" · 未修改", " · Unmodified")
                     });
-                    position.push_str(lang.text(" · 尚無法儲存", " · Save unavailable"));
-                    ui.label(position).on_hover_text(memory_notice(lang));
+                    position.push_str(" · Ctrl+S");
+                    ui.label(position);
                 } else {
                     position.push_str(" · ");
                     position.push_str(t.state_label(lang));
@@ -2581,38 +2688,94 @@ impl App {
         }
         if let Some(which) = self.ws.discard_prompt {
             let mut answer = None;
-            egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
-                let screen = ctx.content_rect();
-                ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
-                ui.heading(lang.text("未儲存的修改", "Unsaved changes"));
-                ui.label(memory_notice(lang));
-                // Keep decisions visible even with many dirty files or a
-                // long background failure. All details remain scrollable.
-                egui::ScrollArea::vertical()
-                    .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
-                    .show(ui, |ui| {
-                        for name in self.ws.dirty_names(which) {
-                            ui.label(name.get(lang));
-                        }
-                        if let Some(error) = &self.ws.exit_failure {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let rows = Self::failure_rows(ui, error.get(lang));
-                            if which == Close::Exit && !ctx.will_discard() {
-                                for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
-                                    self.ws.exit_errors_presented(
-                                        run[0].0.start..run.last().unwrap().0.end,
-                                    );
+            if let Some(warning) = self.ws.output.saves.batch.warning.clone() {
+                let mut proceed = false;
+                let mut back = escape;
+                egui::Modal::new(Id::unique("saved-warning")).show(ctx, |ui| {
+                    ui.set_max_width(520.);
+                    egui::ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.55)
+                        .show(ui, |ui| {
+                            ui.label(warning.get(lang));
+                        });
+                    back |= ui
+                        .button(lang.text("返回編輯", "Return to editing"))
+                        .clicked();
+                    proceed = ui.button(lang.text("繼續", "Continue")).clicked();
+                });
+                if back {
+                    self.ws.stop_batch()
+                } else if proceed {
+                    self.ws.next_file(false)
+                }
+                return;
+            }
+            let Some(mut k) = self.ws.output.saves.batch.current else {
+                self.ws.stop_batch();
+                return;
+            };
+            let Some(t) = self.ws.tabs.iter().find(|t| k.matches(t)) else {
+                self.ws.stop_batch();
+                return;
+            };
+            let named = t.path.is_some();
+            let source = t.source_label();
+            let mut save = false;
+            egui::Modal::new(Id::unique(("discard-edits", k.id, self.gesture_epoch))).show(
+                ctx,
+                |ui| {
+                    let screen = ctx.content_rect();
+                    ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
+                    ui.heading(lang.text("未儲存的修改", "Unsaved changes"));
+                    ui.label(memory_notice(lang));
+                    // Keep decisions visible even with many dirty files or a
+                    // long background failure. All details remain scrollable.
+                    egui::ScrollArea::vertical()
+                        .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
+                        .show(ui, |ui| {
+                            ui.strong(source.get(lang));
+                            for name in self.ws.dirty_names(which) {
+                                ui.label(name.get(lang));
+                            }
+                            if let Some(error) = &self.ws.exit_failure {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let rows = Self::failure_rows(ui, error.get(lang));
+                                if which == Close::Exit && !ctx.will_discard() {
+                                    for run in rows.chunk_by(|a, b| a.0.end == b.0.start) {
+                                        self.ws.exit_errors_presented(
+                                            run[0].0.start..run.last().unwrap().0.end,
+                                        );
+                                    }
                                 }
                             }
+                        });
+                    export::save::options(ui, lang, &mut k, named);
+                    ui.horizontal(|ui| {
+                        if ui.button(lang.text("取消", "Cancel")).clicked() {
+                            answer = Some(false)
+                        }
+                        save = ui
+                            .add_enabled(
+                                self.ws.save_key(k.id).is_some(),
+                                egui::Button::new(lang.text("儲存此檔", "Save file")),
+                            )
+                            .clicked();
+                        if ui.button(lang.text("捨棄", "Discard")).clicked() {
+                            answer = Some(true)
                         }
                     });
-                if ui.button(lang.text("取消", "Cancel")).clicked() {
-                    answer = Some(false);
-                }
-                if ui.button(lang.text("捨棄", "Discard")).clicked() {
-                    answer = Some(true);
-                }
-            });
+                },
+            );
+            self.ws.output.saves.batch.current = Some(k);
+            if !escape && !self.ime && !edit_dialog::repeated_confirmation(ctx) && save {
+                self.ws.output.saves.batch.saving = true;
+                self.begin_save(k, SaveMode::Normal, ctx);
+                ctx.request_repaint();
+                return;
+            }
+            if escape || self.ime || edit_dialog::repeated_confirmation(ctx) {
+                answer = escape.then_some(false)
+            }
             if let Some(v) = answer.or(escape.then_some(false)) {
                 self.ws.answer_discard(v);
                 self.focus_grid = true;
@@ -3342,7 +3505,11 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.cancel_edit();
-            if self.leave_output() {
+            if self.ws.discard_prompt.is_some()
+                || self.ws.close_prompt.is_some()
+                || self.ws.closing()
+            { /* Keep the current decision. */
+            } else if self.leave_output() {
                 self.ws.begin_picker_exit()
             } else if let Some(picker) = &mut self.picker {
                 picker.ignored = true;
@@ -4868,6 +5035,7 @@ mod tests {
             self.key(key, Modifiers::NONE, Some(text));
         }
     }
+    include!("app/save_tests.rs");
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
     include!("app/sparse_edit_tests.rs");
@@ -6891,7 +7059,10 @@ mod tests {
         for _ in 0..3 {
             h.frame(vec![]);
         }
-        h.click("Discard");
+        for _ in 0..25 {
+            h.frame(vec![]);
+            h.click("Discard");
+        }
         assert!(h.app.ws.tabs.is_empty());
         assert_eq!(h.app.ws.history_summary().steps, 0);
         for file in std::fs::read_dir(&h.temp.0).unwrap() {
@@ -7085,6 +7256,34 @@ mod tests {
         assert!(h.app.grid.draft.is_none());
         assert_eq!(h.tab().content_version(), 4);
         assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
+    }
+    fn settle_save(h: &mut EditUi) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while h.app.ws.busy() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end)
+        }
+        h.frame(vec![]);
+    }
+    #[test]
+    fn save_frames_named_history() {
+        let mut h = EditUi::new();
+        h.open("named.bin", &[0x10, 0x20], false);
+        h.click("10");
+        h.typing(Key::Num1, "1");
+        h.typing(Key::Num1, "1");
+        assert!(h.tab().modified());
+        h.key(Key::S, EditUi::ctrl(), None);
+        settle_save(&mut h);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("named.bin")).unwrap(),
+            [0x11, 0x20]
+        );
+        assert!(!h.tab().modified());
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.tab().modified());
+        h.key(Key::Y, EditUi::ctrl(), None);
+        assert!(!h.tab().modified());
     }
     #[test]
     fn actual_frames_dirty_close_cancel_discard_and_clean_undo() {

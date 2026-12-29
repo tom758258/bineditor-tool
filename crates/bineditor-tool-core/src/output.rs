@@ -437,6 +437,19 @@ impl Document {
             return Err(Problem::Stale);
         }
         self.accept_output(plan)?;
+        Ok(SelectionExport {
+            doc: self.output_snapshot()?,
+            request: Request::new(
+                plan,
+                Intent::Export(path),
+                Options {
+                    verify,
+                    backup: false,
+                },
+            ),
+        })
+    }
+    pub(crate) fn output_snapshot(&self) -> Result<Document, Problem> {
         let storage = match &self.storage {
             Storage::Contiguous(v) => Storage::Contiguous(v.clone()),
             Storage::EditableHex(v) => Storage::EditableHex(v.clone()),
@@ -446,27 +459,17 @@ impl Document {
                     .map_err(|e| Error::io("duplicate view handle", e))?,
             ),
         };
-        Ok(SelectionExport {
-            doc: Document {
-                id: self.id,
-                version: self.version,
-                output_invalid: false.into(),
-                original: self.original.clone(),
-                format: self.format,
-                source: self.source.clone(),
-                permission: self.permission,
-                bounds: self.bounds,
-                defined: self.defined,
-                storage,
-            },
-            request: Request::new(
-                plan,
-                Intent::Export(path),
-                Options {
-                    verify,
-                    backup: false,
-                },
-            ),
+        Ok(Document {
+            id: self.id,
+            version: self.version,
+            output_invalid: false.into(),
+            original: self.original.clone(),
+            format: self.format,
+            source: self.source.clone(),
+            permission: self.permission,
+            bounds: self.bounds,
+            defined: self.defined,
+            storage,
         })
     }
 }
