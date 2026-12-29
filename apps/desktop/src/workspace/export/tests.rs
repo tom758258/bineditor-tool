@@ -177,6 +177,13 @@ fn selection_recovery_after_interruption() {
         let (mut w, c, t) = setup();
         let dest = t.0.join("out.bin");
         let existing = mode == "Ready";
+        let late = mode == "Generate";
+        let request = spec(&w, &dest);
+        if late {
+            w.preview_export(request.clone(), None, &c);
+            finish(&mut w, &c);
+            assert!(w.output.ready.is_some());
+        }
         if existing {
             fs::write(&dest, [99]).unwrap()
         }
@@ -190,7 +197,18 @@ fn selection_recovery_after_interruption() {
             .status()
             .unwrap();
         assert_eq!(status.code(), Some(42));
-        if existing {
+        if late {
+            // The journal appeared after preview. A queued preview must
+            // neither replace the recovery prompt nor publish either file.
+            w.send_export(&request, &c);
+            let next = spec(&w, &t.0.join("next.bin"));
+            w.preview_export(next.clone(), None, &c);
+            assert!(w.queued.is_some());
+            finish(&mut w, &c);
+            assert_eq!(w.output.ready.take().unwrap().0, next);
+            assert!(!next.path.exists() && !dest.exists());
+            assert_eq!(w.output.found.len(), 1);
+        } else if existing {
             w.launch_open(OpenRequest::new(dest.clone(), Default::default()), &c)
         } else {
             w.preview_export(spec(&w, &dest), None, &c)

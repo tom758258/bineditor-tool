@@ -1176,15 +1176,15 @@ impl App {
     fn show_context_menu(
         lang: Lang,
         response: &egui::Response,
-        keyboard_menu: &mut bool,
+        requested: Option<egui::Pos2>,
         keyboard_anchor: &mut Option<egui::Pos2>,
         enabled: bool,
         editable: bool,
         origin: Option<crate::workspace::export::Key>,
     ) -> (Option<Command>, bool) {
         let popup = egui::Popup::context_menu(response);
-        let popup = if std::mem::take(keyboard_menu) {
-            *keyboard_anchor = Some(response.rect.center());
+        let popup = if let Some(pos) = requested {
+            *keyboard_anchor = Some(pos);
             popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
         } else {
             if response.secondary_clicked() {
@@ -2272,6 +2272,13 @@ impl App {
         let lang = self.ws.lang;
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
+            if let Some(result) = &self.ws.output.completed {
+                ui.label(format!(
+                    "{} · {}",
+                    lang.text("最近一次輸出", "Latest output"),
+                    result.get(lang)
+                ));
+            }
             rows.extend(Self::failure_rows(ui, error.get(lang)).into_iter().map(
                 |(range, rect)| StatusRow {
                     range,
@@ -3538,13 +3545,16 @@ impl App {
                 let editable = t.editable();
                 let valid = interactive && self.grid.context_valid && !t.invalid;
                 let key = self.ws.export_key();
-                if self.keyboard_menu || response.secondary_clicked() {
+                let requested = std::mem::take(&mut self.keyboard_menu)
+                    .then_some(response.rect.center())
+                    .or(self.grid.context_anchor);
+                if requested.is_some() || response.secondary_clicked() {
                     self.export_context = key;
                 }
                 command = Self::show_context_menu(
                     lang,
                     &response,
-                    &mut self.keyboard_menu,
+                    requested,
                     &mut self.keyboard_anchor,
                     valid,
                     interactive && editable && settings_available,
@@ -3763,7 +3773,7 @@ impl eframe::App for App {
 mod tests {
     #[test]
     fn selection_export_file_and_grid_routes() {
-        for i in 0..5 {
+        for i in 0..7 {
             let mut h = EditUi::new();
             h.open("test.bin", &[0xa1, 0xb2, 0xc3], false);
             h.app
@@ -3782,18 +3792,19 @@ mod tests {
                 2 => h.key(Key::Menu, Modifiers::NONE, None),
                 _ => {
                     let out = h.frame(vec![]);
-                    let p = find_text(&out, if i == 3 { "B2" } else { "C3" }).unwrap();
+                    let p = find_text(&out, if i % 2 == 1 { "B2" } else { "C3" }).unwrap();
                     let button = |pressed| egui::Event::PointerButton {
                         pos: p,
                         button: egui::PointerButton::Secondary,
                         pressed,
                         modifiers: Modifiers::NONE,
                     };
-                    h.frame(vec![egui::Event::PointerMoved(p), button(true)]);
-                    h.frame(vec![
-                        button(false),
-                        egui::Event::PointerMoved(Pos2::new(3., 3.)),
-                    ]);
+                    let mut events = vec![egui::Event::PointerMoved(p), button(true)];
+                    if i < 5 {
+                        h.frame(std::mem::take(&mut events));
+                    }
+                    events.extend([button(false), egui::Event::PointerMoved(Pos2::new(3., 3.))]);
+                    h.frame(events);
                 }
             }
             h.frame(vec![]);
@@ -3801,7 +3812,10 @@ mod tests {
             h.click(export::label(Lang::En));
             assert!(h.app.output_modal(), "route {i}");
             let s = h.tab().position.selection.unwrap();
-            assert_eq!((s.anchor, s.cursor), if i == 4 { (2, 2) } else { (1, 0) });
+            assert_eq!(
+                (s.anchor, s.cursor),
+                if i >= 4 && i % 2 == 0 { (2, 2) } else { (1, 0) }
+            );
             h.key(Key::Escape, Modifiers::NONE, None);
             assert!(!h.app.output_modal());
             assert_eq!(std::fs::read_dir(&h.temp.0).unwrap().count(), 1);
@@ -7320,7 +7334,7 @@ let mono=FontId::monospace(14.0);
                     shown = App::show_context_menu(
                         Lang::En,
                         &response,
-                        &mut app.keyboard_menu,
+                        std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
                         true,
                         false,
@@ -7484,7 +7498,7 @@ let mono=FontId::monospace(14.0);
                     App::show_context_menu(
                         Lang::En,
                         &response,
-                        &mut app.keyboard_menu,
+                        std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
                         true,
                         false,

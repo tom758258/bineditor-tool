@@ -127,6 +127,7 @@ pub(crate) struct Output {
     pub ready: Option<(Spec, out::Plan)>,
     pub found: VecDeque<Found>,
     pub frozen: Vec<PathBuf>,
+    pub completed: Option<Message>,
     opened: Arc<Mutex<VecDeque<Result<Found, Message>>>>,
     disabled: bool,
 }
@@ -266,8 +267,17 @@ impl Workspace {
             ..Default::default()
         }));
         let mut watch = Watch(monitor.clone(), ctx.clone());
+        let probe = self.output.open_probe(path.clone());
         match task(ctx, "selection-output", move |control| {
-            run(&mut session.lock().unwrap(), &mut watch, &control.signal)
+            let result = run(&mut session.lock().unwrap(), &mut watch, &control.signal);
+            // Inspect before releasing this worker slot. A waiting request
+            // must not displace recovery or cause a write to be replayed.
+            if let Ok(Done::Report(r, _)) = &result
+                && matches!(r.problem, Some(disk::Problem::RecoveryRequired(_)))
+            {
+                probe();
+            }
+            result
         }) {
             Ok(job) => {
                 if !preview && let Some(k) = key {
@@ -466,6 +476,7 @@ impl Workspace {
         self.output.found.push_back(f);
     }
     pub(super) fn poll_output(&mut self, ctx: &egui::Context) {
+        self.collect_output(ctx);
         let events = std::mem::take(&mut *self.output.opened.lock().unwrap());
         for event in events {
             match event {
@@ -473,6 +484,8 @@ impl Workspace {
                 Err(e) => self.unseen_transfer_failure(e),
             }
         }
+    }
+    fn collect_output(&mut self, ctx: &egui::Context) {
         if let Some(Waiting {
             action: Action::Export(s),
             ..
@@ -566,7 +579,12 @@ impl Workspace {
             }
             Ok(Ok(Done::Report(r, _))) => {
                 let message = summary(&r);
+                self.output.completed = None;
                 if r.state == disk::State::Success {
+                    // An unread error outlives the normal success timeout.
+                    if self.failure.is_some() {
+                        self.output.completed = Some(message.clone());
+                    }
                     self.success(message);
                     failed = false
                 } else {
@@ -580,7 +598,6 @@ impl Workspace {
                 if matches!(r.problem, Some(disk::Problem::RecoveryRequired(_))) {
                     self.closing = None;
                     self.close_prompt = None;
-                    self.inspect_output(r.destination, false, ctx)
                 }
             }
         }

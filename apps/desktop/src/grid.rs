@@ -33,6 +33,7 @@ pub(crate) struct GridState {
     drag_col: u64,
     pub hover: Option<u64>,
     pub context_valid: bool,
+    pub context_anchor: Option<Pos2>,
     secondary: Option<(u64, u64, u64, u64, u64)>,
     pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
     pub broke_edit: bool,
@@ -42,6 +43,7 @@ impl GridState {
         self.dragging = false;
         self.hover = None;
         self.context_valid = false;
+        self.context_anchor = None;
         self.secondary = None;
         self.draft = None;
         self.broke_edit = true;
@@ -238,6 +240,7 @@ pub(crate) fn draw(
     }
     tab.layout_adjusted();
     layout.offset = tab.position.horizontal;
+    state.context_anchor = None;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
     if focus {
         response.request_focus()
@@ -397,26 +400,63 @@ pub(crate) fn draw(
                     )
                 })
         };
-        ui.input(|i| {
-            for e in &i.events {
-                if let egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    ..
-                } = e
+        // egui may assign a packed click to the final hover position.
+        // Check both event positions on the actual grid layer instead.
+        let buttons = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => Some((*pos, *button, *pressed)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let owns = |pos| {
+            response.enabled()
+                && response.interact_rect.contains(pos)
+                && ui.clip_rect().contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let mut context_click = response.secondary_clicked();
+        match buttons.as_slice() {
+            [(pos, b, true)]
+                if *b == secondary && owns(*pos) && response.is_pointer_button_down_on() =>
+            {
+                state.secondary = hit(*pos);
+            }
+            [(pos, b, false)] if *b == secondary && owns(*pos) && response.secondary_clicked() => {
+                if let Some(start) = state.secondary.take()
+                    && hit(*pos) == Some(start)
                 {
-                    if *pressed {
-                        state.secondary = hit(*pos)
-                    } else if let Some(start) = state.secondary.take()
-                        && hit(*pos) == Some(start)
-                    {
-                        released = Some((*pos, start.4))
-                    }
+                    released = Some((*pos, start.4))
                 }
             }
-        });
-        if response.secondary_clicked() {
+            [(a, b, true), (p, c, false)]
+                if *b == secondary
+                    && *c == secondary
+                    && owns(*a)
+                    && owns(*p)
+                    && ui.input(|i| i.pointer.button_clicked(secondary)) =>
+            {
+                context_click = true;
+                state.secondary = None;
+                if let Some(start) = hit(*a)
+                    && hit(*p) == Some(start)
+                {
+                    released = Some((*p, start.4))
+                }
+            }
+            [] => {}
+            _ => state.secondary = None,
+        }
+        if context_click {
+            state.context_anchor = released.map(|(pos, _)| pos);
             state.draft = None;
             state.broke_edit = true;
             let target = released.map(|(_, byte)| byte);
