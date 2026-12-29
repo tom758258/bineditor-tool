@@ -404,6 +404,16 @@ fn save_frames_history_after_buttons_and_return() {
     assert_eq!(std::fs::read(h.temp.0.join("key.bin")).unwrap(), [0xfe]);
 }
 
+fn enter(pressed: bool, repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 #[test]
 fn save_frames_filename_enter_moves_then_previews() {
     let mut h = EditUi::new();
@@ -414,13 +424,6 @@ fn save_frames_filename_enter_moves_then_previews() {
     h.click("key-copy.bin");
     h.key(Key::Z, EditUi::ctrl(), None);
     assert!(h.tab().modified());
-    let enter = |pressed, repeat| egui::Event::Key {
-        key: Key::Enter,
-        physical_key: Some(Key::Enter),
-        pressed,
-        repeat,
-        modifiers: Modifiers::NONE,
-    };
     h.frame(vec![enter(true, false)]);
     assert!(h.ctx.memory(|m| m.focused().is_some()));
     h.frame(vec![enter(true, true)]);
@@ -585,4 +588,74 @@ fn save_frames_convert_background_and_preserve_pair() {
     h.app.ws.switch(b);
     h.app.ws.history_move_with_context(false, &h.ctx);
     assert!(!h.tab().modified());
+}
+
+#[test]
+fn save_frames_mapping_enter_keeps_invalid_input_and_previews_once() {
+    for (name, data, format, invalid, valid) in [
+        ("src.bin", &[1, 2, 3][..], "Intel HEX", "XYZ", "FFFE"),
+        (
+            "src.hex",
+            &b":0100100011DE\n:0100120022CB\n:00000001FF\n"[..],
+            "BIN",
+            "Q1",
+            "00",
+        ),
+    ] {
+        let mut h = EditUi::new();
+        h.open(name, data, false);
+        let dest = h.temp.0.join("result.dat");
+        save_copy(&mut h);
+        h.app.export.filename("result.dat");
+        h.click(format);
+        h.app.export.mapping(invalid, invalid);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.click(invalid);
+        let field = h.ctx.memory(|m| m.focused()).unwrap();
+        let hold = |h: &mut EditUi| {
+            h.frame(vec![enter(true, false)]);
+            h.frame(vec![enter(true, true)]);
+            h.frame(vec![enter(false, false)]);
+            assert!(h.app.ws.output.running.is_none());
+            assert!(h.app.ws.output.saves.ready.is_none());
+        };
+        hold(&mut h);
+        assert!(h.ctx.memory(|m| m.has_focus(field)), "{format}");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![
+            egui::Event::Text(valid.into()),
+            enter(true, false),
+            enter(false, false),
+        ]);
+        assert!(h.ctx.memory(|m| m.has_focus(field)));
+        assert!(find_text(&h.frame(vec![]), valid).is_some());
+        h.frame(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            }),
+            enter(true, false),
+            enter(false, false),
+        ]);
+        assert!(h.ctx.memory(|m| m.has_focus(field)));
+        hold(&mut h);
+        assert!(h.ctx.memory(|m| m.focused().is_some_and(|id| id != field)));
+        h.key(Key::Enter, Modifiers::NONE, None);
+        wait_reload_button(&mut h, "Confirm save");
+        assert!(!dest.exists());
+        h.click("Confirm save");
+        settle_save(&mut h);
+        let bytes = std::fs::read(dest).unwrap();
+        if format == "BIN" {
+            assert_eq!(bytes, [0x11, 0, 0x22]);
+        } else {
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .contains(":02FFFE000102FE")
+            );
+        }
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), data);
+    }
 }

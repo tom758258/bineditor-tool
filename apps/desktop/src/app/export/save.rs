@@ -178,7 +178,8 @@ impl App {
             && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
         let enter = can_confirm && edit_dialog::fresh_key(ctx, Key::Enter);
         let owner = ctx.memory(|m| m.focused());
-        let mut advance = false;
+        let pressed = ctx.input(|i| i.key_pressed(Key::Enter));
+        let mut field_enter = None;
         let mut to = None;
         let mut target = None;
         egui::Modal::new(Id::unique((
@@ -237,9 +238,16 @@ impl App {
                                 "單一檔名，副檔名不會改格式",
                                 "File name only. Extension does not change format",
                             ));
-                            let field = ui.text_edit_singleline(&mut d.name);
-                            advance = enter && owner == Some(field.id);
-                            changed = field.changed();
+                            // A single-line editor releases focus on Enter. Keep its
+                            // original owner until the entire draft has been validated.
+                            let mut field = |ui: &mut egui::Ui, value: &mut String| {
+                                let response = ui.text_edit_singleline(value);
+                                if pressed && owner == Some(response.id) {
+                                    field_enter = Some(response.id);
+                                }
+                                response.changed()
+                            };
+                            changed = field(ui, &mut d.name);
                             let span = t.position.bounds.len();
                             ui.horizontal(|ui| {
                                 ui.label(l.text("輸出格式", "Output format"));
@@ -251,10 +259,10 @@ impl App {
                                     "起始 Byte 位址（十六進位，留空保留原址，BIN 從 0）",
                                     "Start byte (hex). Blank keeps addresses, BIN starts at 0",
                                 ));
-                                changed |= ui.text_edit_singleline(&mut d.offset).changed();
+                                changed |= field(ui, &mut d.offset);
                             } else if !d.hex && t.format == Format::IntelHex && span != 0 {
                                 ui.label(l.text("內洞填值 00–FF", "Gap fill 00–FF"));
-                                changed |= ui.text_edit_singleline(&mut d.fill).changed();
+                                changed |= field(ui, &mut d.fill);
                             }
                             target = d.save_target(span);
                             if target.is_none() {
@@ -271,13 +279,6 @@ impl App {
                                 d.serial = operation_id()
                             }
                             to = d.path();
-                            if owner == Some(field.id)
-                                && field.lost_focus()
-                                && ctx.input(|i| i.key_pressed(Key::Enter))
-                                && (!advance || changed || target.is_none() || to.is_none())
-                            {
-                                field.request_focus();
-                            }
                             if let Some(p) = &to {
                                 ui.label(source_text(p));
                             } else {
@@ -300,10 +301,15 @@ impl App {
                                 )
                             })
                             .inner;
-                        if advance && action.enabled() && !changed {
-                            action.request_focus();
+                        if let Some(id) = field_enter {
+                            if enter && action.enabled() && !changed {
+                                action.request_focus();
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(id));
+                            }
+                        } else {
+                            submit = action.clicked();
                         }
-                        submit = !advance && action.clicked();
                     }
                     back |= ui.button(l.text("返回", "Back")).clicked();
                 });
