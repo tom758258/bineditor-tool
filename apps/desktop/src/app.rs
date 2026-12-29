@@ -1597,12 +1597,16 @@ impl App {
                             lang.text("另存新檔 (Ctrl+Shift+S)", "Save As (Ctrl+Shift+S)"),
                         ),
                         (
+                            SaveMode::Copy,
+                            lang.text("變更格式另存", "Save in another format"),
+                        ),
+                        (
                             SaveMode::Options,
                             lang.text("本次儲存選項", "Save options for this file"),
                         ),
                     ] {
                         if ui
-                            .push_id((command_scope, save, mode), |ui| {
+                            .push_id((command_scope, save, mode, label), |ui| {
                                 ui.add_enabled(save.is_some(), egui::Button::new(label))
                             })
                             .inner

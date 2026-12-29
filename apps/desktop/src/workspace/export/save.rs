@@ -6,6 +6,7 @@ pub(crate) struct Save {
     core: u64,
     version: u64,
     activation: u64,
+    pub target: out::Target,
     pub verify: bool,
     pub backup: bool,
 }
@@ -106,15 +107,11 @@ impl Workspace {
             self.save_stopped();
             return;
         };
-        let target = match t.format {
-            Format::Binary => out::Target::Binary(None),
-            Format::IntelHex => out::Target::IntelHex(None),
-        };
         let Ok(req) = t
             .doc
             .as_ref()
             .unwrap()
-            .output_request(out::Scope::Whole, target)
+            .output_request(out::Scope::Whole, k.target)
         else {
             self.save_stopped();
             return;
@@ -322,15 +319,27 @@ impl Workspace {
             disk::Adoption::Installed => {}
             disk::Adoption::Unchanged => unreachable!(),
         }
-        t.pending_save = None;
-        t.version = d.version();
-        t.source = d.source_opt().cloned();
-        t.path = Some(r.destination.clone());
-        t.check = 0;
-        t.external = Default::default();
-        t.external_epoch = operation_id();
-        t.search.edited();
-        t.refresh();
+        let rebuilt = d.id() != k.core;
+        let binary = d.format() == Format::Binary;
+        if rebuilt {
+            let doc = t.doc.take().unwrap();
+            let mut next = Tab::new(k.id, doc);
+            next.position.unit = t.position.unit;
+            next.visible_rows = t.visible_rows;
+            next.external_epoch = operation_id();
+            *t = next;
+            self.tab_revision = self.tab_revision.wrapping_add(1);
+        } else {
+            t.pending_save = None;
+            t.version = d.version();
+            t.source = d.source_opt().cloned();
+            t.path = Some(r.destination.clone());
+            t.check = 0;
+            t.external = Default::default();
+            t.external_epoch = operation_id();
+            t.search.edited();
+            t.refresh();
+        }
         if self.active == Some(k.id) {
             self.retire_replace();
         }
@@ -339,11 +348,26 @@ impl Workspace {
             .as_mut()
             .filter(|c| c.pair.ids.contains(&k.id))
         {
+            if rebuilt {
+                let side = c.pair.ids.iter().position(|&id| id == k.id).unwrap();
+                c.pair.bases[side] = 0;
+            }
             c.clear_round()
         }
         self.reconcile_comparison(ctx);
         let message = if r.state == disk::State::SuccessWithWarning {
             summary(&r)
+        } else if rebuilt
+            && binary
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.pair.ids.contains(&k.id))
+        {
+            msg!(
+                "儲存完成 · {path} · 比較基址已設為 0，可重新指定",
+                "Saved · {path} · Comparison base reset to 0. You can set a new base"
+            )
         } else {
             msg!("儲存完成 · {path}", "Saved · {path}")
         };
@@ -427,7 +451,12 @@ impl Workspace {
         if discard && let Some(k) = batch.current {
             batch.discarded.push(k)
         }
-        batch.current = batch.remaining.pop_front();
+        batch.current = batch.remaining.pop_front().map(|item| Save {
+            // The previous save may have installed a new document. This
+            // next close decision has not yet been presented.
+            activation: self.tab_revision,
+            ..item
+        });
         batch.warning = None;
         batch.saving = false;
         let mut expected = batch
@@ -492,6 +521,10 @@ impl Save {
             core: t.core_id,
             version: t.version,
             activation,
+            target: match t.format {
+                Format::Binary => out::Target::Binary(None),
+                Format::IntelHex => out::Target::IntelHex(None),
+            },
             verify: false,
             backup: false,
         }

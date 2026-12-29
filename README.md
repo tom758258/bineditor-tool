@@ -17,7 +17,7 @@ with global limits. Use Ctrl+S to save changes in the original format. See the [
 
 ## Saving and changes on disk
 
-Use **Ctrl+Shift+S** to save a copy and make it the current file. **File → Save options for this file** offers one backup generation and verification. When closing, choose Save, Discard or Cancel for each unsaved file.
+Use **Ctrl+Shift+S** to save a copy and make it the current file. Choose BIN or Intel HEX explicitly, review gap filling or a new HEX start address, then confirm. Conversion or relocation resets this tab’s position and history. **File → Save options for this file** offers one backup generation and verification. When closing, choose Save, Discard or Cancel for each unsaved file.
 
 Returning to the window, a file tab or a comparison checks the named sources
 in the background, including both sides of a comparison. When file identity

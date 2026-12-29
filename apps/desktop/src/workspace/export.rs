@@ -55,6 +55,7 @@ impl disk::Observer for Watch {
         if !matches!(
             q.reason,
             disk::Reason::ResidentSnapshot
+                | disk::Reason::KeepStartRecords
                 | disk::Reason::Overwrite
                 | disk::Reason::External
                 | disk::Reason::Recreate
@@ -687,7 +688,15 @@ impl Workspace {
             self.closing = None;
             self.close_prompt = None;
         }
-        if w.save.is_some() && self.output.saves.batch.saving {
+        if self.output.saves.batch.saving
+            && w.save.is_some_and(|k| {
+                self.output
+                    .saves
+                    .batch
+                    .current
+                    .is_some_and(|item| item.id == k.id)
+            })
+        {
             if failed {
                 self.stop_batch()
             } else if self.output.running.is_none()

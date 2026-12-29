@@ -21,26 +21,78 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
     ui.checkbox(&mut k.verify, l.text("寫後驗證", "Verify after writing"));
 }
 fn preview_text(l: Lang, p: &Preview) -> String {
-    let range = p.effective.filter(|b| !b.is_empty()).map_or_else(
-        || l.text("空文件", "Empty file").into(),
-        |b| format!("{:X}–{:X} ({} B)", b.start(), b.end() - 1, b.len()),
-    );
+    use bineditor_tool_core::output::Effect;
+    let range = |r: Option<bineditor_tool_core::ByteRange>| {
+        r.map_or_else(
+            || l.text("空文件", "Empty file").into(),
+            |b| format!("0x{:X}–0x{:X} ({} B)", b.start(), b.end() - 1, b.len()),
+        )
+    };
+    let source = if p.origin.format == Format::Binary {
+        "BIN"
+    } else {
+        "Intel HEX"
+    };
     let format = match p.target {
-        Target::Binary(_) => "BIN",
-        Target::IntelHex(_) => "Intel HEX",
+        Target::Binary(fill) => format!(
+            "BIN · {} {:02X}",
+            l.text("填值", "Gap byte"),
+            fill.unwrap_or(255)
+        ),
+        Target::IntelHex(_) => "Intel HEX".into(),
+    };
+    let impact = match p.effect {
+        Effect::Rebuild { read_only: true } => l.text(
+            "將清除此頁復原與重做，回到開頭，改為分頁唯讀",
+            "Clear this tab’s undo and redo, return to start and open as paged read-only",
+        ),
+        Effect::Rebuild { read_only: false } => l.text(
+            "將清除此頁復原與重做，回到開頭",
+            "Clear this tab’s undo and redo and return to start",
+        ),
+        _ => l.text("保留位置及復原與重做", "Keep position, undo and redo"),
     };
     format!(
-        "{format} · {range}\n{} {} B · {} {} B · {} {} B\n{} {} B · 03/05 × {}",
+        "{source} {} → {format} {}\n{} {} B · {} {} B · {} {} B · {} {} B\n03/05 · {} {} · {} {}\n{impact}",
+        range(p.effective),
+        range(p.mapped),
         l.text("有效", "Defined"),
         p.defined,
         l.text("空缺", "Gaps"),
         p.holes,
-        l.text("填補", "Fill"),
+        l.text("填補", "Filled"),
         p.filled,
-        l.text("輸出", "Output"),
+        l.text("成品", "Output"),
         p.length,
-        p.preserved_starts
+        l.text("保留原執行值", "Keep original execution addresses"),
+        p.preserved_starts,
+        l.text("省略", "Omit"),
+        p.omitted_starts
     )
+}
+
+impl Draft {
+    fn save_target(&self, span: u64) -> Option<Target> {
+        if !self.hex {
+            return (self.fill.len() == 2 && self.fill.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u8::from_str_radix(&self.fill, 16).ok())
+                .flatten()
+                .map(|b| Target::Binary(Some(b)));
+        }
+        if self.offset.is_empty() || span == 0 {
+            return Some(Target::IntelHex(None));
+        }
+        let digits = self
+            .offset
+            .strip_prefix("0x")
+            .or_else(|| self.offset.strip_prefix("0X"))
+            .unwrap_or(&self.offset);
+        if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let target = Target::IntelHex(Some(u64::from_str_radix(digits, 16).ok()?));
+        target.fits(span).then_some(target)
+    }
 }
 impl App {
     pub(in crate::app) fn begin_save(&mut self, mut k: Save, mut mode: Mode, ctx: &egui::Context) {
@@ -128,6 +180,7 @@ impl App {
         let owner = ctx.memory(|m| m.focused());
         let mut advance = false;
         let mut to = None;
+        let mut target = None;
         egui::Modal::new(Id::unique((
             "save",
             serial,
@@ -138,11 +191,14 @@ impl App {
         )))
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
+            if mode == Mode::Copy {
+                ui.set_height((ctx.content_rect().height() * 0.8).min(440.));
+            }
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| {
                     ui.heading(if mode == Mode::Copy {
-                        l.text("同格式另存", "Save As · same format")
+                        l.text("另存新檔", "Save As")
                     } else {
                         l.text("儲存", "Save")
                     });
@@ -184,11 +240,42 @@ impl App {
                             let field = ui.text_edit_singleline(&mut d.name);
                             advance = enter && owner == Some(field.id);
                             changed = field.changed();
+                            let span = t.position.bounds.len();
+                            ui.horizontal(|ui| {
+                                ui.label(l.text("輸出格式", "Output format"));
+                                changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
+                                changed |= ui.radio_value(&mut d.hex, true, "Intel HEX").changed();
+                            });
+                            if d.hex && span != 0 {
+                                ui.label(l.text(
+                                    "起始 Byte 位址（十六進位，留空保留原址，BIN 從 0）",
+                                    "Start byte (hex). Blank keeps addresses, BIN starts at 0",
+                                ));
+                                changed |= ui.text_edit_singleline(&mut d.offset).changed();
+                            } else if !d.hex && t.format == Format::IntelHex && span != 0 {
+                                ui.label(l.text("內洞填值 00–FF", "Gap fill 00–FF"));
+                                changed |= ui.text_edit_singleline(&mut d.fill).changed();
+                            }
+                            target = d.save_target(span);
+                            if target.is_none() {
+                                ui.label(if d.hex {
+                                    l.text(
+                                        "起點無效或末址超過 FFFFFFFF",
+                                        "Invalid start or end beyond FFFFFFFF",
+                                    )
+                                } else {
+                                    l.text("請輸入兩位十六進位數", "Enter two hex digits")
+                                });
+                            }
                             if changed {
                                 d.serial = operation_id()
                             }
                             to = d.path();
-                            if advance && (changed || to.is_none()) {
+                            if owner == Some(field.id)
+                                && field.lost_focus()
+                                && ctx.input(|i| i.key_pressed(Key::Enter))
+                                && (!advance || changed || target.is_none() || to.is_none())
+                            {
                                 field.request_focus();
                             }
                             if let Some(p) = &to {
@@ -204,7 +291,7 @@ impl App {
                         let action = ui
                             .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
                                 ui.add_enabled(
-                                    mode != Mode::Copy || to.is_some(),
+                                    mode != Mode::Copy || to.is_some() && target.is_some(),
                                     egui::Button::new(if mode == Mode::Copy {
                                         l.text("預覽儲存", "Preview save")
                                     } else {
@@ -234,6 +321,9 @@ impl App {
             if let Some(p) = self.ws.output.saves.ready.take() {
                 self.ws.send_save(p, ctx)
             } else {
+                if let Some(target) = target {
+                    k.target = target;
+                }
                 self.begin_or_plan(k, to, mode, ctx)
             }
         } else if ready.is_none() {

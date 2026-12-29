@@ -245,6 +245,11 @@ impl App {
                         l.text("原檔已變更", "Original changed")
                     } else if q.reason == Reason::Recreate {
                         l.text("原檔已消失", "Original missing")
+                    } else if q.reason == Reason::KeepStartRecords {
+                        l.text(
+                            "資料已改址。保留 03/05 執行起始記錄的原值？",
+                            "Data relocated. Keep the original 03/05 execution addresses?",
+                        )
                     } else if q.reason == Reason::Overwrite {
                         l.text("覆寫這個版本？", "Overwrite this version?")
                     } else {
@@ -299,7 +304,11 @@ impl App {
                     }
                     if confirm
                         && ui
-                            .button(l.text("確認此版本", "Confirm this version"))
+                            .button(if q.reason == Reason::KeepStartRecords {
+                                l.text("保留原執行值", "Keep execution addresses")
+                            } else {
+                                l.text("確認此版本", "Confirm this version")
+                            })
                             .clicked()
                         && !esc
                         && !edit_dialog::repeated_confirmation(ctx)
@@ -755,6 +764,11 @@ fn role_name(l: Lang, r: Role) -> &'static str {
 }
 #[cfg(test)]
 impl Panel {
+    pub(super) fn mapping(&mut self, offset: &str, fill: &str) {
+        let d = self.draft.as_mut().unwrap();
+        d.offset = offset.into();
+        d.fill = fill.into();
+    }
     pub(super) fn filename(&mut self, name: &str) {
         self.draft.as_mut().unwrap().name = name.into()
     }
