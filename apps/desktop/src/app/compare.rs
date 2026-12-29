@@ -709,6 +709,7 @@ impl App {
                 }
             }
             Command::Export => self.begin_export(),
+            Command::Array => self.ws.prepare_array(ctx),
             Command::Copy => {
                 self.ws.copy(ctx);
                 self.focus_grid = true;
@@ -1491,6 +1492,13 @@ impl App {
                             }) && self.ws.export_key().is_some(),
                         ),
                         (
+                            array_label(l),
+                            Command::Array,
+                            export_hit.is_some_and(|b| {
+                                matches!(self.ws.compare_cell(context_side, b), Cell::Data(_))
+                            }) && self.ws.array_permission().is_ok(),
+                        ),
+                        (
                             l.text("上一差異", "Previous difference"),
                             Command::CompareDifference(true),
                             self.ws.compare_valid(),
@@ -1514,6 +1522,11 @@ impl App {
                                 },
                             )
                             .inner;
+                        if cmd == Command::Array
+                            && let Err(e) = self.ws.array_permission()
+                        {
+                            response.clone().on_disabled_hover_text(e.get(l));
+                        }
                         if focus_pending && response.enabled() && !ui.is_sizing_pass() {
                             // Give keyboard focus to the first enabled entry;
                             // the grid locks arrows and cannot own menu navigation.

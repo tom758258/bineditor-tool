@@ -22,11 +22,11 @@ use std::{
 #[path = "history.rs"]
 mod history;
 pub use history::{
-    CLIPBOARD_LIMIT, EditMode, EditOperation, EditPreview, EditRequest, EditResult, EditSnapshot,
-    HISTORY_BYTES, HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage, PreparedEdit,
-    ReplaceFailure, ReplaceOutcome, ReplacePlan, ReplacePreview, ReplaceRequest,
+    C_ARRAY_LIMIT, CLIPBOARD_LIMIT, EditMode, EditOperation, EditPreview, EditRequest, EditResult,
+    EditSnapshot, HISTORY_BYTES, HISTORY_STEPS, History, HistoryMove, HistorySummary, MemoryUsage,
+    PreparedEdit, ReplaceFailure, ReplaceOutcome, ReplacePlan, ReplacePreview, ReplaceRequest,
     ReplacementSummary, SparsePreview, TransferPlan, TransferPreview, TransferSource,
-    hex_pattern_length, parse_hex_pattern,
+    encode_c_array, hex_pattern_length, parse_hex_pattern, unsigned_value,
 };
 use history::{HexState, Originals, allocate_bytes};
 static NEXT_DOCUMENT_ID: AtomicU64 = AtomicU64::new(0);

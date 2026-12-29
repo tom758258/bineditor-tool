@@ -259,6 +259,20 @@ and confirmation. Once a file is cleared, its tab remains available: expand,
 append, or undo/redo to restore content. Commands requiring an existing Byte
 are unavailable on an empty file. No source bytes are changed on disk.
 
+## Data inspector and C arrays
+
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed and defaults to little endian. Byte order affects interpretation only. Tabs share these settings for the session.
+
+Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
+
+At the first byte of `12 34 56 78`, the 16-bit value is `0x3412` in little endian and `0x1234` in big endian. Inspection extends beyond the selection. Each width reports gaps, pending reads or insufficient data independently. Comparisons use the active side. Subtract that side’s base from the comparison address for BIN offsets. Intel HEX addresses stay absolute.
+
+Right-click inside a selection to keep it or on another valid byte to select only that byte. Shift+F10 uses the focused cell. Copy includes unsaved edits in ascending byte order regardless of drag direction or 1/2/4 B display units. Up to 32 B are shown in full. Longer previews show the first and last 16 B and the omitted count. Press Esc to cancel. Wait for “Copied as C array” before switching tabs. Output uses up to 16 items per line and cannot be pasted directly as HEX.
+
+```c
+const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
+```
+
 ## Undo, Redo and closing
 
 Undo (Ctrl+Z; first cancels a draft, also from the toolbar) and Redo (Ctrl+Y

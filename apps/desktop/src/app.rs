@@ -10,6 +10,8 @@ use bineditor_tool_core::{
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod edit_dialog;
+mod inspection;
+use inspection::array_label;
 mod export;
 use export::save::Mode as SaveMode;
 mod size_dialog;
@@ -208,6 +210,7 @@ enum Command {
     Open(bool),
     Import,
     Copy,
+    Array,
     Paste,
     Close(Close),
     Cycle(bool),
@@ -358,6 +361,8 @@ struct Picker {
 mod compare;
 mod search;
 pub(crate) struct App {
+    inspecting: bool,
+    big_endian: bool,
     export: export::Panel,
     search: search::Panel,
     comparison_ui: compare::Panel,
@@ -393,6 +398,7 @@ pub(crate) struct App {
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<(DocumentId, u64)>,
     export_context: Option<crate::workspace::export::Key>,
+    array_context: Option<(DocumentId, u64, u64, u64)>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
@@ -447,6 +453,8 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            inspecting: false,
+            big_endian: false,
             export: Default::default(),
             search: Default::default(),
             comparison_ui: Default::default(),
@@ -482,11 +490,13 @@ impl App {
             keyboard_anchor: None,
             context_select_all: None,
             export_context: None,
+            array_context: None,
             undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
-        self.output_modal()
+        self.ws.array_modal()
+            || self.output_modal()
             || self
                 .comparison_ui
                 .pair
@@ -703,6 +713,7 @@ impl App {
             Command::Append => self.open_pattern(EditKind::Insert, false, true, String::new()),
             Command::Delete => self.open_size(true),
             Command::Resize => self.open_size(false),
+            Command::Array => self.ws.prepare_array(ctx),
             Command::Copy => {
                 self.ws.copy(ctx);
                 self.focus_grid = true;
@@ -1196,7 +1207,7 @@ impl App {
         keyboard_anchor: &mut Option<egui::Pos2>,
         cell: Cell,
         editable: bool,
-        origin: Option<crate::workspace::export::Key>,
+        (array, origin): (Result<(), Message>, Option<crate::workspace::export::Key>),
     ) -> (Option<Command>, bool) {
         let has_value = matches!(cell, Cell::Data(_));
         let navigable = has_value || cell == Cell::Gap;
@@ -1259,6 +1270,20 @@ impl App {
                 {
                     command = Some(Command::Export);
                     ui.close()
+                }
+                let button = ui
+                    .push_id(("array", origin), |ui| {
+                        ui.add_enabled(
+                            has_value && array.is_ok(),
+                            egui::Button::new(array_label(lang)),
+                        )
+                    })
+                    .inner;
+                if let Err(reason) = array {
+                    button.on_disabled_hover_text(reason.get(lang));
+                } else if button.clicked() {
+                    command = Some(Command::Array);
+                    ui.close();
                 }
                 if editable && has_value {
                     ui.separator();
@@ -1870,7 +1895,44 @@ impl App {
                         }
                     }
                 });
+                let tools = ui.menu_button(lang.text("工具", "Tools"), |ui| {
+                    let permission = self.ws.array_permission();
+                    let button = ui
+                        .push_id(
+                            self.ws.active_tab().map(|t| {
+                                (
+                                    t.identity(),
+                                    t.content_version(),
+                                    t.position.selection_revision(),
+                                )
+                            }),
+                            |ui| {
+                                target_item(
+                                    ui,
+                                    true,
+                                    permission.is_ok() && !self.ime,
+                                    array_label(lang),
+                                    Command::Array,
+                                )
+                            },
+                        )
+                        .inner;
+                    if let Err(reason) = permission {
+                        button.on_disabled_hover_text(reason.get(lang));
+                        ui.label(reason.get(lang));
+                    } else if button.clicked() {
+                        command = Some(Command::Array);
+                        ui.close();
+                    }
+                });
                 let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
+                    if ui
+                        .checkbox(&mut self.inspecting, inspection::title(lang))
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                    ui.separator();
                     for (value, label) in [
                         &mut self.view.lines,
                         &mut self.view.ascii,
@@ -1910,7 +1972,7 @@ impl App {
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
-                let menu_visible = [file, edit, search_menu, view]
+                let menu_visible = [file, edit, search_menu, tools, view]
                     .iter()
                     .any(|menu| menu.inner.is_some());
                 if !menu_visible
@@ -2655,6 +2717,10 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.ws.array_modal() {
+            self.array_dialog(ctx, escape);
+            return;
+        }
         if self.output_dialog(ctx, escape) {
             return;
         }
@@ -3508,6 +3574,9 @@ impl App {
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.ws.array_modal() {
+                self.ws.cancel_array();
+            }
             self.cancel_edit();
             if self.ws.discard_prompt.is_some()
                 || self.ws.close_prompt.is_some()
@@ -3703,6 +3772,21 @@ impl App {
         let settings_available = self.pending_dialog.is_none();
         let mut command = None;
         let mut rows = 1;
+        // Reserve the panel first, then paint from the selection accepted by this frame.
+        let panel = self.inspecting.then(|| {
+            egui::Panel::right("inspector")
+                .default_size(230.)
+                .min_size(160.)
+                .resizable(true)
+                .show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    ui.allocate_space(rect.size());
+                    let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                    panel.set_clip_rect(rect);
+                    panel
+                })
+                .inner
+        });
         egui::CentralPanel::default_margins().show(ui, |ui| {
             if self.ws.comparison_active() {
                 self.compare_central(ui, interactive);
@@ -3723,12 +3807,19 @@ impl App {
                     .context_byte
                     .filter(|_| interactive)
                     .map_or(Cell::Outside, |byte| t.status_cell(byte));
+                let context = (
+                    t.id,
+                    t.identity(),
+                    t.content_version(),
+                    t.position.selection_revision(),
+                );
                 let key = self.ws.export_key();
                 let requested = std::mem::take(&mut self.keyboard_menu)
                     .then_some(response.rect.center())
                     .or(self.grid.context_anchor);
                 if requested.is_some() || response.secondary_clicked() {
                     self.export_context = key;
+                    self.array_context = Some(context);
                 }
                 command = Self::show_context_menu(
                     lang,
@@ -3737,7 +3828,14 @@ impl App {
                     &mut self.keyboard_anchor,
                     cell,
                     interactive && editable && settings_available,
-                    key.filter(|_| key == self.export_context),
+                    (
+                        if self.array_context == Some(context) && !self.ime {
+                            self.ws.array_permission().map(|_| ())
+                        } else {
+                            Err(msg!("請重新選取", "Select again"))
+                        },
+                        key.filter(|_| key == self.export_context),
+                    ),
                 )
                 .0;
             } else {
@@ -3780,6 +3878,7 @@ impl App {
         if !ctx.memory(|m| m.has_focus(grid::grid_id())) {
             self.cancel_edit();
         }
+        self.ws.set_inspecting(self.inspecting);
         if self.ws.comparison_active() {
             self.compare_search_window(&ctx);
             if focused {
@@ -3790,6 +3889,11 @@ impl App {
             self.ws.demand_view(rows, &ctx);
         }
         self.compare_dispatch_key(&ctx);
+        if let Some(mut panel) = panel {
+            panel.add_enabled_ui(!self.modal(), |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
+            });
+        }
         status_ui.spacing_mut().item_spacing.y = 1.0;
         self.progress_status(&mut status_ui);
         // Compact readable text throughout the status body; actions retain
@@ -3966,6 +4070,109 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inspector_and_array_use_cursor_and_ordered_selection() {
+        let mut h = EditUi::new();
+        h.open("sample.bin", &[0x12, 0x34, 0x56, 0x78], true);
+        h.app.ws.test_clipboard(Some("KEEP"), false);
+        wait_for_source_data(&mut h, |h| h.app.ws.array_permission().is_ok());
+        assert!(!h.app.inspecting);
+        h.click("View");
+        h.click("Data inspector");
+        assert!(h.app.inspecting);
+        for (anchor, cursor, word) in [(0, 1, "22068   0x5634"), (1, 0, "13330   0x3412")] {
+            h.app
+                .ws
+                .active_tab_mut()
+                .unwrap()
+                .position
+                .choose_selection(crate::model::Selection { anchor, cursor }, 1);
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            assert!(find_text(&h.frame(vec![]), word).is_some());
+            if cursor == 1 {
+                h.click("Tools");
+            } else {
+                h.key(Key::F10, Modifiers::SHIFT, None);
+            }
+            h.frame(vec![]);
+            h.click("Copy as C array");
+            wait_for_source_data(&mut h, |h| h.app.ws.array_preview().is_some());
+            h.frame(vec![]);
+            assert_eq!(h.app.ws.array_preview().unwrap().1, &[0x12, 0x34]);
+            assert_eq!(h.app.ws.clipboard_writes_for_test(), 1 - cursor);
+            h.click("Copy");
+            wait_for_source_data(&mut h, |h| !h.app.ws.grid_copy_pending());
+            assert_eq!(
+                h.app.ws.clipboard_text().as_deref(),
+                Some("const unsigned char data[] = {0x12, 0x34};")
+            );
+        }
+        h.click("Big endian");
+        assert!(find_text(&h.frame(vec![]), "305419896   0x12345678").is_some());
+    }
+
+    #[test]
+    fn comparison_array_uses_active_side_and_resident_edits() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 820.);
+        for dir in ["a", "b"] {
+            std::fs::create_dir(h.temp.0.join(dir)).unwrap();
+        }
+        let a = h.open("a/sample.bin", &[0x10, 0x11, 0x12, 0x13], false);
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose(1, false, 1);
+        assert!(h.app.ws.overwrite(1, 0xa1, 0));
+        let b = h.open("b/sample.bin", &[0x20, 0x21, 0xb2, 0xb3, 0x24], true);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0x1003, 0x1002],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        comparison_gesture_idle(&mut h);
+        h.app.inspecting = true;
+        h.app.ws.test_clipboard(Some("KEEP"), false);
+        for (side, word, body) in [
+            (0, "4769   0x12A1", "0xA1, 0x12"),
+            (1, "46002   0xB3B2", "0xB2, 0xB3"),
+        ] {
+            let view = &mut h.app.ws.comparison.as_mut().unwrap().view;
+            view.stacked = side == 1;
+            view.set_side(side);
+            view.choose_selection(crate::model::Selection {
+                anchor: 0x1005,
+                cursor: 0x1004,
+            });
+            h.app.focus_grid = true;
+            h.frame(vec![]);
+            wait_for_source_data(&mut h, |h| h.app.ws.array_permission().is_ok());
+            assert!(find_text(&h.frame(vec![]), word).is_some());
+            if side == 0 {
+                h.click("Tools");
+            } else {
+                h.key(Key::F10, Modifiers::SHIFT, None);
+            }
+            h.frame(vec![]);
+            h.click("Copy as C array");
+            wait_for_source_data(&mut h, |h| h.app.ws.array_preview().is_some());
+            h.frame(vec![]);
+            h.click("Copy");
+            wait_for_source_data(&mut h, |h| !h.app.ws.grid_copy_pending());
+            assert_eq!(
+                h.app.ws.clipboard_text().unwrap(),
+                format!("const unsigned char data[] = {{{body}}};")
+            );
+        }
+    }
     #[test]
     fn selection_export_file_and_grid_routes() {
         for i in 0..7 {
@@ -7509,6 +7716,7 @@ mod tests {
             for lang in [Lang::En,Lang::Zh]{ for label in command_labels(lang).into_iter()
                 .chain([stage_label(lang,Stage::ValidateHexText), stage_label(lang,Stage::DecodeHexText)])
                 .chain(grid_labels(lang))
+                .chain([array_label(lang),inspection::title(lang),"工具 大端 小端 資料不足 含空缺 空文件 來源失效 讀取中 總量 省略 請重新選取 選區已變更 工作中 正在確認有效資料量 請改用匯出"])
                 .chain(edit_labels(lang))
                 .chain([memory_notice(lang),"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
                 .chain(["比較 選擇比較檔案 選擇文件 開始比較 交換 返回編輯 上一差異 下一差異 差異清單 切換排列 比較僅供唯讀 來源失效，請關閉再開 重新比較 可見資料與比較結果矛盾 關閉來源也會關閉比較 開啟其他檔案 等待後比較 取消目前，再比較 比較搜尋 未定位差異 絕對位址 基址 有效資料 跨度 讀取比較側"])
@@ -7718,7 +7926,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        None,
+                        (Ok(()), None),
                     )
                     .1;
                 },
@@ -7882,7 +8090,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        None,
+                        (Ok(()), None),
                     );
                     if focus_text {
                         ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));

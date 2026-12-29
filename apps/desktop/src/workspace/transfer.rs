@@ -1,5 +1,156 @@
 use super::*;
-use bineditor_tool_core::CLIPBOARD_LIMIT;
+use bineditor_tool_core::{C_ARRAY_LIMIT, CLIPBOARD_LIMIT, encode_c_array};
+
+// One foreground copy at a time. Keep its identity and stage across
+// visible-reader handoffs and through the final clipboard result.
+pub(super) struct ArrayCopy {
+    target: EditTarget,
+    revision: Option<u64>,
+    external: [u64; 2],
+    stage: ArrayStage,
+}
+#[derive(Clone)]
+enum ArrayStage {
+    Preparing,
+    Preview(Arc<Vec<u8>>),
+    Confirmed(Arc<Vec<u8>>),
+}
+
+impl Workspace {
+    pub fn array_permission(&self) -> Result<EditTarget, Message> {
+        if self.array_checking() {
+            return Err(msg!("讀取中", "Pending"));
+        }
+        if !self.large_available() || self.field_clipboard_busy() {
+            return Err(msg!("工作中", "Busy"));
+        }
+        let invalid = || msg!("請選取有效範圍", "Select a valid range");
+        let view = self
+            .comparison()
+            .filter(|_| self.comparison_active())
+            .map(|c| &c.view);
+        let target = if let Some(v) = view {
+            self.compare_copy_target_in(v, false)
+        } else {
+            self.copy_target()
+        }
+        .ok_or_else(invalid)?;
+        let range = target.selection.ok_or_else(invalid)?.range();
+        if range.is_empty()
+            || range.start() < target.bounds.start()
+            || range.end() > target.bounds.end()
+        {
+            return Err(invalid());
+        }
+        if range.len() > C_ARRAY_LIMIT {
+            return Err(msg!(
+                "超過 1 MiB，請改用匯出",
+                "Over 1 MiB. Use export instead"
+            ));
+        }
+        let count = if let Some(v) = view {
+            self.compare_defined_for_view(v)
+        } else {
+            self.active_tab().and_then(Tab::selection_defined)
+        };
+        match count {
+            Some(n) if n == range.len() => Ok(target),
+            Some(_) => Err(msg!(
+                "選區含空缺，請改用匯出",
+                "Selection contains gaps. Use export instead"
+            )),
+            None => Err(msg!("正在確認有效資料量", "Checking selection coverage")),
+        }
+    }
+    pub fn prepare_array(&mut self, ctx: &egui::Context) {
+        let target = match self.array_permission() {
+            Ok(t) => t,
+            Err(e) => return self.report_copy_failure(e),
+        };
+        self.record_compare_copy_origin();
+        self.array_copy = Some(ArrayCopy {
+            target,
+            revision: self.active_tab().map(|t| t.position.selection_revision()),
+            external: self.array_external(),
+            stage: ArrayStage::Preparing,
+        });
+        self.continue_copy(target, ctx);
+    }
+    fn array_external(&self) -> [u64; 2] {
+        if let Some(c) = self.comparison().filter(|_| self.comparison_active()) {
+            c.pair.ids.map(|id| {
+                self.tabs
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map_or(0, |t| t.external_epoch)
+            })
+        } else {
+            [self.active_tab().map_or(0, |t| t.external_epoch), 0]
+        }
+    }
+    pub fn array_checking(&self) -> bool {
+        if self.comparison_active() {
+            self.compare_round_valid() && self.comparison_rechecking()
+        } else {
+            self.active_tab().is_some_and(|t| t.check != 0)
+        }
+    }
+    pub fn array_current(&self) -> bool {
+        self.array_copy.as_ref().is_none_or(|a| {
+            a.external == self.array_external()
+                && a.revision == self.active_tab().map(|t| t.position.selection_revision())
+                && self.copy_target_for_publish() == Some(a.target)
+        })
+    }
+    pub fn array_modal(&self) -> bool {
+        self.array_copy
+            .as_ref()
+            .is_some_and(|a| !matches!(a.stage, ArrayStage::Confirmed(_)))
+    }
+    pub fn array_preview(&self) -> Option<(EditTarget, &[u8])> {
+        let a = self.array_copy.as_ref()?;
+        let ArrayStage::Preview(bytes) = &a.stage else {
+            return None;
+        };
+        Some((a.target, bytes))
+    }
+    pub fn cancel_array(&mut self) {
+        self.supersede_copy();
+        self.array_copy = None;
+        self.retire_compare_copy_origin();
+    }
+    pub fn confirm_array(&mut self, ctx: &egui::Context) {
+        if self.array_preview().is_none() {
+            return;
+        }
+        if !self.array_current() || self.array_permission().is_err() {
+            self.cancel_array();
+            self.report_copy_failure(msg!("請重新選取", "Select again"));
+            return;
+        }
+        let Some(a) = self.array_copy.as_mut() else {
+            return;
+        };
+        let ArrayStage::Preview(bytes) = &a.stage else {
+            return;
+        };
+        a.stage = ArrayStage::Confirmed(bytes.clone());
+        let target = a.target;
+        self.continue_copy(target, ctx);
+    }
+    pub(super) fn retire_array(&mut self) {
+        if !self.grid_copy_pending() && self.array_preview().is_none() {
+            self.array_copy = None;
+        }
+    }
+    pub(super) fn copy_label(&self) -> &'static str {
+        if self.array_copy.is_some() {
+            self.lang.text("複製為 C 陣列", "Copy as C array")
+        } else {
+            self.lang.text("複製 HEX", "Copy HEX")
+        }
+    }
+}
 
 pub(crate) enum TransferInput {
     File(PathBuf, FormatChoice, Option<SourceInfo>),
@@ -424,10 +575,18 @@ impl Workspace {
             }));
             return;
         }
+        if self.array_modal() {
+            return;
+        }
+        self.array_copy = None;
         self.record_compare_copy_origin();
         self.continue_copy(target, ctx);
     }
     pub(super) fn continue_copy(&mut self, target: EditTarget, ctx: &egui::Context) {
+        let stage = self.array_copy.as_ref().map(|a| a.stage.clone());
+        if matches!(stage, Some(ArrayStage::Preview(_))) {
+            return;
+        }
         let range = target.selection.unwrap().range();
         let serial = self.next_id();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == target.id) else {
@@ -438,11 +597,25 @@ impl Workspace {
             self.pending_copy = Some((operation_id(), target));
             return;
         };
-        let slot = Arc::new(Mutex::new(doc.copy_reader().or_else(|| tab.doc.take())));
+        // Confirmed encoding only needs the preview bytes.
+        let reader = if matches!(stage, Some(ArrayStage::Confirmed(_))) {
+            None
+        } else {
+            doc.copy_reader().or_else(|| tab.doc.take())
+        };
+        let slot = Arc::new(Mutex::new(reader));
         let worker = slot.clone();
-        match task(ctx, "copy-hex", move |c| {
+        match task(ctx, "copy-selection", move |c| {
+            if let Some(ArrayStage::Confirmed(bytes)) = &stage {
+                return EditWorkResult::Copy(encode_c_array(bytes, c).map(CopyData::Text));
+            }
             let mut reader = worker.lock().unwrap();
-            EditWorkResult::Copy(reader.as_mut().unwrap().copy_hex(range, c))
+            let doc = reader.as_mut().unwrap();
+            EditWorkResult::Copy(if stage.is_some() {
+                doc.c_array_snapshot(range, c).map(CopyData::Snapshot)
+            } else {
+                doc.copy_hex(range, c).map(CopyData::Text)
+            })
         }) {
             Ok(job) => {
                 #[cfg(test)]
@@ -460,6 +633,7 @@ impl Workspace {
                 if tab.doc.is_none() {
                     tab.doc = slot.lock().unwrap().take();
                 }
+                self.array_copy = None;
                 self.report_copy_failure(msg!("無法複製：{e}", "Cannot start copy: {e}"));
             }
         }
@@ -468,7 +642,7 @@ impl Workspace {
         &mut self,
         target: EditTarget,
         slot: Arc<Mutex<Option<Document>>>,
-        result: Result<String, Error>,
+        result: Result<CopyData, Error>,
         signal: Arc<Signal>,
         ctx: &egui::Context,
     ) {
@@ -498,6 +672,7 @@ impl Workspace {
             Err(e) => return self.copy_failure(target, e),
             Ok(_)
                 if signal.cancelled()
+                    || !self.array_current()
                     || if self.comparison_copy.is_some() {
                         self.copy_target_for_publish() != Some(target)
                     } else {
@@ -506,7 +681,19 @@ impl Workspace {
             {
                 return self.success(msg!("已取消", "Cancelled"));
             }
-            Ok(text) => text,
+            Ok(CopyData::Snapshot(bytes)) => {
+                if let Some(a) = &mut self.array_copy {
+                    a.stage = ArrayStage::Preview(Arc::new(bytes));
+                    ctx.request_repaint();
+                }
+                return;
+            }
+            Ok(CopyData::Text(text)) => text,
+        };
+        let snapshot = match self.array_copy.as_ref().map(|a| &a.stage) {
+            Some(ArrayStage::Confirmed(bytes)) => Some(bytes.clone()),
+            Some(_) => return self.copy_failure(target, Error::StaleEdit),
+            None => None,
         };
         // The encoded result may have waited for a frame. Recheck paged
         // sources after acceptance, immediately before the OS handoff.
@@ -521,7 +708,7 @@ impl Workspace {
         if let Ok(mut p) = signal.progress.lock() {
             *p = None;
         }
-        let job = task_with_signal(ctx, "publish-hex", signal, move |c| {
+        let job = task_with_signal(ctx, "publish-selection", signal, move |c| {
             let result = (|| {
                 let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
                 if c.cancelled() {
@@ -529,7 +716,12 @@ impl Workspace {
                 }
                 if let Some((source, paged)) = source {
                     if paged {
-                        source.verify_hex_copy(target.selection.unwrap().range(), &text, c)?;
+                        let range = target.selection.unwrap().range();
+                        if let Some(bytes) = snapshot {
+                            source.verify_c_copy(range, &bytes, c)?;
+                        } else {
+                            source.verify_hex_copy(range, &text, c)?;
+                        }
                     } else {
                         source.verify_snapshot()?;
                     }
@@ -589,7 +781,7 @@ impl Workspace {
         self.report_copy_failure(self.target_failure(target, reason));
     }
 
-    pub(super) fn report_copy_failure(&mut self, error: Message) {
+    pub(crate) fn report_copy_failure(&mut self, error: Message) {
         // A newer field write can supersede a grid job before its error arrives.
         if !self.field_clipboard_busy() {
             self.clipboard_write_failed = true;
