@@ -287,8 +287,20 @@ or the tab’s context menu. Check the path when names match. **Ctrl+Shift+S**
 saves a copy and switches the tab to its new path. For a first save or a copy,
 choose a folder, enter one file name, preview the full path and confirm. An
 existing destination requires separate approval. The extension does not change
-the format. Intel HEX keeps its addresses, gaps and start records. Undo and
-Redo still work relative to the new saved contents.
+the format. Use **File → Save in another format** or the same Save As dialog
+to select the format explicitly. Check the source, destination and file size.
+Use a different path for conversions and moves. Subsequent Ctrl+S saves to the new path.
+
+- Intel HEX preserves gaps. Leave the hexadecimal start blank for original addresses
+  (zero for BIN), or enter a byte address such as 0 to move all segments together.
+  For relocated HEX, confirm that 03/05 execution addresses stay unchanged.
+- BIN starts at the first defined byte. Internal gaps become real bytes (FF by
+  default, or 00–FF). Execution records are omitted. Above 256 MiB the tab
+  becomes paged and read-only.
+- Keeping format and addresses preserves position and history. A successful
+  change resets only this tab’s undo and redo and selects its first byte, if any.
+  Comparisons retain their pair, using absolute HEX addresses or a new BIN
+  base of zero. You can set a different BIN base.
 
 **File → Save options for this file** offers independent verification and a
 single .bak generation. Both start off each time. Backup applies only when

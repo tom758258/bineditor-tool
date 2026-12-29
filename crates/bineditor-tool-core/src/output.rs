@@ -14,7 +14,7 @@ mod codec;
 const BLOCK: usize = 65536;
 const HEX_END: u64 = 1 << 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     /// None selects FF.
     Binary(Option<u8>),
@@ -190,6 +190,15 @@ impl Document {
     }
 }
 
+impl Target {
+    /// Whether the effective data span fits the requested byte mapping.
+    pub fn fits(self, span: u64) -> bool {
+        match self {
+            Self::IntelHex(Some(start)) => span != 0 && start < HEX_END && span <= HEX_END - start,
+            _ => true,
+        }
+    }
+}
 impl Request {
     fn run<T>(
         &self,
@@ -266,7 +275,7 @@ impl Request {
                     base = start.unwrap_or(low);
                     let mut pos = add(base, at - low)?;
                     let stop = add(base, end - low)?;
-                    if stop > HEX_END {
+                    if !Target::IntelHex(Some(base)).fits(end - low) {
                         return Err(Error::Overflow.into());
                     }
                     while pos < stop {

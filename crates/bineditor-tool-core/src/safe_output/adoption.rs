@@ -128,14 +128,18 @@ impl Session {
     }
 }
 
-/// Immutable compatible output. The caller reserves the original and all
+/// Immutable whole-document output. The caller reserves the original and all
 /// other sources until collection, keeping the live edit history on the UI.
 pub struct SaveWork(Document, Request);
 impl Document {
     pub fn save_work(&self, request: Request) -> Result<SaveWork> {
         let p = request.plan.preview();
         if p.scope != Scope::Whole
-            || p.effect != Effect::Compatible
+            || !(p.effect == Effect::Compatible
+                || matches!(
+                    (p.effect, &request.intent),
+                    (Effect::Rebuild { .. }, Intent::SaveAs(_))
+                ))
             || !self.can_edit()
             || matches!(request.intent, Intent::Export(_))
         {
@@ -342,6 +346,65 @@ mod tests {
             assert_eq!(fs::read(&p).unwrap(), [8, 1]);
             assert_eq!(
                 SourceInfo::probe(&p).unwrap().identity(),
+                disk.observed.target.unwrap().id
+            );
+        }
+    }
+    #[test]
+    fn converted_save_handoff_checks_revision_and_never_republishes() {
+        for edit in [true, false] {
+            let t = Temp::new();
+            let p = t.write("work.bin", [7, 1]);
+            let mut d = Document::open(&p, Default::default()).unwrap();
+            let id = d.id();
+            let mut h = History::default();
+            h.overwrite(&mut d, id, 0, 0, 8, 0).unwrap();
+            let plan = d
+                .output_request(Scope::Whole, Target::IntelHex(Some(0x1000)))
+                .unwrap()
+                .plan(&mut |_| false)
+                .unwrap();
+            assert!(
+                d.save_work(Request::new(plan, Intent::Save, Default::default()))
+                    .is_err()
+            );
+            let dest = t.path("copy.bin");
+            let work = d
+                .save_work(Request::new(
+                    plan,
+                    Intent::SaveAs(dest.clone()),
+                    Default::default(),
+                ))
+                .unwrap();
+            FAIL_OPEN.set(true);
+            let mut count = Count::default();
+            let (disk, next) = work.run(&mut Session::default(), &Default::default(), &mut count);
+            assert_eq!(disk.state, State::Success);
+            assert_eq!(fs::read(&p).unwrap(), [7, 1]);
+            let Adoption::Pending { retry, .. } = next.unwrap().install(&mut d, &mut h) else {
+                panic!("expected pending")
+            };
+            assert!(d.modified());
+            assert_eq!(d.id(), id);
+            assert_eq!(d.format(), Format::Binary);
+            let checked = retry.recheck();
+            if edit {
+                h.overwrite(&mut d, id, 1, 1, 2, 1).unwrap();
+            }
+            let result = checked.install(&mut d, &mut h);
+            assert_eq!(matches!(result, Adoption::Installed), !edit);
+            assert_eq!(d.modified(), edit);
+            assert_eq!(count.0, 1);
+            assert_eq!(d.id() == id, edit);
+            assert_eq!(d.format() == Format::IntelHex, !edit);
+            assert!(
+                fs::read_to_string(&dest)
+                    .unwrap()
+                    .contains(":021000000801E5")
+            );
+            assert_eq!(fs::read(&p).unwrap(), [7, 1]);
+            assert_eq!(
+                SourceInfo::probe(&dest).unwrap().identity(),
                 disk.observed.target.unwrap().id
             );
         }

@@ -404,6 +404,16 @@ fn save_frames_history_after_buttons_and_return() {
     assert_eq!(std::fs::read(h.temp.0.join("key.bin")).unwrap(), [0xfe]);
 }
 
+fn enter(pressed: bool, repeat: bool) -> egui::Event {
+    egui::Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    }
+}
+
 #[test]
 fn save_frames_filename_enter_moves_then_previews() {
     let mut h = EditUi::new();
@@ -414,13 +424,6 @@ fn save_frames_filename_enter_moves_then_previews() {
     h.click("key-copy.bin");
     h.key(Key::Z, EditUi::ctrl(), None);
     assert!(h.tab().modified());
-    let enter = |pressed, repeat| egui::Event::Key {
-        key: Key::Enter,
-        physical_key: Some(Key::Enter),
-        pressed,
-        repeat,
-        modifiers: Modifiers::NONE,
-    };
     h.frame(vec![enter(true, false)]);
     assert!(h.ctx.memory(|m| m.focused().is_some()));
     h.frame(vec![enter(true, true)]);
@@ -439,6 +442,10 @@ fn save_frames_filename_enter_moves_then_previews() {
     h.frame(vec![]);
     h.click("bad/name");
     let field = h.ctx.memory(|m| m.focused()).unwrap();
+    h.frame(vec![enter(true, false)]);
+    h.frame(vec![enter(true, true)]);
+    h.frame(vec![enter(false, false)]);
+    assert!(h.ctx.memory(|m| m.has_focus(field)));
     for _ in 0..2 {
         h.key(Key::Enter, Modifiers::NONE, None);
         assert!(h.ctx.memory(|m| m.has_focus(field)));
@@ -448,4 +455,207 @@ fn save_frames_filename_enter_moves_then_previews() {
     h.key(Key::Y, EditUi::ctrl(), None);
     assert!(h.tab().modified());
     assert!(!dest.exists());
+}
+
+#[test]
+fn save_frames_relocate_and_fill() {
+    let mut h = EditUi::new();
+    let original =
+        b":0400000300000001F8\n:01100000AA45\n:02100200FFBB32\n:0400000500000002F5\n:00000001FF\n";
+    h.open("map.hex", original, false);
+    let reverse = crate::model::Selection {
+        anchor: 0x1003,
+        cursor: 0x1000,
+    };
+    assert!(h.app.ws.overwrite(0x1000, 1, 0));
+    h.app.ws.history_move_with_context(false, &h.ctx);
+    h.app
+        .ws
+        .active_tab_mut()
+        .unwrap()
+        .position
+        .set_selection(Some(reverse));
+    save_copy(&mut h);
+    h.app.export.mapping("1000", "FF");
+    confirm_copy(&mut h);
+    settle_save(&mut h);
+    assert_eq!(h.tab().position.selection, Some(reverse));
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    h.key(Key::Z, EditUi::ctrl(), None);
+    assert!(!h.tab().modified());
+    for answer in ["Back", "Keep execution addresses"] {
+        save_copy(&mut h);
+        h.app.export.filename("move.hex");
+        h.app.export.mapping("FFFFFFFD", "FF");
+        h.click("Preview save");
+        assert!(h.app.ws.output.running.is_none());
+        h.app.export.mapping("0", "FF");
+        confirm_copy(&mut h);
+        wait_reload_button(&mut h, "Keep execution addresses");
+        h.click(answer);
+        settle_save(&mut h);
+        if answer == "Back" {
+            assert!(!h.temp.0.join("move.hex").exists());
+            assert_eq!(h.tab().cell(0x1001), Cell::Gap);
+        }
+    }
+    let data = std::fs::read_to_string(h.temp.0.join("move.hex"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(data.ends_with(":01000000AA55\n:02000200FFBB42\n:0400000300000001F8\n:0400000500000002F5\n:00000001FF\n"),"{data}");
+    assert_eq!(
+        h.tab().position.selection,
+        Some(crate::model::Selection::single(0))
+    );
+    assert_eq!(h.tab().cell(1), Cell::Gap);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(!h.tab().modified());
+    h.click("File");
+    h.click("Save in another format");
+    wait_reload_button(&mut h, "Preview save");
+    h.click("BIN");
+    h.app.export.mapping("", "00");
+    confirm_copy(&mut h);
+    settle_save(&mut h);
+    assert_eq!(h.tab().format, Format::Binary);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("move-copy.hex")).unwrap(),
+        [0xaa, 0, 0xff, 0xbb]
+    );
+    assert_eq!(std::fs::read(h.temp.0.join("map.hex")).unwrap(), original);
+    assert_eq!(h.tab().cell(1), Cell::Data(0));
+}
+
+#[test]
+fn save_frames_convert_background_and_preserve_pair() {
+    let mut h = EditUi::new();
+    for dir in ["a", "b"] {
+        std::fs::create_dir(h.temp.0.join(dir)).unwrap()
+    }
+    let a = h.open("a/t.bin", &[0, 10, 13, 128, 255], false);
+    assert!(h.app.ws.overwrite(0, 7, 0));
+    let b = h.open("b/t.bin", &[1, 2], false);
+    h.app
+        .ws
+        .accept_pair(
+            crate::workspace::Pair {
+                ids: [a, b],
+                bases: [4, 8],
+            },
+            &h.ctx,
+        )
+        .unwrap();
+    settle_save(&mut h);
+    h.app.ws.switch(b);
+    let pos = find_text(&h.frame(vec![]), "● t.bin").unwrap();
+    comparison_context_right(&mut h, pos);
+    h.click("Save this tab as");
+    wait_reload_button(&mut h, "Preview save");
+    h.click("Intel HEX");
+    wait_reload_button(&mut h, "Preview save");
+    confirm_copy(&mut h);
+    settle_save(&mut h);
+    assert_eq!(h.tab().id, b);
+    let file = h.temp.0.join("a/t-copy.bin");
+    let data = std::fs::read_to_string(&file).unwrap();
+    assert!(data.contains(":05000000070A0D80FF5E"), "{data}");
+    assert_eq!(h.app.ws.comparison().unwrap().pair.bases, [0, 8]);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("a/t.bin")).unwrap(),
+        [0, 10, 13, 128, 255]
+    );
+    assert_eq!(std::fs::read(h.temp.0.join("b/t.bin")).unwrap(), [1, 2]);
+    assert!(h.app.ws.overwrite(0, 3, 0));
+    h.app.ws.switch(a);
+    h.frame(vec![]);
+    assert_eq!(h.tab().format, Format::IntelHex);
+    save_copy(&mut h);
+    h.click("BIN");
+    confirm_copy(&mut h);
+    settle_save(&mut h);
+    assert_eq!(
+        h.app.ws.comparison().unwrap().pair,
+        crate::workspace::Pair {
+            ids: [a, b],
+            bases: [0, 8]
+        }
+    );
+    assert_eq!(
+        std::fs::read(h.tab().path.as_ref().unwrap()).unwrap(),
+        [7, 10, 13, 128, 255]
+    );
+    h.app.ws.switch(b);
+    h.app.ws.history_move_with_context(false, &h.ctx);
+    assert!(!h.tab().modified());
+}
+
+#[test]
+fn save_frames_mapping_enter_keeps_invalid_input_and_previews_once() {
+    for (name, data, format, invalid, valid) in [
+        ("src.bin", &[1, 2, 3][..], "Intel HEX", "XYZ", "FFFE"),
+        (
+            "src.hex",
+            &b":0100100011DE\n:0100120022CB\n:00000001FF\n"[..],
+            "BIN",
+            "Q1",
+            "00",
+        ),
+    ] {
+        let mut h = EditUi::new();
+        h.open(name, data, false);
+        let dest = h.temp.0.join("result.dat");
+        save_copy(&mut h);
+        h.app.export.filename("result.dat");
+        h.click(format);
+        h.app.export.mapping(invalid, invalid);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.click(invalid);
+        let field = h.ctx.memory(|m| m.focused()).unwrap();
+        let hold = |h: &mut EditUi| {
+            h.frame(vec![enter(true, false)]);
+            h.frame(vec![enter(true, true)]);
+            h.frame(vec![enter(false, false)]);
+            assert!(h.app.ws.output.running.is_none());
+            assert!(h.app.ws.output.saves.ready.is_none());
+        };
+        hold(&mut h);
+        assert!(h.ctx.memory(|m| m.has_focus(field)), "{format}");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![
+            egui::Event::Text(valid.into()),
+            enter(true, false),
+            enter(false, false),
+        ]);
+        assert!(h.ctx.memory(|m| m.has_focus(field)));
+        assert!(find_text(&h.frame(vec![]), valid).is_some());
+        h.frame(vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: String::new(),
+                active_range_chars: None,
+            }),
+            enter(true, false),
+            enter(false, false),
+        ]);
+        assert!(h.ctx.memory(|m| m.has_focus(field)));
+        hold(&mut h);
+        assert!(h.ctx.memory(|m| m.focused().is_some_and(|id| id != field)));
+        h.key(Key::Enter, Modifiers::NONE, None);
+        wait_reload_button(&mut h, "Confirm save");
+        assert!(!dest.exists());
+        h.click("Confirm save");
+        settle_save(&mut h);
+        let bytes = std::fs::read(dest).unwrap();
+        if format == "BIN" {
+            assert_eq!(bytes, [0x11, 0, 0x22]);
+        } else {
+            assert!(
+                String::from_utf8(bytes)
+                    .unwrap()
+                    .contains(":02FFFE000102FE")
+            );
+        }
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), data);
+    }
 }
