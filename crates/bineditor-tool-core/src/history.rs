@@ -13,7 +13,10 @@ pub use replace::{ReplaceFailure, ReplaceOutcome, ReplacePlan, ReplacePreview, R
 use sparse_edit::Exchange;
 pub(super) use sparse_edit::HexState;
 pub use sparse_edit::SparsePreview;
-pub use transfer::{CLIPBOARD_LIMIT, TransferPlan, TransferPreview, TransferSource};
+pub use transfer::{
+    C_ARRAY_LIMIT, CLIPBOARD_LIMIT, TransferPlan, TransferPreview, TransferSource, encode_c_array,
+    unsigned_value,
+};
 use transfer::{WriteMask, mask_cost};
 
 pub const HISTORY_STEPS: usize = 200;

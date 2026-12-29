@@ -24,6 +24,16 @@ in the background, including both sides of a comparison. When file identity
 or metadata changes, the status area shows the path and unsaved state.
 You can keep editing the in-memory copy. Save checks the original again before replacing it.
 
+## Data inspector and C arrays
+
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed and defaults to little endian. Byte order affects interpretation only. Tabs share these settings for the session.
+
+Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
+
+```c
+const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
+```
+
 ## Interface language
 
 The editor samples the system language at startup. Windows uses the preferred

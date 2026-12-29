@@ -23,3 +23,9 @@ an appropriate system font; there is no guarantee every Unicode glyph is install
 Noto Sans TC 採 400 字重，涵蓋可列印 ASCII、中英文介面、語言選項、檔案匯入、搜尋、比較與剪貼簿標籤、空缺與等待標記、預覽及範圍／錯誤提示與
 代表性繁中檔名。JetBrains Mono 保留 ASCII 等寬子集。其他路徑字元由 eframe
 原生系統字型回退，須在系統安裝適當字型，不保證所有 Unicode 字元皆可呈現。
+
+The inspector and array labels add 具, 端 and 陣 from Noto Sans CJK TC Regular
+2.004 (Adobe 2014–2021, same [OFL](NotoSansTC-OFL.txt)), converted to quadratic
+outlines with FontTools in the renamed UI subset.
+檢視器和陣列標籤所需的「具、端、陣」取自同授權的 Noto Sans CJK TC Regular 2.004，
+經 FontTools 轉為二次曲線，加入已重新命名的介面字型。

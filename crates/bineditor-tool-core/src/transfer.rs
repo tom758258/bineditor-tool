@@ -22,8 +22,6 @@ impl SourceInfo {
         text: &str,
         c: &mut dyn Control,
     ) -> Result<(), Error> {
-        use std::io::{Read, Seek, SeekFrom};
-
         if range.is_empty()
             || range.len() > CLIPBOARD_LIMIT
             || range.end() > self.original_len()
@@ -31,6 +29,36 @@ impl SourceInfo {
         {
             return Err(Error::InvalidRange);
         }
+        self.verify_copy(range, c, |done, b| {
+            let i = done * 3;
+            let pair = [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]];
+            text.as_bytes()[i..i + 2] == pair && (i == 0 || text.as_bytes()[i - 1] == b' ')
+        })
+    }
+
+    pub fn verify_c_copy(
+        &self,
+        range: ByteRange,
+        bytes: &[u8],
+        c: &mut dyn Control,
+    ) -> Result<(), Error> {
+        if range.is_empty()
+            || range.len() > C_ARRAY_LIMIT
+            || range.end() > self.original_len()
+            || range.len() != bytes.len() as u64
+        {
+            return Err(Error::InvalidRange);
+        }
+        self.verify_copy(range, c, |i, b| bytes[i] == b)
+    }
+
+    fn verify_copy(
+        &self,
+        range: ByteRange,
+        c: &mut dyn Control,
+        matches: impl Fn(usize, u8) -> bool,
+    ) -> Result<(), Error> {
+        use std::io::{Read, Seek, SeekFrom};
         check_cancel(c)?;
         let mut file = self.open_verified()?;
         file.seek(SeekFrom::Start(range.start()))
@@ -45,9 +73,7 @@ impl SourceInfo {
             file.read_exact(&mut buf[..len])
                 .map_err(Error::SourceCheck)?;
             for &b in &buf[..len] {
-                let i = done * 3;
-                let pair = [HEX[(b >> 4) as usize], HEX[(b & 15) as usize]];
-                if text.as_bytes()[i..i + 2] != pair || (i > 0 && text.as_bytes()[i - 1] != b' ') {
+                if !matches(done, b) {
                     return Err(Error::SourceChanged);
                 }
                 done += 1;
@@ -84,20 +110,51 @@ impl Document {
             storage,
         })
     }
-    pub fn copy_hex(&mut self, range: ByteRange, c: &mut dyn Control) -> Result<String, Error> {
+    fn copy_parts(
+        &mut self,
+        range: ByteRange,
+        limit: u64,
+        c: &mut dyn Control,
+    ) -> Result<Vec<Fragment>, Error> {
         if range.is_empty() {
             return Err(Error::InvalidRange);
         }
-        if range.len() > CLIPBOARD_LIMIT {
+        if range.len() > limit {
             return Err(Error::ResourceLimit {
                 requested: range.len(),
-                limit: CLIPBOARD_LIMIT,
+                limit,
             });
         }
         if self.defined_in(range, c)? != range.len() {
             return Err(Error::UndefinedBytes);
         }
-        let parts = self.read_with_control(range, ReadMode::Sequential, c)?;
+        self.read_with_control(range, ReadMode::Sequential, c)
+    }
+    pub fn c_array_snapshot(
+        &mut self,
+        range: ByteRange,
+        c: &mut dyn Control,
+    ) -> Result<Vec<u8>, Error> {
+        let parts = self.copy_parts(range, C_ARRAY_LIMIT, c)?;
+        let mut out = allocate_bytes(range.len() as usize)?;
+        for part in parts {
+            check_cancel(c)?;
+            let Fragment::Data { bytes, .. } = part else {
+                return Err(Error::UndefinedBytes);
+            };
+            out.extend_from_slice(&bytes);
+        }
+        if out.len() as u64 != range.len() {
+            return Err(Error::UndefinedBytes);
+        }
+        if matches!(self.storage, Storage::Paged(_)) {
+            self.source_opt().unwrap().verify_snapshot()?;
+        }
+        check_cancel(c)?;
+        Ok(out)
+    }
+    pub fn copy_hex(&mut self, range: ByteRange, c: &mut dyn Control) -> Result<String, Error> {
+        let parts = self.copy_parts(range, CLIPBOARD_LIMIT, c)?;
         let mut out = allocate_bytes((range.len() * 3 - 1) as usize)?;
         for part in parts {
             let Fragment::Data { bytes, .. } = part else {
@@ -641,6 +698,67 @@ impl EditSnapshot {
             replacement_summary: None,
         })
     }
+}
+
+pub const C_ARRAY_LIMIT: u64 = 1024 * 1024;
+
+/// Decode one complete unsigned byte, word or double word.
+pub fn unsigned_value(bytes: &[u8], little: bool) -> Option<u32> {
+    Some(match bytes {
+        [a] => u32::from(*a),
+        [a, b] => u32::from(if little {
+            u16::from_le_bytes([*a, *b])
+        } else {
+            u16::from_be_bytes([*a, *b])
+        }),
+        [a, b, c, d] => {
+            if little {
+                u32::from_le_bytes([*a, *b, *c, *d])
+            } else {
+                u32::from_be_bytes([*a, *b, *c, *d])
+            }
+        }
+        _ => return None,
+    })
+}
+
+pub fn encode_c_array(bytes: &[u8], c: &mut dyn Control) -> Result<String, Error> {
+    let n = bytes.len();
+    if n == 0 {
+        return Err(Error::InvalidRange);
+    }
+    if n as u64 > C_ARRAY_LIMIT {
+        return Err(Error::ResourceLimit {
+            requested: n as u64,
+            limit: C_ARRAY_LIMIT,
+        });
+    }
+    check_cancel(c)?;
+    let header = b"const unsigned char data[] = {";
+    let multiline = n > 16;
+    let extra = if multiline { 4 * n.div_ceil(16) + 2 } else { 0 };
+    let mut out = allocate_bytes(header.len() + 6 * n + extra)?;
+    out.extend_from_slice(header);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i % CHUNK == 0 {
+            check_cancel(c)?;
+        }
+        if i > 0 {
+            out.push(b',');
+        }
+        if multiline && i % 16 == 0 {
+            out.extend_from_slice(b"\n    ");
+        } else if i > 0 {
+            out.push(b' ');
+        }
+        out.extend_from_slice(&[b'0', b'x', HEX[(b >> 4) as usize], HEX[(b & 15) as usize]]);
+    }
+    if multiline {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(b"};");
+    check_cancel(c)?;
+    Ok(String::from_utf8(out).expect("ASCII C array"))
 }
 
 #[cfg(test)]

@@ -199,7 +199,7 @@ mod test_support;
 
 pub use document::output;
 pub use document::{
-    ByteRange, CLIPBOARD_LIMIT, COMPARISON_PAGE, CompareDirection, CompareFailure,
+    ByteRange, C_ARRAY_LIMIT, CLIPBOARD_LIMIT, COMPARISON_PAGE, CompareDirection, CompareFailure,
     CompareFailureKind, CompareIssue, ComparePage, CompareSide, CompareSource, CompareSourceInfo,
     Comparison, Control, Document, EDIT_LIMIT, EditMode, EditOperation, EditPreview, EditRequest,
     EditResult, EditSnapshot, Error, Format, FormatChoice, Fragment, HEX_WORK_BUDGET,
@@ -208,7 +208,8 @@ pub use document::{
     PreparedEdit, Progress, ReadMode, ReadStats, ReplaceFailure, ReplaceOutcome, ReplacePlan,
     ReplacePreview, ReplaceRequest, ReplacementSummary, SEARCH_PAGE, SearchFailure, SearchRequest,
     SearchResult, SearchSource, SparsePreview, Stage, StorageKind, TransferPlan, TransferPreview,
-    TransferSource, cells_differ, compare, hex_pattern_length, parse_hex_pattern,
+    TransferSource, cells_differ, compare, encode_c_array, hex_pattern_length, parse_hex_pattern,
+    unsigned_value,
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};

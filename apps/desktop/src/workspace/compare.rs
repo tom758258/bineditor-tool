@@ -158,7 +158,8 @@ pub(crate) struct CompareState {
     desired_read: [Option<(u64, CompareReadDemand)>; 2],
     suspended_read: [Option<u64>; 2],
     count_cache: [Option<(ByteRange, u64)>; 2],
-    cursor_cache: [Option<(u64, Cell)>; 2],
+    pub inspecting: bool,
+    cursor_cache: [Option<View>; 2],
     display_revision: u64,
     location_revision: u64,
     full_revision: u64,
@@ -194,6 +195,7 @@ impl CompareState {
             desired_read: [None, None],
             suspended_read: [None, None],
             count_cache: [None, None],
+            inspecting: false,
             cursor_cache: [None, None],
             display_revision: operation_id(),
             location_revision: operation_id(),
@@ -302,7 +304,14 @@ impl CompareState {
             .view
             .cursor
             .and_then(|byte| key.original(byte))
-            .filter(|&byte| byte < range.start() || byte >= range.end());
+            .and_then(|byte| {
+                cursor_window(
+                    byte,
+                    key.bounds,
+                    range,
+                    self.inspecting && self.view.side == side,
+                )
+            });
         let count = if self.view.side == side && key.format == Format::IntelHex {
             self.view
                 .effective_selection()
@@ -646,9 +655,9 @@ pub(super) struct Comparing {
 struct CompareReadDemand {
     range: ByteRange,
     count: Option<ByteRange>,
-    cursor: Option<u64>,
+    cursor: Option<ByteRange>,
 }
-type CompareViewResult = Result<(View, Option<(ByteRange, u64)>, Option<(u64, Cell)>), Error>;
+type CompareViewResult = Result<(View, Option<(ByteRange, u64)>, Option<View>), Error>;
 pub(super) struct CompareReading {
     page: DocumentId,
     freshness: u64,
@@ -706,7 +715,7 @@ impl Workspace {
         let c = self.comparison.as_ref()?;
         self.compare_defined_for_view(&c.view)
     }
-    fn compare_defined_for_view(&self, view: &CompareView) -> Option<u64> {
+    pub(super) fn compare_defined_for_view(&self, view: &CompareView) -> Option<u64> {
         self.compare_defined(view.side, view.effective_selection()?.range())
     }
     pub(super) fn compare_defined(&self, side: usize, aligned: ByteRange) -> Option<u64> {
@@ -917,9 +926,7 @@ impl Workspace {
             .as_ref()
             .map_or(Cell::Pending, |v| v.cell(orig));
         if cell == Cell::Pending {
-            c.cursor_cache[side]
-                .filter(|(b, _)| *b == orig)
-                .map_or(cell, |(_, v)| v)
+            c.cursor_cache[side].as_ref().map_or(cell, |v| v.cell(orig))
         } else {
             cell
         }
@@ -2028,6 +2035,14 @@ impl Workspace {
             self.submit_compare(CompareAction::Full, ctx);
         }
     }
+    pub fn set_inspecting(&mut self, open: bool) {
+        if let Some(c) = self.comparison.as_mut() {
+            c.inspecting = open;
+        }
+        if let Some(t) = self.active_tab_mut() {
+            t.inspecting = open;
+        }
+    }
     pub fn demand_comparison_view(&mut self, ctx: &egui::Context) {
         self.reconcile_comparison_view();
         if !self.comparison_active()
@@ -2064,7 +2079,7 @@ impl Workspace {
             let range = desired.range;
             let cursor = desired
                 .cursor
-                .filter(|&b| !c.cursor_cache[side].is_some_and(|(old, _)| old == b));
+                .filter(|&b| c.cursor_cache[side].as_ref().is_none_or(|v| v.range != b));
             let count = desired
                 .count
                 .filter(|r| !c.count_cache[side].is_some_and(|(old, _)| old == *r));
@@ -2098,10 +2113,9 @@ impl Workspace {
                                 .map(|r| doc.defined_in(r, control).map(|n| (r, n)))
                                 .transpose()?;
                             let cursor = cursor
-                                .map(|b| {
-                                    let r = ByteRange::from_len(b, 1)?;
+                                .map(|r| {
                                     doc.read_with_control(r, ReadMode::Visible, control)
-                                        .map(|f| (b, View::from_fragments(r, f).cell(b)))
+                                        .map(|f| View::from_fragments(r, f))
                                 })
                                 .transpose()?;
                             Ok((view, count, cursor))
@@ -2511,7 +2525,11 @@ impl Workspace {
             self.compare_copy_permission(&c.view).ok()
         }
     }
-    fn compare_copy_target_in(&self, view: &CompareView, allow_busy: bool) -> Option<EditTarget> {
+    pub(super) fn compare_copy_target_in(
+        &self,
+        view: &CompareView,
+        allow_busy: bool,
+    ) -> Option<EditTarget> {
         if !self.comparison_active()
             || !self.compare_valid()
             || (!allow_busy && self.edit_blocked())
@@ -2620,7 +2638,7 @@ impl Workspace {
             });
     }
     pub(super) fn retire_compare_copy_origin(&mut self) {
-        if !self.grid_copy_pending() {
+        if !self.grid_copy_pending() && self.array_copy.is_none() {
             self.comparison_copy = None
         }
     }
@@ -4237,7 +4255,7 @@ mod tests {
         w.finish_copy(
             target,
             Arc::new(Mutex::new(Some(d))),
-            result,
+            result.map(CopyData::Text),
             Signal::new(),
             &ctx,
         );

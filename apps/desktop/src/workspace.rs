@@ -56,6 +56,19 @@ pub(crate) struct View {
     pub range: ByteRange,
     cells: Vec<Cell>,
 }
+fn cursor_window(
+    byte: u64,
+    bounds: ByteRange,
+    visible: ByteRange,
+    inspect: bool,
+) -> Option<ByteRange> {
+    if byte < bounds.start() || byte >= bounds.end() {
+        return None;
+    }
+    let len = (bounds.end() - byte).min(if inspect { 4 } else { 1 });
+    let r = ByteRange::from_len(byte, len).ok()?;
+    (byte < visible.start() || r.end() > visible.end()).then_some(r)
+}
 impl View {
     fn from_fragments(range: ByteRange, fragments: Vec<Fragment>) -> Self {
         let mut cells = vec![Cell::Pending; range.len() as usize];
@@ -91,7 +104,7 @@ struct Demand {
     version: u64,
     range: ByteRange,
     count: Option<ByteRange>,
-    cursor: Option<u64>,
+    cursor: Option<ByteRange>,
 }
 
 pub(crate) enum ReadFailure {
@@ -142,7 +155,8 @@ pub(crate) struct Tab {
     pub error: Option<ReadFailure>,
     pub invalid: bool,
     count: Option<(ByteRange, u64)>,
-    cursor_value: Option<(u64, Cell)>,
+    cursor_value: Option<View>,
+    inspecting: bool,
     demand: Option<Demand>,
     pub visible_rows: u64,
     pub hex_input: bool,
@@ -179,6 +193,7 @@ impl Tab {
             invalid: false,
             count: None,
             cursor_value: None,
+            inspecting: false,
             demand: None,
             visible_rows: 1,
             hex_input: true,
@@ -230,8 +245,8 @@ impl Tab {
         match self.cell(byte) {
             Cell::Pending => self
                 .cursor_value
-                .filter(|(b, _)| *b == byte)
-                .map_or(Cell::Pending, |(_, value)| value),
+                .as_ref()
+                .map_or(Cell::Pending, |v| v.cell(byte)),
             cell => cell,
         }
     }
@@ -259,10 +274,10 @@ impl Tab {
             .then(|| self.position.selection.map(|s| s.range()))
             .flatten()
     }
-    fn cursor_request(&self, range: ByteRange) -> Option<u64> {
-        self.position.selection.map(|s| s.cursor).filter(|b| {
-            (*b < range.start() || *b >= range.end()) && self.status_cell(*b) == Cell::Pending
-        })
+    fn cursor_request(&self, range: ByteRange) -> Option<ByteRange> {
+        let byte = self.position.selection?.cursor;
+        let r = cursor_window(byte, self.position.bounds, range, self.inspecting)?;
+        (!self.cursor_value.as_ref().is_some_and(|v| v.range == r)).then_some(r)
     }
     fn matches_demand(&self, key: Demand) -> bool {
         // A modal Apply can change the selection/viewport after demand_view
@@ -655,7 +670,7 @@ struct Opening {
 }
 struct ReadResult {
     doc: Document,
-    result: Result<(View, Option<u64>, Option<Cell>), Error>,
+    result: Result<(View, Option<u64>, Option<View>), Error>,
 }
 struct Reading {
     job: Task<ReadResult>,
@@ -775,10 +790,14 @@ enum EditWorkKind {
         completion: bool,
     },
 }
+enum CopyData {
+    Text(String),
+    Snapshot(Vec<u8>),
+}
 enum EditWorkResult {
     Replace(Result<bineditor_tool_core::ReplaceOutcome, bineditor_tool_core::ReplaceFailure>),
     Transfer(Result<TransferReady, Error>),
-    Copy(Result<String, Error>),
+    Copy(Result<CopyData, Error>),
     Published(Result<(), Error>),
     ClipboardReadFailed,
     Created(Result<Document, Error>),
@@ -887,6 +906,7 @@ pub(crate) struct Workspace {
     comparing: Option<Comparing>,
     compare_prompt: Option<ComparePrompt>,
     comparison_copy: Option<CompareCopyOrigin>,
+    array_copy: Option<transfer::ArrayCopy>,
     comparison_reading: Option<CompareReading>,
     next: u64,
     epoch: u64,
@@ -972,7 +992,11 @@ impl Workspace {
         if self.comparison_active() {
             self.compare_interrupt();
         }
-        self.supersede_copy();
+        if self.array_modal() {
+            self.cancel_array()
+        } else {
+            self.supersede_copy()
+        }
         self.retire_replace();
         // Switching away retires unconfirmed results even after a round trip.
         if let Some((_, _, result)) = &mut self.preview_result
@@ -2438,7 +2462,7 @@ impl Workspace {
             job,
             ..
         }) = &self.edit_work
-            && self.copy_target_for_publish() != Some(*target)
+            && (self.copy_target_for_publish() != Some(*target) || !self.array_current())
         {
             job.cancel();
         }
@@ -2479,7 +2503,11 @@ impl Workspace {
             EditWorkKind::Publish { target } => {
                 match joined {
                     Ok(EditWorkResult::Published(Ok(()))) => {
-                        self.success(msg!("已複製 HEX", "Copied HEX"));
+                        self.success(if self.array_copy.is_some() {
+                            msg!("已複製為 C 陣列", "Copied as C array")
+                        } else {
+                            msg!("已複製 HEX", "Copied HEX")
+                        });
                         if !cancelled && let Some(id) = self.paste_after_grid_copy.take() {
                             self.read_field(id, ctx);
                         }
@@ -3071,13 +3099,8 @@ impl Workspace {
                             }
                             _ if t.invalid => {}
                             Ok((view, count, cursor)) if current && !cancelled && !t.invalid => {
-                                if let (Some(byte), Some(cell)) = (reading.key.cursor, cursor) {
-                                    t.cursor_value = Some((byte, cell));
-                                } else if let Some(byte) = t.position.selection.map(|s| s.cursor) {
-                                    let value = view.cell(byte);
-                                    if value != Cell::Pending {
-                                        t.cursor_value = Some((byte, value));
-                                    }
+                                if cursor.is_some() {
+                                    t.cursor_value = cursor;
                                 }
                                 t.view = Some(view);
                                 if let (Some(range), Some(n)) = (reading.key.count, count) {
@@ -3136,17 +3159,18 @@ impl Workspace {
 
         self.poll_edit(ctx);
         self.poll_field(ctx);
-        self.retire_compare_copy_origin();
         if let Some((_, target)) = self.pending_copy
             && !self.edit_blocked()
             && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
             && !self.compare_read_borrowed(target.id)
         {
             self.pending_copy = None;
-            if self.copy_target() == Some(target) {
+            if self.copy_target() == Some(target) && self.array_current() {
                 self.continue_copy(target, ctx);
             }
         }
+        self.retire_array();
+        self.retire_compare_copy_origin();
         // Only a successful publication above can release a dependent paste.
         if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
             self.field_read_failed = true;
@@ -3260,15 +3284,16 @@ impl Workspace {
             return;
         }
         let count = t.count_request();
-        let cursor = t.position.selection.map(|s| s.cursor);
-        // Preserve the actual cursor cell before discarding a scrolled-away view.
-        if let Some(byte) = cursor {
-            let value = t.cell(byte);
-            if matches!(value, Cell::Gap | Cell::Data(_)) {
-                t.cursor_value = Some((byte, value));
-            } else if t.cursor_value.is_some_and(|(b, _)| b != byte) {
-                t.cursor_value = None;
-            }
+        // Keep a bounded cursor window when scrolling the visible rows away.
+        if let Some(byte) = t.position.selection.map(|s| s.cursor)
+            && let Some(r) = cursor_window(byte, t.position.bounds, range, t.inspecting)
+            && t.cursor_value.as_ref().is_none_or(|v| v.range != r)
+            && (r.start()..r.end()).all(|b| t.status_cell(b) != Cell::Pending)
+        {
+            t.cursor_value = Some(View {
+                range: r,
+                cells: (r.start()..r.end()).map(|b| t.status_cell(b)).collect(),
+            });
         }
         let cursor = t.cursor_request(range);
         let id = t.id;
@@ -3324,10 +3349,9 @@ impl Workspace {
                         .transpose()?;
                     let cursor = key
                         .cursor
-                        .map(|byte| {
-                            let range = ByteRange::from_len(byte, 1)?;
+                        .map(|range| {
                             let fragments = doc.read_with_control(range, ReadMode::Visible, c)?;
-                            Ok(View::from_fragments(range, fragments).cell(byte))
+                            Ok(View::from_fragments(range, fragments))
                         })
                         .transpose()?;
                     Ok((view, count, cursor))
@@ -3497,7 +3521,8 @@ impl Workspace {
     fn edit_name(&self, w: &EditWork) -> &'static str {
         let l = self.lang;
         match &w.kind {
-            EditWorkKind::Copy { .. } => l.text("複製 HEX", "Copy HEX"),
+            EditWorkKind::Copy { .. } => self.copy_label(),
+            EditWorkKind::Publish { .. } if self.array_copy.is_some() => self.copy_label(),
             EditWorkKind::Publish { .. } => l.text("寫入剪貼簿", "Write clipboard"),
             EditWorkKind::Transfer { kind, .. } => kind.label(l),
             EditWorkKind::Create { .. } => l.text("新增 BIN", "New BIN"),
@@ -3594,11 +3619,7 @@ impl Workspace {
         {
             labels.push((
                 id,
-                format!(
-                    "{} · {}",
-                    l.text("複製 HEX", "Copy HEX"),
-                    self.tab_label(target.id)
-                ),
+                format!("{} · {}", self.copy_label(), self.tab_label(target.id)),
             ));
             cancel = true;
         }
@@ -8066,6 +8087,172 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn array_limit_and_delivery() {
+        let temp = Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let n = 1 << 20;
+        let mut data = (0..=n).map(|i| i as u8).collect::<Vec<_>>();
+        data[0] = 0xe1;
+        data[n / 2] = 0x7c;
+        data[n - 1] = 0x3a;
+        data[n] = 0x5d;
+        open(
+            &mut w,
+            temp.file("selection.bin", &data),
+            OpenOptions::default(),
+            &ctx,
+        );
+        w.test_clipboard(Some("KEEP"), false);
+        for len in [n + 1, n] {
+            w.active_tab_mut().unwrap().position.choose_selection(
+                Selection {
+                    anchor: len as u64 - 1,
+                    cursor: 0,
+                },
+                1,
+            );
+            w.prepare_array(&ctx);
+            if len > n {
+                assert!(!w.grid_copy_pending() && !w.array_modal());
+                assert_eq!(w.clipboard_text().as_deref(), Some("KEEP"));
+                continue;
+            }
+            pump(&mut w, &ctx, |w| w.array_preview().is_some());
+            assert_eq!(w.clipboard_writes_for_test(), 0);
+            w.confirm_array(&ctx);
+            pump(&mut w, &ctx, |w| !w.grid_copy_pending());
+        }
+        assert_eq!(w.clipboard_writes_for_test(), 1);
+        let text = w.clipboard_text().unwrap();
+        let body = text
+            .strip_prefix("const unsigned char data[] = {\n")
+            .unwrap()
+            .strip_suffix("\n};")
+            .unwrap();
+        let mut rows = body.split(",\n");
+        for row in data[..n].chunks(16) {
+            let line = rows.next().unwrap().strip_prefix("    ").unwrap();
+            let mut items = line.split(", ");
+            for b in row {
+                assert_eq!(items.next().unwrap(), format!("0x{b:02X}"));
+            }
+            assert!(items.next().is_none());
+        }
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn array_borrow_cancel_reselect_and_newer_write() {
+        let ctx = egui::Context::default();
+        let temp = Temp::new();
+        let mut w = Workspace::default();
+        open(
+            &mut w,
+            temp.file("bytes.bin", &[0, 255]),
+            OpenOptions {
+                read_only: true,
+                ..Default::default()
+            },
+            &ctx,
+        );
+        view(&mut w, &ctx, 1);
+        w.test_clipboard(Some("KEEP"), false);
+        for case in 0..5 {
+            let release = w.hold_visible_read_for_test(&ctx).0;
+            w.prepare_array(&ctx);
+            assert!(w.pending_copy.is_some());
+            if case == 0 {
+                w.cancel_array();
+            }
+            release.send(()).unwrap();
+            pump(&mut w, &ctx, |w| {
+                w.reading.is_none() && !w.grid_copy_pending()
+            });
+            if case == 0 {
+                continue;
+            }
+            assert_eq!(w.array_preview().unwrap().1, &[0]);
+            assert_eq!(w.clipboard_text().as_deref(), Some("KEEP"));
+            if case == 1 {
+                let p = &mut w.active_tab_mut().unwrap().position;
+                p.choose(1, false, 1);
+                p.choose(0, false, 1);
+            }
+            if case == 2 {
+                w.cancel_array();
+                continue;
+            }
+            w.confirm_array(&ctx);
+            if case == 3 {
+                w.write_field("NEW".into(), &ctx);
+            }
+            pump(&mut w, &ctx, |w| {
+                !w.grid_copy_pending() && !w.field_clipboard_busy()
+            });
+            if case == 3 {
+                assert_eq!(w.clipboard_text().as_deref(), Some("NEW"));
+                w.test_clipboard(Some("KEEP"), false);
+            }
+        }
+        assert_eq!(
+            w.clipboard_text().as_deref(),
+            Some("const unsigned char data[] = {0x00};")
+        );
+        assert_eq!(w.clipboard_writes_for_test(), 2);
+    }
+
+    #[test]
+    #[ignore = "physical paged BIN above the editing limit"]
+    fn array_paged_snapshot_rechecked_before_publication() {
+        use std::io::{Seek, SeekFrom, Write};
+        let ctx = egui::Context::default();
+        let temp = Temp::new();
+        let mut w = Workspace::default();
+        let path = temp.file("paged.bin", &[]);
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(EDIT_LIMIT + 1).unwrap();
+        let start = 1048575;
+        file.seek(SeekFrom::Start(start)).unwrap();
+        file.write_all(&[0x12, 0x34, 0x56, 0x78]).unwrap();
+        drop(file);
+        open(&mut w, path.clone(), OpenOptions::default(), &ctx);
+        w.set_inspecting(true);
+        let p = &mut w.active_tab_mut().unwrap().position;
+        p.unit = AddressUnit::FourBytes;
+        p.choose_selection(
+            Selection {
+                anchor: start + 3,
+                cursor: start,
+            },
+            1,
+        );
+        for top in [start / 16, 0] {
+            w.active_tab_mut().unwrap().position.top = top;
+            view(&mut w, &ctx, 1);
+            let t = w.active_tab().unwrap();
+            for (i, b) in [0x12, 0x34, 0x56, 0x78].into_iter().enumerate() {
+                assert_eq!(t.status_cell(start + i as u64), Cell::Data(b));
+            }
+            w.demand_view(1, &ctx);
+            assert!(w.reading.is_none());
+        }
+        w.test_clipboard(Some("KEEP"), false);
+        w.prepare_array(&ctx);
+        pump(&mut w, &ctx, |w| w.array_preview().is_some());
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start(start + 1)).unwrap();
+        file.write_all(&[0x99]).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        w.confirm_array(&ctx);
+        pump(&mut w, &ctx, |w| !w.grid_copy_pending());
+        assert!(w.active_tab().unwrap().invalid);
+        assert_eq!(w.clipboard_writes_for_test(), 0);
+        assert_eq!(w.clipboard_text().as_deref(), Some("KEEP"));
+    }
+    #[test]
     fn transfer_copy_survives_closing_another_tab() {
         let ctx = egui::Context::default();
         for (dirty, reading, discard, late) in [
@@ -8607,7 +8794,10 @@ pub(crate) mod tests {
             };
             let t = w.active_tab_mut().unwrap();
             t.demand = Some(key);
-            t.cursor_value = Some((0, Cell::Data(3)));
+            t.cursor_value = Some(View {
+                range: ByteRange::from_len(0, 1).unwrap(),
+                cells: vec![Cell::Data(3)],
+            });
             let doc = t.doc.take().unwrap();
             let (release, wait) = mpsc::channel();
             w.reading = Some(Reading {
