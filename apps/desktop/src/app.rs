@@ -5231,6 +5231,14 @@ mod tests {
         h.app.ws.test_clipboard(Some(initial_clipboard), false);
         for side in ["A", "B"] {
             h.click(side);
+            h.key(Key::E, EditUi::ctrl(), None);
+            assert!(h.app.output_modal());
+            assert_eq!(
+                h.app.ws.export_key().unwrap().tab,
+                if side == "A" { b } else { a }
+            );
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(h.app.ws.comparison_active() && !h.app.modal());
             for key in [
                 Key::V,
                 Key::H,
@@ -5240,7 +5248,6 @@ mod tests {
                 Key::Y,
                 Key::X,
                 Key::S,
-                Key::E,
                 Key::F2,
             ] {
                 h.key(key, EditUi::ctrl(), None);
