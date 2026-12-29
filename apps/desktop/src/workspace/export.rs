@@ -15,6 +15,24 @@ pub(crate) struct Key {
     selection: u64,
     pub range: ByteRange,
     external: u64,
+    pub comparison: Option<ComparisonOrigin>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ComparisonOrigin {
+    page: u64,
+    revision: u64,
+    freshness: u64,
+    active: usize,
+    other: u64,
+    other_external: u64,
+    bases: [u64; 2],
+    pub side: usize,
+    pub aligned: ByteRange,
+}
+impl Key {
+    pub(super) fn related(self, close: Close) -> bool {
+        !matches!(close, Close::Page(id) if id != self.tab && !self.comparison.is_some_and(|c| id == c.page || id == c.other))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Spec {
@@ -137,7 +155,10 @@ impl Running {
         self.job.signal.since.elapsed()
     }
     pub fn related(&self, c: Close) -> bool {
-        !matches!(c,Close::Page(id) if self.target()!=Some(id))
+        self.key.map_or_else(
+            || !matches!(c,Close::Page(id) if self.target()!=Some(id)),
+            |k| k.related(c),
+        )
     }
     pub fn cancel(&self) {
         if self.preview {
@@ -251,11 +272,17 @@ fn summary(r: &disk::Report) -> Message {
 }
 impl Workspace {
     pub fn export_checking(&self, key: Key) -> bool {
+        if key.comparison.is_some() {
+            return self.comparison_rechecking();
+        }
         self.active_tab().is_some_and(|t| {
             t.id == key.tab && t.core_id == key.core && t.checking_capacity() && !t.invalid
         })
     }
     pub fn export_key(&self) -> Option<Key> {
+        if self.comparison_active() {
+            return self.export_side(self.comparison()?.view.side);
+        }
         let t = self.active_tab()?;
         if t.invalid
             || t.error.is_some()
@@ -279,7 +306,86 @@ impl Workspace {
             selection: t.position.selection_revision(),
             range,
             external: t.external_epoch,
+            comparison: None,
         })
+    }
+
+    pub fn export_side(&self, side: usize) -> Option<Key> {
+        if !self.comparison_active() || !self.compare_valid() || self.comparison_rechecking() {
+            return None;
+        }
+        self.comparison_origin(side)
+    }
+
+    // The round owns both source keys (including document versions).
+    // A focus check can retire permission without changing this selection.
+    fn comparison_origin(&self, side: usize) -> Option<Key> {
+        let c = self.comparison()?;
+        let aligned = c.view.selection_for(side)?.range();
+        let range = c.keys[side].original_range(aligned)?;
+        let source = |i: usize| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == c.pair.ids[i] && !t.invalid && t.error.is_none())
+        };
+        let t = source(side)?;
+        let other = source(1 - side)?;
+        if self.output.disabled
+            || t.defined == 0
+            || self.compare_defined(side, aligned) == Some(0)
+            || range.len() == 1
+                && matches!(
+                    self.compare_cell(side, aligned.start()),
+                    Cell::Gap | Cell::Outside
+                )
+        {
+            return None;
+        }
+        Some(Key {
+            tab: t.id,
+            core: t.core_id,
+            version: t.version,
+            activation: self.tab_revision,
+            selection: c.view.selection_epoch,
+            range,
+            external: t.external_epoch,
+            comparison: Some(ComparisonOrigin {
+                page: c.page_id,
+                revision: c.revision(),
+                freshness: c.gesture_freshness(),
+                active: c.view.side,
+                other: other.id,
+                other_external: other.external_epoch,
+                bases: c.pair.bases,
+                side,
+                aligned,
+            }),
+        })
+    }
+    pub fn refresh_draft(&self, mut key: Key) -> Option<Key> {
+        if let Some(ref mut origin) = key.comparison {
+            if !self.comparison_active() || !self.compare_round_valid() {
+                return None;
+            }
+            origin.freshness = self.comparison()?.gesture_freshness();
+            if self.comparison_origin(origin.side) != Some(key) {
+                return None;
+            }
+        }
+        Some(key)
+    }
+    pub fn current_export(&self, key: Key) -> bool {
+        key.comparison
+            .map_or_else(|| self.export_key(), |c| self.export_side(c.side))
+            == Some(key)
+    }
+    pub fn export_tab(&self, key: Key) -> Option<&Tab> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == key.tab && t.core_id == key.core)
+    }
+    pub(super) fn export_borrowed(&self, key: Key) -> bool {
+        self.export_tab(key).is_some_and(|t| t.doc.is_none())
     }
     pub fn answer_output(&mut self, id: u64, yes: bool) {
         if let Some(r) = &self.output.running {
@@ -288,7 +394,12 @@ impl Workspace {
                 let q = m.prompt.take().unwrap();
                 let _ = q.answer.send(
                     yes && r.save.map_or_else(
-                        || r.key == self.export_key(),
+                        || {
+                            r.key.map_or_else(
+                                || self.export_key().is_none(),
+                                |k| self.current_export(k),
+                            )
+                        },
                         |k| self.tabs.iter().any(|t| k.matches(t)),
                     ),
                 );
@@ -348,10 +459,10 @@ impl Workspace {
         }
     }
     pub fn preview_export(&mut self, s: Spec, replace: Option<u64>, ctx: &egui::Context) {
-        if self.edit_blocked() || self.waiting_full() || self.export_key() != Some(s.key) {
+        if self.edit_blocked() || self.waiting_full() || !self.current_export(s.key) {
             return;
         }
-        if self.open_incumbent() || self.active_tab().is_some_and(|t| t.doc.is_none()) {
+        if self.open_incumbent() || self.export_borrowed(s.key) {
             if replace.is_some() && (replace != self.incumbent() || !self.can_replace()) {
                 return;
             }
@@ -368,11 +479,11 @@ impl Workspace {
         self.start_export_preview(s, ctx)
     }
     pub(super) fn start_export_preview(&mut self, s: Spec, ctx: &egui::Context) {
-        if self.export_key() != Some(s.key) {
+        if !self.current_export(s.key) {
             self.stale_export();
             return;
         }
-        let Some(doc) = self.active_tab().and_then(|t| t.doc.as_ref()) else {
+        let Some(doc) = self.export_tab(s.key).and_then(|t| t.doc.as_ref()) else {
             self.stale_export();
             return;
         };
@@ -446,11 +557,19 @@ impl Workspace {
         let Some((old, plan)) = self.output.ready.take() else {
             return;
         };
-        if old != *s || !self.large_available() || self.export_key() != Some(s.key) {
+        if old != *s || !self.current_export(s.key) {
             self.stale_export();
             return;
         }
-        let Some(doc) = self.active_tab().and_then(|t| t.doc.as_ref()) else {
+        if self.export_borrowed(s.key) || self.open_incumbent() {
+            self.preview_export(old, None, ctx);
+            return;
+        }
+        if !self.large_available() {
+            self.stale_export();
+            return;
+        }
+        let Some(doc) = self.export_tab(s.key).and_then(|t| t.doc.as_ref()) else {
             self.stale_export();
             return;
         };
@@ -548,7 +667,7 @@ impl Workspace {
             action: Action::Export(s),
             ..
         }) = &self.queued
-            && self.export_key() != Some(s.key)
+            && !self.current_export(s.key)
         {
             self.queued = None;
             self.stale_export();
@@ -557,7 +676,7 @@ impl Workspace {
             return;
         };
         if let Some(key) = w.key {
-            let stale = self.export_key() != Some(key);
+            let stale = !self.current_export(key);
             if self.tabs.iter().any(|t| t.id == key.tab && t.invalid)
                 || stale && (w.preview || w.monitor.lock().unwrap().prompt.is_some())
             {
@@ -569,7 +688,8 @@ impl Workspace {
         }
         let w = self.output.running.take().unwrap();
         let cancelled = w.job.signal.cancelled();
-        let target = w.target();
+        let closing_related = self.closing.is_some_and(|c| w.related(c));
+        let prompt_related = self.close_prompt.is_some_and(|c| w.related(c));
         let done = w.job.join.join();
         let mut failed = true;
         let mut invalid = false;
@@ -630,7 +750,7 @@ impl Workspace {
             Ok(Err(e)) => self.unseen_transfer_failure(problem(&w.path, &e)),
             Ok(Ok(Done::Error(e, _))) => self.unseen_transfer_failure(e),
             Ok(Ok(Done::Preview(s, p))) => {
-                if !cancelled && self.export_key() == Some(s.key) {
+                if !cancelled && self.current_export(s.key) {
                     self.output.ready = Some((s, *p));
                     failed = false
                 } else if !cancelled {
@@ -708,16 +828,10 @@ impl Workspace {
             }
         }
         if failed || invalid {
-            if self
-                .closing
-                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=target))
-            {
+            if closing_related {
                 self.closing = None
             }
-            if self
-                .close_prompt
-                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=target))
-            {
+            if prompt_related {
                 self.close_prompt = None
             }
         }

@@ -218,11 +218,11 @@ or cancelled work returns no partial page. Results do not hold editable data
 snapshots. Metadata checks cannot guarantee atomic snapshots of external files.
 The Desktop comparison page selects two open documents, supports synchronized side-by-side or stacked views, a 200-range difference list, previous/next difference navigation, and independent per-side HEX search and copy. It remains read-only; returning to editing preserves the documents. See the [Desktop guide](docs/desktop/USER_GUIDE.md#read-only-comparison).
 
-Use **File → Export selection** (Ctrl+E) on regular or read-only tabs to export the current bytes as BIN or Intel HEX. Preview the mapping and gaps before confirming. This keeps unsaved edits and history intact. See [Export and recovery](docs/desktop/USER_GUIDE.md#export-and-recovery).
+Use **File → Export selection** (Ctrl+E) on regular, read-only or comparison tabs to export the current bytes as BIN or Intel HEX. In a comparison, confirm which side to export. Preview the mapping and gaps before confirming. This keeps unsaved edits and history intact. See [Export and recovery](docs/desktop/USER_GUIDE.md#export-and-recovery).
 
 ## Limitations
 
-Grid cut, comparison export, persistent settings,
+Grid cut, persistent settings,
 help and packaging are unavailable. Tabs and settings do not persist between sessions. Native dialog behavior depends on the
 platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.

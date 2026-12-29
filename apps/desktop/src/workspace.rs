@@ -2797,7 +2797,7 @@ impl Workspace {
         {
             self.queued = None
         }
-        if matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if !matches!(which,Close::Page(id) if id!=s.key.tab))
+        if matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if s.key.related(which))
         {
             self.queued = None;
         }
@@ -3187,7 +3187,7 @@ impl Workspace {
             && !self.closing()
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
-            && !matches!(&self.queued,Some(Waiting{action:Action::Export(_),..}) if self.active_tab().is_some_and(|t|t.doc.is_none()))
+            && !matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if self.export_borrowed(s.key))
             && self.compare_can_start_waiter()
             && let Some(r) = self.queued.take()
         {

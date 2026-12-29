@@ -708,6 +708,7 @@ impl App {
                     self.ws.compare_search_step(back, ctx);
                 }
             }
+            Command::Export => self.begin_export(),
             Command::Copy => {
                 self.ws.copy(ctx);
                 self.focus_grid = true;
@@ -976,6 +977,7 @@ impl App {
                 (Key::G, true, false, false) => Some(Command::Jump),
                 (Key::G, true, true, false) => Some(Command::Range),
                 (Key::A, true, false, false) if grid => Some(Command::All),
+                (Key::E, true, false, false) if !tab_transition && !field => Some(Command::Export),
                 (Key::C, true, false, false) if grid => Some(Command::Copy),
                 (Key::F10, false, true, false) | (Key::Menu, false, false, false)
                     if grid && !field =>
@@ -1004,7 +1006,13 @@ impl App {
             if action.is_some() {
                 if matches!(
                     action,
-                    Some(Command::All | Command::Copy | Command::Context | Command::Move(..))
+                    Some(
+                        Command::All
+                            | Command::Copy
+                            | Command::Export
+                            | Command::Context
+                            | Command::Move(..)
+                    )
                 ) {
                     // Even a boundary key revokes older pointer ownership.
                     // Context opens with a fresh token; it is not a navigation
@@ -1046,6 +1054,7 @@ impl App {
             && self.ws.active == Some(id)
             && !self.modal()
             && !self.ime
+            && (command != Command::Export || !self.compare_search_has_focus(ctx))
             && !egui::Popup::is_any_open(ctx)
             && self.ws.comparison().is_some_and(|c| {
                 c.view.side == side && c.revision() == revision && c.view.manual_epoch == manual
@@ -1416,6 +1425,11 @@ impl App {
             let view = &self.ws.comparison().unwrap().view;
             let context_side = menu.scope.side;
             let response = &output.responses[context_side];
+            let export_hit = match menu.hit {
+                Some(ContextHit::InUnion(byte)) => Some(byte),
+                Some(ContextHit::Outside(_)) => None,
+                None => view.cursor,
+            };
             let spatial_copy = !matches!(menu.hit, Some(ContextHit::Outside(_)));
             let popup = egui::Popup::menu(response)
                 .id(menu.id)
@@ -1468,6 +1482,13 @@ impl App {
                             l.text("複製 HEX", "Copy HEX"),
                             Command::Copy,
                             spatial_copy && self.ws.compare_copy_available(view),
+                        ),
+                        (
+                            export::label(l),
+                            Command::Export,
+                            export_hit.is_some_and(|b| {
+                                matches!(self.ws.compare_cell(context_side, b), Cell::Data(_))
+                            }) && self.ws.export_key().is_some(),
                         ),
                         (
                             l.text("上一差異", "Previous difference"),

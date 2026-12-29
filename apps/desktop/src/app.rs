@@ -1645,8 +1645,8 @@ impl App {
                         })
                         .inner
                         .on_disabled_hover_text(lang.text(
-                            "請在一般或唯讀分頁選取有效資料",
-                            "Select available data on a regular or read-only tab",
+                            "請在目前分頁或比較作用側選取有效資料",
+                            "Select available data on this tab or the active comparison side",
                         ))
                         .clicked()
                     {
@@ -4073,6 +4073,151 @@ mod tests {
     }
     // All fixtures synthetic. These tests derive values from the fixture,
     // not from product hit or clipboard permission code.
+    // Source probes can outlive the last visible read. Wait for the
+    // operation's actual precondition before sending the first gesture.
+    fn wait_for_source_data(h: &mut EditUi, ready: impl Fn(&EditUi) -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready(h) {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end, "source not ready");
+        }
+    }
+    #[test]
+    fn comparison_export_side_uses_original_offsets_and_current_bytes() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1120., 820.);
+        for dir in ["a", "b"] {
+            std::fs::create_dir(h.temp.0.join(dir)).unwrap();
+        }
+        let a = h.open("a/source.bin", &[0x11, 0x4C, 0x51, 0x22], false);
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose(2, false, 1);
+        assert!(h.app.ws.overwrite(2, 0x50, 0));
+        let b = h.open("b/source.bin", &[0x88, 0x99, 0x4E, 0x4F, 0x66], true);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0x1003, 0x1002],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        comparison_gesture_idle(&mut h);
+        let v = &mut h.app.ws.comparison.as_mut().unwrap().view;
+        v.unit = AddressUnit::FourBytes;
+        for side in [1, 0] {
+            v.set_side(side);
+            v.choose_range(ByteRange::new(0x1004, 0x1006).unwrap());
+        }
+        let original = v.selection;
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        wait_for_source_data(&mut h, |h| h.app.ws.export_side(1).is_some());
+        for (side, start, name, record) in [
+            (0, "", "from-a", ":020001004C5061"),
+            (1, "", "from-b", ":020002004E4F5F"),
+            (1, "0", "zero", ":020000004E4F61"),
+        ] {
+            h.key(Key::E, EditUi::ctrl(), None);
+            assert!(h.app.output_modal());
+            h.app.export.choose(h.temp.0.clone());
+            h.frame(vec![]);
+            h.frame(vec![]);
+            if side == 1 {
+                h.click("Export B");
+            }
+            h.click("Intel HEX");
+            h.app.export.filename(name);
+            h.app.export.mapping(start, "FF");
+            h.click("Preview");
+            wait_reload_button(&mut h, "Confirm export");
+            let dest = h.temp.0.join(name);
+            assert!(!dest.exists());
+            assert_eq!(
+                h.app.ws.output.ready.as_ref().unwrap().0.key.tab,
+                [a, b][side]
+            );
+            h.click("Confirm export");
+            comparison_gesture_idle(&mut h);
+            let text = std::fs::read_to_string(dest).unwrap();
+            let lines: Vec<_> = text.lines().collect();
+            assert!(lines.contains(&record), "{text}");
+            assert_eq!(lines.last(), Some(&":00000001FF"));
+            let view = &h.app.ws.comparison().unwrap().view;
+            assert_eq!((view.side, view.selection), (0, original));
+            assert!(h.app.ws.tabs[0].modified());
+            assert!(
+                h.ctx
+                    .memory(|m| m.has_focus(crate::compare_grid::grid_id(0)))
+            );
+        }
+        assert_eq!(
+            std::fs::read(h.temp.0.join("a/source.bin")).unwrap(),
+            [0x11, 0x4C, 0x51, 0x22]
+        );
+    }
+
+    #[test]
+    fn comparison_export_context_and_file_use_grid_selection() {
+        for route in 0..5 {
+            let mut h = ordered_bytes_pair();
+            wait_for_source_data(&mut h, |h| h.app.ws.export_side(1).is_some());
+            let side = usize::from(route < 2);
+            let out = h.frame(vec![]);
+            if side == 1 {
+                let from = find_text(&out, "4F").unwrap();
+                let to = find_text(&out, "4B").unwrap();
+                let primary = |p, down| {
+                    ordered_button(p, down, egui::PointerButton::Primary, Modifiers::NONE)
+                };
+                h.frame(vec![egui::Event::PointerMoved(from), primary(from, true)]);
+                h.frame(vec![egui::Event::PointerMoved(
+                    find_text(&out, "4D").unwrap(),
+                )]);
+                h.frame(vec![egui::Event::PointerMoved(to)]);
+                h.frame(vec![primary(to, false)]);
+                assert_eq!(
+                    h.app.ws.export_key().unwrap().range,
+                    ByteRange::new(0, 3).unwrap(),
+                    "drag route {route}"
+                );
+                let p = find_text(&out, "4E").unwrap();
+                let secondary =
+                    |down| ordered_button(p, down, egui::PointerButton::Secondary, Modifiers::NONE);
+                let mut events = vec![egui::Event::PointerMoved(p), secondary(true)];
+                if route == 1 {
+                    h.frame(std::mem::take(&mut events));
+                }
+                events.extend([secondary(false), egui::Event::PointerMoved(to)]);
+                h.frame(events);
+            } else {
+                h.app.ws.comparison.as_mut().unwrap().view.stacked = true;
+                h.frame(vec![]);
+                h.key(Key::A, EditUi::ctrl(), None);
+                match route {
+                    2 => h.key(Key::Menu, Modifiers::NONE, None),
+                    3 => h.key(Key::F10, Modifiers::SHIFT, None),
+                    _ => h.click("File"),
+                }
+            }
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h.click(export::label(Lang::En));
+            assert!(h.app.output_modal(), "route {route}");
+            let k = h.app.ws.export_key().unwrap();
+            assert_eq!(k.comparison.unwrap().side, side);
+            assert_eq!(k.range, ByteRange::new(0, 3).unwrap());
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(h.app.ws.comparison_active() && !h.app.output_modal());
+        }
+    }
+
     fn ordered_bytes_pair() -> EditUi {
         let mut h = EditUi::new();
         h.screen = egui::vec2(1060., 640.);
@@ -5093,10 +5238,19 @@ mod tests {
         h.key(Key::F7, Modifiers::NONE, None);
         assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(4));
         let initial_history = h.app.ws.history_summary();
+        wait_for_source_data(&mut h, |h| h.app.ws.export_key().is_some());
         let initial_clipboard = "91";
         h.app.ws.test_clipboard(Some(initial_clipboard), false);
         for side in ["A", "B"] {
             h.click(side);
+            h.key(Key::E, EditUi::ctrl(), None);
+            assert!(h.app.output_modal());
+            assert_eq!(
+                h.app.ws.export_key().unwrap().tab,
+                if side == "A" { b } else { a }
+            );
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(h.app.ws.comparison_active() && !h.app.modal());
             for key in [
                 Key::V,
                 Key::H,
@@ -5106,7 +5260,6 @@ mod tests {
                 Key::Y,
                 Key::X,
                 Key::S,
-                Key::E,
                 Key::F2,
             ] {
                 h.key(key, EditUi::ctrl(), None);
@@ -8875,6 +9028,7 @@ let mono=FontId::monospace(14.0);
             if capacity {
                 h.app.ws.active_tab_mut().unwrap().permission = Permission::CapacityReadOnly;
             }
+            wait_for_source_data(&mut h, |h| h.tab().cell(0) == Cell::Data(0x5a));
             h.key(Key::F, EditUi::ctrl(), None);
             h.frame(vec![egui::Event::Text("5A".into())]);
             h.frame(vec![]);
