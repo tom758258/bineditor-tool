@@ -69,6 +69,14 @@ impl Control for CancelOnly<'_> {
     }
 }
 impl SearchSource {
+    pub(super) fn starts(&self) -> &[crate::StartRecord] {
+        match &self.data {
+            Data::Sparse(s) => s.starts().records(),
+            Data::Edited(s) => s.starts().records(),
+            _ => &[],
+        }
+    }
+
     pub(super) fn file_info(&self) -> Option<&SourceInfo> {
         if let Data::File(info) = &self.data {
             Some(info)

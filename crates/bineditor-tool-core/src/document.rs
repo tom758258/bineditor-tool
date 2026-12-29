@@ -1,5 +1,7 @@
 #[path = "compare.rs"]
 mod compare;
+#[path = "output.rs"]
+pub mod output;
 pub use compare::{
     COMPARISON_PAGE, CompareDirection, CompareFailure, CompareFailureKind, CompareIssue,
     ComparePage, CompareSide, CompareSource, CompareSourceInfo, Comparison, cells_differ, compare,
