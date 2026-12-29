@@ -124,6 +124,10 @@ impl Workspace {
         ctx.request_repaint();
     }
     pub(super) fn poll_checks(&mut self, ctx: &egui::Context) {
+        #[cfg(test)]
+        if self.hold_source_checks {
+            return;
+        }
         if self
             .checks
             .running

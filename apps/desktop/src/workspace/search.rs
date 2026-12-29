@@ -228,7 +228,14 @@ impl Tab {
             s.interrupt();
         }
     }
+    // Suspend interaction without retiring an unchanged list or in-flight search.
+    pub fn search_ready(&self) -> bool {
+        !self.invalid && !self.checking_capacity()
+    }
     pub fn locate(&mut self, range: ByteRange) {
+        if !self.search_ready() {
+            return;
+        }
         self.search.interrupt();
         self.show_match(range);
     }
@@ -438,7 +445,7 @@ impl Workspace {
         self.retire_search();
         let t = self.active_tab_mut()?;
         t.observe_position();
-        if t.invalid || t.search.stale {
+        if !t.search_ready() || t.search.stale {
             return None;
         }
         let q = Query {

@@ -8426,6 +8426,80 @@ let mono=FontId::monospace(14.0);
         h.frame(vec![]);
     }
     #[test]
+    fn search_results_during_source_check() {
+        for capacity in [true, false] {
+            let mut h = EditUi::new();
+            let id = h.open("matches.bin", &[0x5a; 140], true);
+            if capacity {
+                h.app.ws.active_tab_mut().unwrap().permission = Permission::CapacityReadOnly;
+            }
+            h.key(Key::F, EditUi::ctrl(), None);
+            h.frame(vec![egui::Event::Text("5A".into())]);
+            h.frame(vec![]);
+            h.click("List all");
+            phase3b_wait(&mut h, |h| !h.app.ws.busy());
+            h.frame(vec![]);
+            let row = "0x3   (";
+            let pos = status_readable_line(&h.frame(vec![]), row).unwrap();
+            let more = find_text(&h.frame(vec![]), "More").unwrap();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            h.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            h.app.ws.hold_source_checks = true;
+            h.frame_with_focus(vec![], false);
+            h.frame(vec![button(false)]);
+            assert!(h.tab().search.hit.is_none());
+            let visible = status_readable_line(&h.frame(vec![]), row).is_some();
+            status_click(&mut h, pos);
+            eprintln!(
+                "capacity={capacity} waiting visible={visible} hit={:?}",
+                h.tab().search.hit
+            );
+            assert_eq!(h.tab().search.hit.is_none(), capacity);
+            assert_ne!(visible, capacity);
+            if capacity {
+                let t = h.app.ws.active_tab_mut().unwrap();
+                t.locate(ByteRange::from_len(3, 1).unwrap());
+                assert!(t.search.hit.is_none());
+                h.key(Key::F3, Modifiers::NONE, None);
+                assert!(!h.app.ws.searching());
+                status_click(&mut h, more);
+                assert!(!h.app.ws.searching());
+                assert_eq!(h.tab().search.list.as_ref().unwrap().offset, 0);
+            }
+            h.app.ws.hold_source_checks = false;
+            phase3b_wait(&mut h, |h| h.tab().cell(0) == Cell::Data(0x5a));
+            let pos = status_readable_line(&h.frame(vec![]), row).unwrap();
+            status_click(&mut h, pos);
+            assert_eq!(h.tab().search.hit.unwrap().start(), 3);
+            h.click("More");
+            phase3b_wait(&mut h, |h| !h.app.ws.busy());
+            assert_eq!(h.tab().search.list.as_ref().unwrap().offset, 128);
+            let old_row = status_readable_line(&h.frame(vec![]), "0x81   (").unwrap();
+            let prior = h.tab().position.selection.map(|s| s.cursor);
+            h.frame_with_focus(vec![], false);
+            h.app.ws.hold_source_checks = true;
+            std::fs::write(h.tab().path.as_ref().unwrap(), [0x91]).unwrap();
+            h.frame(vec![]);
+            status_click(&mut h, old_row);
+            if capacity {
+                assert_eq!(h.tab().position.selection.map(|s| s.cursor), prior);
+            }
+            h.app.ws.hold_source_checks = false;
+            wait_reload_button(&mut h, "Reload");
+            assert_eq!(h.tab().search.list.is_none(), capacity);
+            h.click("Reload");
+            phase3b_wait(&mut h, |h| h.tab().cell(0) == Cell::Data(0x91));
+            assert_eq!(h.tab().id, id);
+            assert_eq!(h.tab().cell(0), Cell::Data(0x91));
+            assert!(h.tab().search.list.is_none() && h.tab().search.hit.is_none());
+        }
+    }
+    #[test]
     fn external_focus_reload_back_and_retry() {
         for lang in [Lang::En, Lang::Zh] {
             let mut h = EditUi::new();

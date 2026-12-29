@@ -867,6 +867,8 @@ impl UnseenTransferError {
 #[derive(Default)]
 pub(crate) struct Workspace {
     checks: external::Checks,
+    #[cfg(test)]
+    pub hold_source_checks: bool,
     reloading: Option<DocumentId>,
     pub reload_prompt: Option<OpenRequest>,
     pub(crate) lang: Lang,
