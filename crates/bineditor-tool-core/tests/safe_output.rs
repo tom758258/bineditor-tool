@@ -70,7 +70,14 @@ fn request(d: &Document, intent: Intent, verify: bool) -> Request {
         .unwrap()
         .plan(&mut |_| false)
         .unwrap();
-    Request::new(p, intent, Options { verify })
+    Request::new(
+        p,
+        intent,
+        Options {
+            verify,
+            backup: false,
+        },
+    )
 }
 struct Yes;
 impl safe::Observer for Yes {

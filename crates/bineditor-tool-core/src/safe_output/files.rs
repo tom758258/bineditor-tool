@@ -197,16 +197,19 @@ impl Folder {
         }
         Ok(())
     }
-    pub fn space(&self, len: u64) -> Result<()> {
+    pub fn space(&self, sizes: &[u64]) -> Result<()> {
         let (unit, blocks) = os::space(&self.dir, &self.path)?;
-        capacity(len, unit, blocks)
+        capacity(sizes, unit, blocks)
     }
 }
-pub(super) fn capacity(len: u64, unit: u64, blocks: u64) -> Result<()> {
-    if unit == 0
-        || len.div_ceil(unit).checked_mul(unit).ok_or(Problem::Space)?
-            > blocks.checked_mul(unit).ok_or(Problem::Space)?
-    {
+pub(super) fn capacity(sizes: &[u64], unit: u64, blocks: u64) -> Result<()> {
+    if unit == 0 {
+        return Err(Problem::Space);
+    }
+    let need = sizes.iter().try_fold(0u64, |n, len| {
+        n.checked_add(len.div_ceil(unit)).ok_or(Problem::Space)
+    })?;
+    if need > blocks || need.checked_mul(unit).is_none() {
         return Err(Problem::Space);
     }
     Ok(())
