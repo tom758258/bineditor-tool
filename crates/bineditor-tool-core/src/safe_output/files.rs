@@ -167,12 +167,23 @@ pub(super) struct Folder {
     pub target: PathBuf,
     pub native: PathBuf,
 }
+// Path::file_name and absolute can discard trailing separators and
+// single-dot components. Validate the caller's native spelling first.
+pub(super) fn destination(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or(Problem::Unsafe)?;
+    if !os::valid(path)
+        || !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    {
+        return Err(Problem::Unsafe);
+    }
+    Ok(std::path::absolute(path)?)
+}
 impl Folder {
     pub fn new(path: &Path) -> Result<Self> {
-        if !os::valid(path) {
-            return Err(Problem::Unsafe);
-        }
-        let native = std::path::absolute(path)?;
+        let native = destination(path)?;
         let parent = native.parent().ok_or(Problem::Unsafe)?;
         let name = native.file_name().ok_or(Problem::Unsafe)?;
         let dir = source::directory(parent)?;

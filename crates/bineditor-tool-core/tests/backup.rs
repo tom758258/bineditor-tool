@@ -240,9 +240,7 @@ fn cancellation_and_partial_publication() {
         let view = s.inspect_recovery(&p).unwrap().unwrap();
         assert_eq!(view.identified(), stage == Stage::BackupVerified);
         ok(s.rescue(
-            &view,
-            Role::PreviousBackup,
-            &t.path("copy"),
+            view.rescue_request(Role::PreviousBackup, &t.path("copy")),
             &Reservations::default(),
             &mut (),
         ));
@@ -261,6 +259,134 @@ fn child(t: &Temp, mode: &str) -> Command {
         .current_dir(t.path(""));
     cmd
 }
+fn rescue_checks(session: &mut Session, view: &Recovery) {
+    let res = Reservations::default();
+    let source = &view.remnants()[0].path;
+    let log = Path::new("app.bin.bineditor-job.tmp");
+    let raw = fs::read(source).unwrap();
+    let record = fs::read(log).unwrap();
+    let snapshot = || {
+        let mut names = fs::read_dir(".")
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = snapshot();
+    let d = Document::new_bin(1, &[7]).unwrap();
+    assert!(matches!(
+        session.write(&d, save(&d), &res, &mut ()).problem,
+        Some(Problem::ChooseDestination)
+    ));
+    for suffix in ["/", "/."] {
+        let invalid = format!("app.bin{suffix}");
+        let lookup = session.inspect_recovery(Path::new(&invalid));
+        let name = format!("copy.bin{suffix}");
+        let plain = job(
+            &d,
+            Intent::SaveAs(name.clone().into()),
+            Target::Binary(None),
+            false,
+            false,
+        );
+        assert!(matches!(
+            session.write(&d, plain, &res, &mut ()).problem,
+            Some(Problem::Unsafe)
+        ));
+        let req = view.rescue_request(Role::Output, Path::new(&name));
+        let cancel = req.cancellation();
+        let r = session.rescue(req, &res, &mut ());
+        eprintln!(
+            "name={name:?} lookup_rejected={} outcome={:?} error={:?} published={} native={:?} shortened={}",
+            lookup.is_err(),
+            r.state,
+            r.problem,
+            r.published,
+            r.os_success,
+            Path::new("copy.bin").exists()
+        );
+        assert!(matches!(lookup, Err(Problem::Unsafe)));
+        assert!(
+            matches!(r.problem, Some(Problem::Unsafe)) && !r.published && r.os_success.is_none()
+        );
+        assert!(!cancel.cancel());
+        assert_eq!(before, snapshot());
+    }
+    let to = Path::new("./copy.bin");
+    for stage in [
+        None,
+        Some(Stage::Reconcile),
+        Some(Stage::Backup),
+        Some(Stage::Integrity),
+        Some(Stage::Ready),
+        Some(Stage::Published),
+    ] {
+        let req = view.rescue_request(Role::Output, to);
+        let cancel = req.cancellation();
+        let mut hit = stage.is_none();
+        if hit {
+            assert!(cancel.cancel())
+        }
+        let mut published = 0;
+        let late = stage == Some(Stage::Published);
+        let r = session.rescue(
+            req,
+            &res,
+            &mut Watch(|p: Progress| {
+                if p.stage == Stage::Published {
+                    published += 1
+                }
+                if stage == Some(p.stage)
+                    && !hit
+                    && p.bytes > 0
+                    && (p.bytes < p.total || matches!(p.stage, Stage::Ready | Stage::Published))
+                {
+                    hit = true;
+                    let won = cancel.cancel();
+                    eprintln!("cancel {:?} {}/{} won={won}", stage, p.bytes, p.total);
+                    assert_ne!(won, late);
+                }
+            }),
+        );
+        eprintln!(
+            "rescue stage={stage:?} state={:?} error={:?} native={:?} published={published} cancelled={}",
+            r.state, r.problem, r.os_success, r.cancelled
+        );
+        assert!(hit && !cancel.cancel() && r.cleanup.is_empty() && r.retained.is_empty());
+        assert_eq!(published, usize::from(late));
+        if late {
+            assert!(!r.cancelled && r.os_success == Some(true));
+            assert_eq!(r.destination, std::path::absolute(to).unwrap());
+            assert_eq!(fs::read(&r.destination).unwrap(), raw);
+            ok(r);
+        } else {
+            assert_eq!(r.state, State::NotPublished);
+            assert!(
+                matches!(r.problem, Some(Problem::Cancelled))
+                    && r.cancelled
+                    && !r.published
+                    && r.os_success.is_none()
+            );
+            assert_eq!(before, snapshot());
+        }
+        assert_eq!(fs::read(source).unwrap(), raw);
+        assert_eq!(fs::read(log).unwrap(), record);
+        assert_eq!(
+            &session
+                .inspect_recovery(Path::new("./app.bin"))
+                .unwrap()
+                .unwrap(),
+            view
+        );
+    }
+    let r = session.rescue(view.rescue_request(Role::Output, to), &res, &mut ());
+    assert!(matches!(r.problem, Some(Problem::Protected)) && r.os_success.is_none());
+    assert_eq!(fs::read(to).unwrap(), raw);
+    fs::remove_file(to).unwrap();
+    assert_eq!(before, snapshot());
+}
+
 fn restarted(mode: &str) {
     let p = Path::new("app.bin");
     let mut session = Session::default();
@@ -281,6 +407,7 @@ fn restarted(mode: &str) {
             if x.complete {
                 assert_eq!(fs::read(&x.path).unwrap(), b"C")
             } else {
+                rescue_checks(&mut session, &view);
                 assert!(!p.exists());
                 assert!((1..262144).contains(&x.version.length));
                 assert_eq!(
@@ -382,12 +509,13 @@ fn restart() {
                 &t.path("app.bin.bineditor-job.tmp"),
             ] {
                 assert_eq!(
-                    s.rescue(&view, item.role, path, &res, &mut ()).state,
+                    s.rescue(view.rescue_request(item.role, path), &res, &mut ())
+                        .state,
                     State::NotPublished
                 )
             }
             let copy = t.path("copy");
-            ok(s.rescue(&view, item.role, &copy, &res, &mut ()));
+            ok(s.rescue(view.rescue_request(item.role, &copy), &res, &mut ()));
             assert_eq!(fs::read(copy).unwrap(), fs::read(&item.path).unwrap());
             let unrelated = t.write(".bineditor-unregistered.tmp", b"S");
             let moved = t.path("moved");
@@ -416,7 +544,11 @@ fn restart() {
                 if mode == "Ready" { b'A' } else { b'B' },
             );
             assert!(view.identified());
-            ok(s.rescue(&view, Role::PreviousBackup, &t.path("prior"), &res, &mut ()));
+            ok(s.rescue(
+                view.rescue_request(Role::PreviousBackup, &t.path("prior")),
+                &res,
+                &mut (),
+            ));
             assert_eq!(fs::read(t.path("prior")).unwrap(), b"A");
         }
         let main = fs::read(&p).ok();

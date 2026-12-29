@@ -25,7 +25,7 @@ mod files;
 mod recovery;
 pub use backup::Backup;
 use recovery::Journal;
-pub use recovery::{Recovery, Remnant, Role};
+pub use recovery::{Recovery, Remnant, RescueRequest, Role};
 
 #[cfg(unix)]
 #[path = "safe_output/linux.rs"]
@@ -235,6 +235,17 @@ struct Work<'a> {
     report: Report,
 }
 impl Work<'_> {
+    fn finish(mut self, result: Result<()>) -> Report {
+        if let Err(e) = result {
+            self.report.problem = Some(e)
+        }
+        self.report.cancelled = self.ticket.0.swap(DONE, Ordering::AcqRel) == CANCEL;
+        if self.report.cancelled && self.report.problem.is_none() {
+            self.report.state = State::NotPublished;
+            self.report.problem = Some(Problem::Cancelled)
+        }
+        self.report
+    }
     fn step(&mut self, stage: Stage, bytes: u64, total: u64) -> Result<()> {
         self.report.stage = stage;
         self.observer.progress(Progress {
@@ -283,15 +294,7 @@ impl Session {
         };
         let mut w = Work::new(observer, ticket, path);
         let result = self.prepare(doc, &plan, intent, options, reserved, &mut w);
-        if let Err(e) = result {
-            w.report.problem = Some(e)
-        }
-        w.report.cancelled = w.ticket.0.swap(DONE, Ordering::AcqRel) == CANCEL;
-        if w.report.cancelled && w.report.problem.is_none() {
-            w.report.state = State::NotPublished;
-            w.report.problem = Some(Problem::Cancelled)
-        }
-        w.report
+        w.finish(result)
     }
 }
 /// Sealed content parameters, no document storage or transferable confirmation.
@@ -380,17 +383,7 @@ impl Session {
     ) -> Result<()> {
         w.ticket.check()?;
         if !w.report.destination.as_os_str().is_empty() {
-            let p = &w.report.destination;
-            let name = p.file_name().ok_or(Problem::Unsafe)?;
-            if !os::valid(p)
-                || !p
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .ends_with(name.as_encoded_bytes())
-            {
-                return Err(Problem::Unsafe);
-            }
-            w.report.destination = std::path::absolute(p)?;
+            w.report.destination = destination(&w.report.destination)?;
         }
         w.step(Stage::Inspect, 0, 0)?;
         let preview = plan.preview();

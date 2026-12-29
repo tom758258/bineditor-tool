@@ -207,18 +207,27 @@ impl Recovery {
         self.identified
     }
     pub fn defer(self) {}
-    fn read(f: &Folder, j: &Journal) -> Result<Self> {
-        let mut noop = ();
-        let mut w = Work::new(&mut noop, Ticket::default(), f.native.clone());
+    /// Bind one cancellable raw copy to this observation.
+    pub fn rescue_request(&self, role: Role, to: &Path) -> RescueRequest<'_> {
+        RescueRequest {
+            recovery: self,
+            role,
+            to: to.into(),
+            ticket: Ticket::default(),
+        }
+    }
+    fn read(f: &Folder, j: &Journal, w: &mut Work) -> Result<Self> {
         let mut conflicts = vec![];
-        let mut observe = |path: &Path| match scan(path, Stage::Reconcile, &mut w) {
-            Ok(v) => v,
-            Err(_) => {
-                conflicts.push(f.native.with_file_name(path.file_name().unwrap()));
-                None
-            }
-        };
-        let current = observe(&f.target);
+        let mut observe =
+            |path: &Path, conflicts: &mut Vec<PathBuf>| match scan(path, Stage::Reconcile, w) {
+                Err(Problem::Cancelled) => Err(Problem::Cancelled),
+                Err(_) => {
+                    conflicts.push(f.native.with_file_name(path.file_name().unwrap()));
+                    Ok(None)
+                }
+                Ok(v) => Ok(v),
+            };
+        let current = observe(&f.target, &mut conflicts)?;
         let mut items = vec![];
         let mut published = false;
         let mut records = [None; 6];
@@ -229,7 +238,7 @@ impl Recovery {
         let mut backup = None;
         let mut identified = false;
         if records[Role::Backup as usize].is_some() {
-            backup = observe(&suffix(&f.target, ".bak"));
+            backup = observe(&suffix(&f.target, ".bak"), &mut conflicts)?;
             identified = backup
                 .as_ref()
                 .is_some_and(|v| backup::identified(f, v).is_ok());
@@ -247,15 +256,7 @@ impl Recovery {
             }
             let path = j.name(role);
             let p = f.path.join(path.file_name().unwrap());
-            let v = match scan(&p, Stage::Reconcile, &mut w) {
-                Ok(Some(v)) => v,
-                Ok(None) => continue,
-                Err(_) => {
-                    conflicts.push(path);
-                    continue;
-                }
-            };
-            {
+            if let Some(v) = observe(&p, &mut conflicts)? {
                 if !token(&v.stamp).is_ok_and(|key| key == b[2..34])
                     || check_links(f, role, &v).is_err()
                     || complete && !matches(&v)
@@ -284,10 +285,10 @@ impl Recovery {
             published,
         })
     }
-    fn acquire(&self) -> Result<(Folder, Journal)> {
+    fn acquire(&self, w: &mut Work) -> Result<(Folder, Journal)> {
         let f = Folder::new(&self.target)?;
         let j = Journal::load(&f)?;
-        if Self::read(&f, &j)? != *self {
+        if Self::read(&f, &j, w)? != *self {
             return Err(Problem::Changed);
         }
         Ok((f, j))
@@ -301,7 +302,11 @@ impl Recovery {
     /// Explicit confirmation applies only to this observed file. None confirms
     /// the record alone after every registered temporary name is gone.
     pub fn confirm_delete(&self, role: Option<Role>, reserved: &Reservations) -> Result<()> {
-        let (f, j) = self.acquire()?;
+        let (f, j) = self.acquire(&mut Work::new(
+            &mut (),
+            Ticket::default(),
+            self.target.clone(),
+        ))?;
         let (path, v) = match role {
             Some(r) => {
                 let x = self.item(r)?;
@@ -352,7 +357,24 @@ impl Session {
             return Ok(None);
         }
         let j = Journal::load(&f)?;
-        Recovery::read(&f, &j).map(Some)
+        Recovery::read(
+            &f,
+            &j,
+            &mut Work::new(&mut (), Ticket::default(), f.native.clone()),
+        )
+        .map(Some)
+    }
+}
+
+pub struct RescueRequest<'a> {
+    recovery: &'a Recovery,
+    role: Role,
+    to: PathBuf,
+    ticket: Ticket,
+}
+impl RescueRequest<'_> {
+    pub fn cancellation(&self) -> Cancellation {
+        self.ticket.cancellation()
     }
 }
 
@@ -360,17 +382,23 @@ impl Session {
     /// Copy raw bytes to a new name only. The original observation remains usable.
     pub fn rescue(
         &mut self,
-        r: &Recovery,
-        role: Role,
-        to: &Path,
+        request: RescueRequest<'_>,
         reserved: &Reservations,
         observer: &mut dyn Observer,
     ) -> Report {
-        let mut w = Work::new(observer, Ticket::default(), to.into());
+        let RescueRequest {
+            recovery: r,
+            role,
+            to,
+            ticket,
+        } = request;
+        let mut w = Work::new(observer, ticket, to);
         let result = (|| {
-            let (f, j) = r.acquire()?;
+            w.ticket.check()?;
+            let folder = Folder::new(&w.report.destination)?;
+            w.report.destination = folder.native.clone();
+            let (f, j) = r.acquire(&mut w)?;
             let x = r.item(role)?;
-            let folder = Folder::new(to)?;
             if stat(&folder.target)?.is_some() {
                 return Err(Problem::Protected);
             }
@@ -400,9 +428,6 @@ impl Session {
                 exact(&p, Some(&x.version.stamp))
             })
         })();
-        if let Err(e) = result {
-            w.report.problem = Some(e)
-        }
-        w.report
+        w.finish(result)
     }
 }
