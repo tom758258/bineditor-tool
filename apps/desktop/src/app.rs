@@ -4073,6 +4073,15 @@ mod tests {
     }
     // All fixtures synthetic. These tests derive values from the fixture,
     // not from product hit or clipboard permission code.
+    // Source probes can outlive the last visible read. Wait for the
+    // operation's actual precondition before sending the first gesture.
+    fn wait_for_source_data(h: &mut EditUi, ready: impl Fn(&EditUi) -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready(h) {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end, "source not ready");
+        }
+    }
     #[test]
     fn comparison_export_side_uses_original_offsets_and_current_bytes() {
         let mut h = EditUi::new();
@@ -4109,6 +4118,7 @@ mod tests {
         let original = v.selection;
         h.app.focus_grid = true;
         h.frame(vec![]);
+        wait_for_source_data(&mut h, |h| h.app.ws.export_side(1).is_some());
         for (side, start, name, record) in [
             (0, "", "from-a", ":020001004C5061"),
             (1, "", "from-b", ":020002004E4F5F"),
@@ -4157,6 +4167,7 @@ mod tests {
     fn comparison_export_context_and_file_use_grid_selection() {
         for route in 0..5 {
             let mut h = ordered_bytes_pair();
+            wait_for_source_data(&mut h, |h| h.app.ws.export_side(1).is_some());
             let side = usize::from(route < 2);
             let out = h.frame(vec![]);
             if side == 1 {
@@ -5227,6 +5238,7 @@ mod tests {
         h.key(Key::F7, Modifiers::NONE, None);
         assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(4));
         let initial_history = h.app.ws.history_summary();
+        wait_for_source_data(&mut h, |h| h.app.ws.export_key().is_some());
         let initial_clipboard = "91";
         h.app.ws.test_clipboard(Some(initial_clipboard), false);
         for side in ["A", "B"] {
@@ -9016,6 +9028,7 @@ let mono=FontId::monospace(14.0);
             if capacity {
                 h.app.ws.active_tab_mut().unwrap().permission = Permission::CapacityReadOnly;
             }
+            wait_for_source_data(&mut h, |h| h.tab().cell(0) == Cell::Data(0x5a));
             h.key(Key::F, EditUi::ctrl(), None);
             h.frame(vec![egui::Event::Text("5A".into())]);
             h.frame(vec![]);
