@@ -382,6 +382,7 @@ impl Workspace {
             .filter(|t| {
                 !self.edit_blocked()
                     && !t.invalid
+                    && !t.checking_capacity()
                     && t.error.is_none()
                     && !t.edit_busy
                     && t.position.selection.is_some()
@@ -471,7 +472,10 @@ impl Workspace {
         signal: Arc<Signal>,
         ctx: &egui::Context,
     ) {
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == target.id)
+        if let Some(t) = self
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == target.id && t.core_id == target.core && (!t.invalid || t.paused))
             && t.doc.is_none()
         {
             t.doc = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -482,6 +486,7 @@ impl Workspace {
         // returned Document, not merely the top-level Result variant.
         let source_invalid = self.tabs.iter().any(|t| {
             t.id == target.id
+                && t.core_id == target.core
                 && t.version == target.version
                 && t.doc.as_ref().is_some_and(Document::source_invalid)
         });
@@ -506,7 +511,12 @@ impl Workspace {
         // The encoded result may have waited for a frame. Recheck paged
         // sources after acceptance, immediately before the OS handoff.
         let tab = self.tabs.iter().find(|t| t.id == target.id).unwrap();
-        let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
+        let source = (tab.permission == Permission::CapacityReadOnly).then(|| {
+            (
+                tab.source.clone().unwrap(),
+                tab.storage == StorageKind::Paged,
+            )
+        });
         let clipboard = self.clipboard.clone();
         if let Ok(mut p) = signal.progress.lock() {
             *p = None;
@@ -517,8 +527,12 @@ impl Workspace {
                 if c.cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if let Some(source) = source {
-                    source.verify_hex_copy(target.selection.unwrap().range(), &text, c)?;
+                if let Some((source, paged)) = source {
+                    if paged {
+                        source.verify_hex_copy(target.selection.unwrap().range(), &text, c)?;
+                    } else {
+                        source.verify_snapshot()?;
+                    }
                 }
                 if c.cancelled() {
                     return Err(Error::Cancelled);
@@ -550,6 +564,7 @@ impl Workspace {
     pub(super) fn copy_failure(&mut self, target: EditTarget, e: Error) {
         let source_invalid = self.tabs.iter().any(|t| {
             t.id == target.id
+                && t.core_id == target.core
                 && t.version == target.version
                 && (matches!(e, Error::SourceChanged | Error::SourceCheck(_))
                     || t.doc.as_ref().is_some_and(Document::source_invalid))
@@ -558,8 +573,8 @@ impl Workspace {
         {
             msg!(
                 lang,
-                "{} · 來源失效，請關閉再開",
-                "{} · Source invalid. Close and reopen.",
+                "{} · 來源失效，請重新檢查並重載",
+                "{} · Source invalid. Check again and reload.",
                 lang.error(&e)
             )
         } else {

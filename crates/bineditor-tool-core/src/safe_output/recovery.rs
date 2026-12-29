@@ -117,6 +117,10 @@ impl Journal {
         exact(&log(&f.target), Some(&self.stamp))
     }
     fn remove(&self, f: &Folder) -> Result<()> {
+        #[cfg(test)]
+        if super::adoption::FAIL_CLEANUP.replace(false) {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied).into());
+        }
         self.check(f)?;
         fs::remove_file(log(&f.target))?;
         Ok(())

@@ -16,6 +16,13 @@ HEX copy and previewed paste up to 4 MiB of raw bytes. Undo/Redo is per document
 with global limits. All changes are in memory: saving and writing sources
 remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
+## Changes on disk
+
+Returning to the window, a file tab or a comparison checks the named sources
+in the background, including both sides of a comparison. When file identity
+or metadata changes, the status area shows the path and unsaved state.
+You can keep editing the in-memory copy. Desktop saving remains unavailable.
+
 ## Interface language
 
 The editor samples the system language at startup. Windows uses the preferred

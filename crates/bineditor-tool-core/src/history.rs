@@ -63,7 +63,7 @@ struct OriginalBlock {
     bytes: Vec<u8>,
     different: usize,
 }
-pub(super) struct Originals {
+pub(crate) struct Originals {
     base: u64,
     slots: Vec<Option<OriginalBlock>>,
     count: usize,

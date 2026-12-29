@@ -416,7 +416,7 @@ impl HexState {
             first.map(|a| ByteRange::new(a, last).expect("ordered")),
         ))
     }
-    pub(super) fn chunk_or_gap(&self, a: u64, end: u64) -> (Option<&[u8]>, usize) {
+    pub(crate) fn chunk_or_gap(&self, a: u64, end: u64) -> (Option<&[u8]>, usize) {
         let Some(run) = self.runs.get(self.runs.partition_point(|r| r.end <= a)) else {
             return (None, (end - a) as usize);
         };

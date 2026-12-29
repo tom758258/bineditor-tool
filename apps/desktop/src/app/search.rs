@@ -317,6 +317,7 @@ impl App {
             }
             let t = self.ws.active_tab_mut().unwrap();
             t.observe_position();
+            let ready = t.search_ready();
             let mut locate = None;
             let mut editing = focus;
             let window = egui::Window::new(l.text("搜尋 HEX", "Find HEX"))
@@ -386,9 +387,12 @@ impl App {
                     });
                     let r = s.fixed.unwrap_or(t.position.bounds);
                     if t.invalid {
-                        ui.label(
-                            l.text("來源失效，請關閉再開", "Source invalid. Close and reopen."),
-                        );
+                        ui.label(l.text(
+                            "來源失效，請重新檢查並重新載入",
+                            "Source invalid. Check again and reload.",
+                        ));
+                    } else if !ready {
+                        ui.label(l.text("正在檢查來源…", "Checking source…"));
                     } else if s.stale {
                         ui.label(l.text("請重新指定選區", "Select the range again"));
                     } else if r.is_empty() {
@@ -401,7 +405,7 @@ impl App {
                             r.len()
                         ));
                     }
-                    ui.add_enabled_ui(can_submit && !s.stale && !t.invalid, |ui| {
+                    ui.add_enabled_ui(can_submit && !s.stale && ready, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             for (back, label) in [
                                 (true, l.text("上一筆", "Previous")),
@@ -421,7 +425,9 @@ impl App {
                             }
                         });
                     });
-                    ui.label(s.status.get(l));
+                    if ready {
+                        ui.label(s.status.get(l));
+                    }
                     if ui
                         .add_enabled(
                             target.is_some() || self.search.replace_open,
@@ -676,7 +682,8 @@ impl App {
                             },
                         );
                     }
-                    if let Some(list) = &s.list
+                    if ready
+                        && let Some(list) = &s.list
                         && list.total > 0
                         && !list.starts.is_empty()
                     {
@@ -806,7 +813,7 @@ impl App {
             }
         }
         if let Some(back) = self.search.step.take()
-            && let Some(t) = self.ws.active_tab_mut()
+            && let Some(t) = self.ws.active_tab_mut().filter(|t| t.search_ready())
         {
             if t.search.stale || t.search.text.is_empty() {
                 self.open_search()

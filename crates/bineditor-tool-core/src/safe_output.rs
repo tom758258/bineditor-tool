@@ -20,6 +20,8 @@ use std::{
     },
     time::SystemTime,
 };
+mod adoption;
+pub use adoption::{Adoption, PendingSave, SaveResult};
 mod backup;
 mod files;
 mod recovery;
@@ -233,6 +235,8 @@ struct Work<'a> {
     observer: &'a mut dyn Observer,
     ticket: Ticket,
     report: Report,
+    adopt: bool,
+    model: Option<crate::document::SavedModel>,
 }
 impl Work<'_> {
     fn finish(mut self, result: Result<()>) -> Report {
@@ -281,6 +285,16 @@ impl Session {
         reserved: &Reservations,
         observer: &mut dyn Observer,
     ) -> Report {
+        self.run_write(doc, request, reserved, observer, false).0
+    }
+    fn run_write(
+        &mut self,
+        doc: &Document,
+        request: Request,
+        reserved: &Reservations,
+        observer: &mut dyn Observer,
+        adopt: bool,
+    ) -> (Report, Option<crate::document::SavedModel>) {
         let Request {
             plan,
             intent,
@@ -293,8 +307,10 @@ impl Session {
             Intent::Export(p) | Intent::SaveAs(p) => p.clone(),
         };
         let mut w = Work::new(observer, ticket, path);
+        w.adopt = adopt;
         let result = self.prepare(doc, &plan, intent, options, reserved, &mut w);
-        w.finish(result)
+        let model = w.model.take();
+        (w.finish(result), model)
     }
 }
 /// Sealed content parameters, no document storage or transferable confirmation.
@@ -507,7 +523,19 @@ impl Session {
                 preview.length,
                 save && options.backup && ctx.old.is_some(),
                 w,
-                |candidate, w| candidate.generate(&ctx, generate, verify, preview.length, w),
+                |candidate, w| {
+                    let v = candidate.generate(&ctx, generate, verify, preview.length, w)?;
+                    if w.adopt {
+                        w.model = Some(adoption::prepare(
+                            doc,
+                            preview,
+                            &candidate.path,
+                            &v,
+                            &w.ticket,
+                        )?);
+                    }
+                    Ok(v)
+                },
                 || {
                     if let Some(file) = &guard {
                         source.unwrap().verify(file)?;
@@ -942,6 +970,8 @@ impl<'a> Work<'a> {
         Work {
             observer,
             ticket,
+            adopt: false,
+            model: None,
             report: Report {
                 state: State::NotPublished,
                 backup: None,

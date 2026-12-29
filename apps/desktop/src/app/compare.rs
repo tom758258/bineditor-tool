@@ -445,8 +445,8 @@ impl App {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
                                 lang.text(
-                                    "來源失效，請關閉再開",
-                                    "Source invalid. Close and reopen.",
+                                    "來源失效，請回到文件重新檢查並重新載入",
+                                    "Source invalid. Return to the document, check again and reload.",
                                 ),
                             );
                         }
@@ -731,6 +731,7 @@ impl App {
                 };
                 self.number = Some(NumberDialog {
                     id: c.page_id,
+                    core: None,
                     unit: c.view.unit,
                     bounds,
                     original,
