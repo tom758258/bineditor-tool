@@ -3593,6 +3593,286 @@ mod tests {
         h.frame(vec![]);
         h
     }
+    // Independent sample: address 0x1003..=0x1005, incomplete second
+    // 4-byte group. Values differ from the planner's fixture.
+    fn family_bytes_pair() -> EditUi {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1060., 640.);
+        let a = h.open("family-left.bin", &[0xA1, 0xB2, 0xC3], false);
+        let b = h.open("family-right.bin", &[0xD4, 0xE5, 0xF6], false);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0x1003; 2],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        comparison_gesture_idle(&mut h);
+        let c = h.app.ws.comparison.as_mut().unwrap();
+        c.list_open = false;
+        c.view.unit = AddressUnit::FourBytes;
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h
+    }
+
+    fn family_click(h: &mut EditUi, p: Pos2, q: Pos2, button: egui::PointerButton, part: usize) {
+        let d = ordered_button(p, true, button, Modifiers::NONE);
+        let u = ordered_button(p, false, button, Modifiers::NONE);
+        let m = egui::Event::PointerMoved(q);
+        match part {
+            0 => {
+                h.frame(vec![d]);
+                h.frame(vec![u]);
+                h.frame(vec![m]);
+            }
+            1 => {
+                h.frame(vec![d]);
+                h.frame(vec![u, m]);
+            }
+            2 => {
+                h.frame(vec![d, u, m]);
+            }
+            _ => {
+                h.frame(vec![d, u]);
+                h.frame(vec![m]);
+            }
+        }
+        h.frame(vec![]);
+        h.frame(vec![]);
+    }
+
+    #[test]
+    fn comparison_click_family_preserves_actual_context_and_double_tail() {
+        use egui::PointerButton::{Primary, Secondary};
+        for kind in 0..2 {
+            for side in 0..2 {
+                for target in 0..2 {
+                    for part in 0..4 {
+                        let mut h = family_bytes_pair();
+                        let out = h.frame(vec![]);
+                        let tail = find_text(&out, ["C3", "F6"][side]).unwrap();
+                        let base = find_text(&out, ["A1", "D4"][side]).unwrap();
+                        let penultimate = find_text(&out, ["B2", "E5"][side]).unwrap();
+                        // True first click: A context can be outside the
+                        // previous selection. B context lies inside a
+                        // two-byte selection produced by genuine dragging.
+                        h.time += 1.;
+                        let initial = if kind == 1 {
+                            tail
+                        } else if side == 1 {
+                            penultimate
+                        } else {
+                            base
+                        };
+                        h.frame(vec![egui::Event::PointerMoved(initial)]);
+                        h.frame(vec![comparison_gesture_button(initial, true)]);
+                        if kind == 0 && side == 1 {
+                            h.frame(vec![egui::Event::PointerMoved(tail)]);
+                            h.frame(vec![comparison_gesture_button(tail, false)]);
+                        } else {
+                            h.frame(vec![comparison_gesture_button(initial, false)]);
+                        }
+                        let expected_range = if kind == 0 && side == 0 {
+                            (0x1005, 0x1005)
+                        } else {
+                            (0x1004, 0x1005)
+                        };
+                        if kind == 0 {
+                            let prior = h
+                                .app
+                                .ws
+                                .comparison()
+                                .unwrap()
+                                .view
+                                .effective_selection()
+                                .unwrap();
+                            assert_eq!(
+                                (prior.anchor, prior.cursor),
+                                if side == 0 {
+                                    (0x1003, 0x1003)
+                                } else {
+                                    expected_range
+                                }
+                            );
+                            h.time += 1.;
+                        }
+                        // Opposite-pane title/bar after release; q must
+                        // not steal side, nor reduce the selected group.
+                        let native_q = h
+                            .ctx
+                            .read_response(
+                                crate::compare_grid::grid_id(1 - side).with(if target == 0 {
+                                    "side"
+                                } else {
+                                    "scroll"
+                                }),
+                            )
+                            .unwrap();
+                        let q = native_q.interact_rect.center();
+                        let r = h
+                            .ctx
+                            .read_response(crate::compare_grid::grid_id(side))
+                            .unwrap();
+                        assert!(
+                            r.interact_rect.contains(tail) && native_q.interact_rect.contains(q)
+                        );
+                        assert_eq!(r.layer_id, native_q.layer_id);
+                        let versions = h
+                            .app
+                            .ws
+                            .tabs
+                            .iter()
+                            .map(|t| (t.id, t.content_version()))
+                            .collect::<Vec<_>>();
+                        let history = h.app.ws.history_summary();
+                        h.app.ws.test_clipboard(Some("CD"), false);
+                        let counts = (
+                            h.app.ws.clipboard_dispatches_for_test(),
+                            h.app.ws.clipboard_writes_for_test(),
+                        );
+                        h.frame(vec![egui::Event::PointerMoved(tail)]);
+                        family_click(
+                            &mut h,
+                            tail,
+                            q,
+                            if kind == 0 { Secondary } else { Primary },
+                            part,
+                        );
+                        let c = h.app.ws.comparison().unwrap();
+                        let sel = c.view.effective_selection().unwrap();
+                        assert_eq!(
+                            (c.view.side, sel.anchor, sel.cursor),
+                            (side, expected_range.0, expected_range.1),
+                            "kind={kind} side={side} target={target} part={part}"
+                        );
+                        let menu = egui::Popup::is_any_open(&h.ctx);
+                        assert_eq!(menu, kind == 0);
+                        if menu {
+                            h.click("Copy HEX");
+                        } else {
+                            h.key(Key::C, EditUi::ctrl(), None);
+                        }
+                        comparison_gesture_idle(&mut h);
+                        h.frame(vec![]);
+                        let value = if kind == 0 && side == 0 {
+                            "C3"
+                        } else {
+                            ["B2 C3", "E5 F6"][side]
+                        };
+                        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some(value));
+                        assert_eq!(
+                            (
+                                h.app.ws.clipboard_dispatches_for_test(),
+                                h.app.ws.clipboard_writes_for_test()
+                            ),
+                            (counts.0 + 1, counts.1 + 1)
+                        );
+                        assert_eq!(h.app.ws.history_summary(), history);
+                        assert_eq!(
+                            h.app
+                                .ws
+                                .tabs
+                                .iter()
+                                .map(|t| (t.id, t.content_version()))
+                                .collect::<Vec<_>>(),
+                            versions
+                        );
+                        assert_eq!(
+                            std::fs::read(h.temp.0.join("family-left.bin")).unwrap(),
+                            [0xA1, 0xB2, 0xC3]
+                        );
+                        assert_eq!(
+                            std::fs::read(h.temp.0.join("family-right.bin")).unwrap(),
+                            [0xD4, 0xE5, 0xF6]
+                        );
+                        eprintln!(
+                            "family kind={kind} side={side} q_type={target} chunk={part} copied={value} once"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_click_family_reverse_does_not_create_data_action() {
+        use egui::PointerButton::{Primary, Secondary};
+        for target in 0..2 {
+            for side in 0..2 {
+                // Right click on title / vertical bar owns no context.
+                // Genuine second primary click on title/bar can perform
+                // that control only, not select an inferred data group.
+                for kind in 0..3 {
+                    for part in [0, 2] {
+                        let mut h = family_bytes_pair();
+                        let out = h.frame(vec![]);
+                        let q = find_text(&out, ["C3", "F6"][1 - side]).unwrap();
+                        let ctrl = h
+                            .ctx
+                            .read_response(
+                                crate::compare_grid::grid_id(side).with(if target == 0 {
+                                    "side"
+                                } else {
+                                    "scroll"
+                                }),
+                            )
+                            .unwrap();
+                        let p = ctrl.interact_rect.center();
+                        h.time += 1.;
+                        if kind == 2 {
+                            h.frame(vec![egui::Event::PointerMoved(p)]);
+                            h.frame(vec![comparison_gesture_button(p, true)]);
+                            h.frame(vec![comparison_gesture_button(p, false)]);
+                        }
+                        let view = &h.app.ws.comparison().unwrap().view;
+                        let before = (view.side, view.cursor, view.selection);
+                        h.app.ws.test_clipboard(Some("CD"), false);
+                        let counts = (
+                            h.app.ws.clipboard_dispatches_for_test(),
+                            h.app.ws.clipboard_writes_for_test(),
+                        );
+                        h.frame(vec![egui::Event::PointerMoved(p)]);
+                        family_click(
+                            &mut h,
+                            p,
+                            q,
+                            if kind == 1 { Secondary } else { Primary },
+                            part,
+                        );
+                        let view = &h.app.ws.comparison().unwrap().view;
+                        let after = (view.side, view.cursor, view.selection);
+                        assert_eq!((after.1, after.2), (before.1, before.2));
+                        assert_eq!(
+                            after.0,
+                            if kind != 1 && target == 0 {
+                                side
+                            } else {
+                                before.0
+                            }
+                        );
+                        assert!(!egui::Popup::is_any_open(&h.ctx));
+                        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("CD"));
+                        assert_eq!(
+                            (
+                                h.app.ws.clipboard_dispatches_for_test(),
+                                h.app.ws.clipboard_writes_for_test()
+                            ),
+                            counts
+                        );
+                        eprintln!(
+                            "reverse kind={kind} side={side} control={target} chunk={part} no data action"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn ordered_button(
         pos: Pos2,
         pressed: bool,

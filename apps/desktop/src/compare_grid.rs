@@ -691,34 +691,57 @@ impl CompareGrid {
                             end = Some(*pos);
                         }
                     }
+                    // An unrelated button would make the native frame's
+                    // one click recipient ambiguous. Do not rebind it.
+                    egui::Event::PointerButton { .. } => return None,
                     egui::Event::PointerMoved(p) if start.is_some() && end.is_none() => {
                         moved |= start != Some(*p);
                     }
                     _ => {}
                 }
             }
-            end.map(|_| moved)
+            Some((start?, end?, moved))
         };
         let single_primary = completed(egui::PointerButton::Primary);
-        let single_secondary = completed(egui::PointerButton::Secondary).is_some();
-        // Egui can attribute a packed click to the last hover response.
-        // Use a single native classification for the comparison surface;
-        // the actual event coordinates then choose exactly one owned
-        // data/title/bar target. A normal slider retains its native value.
-        let primary_surface_clicked = responses
-            .iter()
-            .chain(&titles)
-            .chain(&bar_responses)
-            .any(|r| r.clicked_by(egui::PointerButton::Primary));
-        let primary_click_at = |r: &Response, pos| {
+        let single_secondary = completed(egui::PointerButton::Secondary);
+        // The comparison surface has one native click-classification
+        // boundary. Egui can attribute a packed click to the final hover
+        // response; only an unambiguous complete gesture with both actual
+        // endpoints in the original enabled, clipped, top-layer response
+        // can borrow classification from another member of this family.
+        // Never borrow a global pointer flag, or another layer's response.
+        // The slider retains its own native value/keyboard behavior.
+        let click_at = |r: &Response, pos, button, double| {
+            let classified = |candidate: &Response| {
+                if double {
+                    candidate.double_clicked_by(button)
+                } else {
+                    candidate.clicked_by(button)
+                }
+            };
+            let pair = match button {
+                egui::PointerButton::Primary => single_primary,
+                egui::PointerButton::Secondary => single_secondary,
+                _ => None,
+            };
             owns_point(r, pos)
-                && (r.clicked_by(egui::PointerButton::Primary)
-                    || (single_primary == Some(false) && primary_surface_clicked))
+                && (classified(r)
+                    || (pair
+                        .is_some_and(|(start, end, _)| owns_point(r, start) && owns_point(r, end))
+                        && responses.iter().chain(&titles).chain(&bar_responses).any(
+                            |candidate| {
+                                candidate.enabled()
+                                    && candidate.layer_id == r.layer_id
+                                    && clip.intersects(candidate.interact_rect)
+                                    && classified(candidate)
+                            },
+                        )))
         };
+        let primary_click_at =
+            |r: &Response, pos| click_at(r, pos, egui::PointerButton::Primary, false);
         let primary_down_at = |r: &Response, pos| {
             accepts_down(r, pos, egui::PointerButton::Primary) || primary_click_at(r, pos)
         };
-        let secondary_grid_clicked = responses.iter().any(Response::secondary_clicked);
         let mut horizontal_release = false;
         if interactive {
             for event in events {
@@ -748,7 +771,7 @@ impl CompareGrid {
                                 break;
                             }
                             if (primary_down_at(&responses[side], pos)
-                                || (single_primary == Some(true)
+                                || (single_primary.is_some_and(|(_, _, moved)| moved)
                                     && owns_point(&responses[side], pos)))
                                 && let Some(byte) = layouts[side].hit(pos, view)
                             {
@@ -785,9 +808,12 @@ impl CompareGrid {
                         context = None;
                         for side in 0..2 {
                             if (accepts_down(&responses[side], pos, egui::PointerButton::Secondary)
-                                || (single_secondary
-                                    && secondary_grid_clicked
-                                    && owns_point(&responses[side], pos)))
+                                || click_at(
+                                    &responses[side],
+                                    pos,
+                                    egui::PointerButton::Secondary,
+                                    false,
+                                ))
                                 && let Some(hit) = layouts[side].context_hit(pos, view)
                             {
                                 self.press = Some(GridPress::Context(side, hit));
@@ -820,11 +846,12 @@ impl CompareGrid {
                     } => {
                         match self.press {
                             Some(GridPress::Data(side)) => {
-                                if (responses[side].double_clicked()
-                                    || (single_primary.is_some()
-                                        && responses.iter().any(Response::double_clicked)))
-                                    && owns_point(&responses[side], pos)
-                                    && self.drag.is_some_and(|d| d.side == side)
+                                if click_at(
+                                    &responses[side],
+                                    pos,
+                                    egui::PointerButton::Primary,
+                                    true,
+                                ) && self.drag.is_some_and(|d| d.side == side)
                                     && let Some(byte) = layouts[side].hit(pos, view)
                                 {
                                     view.set_side(side);
@@ -860,10 +887,12 @@ impl CompareGrid {
                         if let Some(GridPress::Context(side, hit)) = self.press {
                             // The clicked Response and both actual spatial
                             // endpoints must agree. Never use later hover.
-                            if (responses[side].secondary_clicked()
-                                || (single_secondary && secondary_grid_clicked))
-                                && owns_point(&responses[side], pos)
-                                && layouts[side].context_hit(pos, view) == Some(hit)
+                            if click_at(
+                                &responses[side],
+                                pos,
+                                egui::PointerButton::Secondary,
+                                false,
+                            ) && layouts[side].context_hit(pos, view) == Some(hit)
                             {
                                 view.set_side(side);
                                 if let ContextHit::InUnion(byte) = hit {
