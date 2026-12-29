@@ -3058,7 +3058,7 @@ impl Workspace {
                         } else {
                             msg!("目標已變更", "Target changed")
                         };
-                        if t.doc.is_none() && !t.invalid {
+                        if t.doc.is_none() && (!t.invalid || t.paused) {
                             t.invalidate();
                             failure = Some(reason);
                         } else {
@@ -3110,6 +3110,7 @@ impl Workspace {
         }
         let correct_search = self.collect_search();
         self.poll_compare(ctx);
+        self.resume_checked_sources(ctx);
 
         if let Some(which) = self.closing {
             let ready = match which {

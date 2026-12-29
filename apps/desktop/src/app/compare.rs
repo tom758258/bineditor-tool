@@ -731,6 +731,7 @@ impl App {
                 };
                 self.number = Some(NumberDialog {
                     id: c.page_id,
+                    core: None,
                     unit: c.view.unit,
                     bounds,
                     original,

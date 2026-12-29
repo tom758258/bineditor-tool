@@ -226,6 +226,7 @@ enum Command {
 #[derive(Debug)]
 struct NumberDialog {
     id: DocumentId,
+    core: Option<u64>,
     unit: AddressUnit,
     bounds: ByteRange,
     original: ByteRange,
@@ -256,6 +257,7 @@ impl NumberDialog {
         };
         Some(Self {
             id: tab.id,
+            core: Some(tab.identity()),
             unit,
             bounds: tab.position.bounds,
             original,
@@ -383,7 +385,7 @@ pub(crate) struct App {
     ime: bool,
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
-    context_select_all: Option<DocumentId>,
+    context_select_all: Option<(DocumentId, u64)>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
@@ -2991,6 +2993,7 @@ impl App {
                         }
                     } else if let Some(t) = self.ws.active_tab_mut().filter(|t| {
                         t.id == d.id
+                            && Some(t.identity()) == d.core
                             && t.position.unit == d.unit
                             && t.position.bounds == d.bounds
                             && t.position.selection.map(|s| s.range()) == Some(d.original)
@@ -3336,8 +3339,8 @@ impl App {
                 .map(|t| (t.id, t.position.selection, t.position.top))
         };
         let before_input = position(&self.ws);
-        if let Some(id) = self.context_select_all.take()
-            && self.ws.active == Some(id)
+        if let Some(target) = self.context_select_all.take()
+            && self.ws.active_tab().map(|t| (t.id, t.identity())) == Some(target)
         {
             self.execute(Command::All, &ctx);
         }
@@ -3490,7 +3493,7 @@ impl App {
         });
         if let Some(c) = command {
             if c == Command::All {
-                self.context_select_all = self.ws.active;
+                self.context_select_all = self.ws.active_tab().map(|t| (t.id, t.identity()));
                 ctx.request_repaint();
             } else {
                 self.execute(c, &ctx);
@@ -7973,6 +7976,7 @@ let mono=FontId::monospace(14.0);
         // range; a text-only equivalent edit clears consent but not the preview.
         let mut d = NumberDialog {
             id: 1,
+            core: None,
             unit: AddressUnit::TwoBytes,
             bounds: ByteRange::new(0, 10).unwrap(),
             original: ByteRange::inclusive(0, 9).unwrap(),

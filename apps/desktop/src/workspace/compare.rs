@@ -52,13 +52,16 @@ impl SourceKey {
             aligned,
         })
     }
-    fn matches(self, t: &Tab) -> bool {
+    // A paused source still owns its borrowed document and any proof of failure.
+    fn belongs_to(self, t: &Tab) -> bool {
         self.id == t.id
             && self.core == t.core_id
             && self.version == t.version
             && self.format == t.format
-            && !t.invalid
             && self.bounds == t.position.bounds
+    }
+    fn matches(self, t: &Tab) -> bool {
+        self.belongs_to(t) && !t.invalid
     }
     pub fn original(self, byte: u64) -> Option<u64> {
         (byte >= self.aligned.start() && byte < self.aligned.end())
@@ -1502,9 +1505,11 @@ impl Workspace {
         self.supersede_compare_copy();
     }
     fn invalidate_compare_side(&mut self, key: SourceKey, reason: Message) {
-        if !self.tabs.iter().any(|t| {
-            t.id == key.id && t.core_id == key.core && t.permission == Permission::CapacityReadOnly
-        }) {
+        if !self
+            .tabs
+            .iter()
+            .any(|t| key.belongs_to(t) && t.permission == Permission::CapacityReadOnly)
+        {
             return;
         }
         self.promote_read(key.id);
@@ -2138,7 +2143,7 @@ impl Workspace {
                 let same = self.tabs.iter().any(|t| r.key.matches(t));
                 let lost = doc.source_invalid()
                     || matches!(result, Err(Error::SourceChanged | Error::SourceCheck(_)));
-                if same && lost {
+                if lost {
                     self.invalidate_compare_side(
                         r.key,
                         msg!(
@@ -2146,9 +2151,11 @@ impl Workspace {
                             "Source invalid. Check again and reload."
                         ),
                     );
-                } else if let Some(t) = self.tabs.iter_mut().find(|t| {
-                    (r.key.matches(t) || (t.paused && t.core_id == r.key.core)) && t.doc.is_none()
-                }) {
+                } else if let Some(t) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| r.key.belongs_to(t) && (!t.invalid || t.paused) && t.doc.is_none())
+                {
                     t.doc = Some(doc)
                 }
                 match result {
@@ -2194,9 +2201,11 @@ impl Workspace {
                 // This worker owned the original Document. Losing it is a
                 // real failure even for an in-memory read-only source, but
                 // cannot invalidate any document reopened under a new ID.
-                if let Some(t) = self.tabs.iter_mut().find(|t| {
-                    (r.key.matches(t) || (t.paused && t.core_id == r.key.core)) && t.doc.is_none()
-                }) {
+                if let Some(t) = self
+                    .tabs
+                    .iter_mut()
+                    .find(|t| r.key.belongs_to(t) && (!t.invalid || t.paused) && t.doc.is_none())
+                {
                     t.invalidate();
                     t.error = Some(ReadFailure::Reported(msg!(
                         "讀取工作異常結束，請關閉再開",

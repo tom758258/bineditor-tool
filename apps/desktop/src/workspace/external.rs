@@ -98,7 +98,11 @@ impl Workspace {
             if force
                 || changed
                 || self.tabs.iter().any(|t| {
-                    t.id == id && t.invalid && t.check == 0 && matches!(t.external, Status::Current)
+                    t.id == id
+                        && t.invalid
+                        && !t.paused
+                        && t.check == 0
+                        && matches!(t.external, Status::Current)
                 })
             {
                 self.recheck(id, ctx);
@@ -201,22 +205,9 @@ impl Workspace {
         if t.permission != Permission::CapacityReadOnly {
             return;
         }
+        let event = t.read_event();
         match t.external {
-            Status::Current => {
-                if t.paused {
-                    t.paused = false;
-                    t.invalid = false;
-                    t.refresh();
-                    if let Some(c) = self
-                        .comparison
-                        .as_mut()
-                        .filter(|c| c.pair.ids.contains(&id))
-                    {
-                        c.resume_checks();
-                    }
-                }
-                return;
-            }
+            Status::Current => return,
             Status::Unknown(_) => {
                 if !t.invalid {
                     t.paused = true;
@@ -226,6 +217,11 @@ impl Workspace {
                 }
             }
             _ => t.invalidate(),
+        }
+        if let Some(event) = event
+            && t.read_event().is_none()
+        {
+            self.promote_event(event);
         }
         if let Some(c) = self
             .comparison
@@ -240,6 +236,33 @@ impl Workspace {
             .is_some_and(|w| w.target() == Some(id))
         {
             self.supersede_copy();
+        }
+    }
+    // Resuming requires both a matching snapshot and the returned document.
+    // Collect failures first, including late replies from cancelled reads.
+    pub(super) fn resume_checked_sources(&mut self, ctx: &egui::Context) {
+        for t in &mut self.tabs {
+            if t.paused
+                && t.check == 0
+                && matches!(t.external, Status::Current)
+                && let Some(doc) = &t.doc
+            {
+                if doc.source_invalid() {
+                    t.invalidate();
+                } else {
+                    t.paused = false;
+                    t.invalid = false;
+                    t.refresh();
+                    if let Some(c) = self
+                        .comparison
+                        .as_mut()
+                        .filter(|c| c.pair.ids.contains(&t.id))
+                    {
+                        c.resume_checks();
+                    }
+                }
+                ctx.request_repaint();
+            }
         }
     }
     pub fn request_reload(&mut self, id: DocumentId, ctx: &egui::Context) {
@@ -561,11 +584,21 @@ mod tests {
             w.demand_view(1, &c);
             wait(&mut w, &c);
             assert_eq!(w.tabs[0].cell(16), Cell::Data(17));
+            let (release, _) = w.hold_visible_read_for_test(&c);
             w.tabs[0].check = operation_id();
             let serial = w.tabs[0].check;
             w.receive_check(a, serial, Err(Error::SourceChanged));
             assert_eq!(w.tabs[0].invalid, capacity);
-            check(&mut w, &c);
+            w.recheck(a, &c);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while w.tabs[0].check != 0 {
+                w.poll(&c);
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert_eq!(w.tabs[0].search_ready(), !capacity);
+            release.send(()).unwrap();
+            wait(&mut w, &c);
             assert!(!w.tabs[0].invalid);
             w.demand_view(1, &c);
             wait(&mut w, &c);
@@ -820,8 +853,14 @@ mod tests {
         w.demand_view(1, &c);
         wait(&mut w, &c);
         assert!(w.tabs[0].invalid);
+        let event = w.tabs[0].read_event().unwrap();
         w.check_visible(false, &c);
         wait(&mut w, &c);
+        assert!(
+            w.unseen_transfer_errors
+                .iter()
+                .any(|e| e.id == event && e.status.is_some())
+        );
         assert!(w.tabs[0].can_reload());
         w.request_reload(id, &c);
         wait(&mut w, &c);
