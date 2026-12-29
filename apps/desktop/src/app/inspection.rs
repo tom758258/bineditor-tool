@@ -63,13 +63,19 @@ impl App {
             };
             ui.label(format!("{} Byte 0x{original:X}", l.text("來源", "Source")));
             if !self.ws.compare_valid() {
-                ui.label(
-                    if self.ws.array_checking() || self.ws.comparison_pending().is_some() {
-                        l.text("讀取中", "Pending")
-                    } else {
-                        l.text("來源失效", "Source invalid")
-                    },
-                );
+                // A comparison can still be computing or waiting for its first read.
+                if self
+                    .ws
+                    .tabs
+                    .iter()
+                    .any(|t| c.pair.ids.contains(&t.id) && t.invalid)
+                {
+                    ui.label(l.text("來源失效", "Source invalid"));
+                } else if self.ws.array_checking() {
+                    ui.label(l.text("讀取中", "Pending"));
+                } else {
+                    ui.label(c.status.get(l));
+                }
                 return;
             }
             for (i, cell) in cells.iter_mut().enumerate() {
@@ -84,6 +90,10 @@ impl App {
                 return;
             };
             ui.label(format!("Byte 0x{:X}", s.cursor));
+            if let Some(error) = &t.error {
+                ui.label(error.get(l));
+                return;
+            }
             if self.ws.array_checking() && t.permission == Permission::CapacityReadOnly {
                 ui.label(l.text("讀取中", "Pending"));
                 return;
