@@ -9,7 +9,6 @@ use bineditor_tool_core::{
 };
 use std::path::{Path, PathBuf};
 
-pub(super) const ENABLED: bool = cfg!(test);
 pub(super) fn label(l: Lang) -> &'static str {
     l.text("匯出選區 (Ctrl+E)", "Export selection (Ctrl+E)")
 }
@@ -137,10 +136,12 @@ fn step(l: Lang, s: Step) -> &'static str {
     }
 }
 impl App {
+    pub(super) fn inspect_destination(&mut self) {
+        let mut d = Draft::new(None, false);
+        d.name.clear();
+        self.export.draft = Some(d);
+    }
     pub(super) fn begin_export(&mut self) {
-        if !ENABLED {
-            return;
-        }
         let Some(key) = self.ws.export_key() else {
             self.ws.record_failure(msg!(
                 "請在一般或唯讀分頁選取有效資料",
@@ -148,6 +149,13 @@ impl App {
             ));
             return;
         };
+        if self.ws.output.running.as_ref().is_some_and(|w| w.preview) {
+            self.ws.record_failure(msg!(
+                "請先完成或取消預覽",
+                "Finish or cancel the preview first"
+            ));
+            return;
+        }
         if self.ws.waiting_full() {
             return;
         }
@@ -214,6 +222,7 @@ impl App {
             if let Some(q) = &m.prompt {
                 let id = q.id;
                 let mut reply = esc.then_some(false);
+                let mut cancel = false;
                 egui::Modal::new(Id::unique(("output-question", id))).show(ctx, |ui| {
                     ui.set_max_width(500.);
                     ui.heading(if q.reason == Reason::Overwrite {
@@ -245,11 +254,13 @@ impl App {
                         reply = Some(true)
                     }
                     if ui.button(l.text("取消工作", "Cancel job")).clicked() {
-                        reply = Some(false)
+                        cancel = true
                     }
                 });
                 drop(m);
-                if let Some(yes) = reply {
+                if cancel {
+                    w.cancel()
+                } else if let Some(yes) = reply {
                     self.ws.answer_output(id, yes)
                 }
                 return true;
@@ -284,6 +295,19 @@ impl App {
     fn export_form(&mut self, ctx: &egui::Context, esc: bool) {
         let l = self.ws.lang;
         let mut d = self.export.draft.take().unwrap();
+        if let Some(key) = d.key
+            && self.ws.export_checking(key)
+        {
+            if esc {
+                self.ws.output.ready = None
+            } else {
+                egui::Modal::new(Id::unique("output-wait")).show(ctx, |ui| {
+                    ui.label(l.text("正在核對來源", "Checking source"));
+                });
+                self.export.draft = Some(d)
+            }
+            return;
+        }
         if d.key.is_some() && d.key != self.ws.export_key() {
             self.ws.output.ready = None;
             self.ws.record_failure(msg!(
@@ -299,6 +323,7 @@ impl App {
         let incumbent = self.ws.incumbent();
         let before = d.spec();
         let rescue = d.key.is_none();
+        let inspect = rescue && self.export.rescue.is_none();
         let enter = ctx.input(|i| {
             i.events.iter().any(|e| {
                 matches!(
@@ -318,7 +343,9 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| {
-                    ui.heading(if rescue {
+                    ui.heading(if inspect {
+                        l.text("檢查中斷輸出", "Inspect interrupted output")
+                    } else if rescue {
                         l.text("原樣另存新檔", "Copy raw bytes to a new file")
                     } else {
                         label(l)
@@ -380,6 +407,9 @@ impl App {
                     if let Some((_, plan)) = ready {
                         ui.label(preview(l, plan.preview()));
                     }
+                    if let Some((_, label)) = self.ws.work_labels(None).0.first() {
+                        ui.label(label);
+                    }
                     let valid = if rescue {
                         d.path().is_some() && incumbent.is_none()
                     } else {
@@ -394,7 +424,9 @@ impl App {
                     if ui.button(l.text("返回", "Back")).clicked() {
                         back = true
                     }
-                    let action = if rescue {
+                    let action = if inspect {
+                        l.text("只檢查", "Inspect only")
+                    } else if rescue {
                         l.text("原樣另存", "Copy raw bytes")
                     } else if ready.is_some() {
                         l.text("確認匯出", "Confirm export")
@@ -457,11 +489,19 @@ impl App {
                 })
             })
         {
-            if let Some(role) = self.export.rescue.take() {
+            if inspect {
+                self.ws.inspect_output(d.path().unwrap(), false, ctx)
+            } else if let Some(role) = self.export.rescue.take() {
                 self.ws
                     .recover(ActionRequest::Rescue(role, d.path().unwrap()), ctx)
             } else if let Some(s) = before {
-                if self.ws.output.ready.is_some() {
+                if self
+                    .ws
+                    .output
+                    .ready
+                    .as_ref()
+                    .is_some_and(|(prev, _)| *prev == s)
+                {
                     self.ws.send_export(&s, ctx)
                 } else {
                     self.ws.preview_export(s, replace, ctx)

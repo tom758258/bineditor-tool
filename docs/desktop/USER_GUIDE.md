@@ -400,7 +400,16 @@ checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. No source is written.
 
 The window starts empty. Grid cut,
-saving, exporting and persistent settings are not provided yet.
+whole-document saving, comparison export and persistent settings are not provided yet.
+
+### Export and recovery
+
+1. Select bytes on a regular, new or read-only tab. Choose **File → Export selection** or press **Ctrl+E**. You can also right-click a data byte or use Shift+F10 or the Menu key in the grid. Right-clicking outside the selection selects that byte.
+2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with FF by default. Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
+3. Optionally enable verification for this export. Preview the size, addresses and gap counts. Waiting for another job never sends the export automatically. Confirm the preview and answer any previous-snapshot and overwrite questions separately. Choose a different file from every open source.
+4. Watch the result before closing. Cancellation is available until commit begins. A warning can mean output already exists. If the result is unknown, recheck from File before retrying. Even exporting all bytes leaves your path, history and unsaved edits unchanged. No backup is created.
+
+Reopen the destination or choose **File → Inspect interrupted output** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
 
 ### Replace HEX
 

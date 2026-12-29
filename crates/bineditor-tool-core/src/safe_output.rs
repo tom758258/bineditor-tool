@@ -769,12 +769,13 @@ impl Pending {
     }
 }
 impl Session {
-    /// Inspect only. Clearing a freeze never replays a write or asserts what
-    /// happened while disconnected. Retained files are left for recovery.
+    /// Exact destination from a previous report, for display after rechecking.
     pub fn frozen_target(&self, path: &Path) -> bool {
         self.frozen.iter().any(|p| p.names[0].path == path)
     }
 
+    /// Inspect only. Clearing a freeze never replays a write or asserts what
+    /// happened while disconnected. Retained files are left for recovery.
     pub fn recheck(&mut self, path: &Path, observer: &mut dyn Observer) -> Result<Evidence> {
         let f = Folder::new(path)?;
         let i = self

@@ -389,6 +389,7 @@ pub(crate) struct App {
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<(DocumentId, u64)>,
+    export_context: Option<crate::workspace::export::Key>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
@@ -477,6 +478,7 @@ impl App {
             keyboard_menu: false,
             keyboard_anchor: None,
             context_select_all: None,
+            export_context: None,
             undo_draft_press: None,
         }
     }
@@ -1010,9 +1012,7 @@ impl App {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
                         (Key::E, false)
-                            if shortcut
-                                && export::ENABLED
-                                && (grid || !ctx.egui_wants_keyboard_input()) =>
+                            if shortcut && (grid || !ctx.egui_wants_keyboard_input()) =>
                         {
                             Some(Command::Export)
                         }
@@ -1065,7 +1065,9 @@ impl App {
                                 self.cancel_edit();
                                 None
                             }
-                            (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
+                            (Key::F10, true) | (Key::Menu, false) if grid && shortcut => {
+                                Some(Command::Context)
+                            }
                             _ => None,
                         }
                     } else {
@@ -1178,6 +1180,7 @@ impl App {
         keyboard_anchor: &mut Option<egui::Pos2>,
         enabled: bool,
         editable: bool,
+        origin: Option<crate::workspace::export::Key>,
     ) -> (Option<Command>, bool) {
         let popup = egui::Popup::context_menu(response);
         let popup = if std::mem::take(keyboard_menu) {
@@ -1223,10 +1226,15 @@ impl App {
                     command = Some(Command::Copy);
                     ui.close();
                 }
-                if export::ENABLED
-                    && ui
-                        .add_enabled(enabled, egui::Button::new(export::label(lang)))
-                        .clicked()
+                if ui
+                    .push_id(("context-export", origin), |ui| {
+                        ui.add_enabled(
+                            enabled && origin.is_some(),
+                            egui::Button::new(export::label(lang)),
+                        )
+                    })
+                    .inner
+                    .clicked()
                 {
                     command = Some(Command::Export);
                     ui.close()
@@ -1557,37 +1565,44 @@ impl App {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
                 let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
-                    if export::ENABLED {
-                        let key = self.ws.export_key();
+                    let key = self.ws.export_key();
+                    if ui
+                        .push_id(("export", key), |ui| {
+                            ui.add_enabled(key.is_some(), egui::Button::new(export::label(lang)))
+                        })
+                        .inner
+                        .on_disabled_hover_text(lang.text(
+                            "請在一般或唯讀分頁選取有效資料",
+                            "Select available data on a regular or read-only tab",
+                        ))
+                        .clicked()
+                    {
+                        command = Some(Command::Export);
+                        ui.close()
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.ws.open_incumbent() && self.ws.queued.is_none(),
+                            egui::Button::new(
+                                lang.text("檢查中斷輸出…", "Inspect interrupted output…"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.inspect_destination();
+                        ui.close()
+                    }
+                    for path in self.ws.output.frozen.clone() {
                         if ui
-                            .push_id(("export", key), |ui| {
-                                ui.add_enabled(
-                                    key.is_some(),
-                                    egui::Button::new(export::label(lang)),
-                                )
-                            })
-                            .inner
-                            .on_disabled_hover_text(lang.text(
-                                "請在一般或唯讀分頁選取有效資料",
-                                "Select available data on a regular or read-only tab",
+                            .button(format!(
+                                "{} · {}",
+                                lang.text("僅重查", "Recheck only"),
+                                source_text(&path)
                             ))
                             .clicked()
                         {
-                            command = Some(Command::Export);
+                            self.ws.inspect_output(path, true, ui.ctx());
                             ui.close()
-                        }
-                        for path in self.ws.output.frozen.clone() {
-                            if ui
-                                .button(format!(
-                                    "{} · {}",
-                                    lang.text("僅重查", "Recheck only"),
-                                    source_text(&path)
-                                ))
-                                .clicked()
-                            {
-                                self.ws.inspect_output(path, true, ui.ctx());
-                                ui.close()
-                            }
                         }
                     }
                     if ui
@@ -3520,13 +3535,20 @@ impl App {
                     interactive && std::mem::take(&mut self.focus_grid),
                 );
                 rows = n;
+                let editable = t.editable();
+                let valid = interactive && self.grid.context_valid && !t.invalid;
+                let key = self.ws.export_key();
+                if self.keyboard_menu || response.secondary_clicked() {
+                    self.export_context = key;
+                }
                 command = Self::show_context_menu(
                     lang,
                     &response,
                     &mut self.keyboard_menu,
                     &mut self.keyboard_anchor,
-                    interactive && self.grid.context_valid && !t.invalid,
-                    interactive && t.editable() && settings_available,
+                    valid,
+                    interactive && editable && settings_available,
+                    key.filter(|_| key == self.export_context),
                 )
                 .0;
             } else {
@@ -3739,6 +3761,52 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_export_file_and_grid_routes() {
+        for i in 0..5 {
+            let mut h = EditUi::new();
+            h.open("test.bin", &[0xa1, 0xb2, 0xc3], false);
+            h.app
+                .ws
+                .active_tab_mut()
+                .unwrap()
+                .position
+                .set_selection(Some(crate::model::Selection {
+                    anchor: 1,
+                    cursor: 0,
+                }));
+            h.frame(vec![]);
+            match i {
+                0 => h.click("File"),
+                1 => h.key(Key::F10, Modifiers::SHIFT, None),
+                2 => h.key(Key::Menu, Modifiers::NONE, None),
+                _ => {
+                    let out = h.frame(vec![]);
+                    let p = find_text(&out, if i == 3 { "B2" } else { "C3" }).unwrap();
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    h.frame(vec![egui::Event::PointerMoved(p), button(true)]);
+                    h.frame(vec![
+                        button(false),
+                        egui::Event::PointerMoved(Pos2::new(3., 3.)),
+                    ]);
+                }
+            }
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h.click(export::label(Lang::En));
+            assert!(h.app.output_modal(), "route {i}");
+            let s = h.tab().position.selection.unwrap();
+            assert_eq!((s.anchor, s.cursor), if i == 4 { (2, 2) } else { (1, 0) });
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!h.app.output_modal());
+            assert_eq!(std::fs::read_dir(&h.temp.0).unwrap().count(), 1);
+        }
+    }
     #[test]
     fn selection_export_keyboard_preview_and_write() {
         for read_only in [false, true] {
@@ -7249,6 +7317,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         true,
                         false,
+                        None,
                     )
                     .1;
                 },
@@ -7412,6 +7481,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         true,
                         false,
+                        None,
                     );
                     if focus_text {
                         ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));

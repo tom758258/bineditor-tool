@@ -173,7 +173,7 @@ fn selection_recovery_after_interruption() {
             );
         panic!("missed stop {r:?}")
     }
-    for mode in ["Generate", "Ready"] {
+    for mode in ["Generate", "Ready", "Published"] {
         let (mut w, c, t) = setup();
         let dest = t.0.join("out.bin");
         let existing = mode == "Ready";
@@ -197,6 +197,15 @@ fn selection_recovery_after_interruption() {
         }
         finish(&mut w, &c);
         let found = w.output.found.pop_front().unwrap();
+        if mode == "Published" {
+            assert!(found.1.published() && found.1.remnants().is_empty());
+            w.output.found.push_back(found);
+            w.recover(ActionRequest::Delete(None), &c);
+            finish(&mut w, &c);
+            assert_eq!(fs::read(&dest).unwrap(), vec![7; 262144]);
+            assert!(w.output.found.is_empty());
+            continue;
+        }
         let item = &found.1.remnants()[0];
         assert_eq!(item.complete, existing);
         let p = item.path.clone();
@@ -205,10 +214,33 @@ fn selection_recovery_after_interruption() {
         w.inspect_output(dest.clone(), false, &c);
         finish(&mut w, &c);
         let copy = t.0.join("copy");
+        fs::write(&copy, [83]).unwrap();
+        w.recover(ActionRequest::Rescue(item.role, copy.clone()), &c);
+        finish(&mut w, &c);
+        assert_eq!(fs::read(&copy).unwrap(), [83]);
+        fs::remove_file(&copy).unwrap();
+        w.inspect_output(dest.clone(), false, &c);
+        finish(&mut w, &c);
         w.recover(ActionRequest::Rescue(item.role, copy.clone()), &c);
         finish(&mut w, &c);
         assert_eq!(fs::read(copy).unwrap(), raw);
         assert_eq!(fs::read(&p).unwrap(), raw);
+        w.inspect_output(dest.clone(), false, &c);
+        finish(&mut w, &c);
+        let options = OpenOptions {
+            format: FormatChoice::Explicit(Format::Binary),
+            read_only: true,
+        };
+        w.create_tab(
+            Document::open(&p, options).unwrap(),
+            AddressUnit::Byte,
+            w.epoch,
+        );
+        let id = w.active.unwrap();
+        w.recover(ActionRequest::Delete(Some(item.role)), &c);
+        finish(&mut w, &c);
+        assert_eq!(fs::read(&p).unwrap(), raw);
+        w.request_close(Close::Page(id));
         w.inspect_output(dest.clone(), false, &c);
         finish(&mut w, &c);
         w.recover(ActionRequest::Delete(Some(item.role)), &c);

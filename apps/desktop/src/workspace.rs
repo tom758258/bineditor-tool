@@ -1169,7 +1169,7 @@ impl Workspace {
         }
         let path = request.path.clone();
         let probe = self.output.open_probe(path.clone());
-        let inspect = cfg!(test) && request.reload.is_none();
+        let inspect = request.reload.is_none();
         match task(ctx, "open-document", move |control| {
             if inspect {
                 probe()
@@ -3176,6 +3176,7 @@ impl Workspace {
             && !self.closing()
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
+            && !matches!(&self.queued,Some(Waiting{action:Action::Export(_),..}) if self.active_tab().is_some_and(|t|t.doc.is_none()))
             && self.compare_can_start_waiter()
             && let Some(r) = self.queued.take()
         {

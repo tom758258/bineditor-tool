@@ -211,6 +211,11 @@ fn summary(r: &disk::Report) -> Message {
     })
 }
 impl Workspace {
+    pub fn export_checking(&self, key: Key) -> bool {
+        self.active_tab().is_some_and(|t| {
+            t.id == key.tab && t.core_id == key.core && t.checking_capacity() && !t.invalid
+        })
+    }
     pub fn export_key(&self) -> Option<Key> {
         let t = self.active_tab()?;
         if t.invalid
@@ -289,7 +294,7 @@ impl Workspace {
         if self.edit_blocked() || self.waiting_full() || self.export_key() != Some(s.key) {
             return;
         }
-        if self.open_incumbent() {
+        if self.open_incumbent() || self.active_tab().is_some_and(|t| t.doc.is_none()) {
             if replace.is_some() && (replace != self.incumbent() || !self.can_replace()) {
                 return;
             }
@@ -495,6 +500,7 @@ impl Workspace {
         let cancelled = w.job.signal.cancelled();
         let done = w.job.join.join();
         let mut failed = true;
+        let mut invalid = false;
         if let Some(k) = w.key
             && let Some(t) = self
                 .tabs
@@ -517,6 +523,7 @@ impl Workspace {
                 }
             }
             if t.invalid {
+                invalid = true;
                 self.unseen_transfer_failure(msg!(
                     "來源失效或暫停，請重查或重新載入",
                     "Source invalid or paused. Recheck or reload"
@@ -577,7 +584,7 @@ impl Workspace {
                 }
             }
         }
-        if failed {
+        if failed || invalid {
             if self
                 .closing
                 .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=w.key.map(|k|k.tab)))
