@@ -3570,6 +3570,487 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    // All fixtures synthetic. These tests derive values from the fixture,
+    // not from product hit or clipboard permission code.
+    fn ordered_bytes_pair() -> EditUi {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1060., 640.);
+        let a = h.open("ordered-left.bin", b"KLP", false);
+        let b = h.open("ordered-right.bin", b"MNO", false);
+        h.app
+            .ws
+            .accept_pair(
+                crate::workspace::Pair {
+                    ids: [a, b],
+                    bases: [0x1003; 2],
+                },
+                &h.ctx,
+            )
+            .unwrap();
+        comparison_gesture_idle(&mut h);
+        h.app.ws.comparison.as_mut().unwrap().list_open = false;
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h
+    }
+    fn ordered_button(
+        pos: Pos2,
+        pressed: bool,
+        button: egui::PointerButton,
+        modifiers: Modifiers,
+    ) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            pressed,
+            button,
+            modifiers,
+        }
+    }
+    #[test]
+    fn comparison_ordered_release_uses_event_position_not_post_release_hover() {
+        for side in 0..2 {
+            for secondary in [false, true] {
+                for chunk in 0..5 {
+                    let mut h = ordered_bytes_pair();
+                    let out = h.frame(vec![]);
+                    let p = find_text(&out, ["4C", "4E"][side]).unwrap();
+                    let q = find_text(&out, ["4B", "4D"][if chunk == 4 { 1 - side } else { side }])
+                        .unwrap();
+                    let button = if secondary {
+                        egui::PointerButton::Secondary
+                    } else {
+                        egui::PointerButton::Primary
+                    };
+                    let down = ordered_button(p, true, button, Modifiers::NONE);
+                    let up = ordered_button(p, false, button, Modifiers::NONE);
+                    let hover = egui::Event::PointerMoved(q);
+                    h.app.ws.test_clipboard(Some("CD"), false);
+                    h.time += 1.;
+                    h.frame(vec![egui::Event::PointerMoved(p)]);
+                    match chunk {
+                        0 => {
+                            h.frame(vec![down]);
+                            h.frame(vec![up]);
+                            h.frame(vec![hover]);
+                        }
+                        1 => {
+                            h.frame(vec![down]);
+                            h.frame(vec![up, hover]);
+                        }
+                        2 | 4 => {
+                            h.frame(vec![down, up, hover]);
+                        }
+                        _ => {
+                            h.frame(vec![down, up]);
+                            h.frame(vec![hover]);
+                        }
+                    }
+                    h.frame(vec![]);
+                    let expected = ["4C", "4E"][side];
+                    let v = &h.app.ws.comparison().unwrap().view;
+                    let s = v.effective_selection().expect("actual selected Byte");
+                    assert_eq!(
+                        (v.side, s.anchor, s.cursor),
+                        (side, 0x1004, 0x1004),
+                        "side={side} secondary={secondary} chunk={chunk}"
+                    );
+                    if secondary {
+                        assert!(egui::Popup::is_any_open(&h.ctx));
+                        h.click("Copy HEX");
+                    } else {
+                        h.key(Key::C, EditUi::ctrl(), None);
+                    }
+                    comparison_gesture_idle(&mut h);
+                    assert_eq!(h.app.ws.clipboard_text().as_deref(), Some(expected));
+                    assert_eq!(
+                        (
+                            h.app.ws.clipboard_dispatches_for_test(),
+                            h.app.ws.clipboard_writes_for_test()
+                        ),
+                        (1, 1)
+                    );
+                    eprintln!(
+                        "C01 side={side} secondary={secondary} chunk={chunk}: {expected} once, original actual release Byte"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn comparison_ordered_shift_extends_from_press_modifiers_and_drag_ends_on_release() {
+        // Shift-up in the same vs later frame is the same accepted click.
+        let mut failures = vec![];
+        for mode in 0..3 {
+            let mut h = ordered_bytes_pair();
+            let out = h.frame(vec![]);
+            let anchor = find_text(&out, "4D").unwrap();
+            let p = find_text(&out, "4F").unwrap();
+            h.frame(vec![
+                egui::Event::PointerMoved(anchor),
+                comparison_gesture_button(anchor, true),
+            ]);
+            h.frame(vec![comparison_gesture_button(anchor, false)]);
+            h.time += 1.;
+            let mods = if mode == 2 {
+                Modifiers::NONE
+            } else {
+                Modifiers::SHIFT
+            };
+            let d = ordered_button(p, true, egui::PointerButton::Primary, mods);
+            let u = ordered_button(p, false, egui::PointerButton::Primary, mods);
+            let shift = egui::Event::ModifiersChanged(mods);
+            let release = egui::Event::ModifiersChanged(Modifiers::NONE);
+            if mode == 0 {
+                h.frame(vec![shift, egui::Event::PointerMoved(p), d, u, release]);
+            } else {
+                h.frame(vec![shift, egui::Event::PointerMoved(p), d, u]);
+                if mode == 1 {
+                    h.frame(vec![release]);
+                }
+            }
+            h.frame(vec![]);
+            let v = &h.app.ws.comparison().unwrap().view;
+            let s = v.effective_selection().unwrap();
+            let expected = if mode == 2 {
+                (0x1005, 0x1005, "4F")
+            } else {
+                (0x1003, 0x1005, "4D 4E 4F")
+            };
+            let actual_selection = (v.side, s.anchor, s.cursor);
+            h.app.ws.test_clipboard(Some("CD"), false);
+            h.key(Key::C, EditUi::ctrl(), None);
+            comparison_gesture_idle(&mut h);
+            let actual = h.app.ws.clipboard_text().unwrap();
+            let counts = (
+                h.app.ws.clipboard_dispatches_for_test(),
+                h.app.ws.clipboard_writes_for_test(),
+            );
+            eprintln!(
+                "C03 Shift mode {mode}: expected {}, actual {actual}; selection {actual_selection:?}, counts={counts:?}",
+                expected.2
+            );
+            if actual_selection != (1, expected.0, expected.1)
+                || actual != expected.2
+                || counts != (1, 1)
+            {
+                failures.push(mode);
+            }
+        }
+        assert!(failures.is_empty(), "Shift failed modes: {failures:?}");
+        for split in [false, true] {
+            let mut h = ordered_bytes_pair();
+            let out = h.frame(vec![]);
+            let first = find_text(&out, "4D").unwrap();
+            let last = find_text(&out, "4F").unwrap();
+            let hover = find_text(&out, "4E").unwrap();
+            h.time += 1.;
+            h.frame(vec![egui::Event::PointerMoved(last)]);
+            let d = comparison_gesture_button(last, true);
+            let held = egui::Event::PointerMoved(first);
+            let u = comparison_gesture_button(first, false);
+            let post = egui::Event::PointerMoved(hover);
+            if split {
+                h.frame(vec![d]);
+                h.frame(vec![held]);
+                h.frame(vec![u, post]);
+            } else {
+                h.frame(vec![d, held, u, post]);
+            }
+            h.frame(vec![]);
+            let sel = h
+                .app
+                .ws
+                .comparison()
+                .unwrap()
+                .view
+                .effective_selection()
+                .unwrap();
+            assert_eq!(
+                (sel.anchor, sel.cursor),
+                (0x1005, 0x1003),
+                "drag split={split}"
+            );
+            h.app.ws.test_clipboard(Some("CD"), false);
+            h.key(Key::C, EditUi::ctrl(), None);
+            comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("4D 4E 4F"));
+            assert_eq!(
+                (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test()
+                ),
+                (1, 1)
+            );
+            eprintln!(
+                "C03 reverse held drag split={split}: 4D 4E 4F once; post-release hover inert"
+            );
+        }
+    }
+
+    // C03: a shared comparison control is selected by its original
+    // coordinates, not the final hover. The divider owns no gesture.
+    #[test]
+    fn comparison_ordered_header_vertical_and_divider() {
+        for target in 0..5 {
+            let mut observed = Vec::new();
+            for packed in [false, true] {
+                let (mut h, _, _) = comparison_gesture_pair(401);
+                h.app.ws.comparison.as_mut().unwrap().view.stacked = false;
+                if target == 1 {
+                    h.app.ws.comparison.as_mut().unwrap().view.set_side(1);
+                }
+                h.app.focus_grid = true;
+                h.frame(vec![]);
+                let title = |side| {
+                    h.ctx
+                        .read_response(crate::compare_grid::grid_id(side).with("side"))
+                        .unwrap()
+                        .rect
+                };
+                let bar = |side| {
+                    h.ctx
+                        .read_response(crate::compare_grid::grid_id(side).with("scroll"))
+                        .unwrap()
+                        .rect
+                };
+                let (p, q) = match target {
+                    0 => (title(1).center(), title(0).center()),
+                    1 => (title(0).center(), title(1).center()),
+                    2 | 3 => {
+                        let r = bar(target - 2);
+                        (
+                            Pos2::new(r.center().x, r.bottom() - 3.),
+                            Pos2::new(r.center().x, r.top() + 3.),
+                        )
+                    }
+                    _ => {
+                        let a = bar(0);
+                        let b = h
+                            .ctx
+                            .read_response(crate::compare_grid::grid_id(1))
+                            .unwrap()
+                            .rect;
+                        let point = Pos2::new((a.right() + b.left()) * 0.5, a.center().y);
+                        assert!(!a.contains(point) && !b.contains(point));
+                        (point, b.center())
+                    }
+                };
+                let before = {
+                    let c = h.app.ws.comparison().unwrap();
+                    (c.view.side, c.view.top, c.view.cursor, c.view.selection)
+                };
+                let d = comparison_gesture_button(p, true);
+                let u = comparison_gesture_button(p, false);
+                h.frame(vec![egui::Event::PointerMoved(p)]);
+                if packed {
+                    h.frame(vec![d, u, egui::Event::PointerMoved(q)]);
+                } else {
+                    h.frame(vec![d]);
+                    h.frame(vec![u]);
+                    h.frame(vec![egui::Event::PointerMoved(q)]);
+                }
+                h.frame(vec![]);
+                let c = h.app.ws.comparison().unwrap();
+                let state = (c.view.side, c.view.top, c.view.cursor, c.view.selection);
+                match target {
+                    0 => assert_eq!(state.0, 1),
+                    1 => assert_eq!(state.0, 0),
+                    2 | 3 => assert!(state.1 > 0),
+                    _ => assert_eq!(state, before),
+                }
+                eprintln!("C03 header/vertical/divider {target} packed={packed}: {state:?}");
+                observed.push(state);
+            }
+            assert_eq!(observed[0], observed[1]);
+        }
+    }
+
+    // C05 independent, hand-computed caret positions. Real click, real
+    // nonempty input and next text after an empty frame; no product predicate.
+    #[test]
+    fn comparison_field_caret_survives_focus_transition_and_next_text() {
+        for (key, start_at_right, expected) in [
+            (Key::Home, true, "A512"),
+            (Key::ArrowLeft, true, "1A52"),
+            (Key::ArrowRight, false, "1A52"),
+            (Key::End, false, "12A5"),
+        ] {
+            for sequence in 0..3 {
+                let key_first = sequence == 1;
+                let (mut h, _, _) = comparison_gesture_pair(3);
+                h.key(Key::F, EditUi::ctrl(), None);
+                h.frame(vec![]);
+                h.frame(vec![egui::Event::Text("12".into())]);
+                let c = h.app.ws.comparison().unwrap();
+                assert_eq!(c.searches[0].text, "12");
+                let field =
+                    egui::Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()));
+                h.app.focus_grid = true;
+                h.frame(vec![]);
+                assert!(
+                    h.ctx
+                        .memory(|m| m.has_focus(crate::compare_grid::grid_id(0)))
+                );
+                let rect = h.ctx.read_response(field).unwrap().interact_rect;
+                // The short two-character input occupies only the far
+                // left of the field. A click in its empty right space
+                // gives caret 2; a click at the left edge gives caret 0.
+                let pos = Pos2::new(
+                    if start_at_right {
+                        rect.right() - 5.
+                    } else {
+                        rect.left() + 1.
+                    },
+                    rect.center().y,
+                );
+                let old = {
+                    let c = h.app.ws.comparison().unwrap();
+                    (c.view.cursor, c.view.selection, c.last_rank())
+                };
+                let counts = (
+                    h.app.ws.clipboard_dispatches_for_test(),
+                    h.app.ws.clipboard_writes_for_test(),
+                );
+                let click = [
+                    comparison_gesture_button(pos, true),
+                    comparison_gesture_button(pos, false),
+                ];
+                let arrows = [
+                    comparison_gesture_key(key, Modifiers::NONE, true),
+                    comparison_gesture_key(key, Modifiers::NONE, false),
+                ];
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if key_first {
+                    events.extend(arrows.clone());
+                    events.extend(click.clone());
+                } else {
+                    events.extend(click.clone());
+                    events.extend(arrows.clone());
+                }
+                if sequence == 2 {
+                    // Real caret navigation after the mouse has placed it.
+                    h.frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        click[0].clone(),
+                        click[1].clone(),
+                    ]);
+                    h.frame(arrows.to_vec());
+                } else {
+                    h.frame(events);
+                }
+                assert!(
+                    h.ctx.memory(|m| m.has_focus(field)),
+                    "{key:?}/{key_first}: end-pass"
+                );
+                h.frame(vec![]);
+                assert!(
+                    h.ctx.memory(|m| m.has_focus(field)),
+                    "{key:?}/{key_first}: next frame"
+                );
+                h.frame(vec![egui::Event::Text("A5".into())]);
+                let c = h.app.ws.comparison().unwrap();
+                // Egui TextEdit handles key events before its pointer
+                // caret interaction in a single pass (builder.rs). The
+                // standalone native-widget control below establishes that
+                // same-pass click placement wins regardless of raw ordering.
+                // Separate frames verify genuine arrow/Home/End semantics.
+                let wanted = if sequence == 2 {
+                    expected
+                } else if start_at_right {
+                    "12A5"
+                } else {
+                    "A512"
+                };
+                assert_eq!(c.searches[0].text, wanted, "{key:?}/{sequence}");
+                assert_eq!((c.view.cursor, c.view.selection, c.last_rank()), old);
+                assert_eq!(
+                    (
+                        h.app.ws.clipboard_dispatches_for_test(),
+                        h.app.ws.clipboard_writes_for_test()
+                    ),
+                    counts
+                );
+                assert!(!egui::Popup::is_any_open(&h.ctx));
+                eprintln!(
+                    "caret key={key:?} sequence={sequence} expected={wanted} actual={}",
+                    c.searches[0].text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_field_native_textedit_click_and_key_order_control() {
+        for (key, right) in [
+            (Key::Home, true),
+            (Key::ArrowLeft, true),
+            (Key::ArrowRight, false),
+            (Key::End, false),
+        ] {
+            for key_first in [false, true] {
+                let ctx = egui::Context::default();
+                let id = egui::Id::unique("native-order-control");
+                let mut value = "12".to_owned();
+                let mut rect = egui::Rect::ZERO;
+                let mut time = 0.;
+                let mut run =
+                    |events: Vec<egui::Event>, rect: &mut egui::Rect, value: &mut String| {
+                        time += 0.04;
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    Pos2::ZERO,
+                                    egui::vec2(500., 300.),
+                                )),
+                                time: Some(time),
+                                focused: true,
+                                events,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                let field = ui.add(egui::TextEdit::singleline(value).id(id));
+                                *rect = field.rect;
+                                field.request_focus(); // standalone widget already owns the keys
+                            },
+                        );
+                        output.textures_delta.clear();
+                    };
+                run(vec![], &mut rect, &mut value);
+                run(vec![], &mut rect, &mut value);
+                let pos = Pos2::new(
+                    if right {
+                        rect.right() - 5.
+                    } else {
+                        rect.left() + 1.
+                    },
+                    rect.center().y,
+                );
+                let click = [
+                    comparison_gesture_button(pos, true),
+                    comparison_gesture_button(pos, false),
+                ];
+                let key_events = [
+                    comparison_gesture_key(key, Modifiers::NONE, true),
+                    comparison_gesture_key(key, Modifiers::NONE, false),
+                ];
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if key_first {
+                    events.extend(key_events);
+                    events.extend(click);
+                } else {
+                    events.extend(click);
+                    events.extend(key_events);
+                }
+                run(events, &mut rect, &mut value);
+                run(vec![], &mut rect, &mut value);
+                run(vec![egui::Event::Text("A5".into())], &mut rect, &mut value);
+                let expected = if right { "12A5" } else { "A512" };
+                assert_eq!(value, expected, "native {key:?}/{key_first}");
+                eprintln!("standalone native TextEdit {key:?}/{key_first}: {value}");
+            }
+        }
+    }
+
     use super::*;
     use egui::{FontId, Pos2};
     fn find_texts(out: &egui::FullOutput, label: &str) -> Vec<Pos2> {

@@ -857,6 +857,28 @@ impl App {
                     || (m.focused().is_none() && m.had_focus_last_frame(grid_id(side)))
             });
         if field {
+            // Egui chooses directional focus traversal at begin_pass,
+            // possibly before this frame's actual click gave TextEdit
+            // ownership. Cancel only that obsolete traversal, not the
+            // arrow event: the newly focused field still moves its caret.
+            // Tab is a real focus transfer, not a caret movement.
+            if !tab_transition
+                && events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown,
+                            pressed: true, modifiers,
+                            ..
+                        } if !modifiers.any()
+                    )
+                })
+            {
+                // The current owner is confirmed and the actual cardinal
+                // key belongs to its editor. Egui's focus-direction getter
+                // is internal; the public reset clears traversal only.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
             self.route_text_clipboard_with_focus_claim(ctx, focus_claim)
         }
         let keys = events

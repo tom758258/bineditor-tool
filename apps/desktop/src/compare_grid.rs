@@ -340,6 +340,62 @@ impl CompareGrid {
         self.drag = None;
         self.press = None;
     }
+    fn update_drag(
+        &mut self,
+        view: &mut CompareView,
+        layout: Layout,
+        p: Pos2,
+        time: f64,
+        held: bool,
+    ) {
+        let Some(mut drag) = self.drag.take() else {
+            return;
+        };
+        // A gesture belongs to the side where it started, even when the
+        // pointer crosses the divider. Release uses its actual position and
+        // must never auto-scroll beyond that terminal point.
+        let top = layout.rect.top() + layout.header;
+        let bottom = layout.rect.bottom();
+        let outside = p.y < top || p.y >= bottom;
+        if held && outside && time - drag.last_scroll >= 0.05 {
+            view.scroll(if p.y < top { -1 } else { 1 });
+            drag.last_scroll = time;
+        }
+        let target = if outside {
+            let row = if p.y < top {
+                view.top
+            } else {
+                view.top
+                    .saturating_add(view.visible_rows.saturating_sub(1))
+                    .min(view.last_row())
+            };
+            Some(row.saturating_mul(16).saturating_add(drag.col))
+        } else {
+            let x = p.x.clamp(
+                (layout.rect.left() + layout.left).min(layout.rect.right() - 0.01),
+                layout.rect.right() - 0.01,
+            );
+            layout.hit(Pos2::new(x, p.y), view).or_else(|| {
+                let row = ((p.y - top) / layout.row).floor() as u64;
+                Some(
+                    view.top
+                        .saturating_add(row)
+                        .saturating_mul(16)
+                        .saturating_add(drag.col),
+                )
+            })
+        };
+        if let Some(byte) = target {
+            let b = view.bounds[drag.side];
+            let byte = byte.clamp(b.start(), b.end() - 1);
+            drag.col = byte % 16;
+            view.drag_to(drag.side, drag.anchor, byte);
+            drag.selection_epoch = view.selection_epoch;
+        }
+        if held {
+            self.drag = Some(drag);
+        }
+    }
     /// Reserve one complete data row (HEX, ASCII when enabled, address,
     /// pane title and headers) on *both* sides before a sibling panel uses
     /// the remaining height. Uses exactly the drawing geometry below.
@@ -455,209 +511,66 @@ impl CompareGrid {
                 )
             });
         }
-        let (pointer, down, pressed, released, shift, focused, time, delta) = ui.input(|i| {
-            (
-                i.pointer.interact_pos(),
-                i.pointer.primary_down(),
-                i.pointer.primary_pressed(),
-                i.pointer.primary_released(),
-                i.modifiers.shift,
-                i.focused,
-                i.time,
-                i.smooth_scroll_delta,
-            )
-        });
-        let (secondary_pressed, secondary_down, secondary_released) = ui.input(|i| {
-            (
-                i.pointer.secondary_pressed(),
-                i.pointer.secondary_down(),
-                i.pointer.secondary_released(),
-            )
-        });
-        if !focused || !interactive || visible_rows == 0 {
-            self.reset();
-        }
-        if self.drag.is_some_and(|d| {
-            d.side != view.side
-                || d.selection_epoch != view.selection_epoch
-                || view.bounds[d.side].is_empty()
-        }) {
-            self.reset();
-        }
-        // A new button press owns a new gesture. Release alone can't create
-        // an owner; an old secondary release must not reconstruct a target.
-        if pressed || secondary_pressed {
+        let (pointer, down, pressed, released, secondary_down, focused, time, delta, events) = ui
+            .input(|i| {
+                (
+                    i.pointer.hover_pos(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_released(),
+                    i.pointer.secondary_down(),
+                    i.focused,
+                    i.time,
+                    i.smooth_scroll_delta,
+                    i.events
+                        .iter()
+                        .filter(|e| {
+                            matches!(
+                                e,
+                                egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }
+                            )
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            });
+        let interactive = interactive && focused && visible_rows > 0;
+        if !interactive
+            || self.drag.is_some_and(|d| {
+                d.side != view.side
+                    || d.selection_epoch != view.selection_epoch
+                    || view.bounds[d.side].is_empty()
+            })
+        {
             self.reset();
         }
         let mut context = None;
         let mut scroll_owned = [false; 2];
-        // Process both panes' gestures before painting either, so their rows
-        // never diverge even when the right/bottom side caused the change.
+        // Process both panes before painting either. Native Response owns
+        // interaction/click classification; raw events supply the actual
+        // position, modifiers and lifetime of the admitted gesture.
         let mut layouts = layouts.map(|mut l| {
             l.offset = view.horizontal;
             l
         });
-        if focused && interactive {
-            if self.drag.is_none() && responses.iter().any(Response::hovered) {
-                if delta.y.abs() > 0.01 {
-                    scroll_owned[1] = true;
-                    let n = if delta.y.abs() < line {
-                        delta.y.signum()
-                    } else {
-                        (delta.y / line).round()
-                    };
-                    view.scroll(-(n as i64));
-                }
-                if delta.x.abs() > 0.01 {
-                    scroll_owned[0] = true;
-                    let old = view.horizontal;
-                    view.horizontal = (view.horizontal - delta.x).clamp(0., max_x);
-                    if old != view.horizontal {
-                        view.manual();
-                    }
+        if interactive && self.drag.is_none() && responses.iter().any(Response::hovered) {
+            if delta.y.abs() > 0.01 {
+                scroll_owned[1] = true;
+                let n = if delta.y.abs() < line {
+                    delta.y.signum()
+                } else {
+                    (delta.y / line).round()
+                };
+                view.scroll(-(n as i64));
+            }
+            if delta.x.abs() > 0.01 {
+                scroll_owned[0] = true;
+                let old = view.horizontal;
+                view.horizontal = (view.horizontal - delta.x).clamp(0., max_x);
+                if old != view.horizontal {
+                    view.manual();
                 }
             }
-            for side in 0..2 {
-                let label_rect = Rect::from_min_max(
-                    panes[side].min,
-                    Pos2::new(panes[side].right(), layouts[side].rect.top()),
-                );
-                let label = ui.interact(label_rect, grid_id(side).with("side"), Sense::click());
-                if pressed && (label.is_pointer_button_down_on() || label.clicked()) {
-                    self.press = Some(GridPress::Side(side));
-                }
-                if label.clicked() && self.press == Some(GridPress::Side(side)) {
-                    view.set_side(side);
-                    responses[side].request_focus();
-                    self.drag = None;
-                }
-                let hit = pointer.and_then(|p| layouts[side].hit(p, view));
-                if pressed
-                    && (responses[side].is_pointer_button_down_on() || responses[side].clicked())
-                {
-                    self.drag = None;
-                    if let Some(byte) = hit {
-                        self.press = Some(GridPress::Data(side));
-                        view.set_side(side);
-                        if view.choose(byte, shift) {
-                            let s = view.effective_selection().unwrap();
-                            self.drag = Some(Drag {
-                                side,
-                                anchor: s.anchor,
-                                col: byte % 16,
-                                last_scroll: time,
-                                selection_epoch: view.selection_epoch,
-                            });
-                        } else {
-                            view.position_at(byte);
-                            view.manual();
-                            view.location_epoch[side] = view.location_epoch[side].wrapping_add(1);
-                        }
-                        responses[side].request_focus();
-                    }
-                }
-                if responses[side].double_clicked()
-                    && self.press == Some(GridPress::Data(side))
-                    && self.drag.is_some_and(|d| d.side == side)
-                    && let Some(byte) = hit
-                {
-                    view.set_side(side);
-                    view.choose_group(byte);
-                    self.drag = None;
-                }
-                // Non-data areas do not create a data context target. The
-                // same geometry distinguishes a real position from a blank
-                // leading/trailing cell; an outside click never borrows the
-                // previous selection as its target.
-                let context_hit = pointer.and_then(|p| layouts[side].context_hit(p, view));
-                if secondary_pressed
-                    && (responses[side].is_pointer_button_down_on()
-                        || responses[side].secondary_clicked())
-                    && let Some(hit) = context_hit
-                {
-                    self.press = Some(GridPress::Context(side, hit));
-                }
-                if responses[side].secondary_clicked()
-                    && let Some(anchor) = pointer
-                    && let Some(at) = context_hit
-                    && self.press == Some(GridPress::Context(side, at))
-                {
-                    view.set_side(side);
-                    if let ContextHit::InUnion(byte) = at {
-                        let keep = view
-                            .effective_selection()
-                            .is_some_and(|s| byte >= s.range().start() && byte < s.range().end());
-                        if !keep && !view.choose(byte, false) {
-                            view.position_at(byte);
-                            view.manual();
-                            view.location_epoch[side] = view.location_epoch[side].wrapping_add(1);
-                        }
-                    }
-                    context = Some(GridContext {
-                        side,
-                        hit: at,
-                        anchor,
-                    });
-                    responses[side].request_focus();
-                    self.drag = None;
-                }
-            }
-            if let Some(mut drag) = self.drag.take()
-                && self.press == Some(GridPress::Data(drag.side))
-                && let Some(p) = pointer
-            {
-                // A gesture belongs to its original side even when the
-                // pointer passes over the other pane or the divider.
-                let layout = layouts[drag.side];
-                if down || released {
-                    let top = layout.rect.top() + layout.header;
-                    let bottom = layout.rect.bottom();
-                    let outside = p.y < top || p.y >= bottom;
-                    if down && outside && time - drag.last_scroll >= 0.05 {
-                        view.scroll(if p.y < top { -1 } else { 1 });
-                        drag.last_scroll = time;
-                    }
-                    let target = if outside {
-                        let row = if p.y < top {
-                            view.top
-                        } else {
-                            view.top
-                                .saturating_add(view.visible_rows.saturating_sub(1))
-                                .min(view.last_row())
-                        };
-                        Some(row.saturating_mul(16).saturating_add(drag.col))
-                    } else {
-                        let x = p.x.clamp(
-                            (layout.rect.left() + layout.left).min(layout.rect.right() - 0.01),
-                            layout.rect.right() - 0.01,
-                        );
-                        layout.hit(Pos2::new(x, p.y), view).or_else(|| {
-                            let row = ((p.y - top) / layout.row).floor() as u64;
-                            Some(
-                                view.top
-                                    .saturating_add(row)
-                                    .saturating_mul(16)
-                                    .saturating_add(drag.col),
-                            )
-                        })
-                    };
-                    if let Some(byte) = target {
-                        let b = view.bounds[drag.side];
-                        let byte = byte.clamp(b.start(), b.end() - 1);
-                        drag.col = byte % 16;
-                        view.drag_to(drag.side, drag.anchor, byte);
-                        drag.selection_epoch = view.selection_epoch;
-                    }
-                }
-                if down {
-                    self.drag = Some(drag);
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(50));
-                }
-            }
-        }
-        if !down {
-            self.drag = None;
         }
         if scroll_owned[0] || scroll_owned[1] {
             ui.input_mut(|i| {
@@ -669,7 +582,17 @@ impl CompareGrid {
                 }
             });
         }
-        // Both scrollbars write the same u64 top row, not independent values.
+        for l in &mut layouts {
+            l.offset = view.horizontal;
+        }
+        let titles: [Response; 2] = std::array::from_fn(|side| {
+            let rect = Rect::from_min_max(
+                panes[side].min,
+                Pos2::new(panes[side].right(), layouts[side].rect.top()),
+            );
+            ui.interact(rect, grid_id(side).with("side"), Sense::click())
+        });
+        // Both vertical bars write the shared u64 top row.
         let bars = layouts.map(|l| {
             Rect::from_min_max(
                 Pos2::new(
@@ -691,23 +614,17 @@ impl CompareGrid {
                     .min(bar.height())
             }
         };
-        for (side, bar) in bars.into_iter().enumerate() {
-            let h = thumb(bar);
-            let response = ui.interact(bar, grid_id(side).with("scroll"), Sense::click_and_drag());
-            if interactive
-                && focused
-                && pressed
-                && (response.is_pointer_button_down_on() || response.clicked())
-            {
-                self.press = Some(GridPress::Vertical(side));
-            }
-            if interactive
-                && focused
-                && min < max
-                && self.press == Some(GridPress::Vertical(side))
-                && (response.dragged() || response.clicked())
-                && let Some(p) = response.interact_pointer_pos()
-            {
+        let bar_responses: [Response; 2] = std::array::from_fn(|side| {
+            ui.interact(
+                bars[side],
+                grid_id(side).with("scroll"),
+                Sense::click_and_drag(),
+            )
+        });
+        let set_vertical = |view: &mut CompareView, side: usize, p: Pos2| {
+            if min < max {
+                let bar = bars[side];
+                let h = thumb(bar);
                 let fraction =
                     ((p.y - bar.top() - h / 2.) / (bar.height() - h).max(1.)).clamp(0., 1.);
                 let top = min
@@ -717,39 +634,289 @@ impl CompareGrid {
                     view.manual();
                 }
             }
-        }
-        if max_x > 0. {
-            let mut proposed = view.horizontal;
-            let response = ui.add_enabled(
-                interactive && focused,
+        };
+        // Keep egui's own Slider behavior and its keyboard operation, but
+        // require the admitted primary gesture for a pointer proposal.
+        let mut proposed = view.horizontal;
+        let slider = (max_x > 0.).then(|| {
+            ui.add_enabled(
+                interactive,
                 egui::Slider::new(&mut proposed, 0.0..=max_x)
                     .show_value(false)
                     .text(lang.text("水平", "Horizontal")),
-            );
-            if interactive
-                && focused
-                && pressed
-                && (response.is_pointer_button_down_on() || response.clicked())
-            {
-                self.press = Some(GridPress::Horizontal);
+            )
+        });
+        let clip = ui.clip_rect();
+        let owns_point = |r: &Response, p: Pos2| {
+            r.enabled()
+                && clip.contains(p)
+                && r.interact_rect.contains(p)
+                && ui.ctx().layer_id_at(p) == Some(r.layer_id)
+        };
+        let accepts_down = |r: &Response, p: Pos2, button| {
+            owns_point(r, p)
+                && (r.is_pointer_button_down_on()
+                    || r.clicked_by(button)
+                    || r.drag_started_by(button)
+                    || r.drag_stopped_by(button))
+        };
+        // egui snapshots hit testing at its final interact_pos. It also
+        // explicitly does not classify a press and release in one pass as
+        // a drag. For the custom data grid only, recognize one complete raw
+        // stream against its real clipped, enabled, top-layer Response.
+        // This is NOT another click classifier: secondary context and
+        // double-click still need genuine egui click classification.
+        let completed = |button| {
+            let mut start = None;
+            let mut end = None;
+            let mut moved = false;
+            for event in &events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: b,
+                        pressed,
+                        ..
+                    } if *b == button => {
+                        if *pressed {
+                            if start.is_some() || end.is_some() {
+                                return None;
+                            }
+                            start = Some(*pos);
+                        } else {
+                            if start.is_none() || end.is_some() {
+                                return None;
+                            }
+                            moved |= start != Some(*pos);
+                            end = Some(*pos);
+                        }
+                    }
+                    egui::Event::PointerMoved(p) if start.is_some() && end.is_none() => {
+                        moved |= start != Some(*p);
+                    }
+                    _ => {}
+                }
             }
-            let keyboard = !down && !pressed && !released && response.has_focus();
-            if interactive
-                && focused
-                && (self.press == Some(GridPress::Horizontal) || keyboard)
-                && proposed != view.horizontal
+            end.map(|_| moved)
+        };
+        let single_primary = completed(egui::PointerButton::Primary);
+        let single_secondary = completed(egui::PointerButton::Secondary).is_some();
+        // Egui can attribute a packed click to the last hover response.
+        // Use a single native classification for the comparison surface;
+        // the actual event coordinates then choose exactly one owned
+        // data/title/bar target. A normal slider retains its native value.
+        let primary_surface_clicked = responses
+            .iter()
+            .chain(&titles)
+            .chain(&bar_responses)
+            .any(|r| r.clicked_by(egui::PointerButton::Primary));
+        let primary_click_at = |r: &Response, pos| {
+            owns_point(r, pos)
+                && (r.clicked_by(egui::PointerButton::Primary)
+                    || (single_primary == Some(false) && primary_surface_clicked))
+        };
+        let primary_down_at = |r: &Response, pos| {
+            accepts_down(r, pos, egui::PointerButton::Primary) || primary_click_at(r, pos)
+        };
+        let secondary_grid_clicked = responses.iter().any(Response::secondary_clicked);
+        let mut horizontal_release = false;
+        if interactive {
+            for event in events {
+                match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers,
+                    } => {
+                        self.reset();
+                        horizontal_release = false;
+                        if slider
+                            .as_ref()
+                            .is_some_and(|r| accepts_down(r, pos, egui::PointerButton::Primary))
+                        {
+                            self.press = Some(GridPress::Horizontal);
+                            continue;
+                        }
+                        for side in 0..2 {
+                            if primary_down_at(&bar_responses[side], pos) {
+                                self.press = Some(GridPress::Vertical(side));
+                                break;
+                            }
+                            if primary_down_at(&titles[side], pos) {
+                                self.press = Some(GridPress::Side(side));
+                                break;
+                            }
+                            if (primary_down_at(&responses[side], pos)
+                                || (single_primary == Some(true)
+                                    && owns_point(&responses[side], pos)))
+                                && let Some(byte) = layouts[side].hit(pos, view)
+                            {
+                                self.press = Some(GridPress::Data(side));
+                                view.set_side(side);
+                                if view.choose(byte, modifiers.shift) {
+                                    let selected = view.effective_selection().unwrap();
+                                    self.drag = Some(Drag {
+                                        side,
+                                        anchor: selected.anchor,
+                                        col: byte % 16,
+                                        last_scroll: time,
+                                        selection_epoch: view.selection_epoch,
+                                    });
+                                } else {
+                                    view.position_at(byte);
+                                    view.manual();
+                                    view.location_epoch[side] =
+                                        view.location_epoch[side].wrapping_add(1);
+                                }
+                                responses[side].request_focus();
+                                break;
+                            }
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        ..
+                    } => {
+                        self.reset();
+                        horizontal_release = false;
+                        context = None;
+                        for side in 0..2 {
+                            if (accepts_down(&responses[side], pos, egui::PointerButton::Secondary)
+                                || (single_secondary
+                                    && secondary_grid_clicked
+                                    && owns_point(&responses[side], pos)))
+                                && let Some(hit) = layouts[side].context_hit(pos, view)
+                            {
+                                self.press = Some(GridPress::Context(side, hit));
+                                break;
+                            }
+                        }
+                    }
+                    egui::Event::PointerMoved(pos) => {
+                        // Movement belongs only to a currently held owner.
+                        // In particular a move after its release is hover.
+                        match self.press {
+                            Some(GridPress::Data(side)) => {
+                                self.update_drag(view, layouts[side], pos, time, true);
+                            }
+                            Some(GridPress::Vertical(side))
+                                if bar_responses[side].dragged_by(egui::PointerButton::Primary)
+                                    || bar_responses[side]
+                                        .drag_stopped_by(egui::PointerButton::Primary) =>
+                            {
+                                set_vertical(view, side, pos);
+                            }
+                            _ => {}
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    } => {
+                        match self.press {
+                            Some(GridPress::Data(side)) => {
+                                if (responses[side].double_clicked()
+                                    || (single_primary.is_some()
+                                        && responses.iter().any(Response::double_clicked)))
+                                    && owns_point(&responses[side], pos)
+                                    && self.drag.is_some_and(|d| d.side == side)
+                                    && let Some(byte) = layouts[side].hit(pos, view)
+                                {
+                                    view.set_side(side);
+                                    view.choose_group(byte);
+                                } else {
+                                    self.update_drag(view, layouts[side], pos, time, false);
+                                }
+                            }
+                            Some(GridPress::Side(side)) if primary_click_at(&titles[side], pos) => {
+                                view.set_side(side);
+                                responses[side].request_focus();
+                            }
+                            Some(GridPress::Vertical(side))
+                                if primary_click_at(&bar_responses[side], pos)
+                                    || bar_responses[side]
+                                        .drag_stopped_by(egui::PointerButton::Primary) =>
+                            {
+                                set_vertical(view, side, pos);
+                            }
+                            Some(GridPress::Horizontal) => horizontal_release = true,
+                            _ => {}
+                        }
+                        if !matches!(self.press, Some(GridPress::Context(..))) {
+                            self.reset();
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        ..
+                    } => {
+                        if let Some(GridPress::Context(side, hit)) = self.press {
+                            // The clicked Response and both actual spatial
+                            // endpoints must agree. Never use later hover.
+                            if (responses[side].secondary_clicked()
+                                || (single_secondary && secondary_grid_clicked))
+                                && owns_point(&responses[side], pos)
+                                && layouts[side].context_hit(pos, view) == Some(hit)
+                            {
+                                view.set_side(side);
+                                if let ContextHit::InUnion(byte) = hit {
+                                    let keep = view.effective_selection().is_some_and(|s| {
+                                        byte >= s.range().start() && byte < s.range().end()
+                                    });
+                                    if !keep && !view.choose(byte, false) {
+                                        view.position_at(byte);
+                                        view.manual();
+                                        view.location_epoch[side] =
+                                            view.location_epoch[side].wrapping_add(1);
+                                    }
+                                }
+                                context = Some(GridContext {
+                                    side,
+                                    hit,
+                                    anchor: pos,
+                                });
+                                responses[side].request_focus();
+                            }
+                            self.reset();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A held stationary pointer at an edge continues auto-scrolling.
+            // It cannot run after the ordered release consumed the token.
+            if down
+                && let Some(GridPress::Data(side)) = self.press
+                && let Some(pos) = pointer
             {
-                view.horizontal = proposed;
-                view.manual();
+                self.update_drag(view, layouts[side], pos, time, true);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            if let Some(r) = &slider {
+                let keyboard = !down && !pressed && !released && r.has_focus();
+                if (self.press == Some(GridPress::Horizontal) || horizontal_release || keyboard)
+                    && proposed != view.horizontal
+                {
+                    view.horizontal = proposed;
+                    view.manual();
+                }
             }
         }
         let held = match self.press {
-            Some(GridPress::Context(..)) => secondary_down && !secondary_released,
-            Some(_) => down && !released,
+            Some(GridPress::Context(..)) => secondary_down,
+            Some(_) => down,
             None => false,
         };
         if !held {
-            self.press = None;
+            self.reset();
         }
         for l in &mut layouts {
             l.offset = view.horizontal;
