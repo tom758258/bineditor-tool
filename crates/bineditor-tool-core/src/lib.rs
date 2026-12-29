@@ -196,6 +196,7 @@ mod source;
 #[path = "../tests/common/mod.rs"]
 mod test_support;
 
+pub use document::output;
 pub use document::{
     ByteRange, CLIPBOARD_LIMIT, COMPARISON_PAGE, CompareDirection, CompareFailure,
     CompareFailureKind, CompareIssue, ComparePage, CompareSide, CompareSource, CompareSourceInfo,

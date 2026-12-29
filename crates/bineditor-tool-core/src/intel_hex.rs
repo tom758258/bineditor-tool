@@ -264,6 +264,34 @@ fn malformed(line: u64, reason: HexErrorKind) -> Error {
     Error::Hex { line, reason }
 }
 
+pub(crate) fn decode_record(line: u64, raw: &[u8], bytes: &mut [u8; 260]) -> Result<usize, Error> {
+    if raw.len() > MAX_RECORD {
+        return Err(malformed(line, HexErrorKind::RecordTooLong));
+    }
+    if raw.first() != Some(&b':') {
+        return Err(malformed(line, HexErrorKind::MissingColon));
+    }
+    let hex = &raw[1..];
+    if hex.len() < 10 || hex.len() % 2 != 0 {
+        return Err(malformed(line, HexErrorKind::InvalidRecordLength));
+    }
+
+    for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *out = digit(pair[0])
+            .zip(digit(pair[1]))
+            .map(|(hi, lo)| hi * 16 + lo)
+            .ok_or_else(|| malformed(line, HexErrorKind::NonHexDigit))?;
+    }
+    let len = usize::from(bytes[0]);
+    if hex.len() != 2 * (len + 5) {
+        return Err(malformed(line, HexErrorKind::LengthMismatch));
+    }
+    if bytes[..len + 5].iter().copied().fold(0u8, u8::wrapping_add) != 0 {
+        return Err(malformed(line, HexErrorKind::ChecksumMismatch));
+    }
+    Ok(len)
+}
+
 impl Parser {
     fn line(&mut self, line: u64, raw: &[u8]) -> Result<(), Error> {
         if raw.is_empty() {
@@ -272,30 +300,8 @@ impl Parser {
         if self.eof {
             return Err(malformed(line, HexErrorKind::RecordAfterEof));
         }
-        if raw.len() > MAX_RECORD {
-            return Err(malformed(line, HexErrorKind::RecordTooLong));
-        }
-        if raw.first() != Some(&b':') {
-            return Err(malformed(line, HexErrorKind::MissingColon));
-        }
-        let hex = &raw[1..];
-        if hex.len() < 10 || hex.len() % 2 != 0 {
-            return Err(malformed(line, HexErrorKind::InvalidRecordLength));
-        }
         let mut bytes = [0; 260];
-        for (out, pair) in bytes.iter_mut().zip(hex.as_chunks::<2>().0) {
-            *out = digit(pair[0])
-                .zip(digit(pair[1]))
-                .map(|(hi, lo)| hi * 16 + lo)
-                .ok_or_else(|| malformed(line, HexErrorKind::NonHexDigit))?;
-        }
-        let len = usize::from(bytes[0]);
-        if hex.len() != 2 * (len + 5) {
-            return Err(malformed(line, HexErrorKind::LengthMismatch));
-        }
-        if bytes[..len + 5].iter().copied().fold(0u8, u8::wrapping_add) != 0 {
-            return Err(malformed(line, HexErrorKind::ChecksumMismatch));
-        }
+        let len = decode_record(line, raw, &mut bytes)?;
         let offset = u16::from_be_bytes([bytes[1], bytes[2]]);
         let data = &bytes[4..4 + len];
         match bytes[3] {
