@@ -24,6 +24,21 @@ in the background, including both sides of a comparison. When file identity
 or metadata changes, the status area shows the path and unsaved state.
 You can keep editing the in-memory copy. Save checks the original again before replacing it.
 
+## Whole-file and selection checksums
+
+Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Choose a method and press **Calculate**. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
+
+BIN starts at offset zero. Intel HEX spans the lowest through highest defined address. The calculation includes unsaved edits and visits each defined byte once in ascending address order. It skips gaps, including those at the ends of a fixed range, and excludes record text and metadata. The counted and skipped byte totals add up to the span. Empty files and ranges containing only gaps have no result. A single defined 00 gives a valid Checksum8 of `0x00`.
+
+| Method | Bits | Poly | Init | RefIn / RefOut | XorOut | ASCII `123456789` |
+|---|---:|---|---|---|---|---|
+| CRC-16/MODBUS | 16 | 0x8005 | 0xFFFF | true / true | 0x0000 | `0x4B37` |
+| CRC-32/ISO-HDLC | 32 | 0x04C11DB7 | 0xFFFFFFFF | true / true | 0xFFFFFFFF | `0xCBF43926` |
+
+The example uses nine bytes without a newline. MODBUS displays the numeric value in normal order. Checksum8, Checksum16 and Checksum32 sum unsigned bytes and keep the low 8, 16 or 32 bits. For `FF 02`, the results are `0x01`, `0x0101` and `0x00000101`. **Copy result** sends just the displayed hexadecimal value, including leading zeros. Calculation leaves the document and clipboard unchanged.
+
+Esc or closing the window hides it. Use the status bar to withdraw a waiting calculation or cancel a running one. Wait for it to stop before changing parameters. Return to the source tab to review its result. A memory document uses the current tab contents even if the disk file changed. If a paged source fails verification, check it again or reload it.
+
 ## Data inspector and C arrays
 
 Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed and defaults to little endian. Byte order affects interpretation only. Tabs share these settings for the session.

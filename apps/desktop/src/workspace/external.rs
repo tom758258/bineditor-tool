@@ -225,6 +225,7 @@ impl Workspace {
                 if !t.invalid {
                     t.paused = true;
                     t.invalid = true;
+                    t.calculator.invalidate();
                     t.refresh();
                     t.search.changed();
                 }

@@ -5,7 +5,7 @@ pub const SEARCH_PAGE: usize = 128;
 
 #[derive(Clone)]
 pub struct SearchSource {
-    bounds: ByteRange,
+    pub(super) bounds: ByteRange,
     data: Data,
 }
 #[derive(Clone)]
@@ -148,6 +148,16 @@ impl SearchSource {
         request: SearchRequest,
         c: &mut dyn Control,
     ) -> Result<SearchResult, SearchFailure> {
+        self.verified_scan(c, |file, c| {
+            self.scan(range, text, request, file, c, PAGE_SIZE)
+        })
+    }
+
+    pub(super) fn verified_scan<T>(
+        &self,
+        c: &mut dyn Control,
+        scan: impl FnOnce(Option<&mut std::fs::File>, &mut dyn Control) -> Result<T, Error>,
+    ) -> Result<T, SearchFailure> {
         let mut file = if let Data::File(info) = &self.data {
             progress(c, Stage::VerifySource, 0, None);
             Some(info.scan_file().map_err(|error| SearchFailure {
@@ -157,7 +167,7 @@ impl SearchSource {
         } else {
             None
         };
-        let result = self.scan(range, text, request, file.as_mut(), c, PAGE_SIZE);
+        let result = scan(file.as_mut(), c);
         // A failed identity check already terminates the scan. Repeating it
         // would publish the same invalidation as a second failure.
         if let Err(error @ (Error::SourceChanged | Error::SourceCheck(_))) = result {
