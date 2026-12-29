@@ -635,6 +635,64 @@ pub(crate) fn parse(
     Ok((sparse, hash.finalize().into()))
 }
 
+// Repack the current defined runs without materializing gaps or re-reading output.
+// Saved pieces have no input-line provenance.
+impl Sparse {
+    pub(crate) fn saved<'a>(
+        bounds: ByteRange,
+        defined: u64,
+        starts: &StartAddresses,
+        chunk: impl Fn(u64) -> (Option<&'a [u8]>, usize),
+        control: &mut dyn Control,
+    ) -> Result<Self, Error> {
+        let mut budget = Budget::new(crate::document::HEX_WORK_BUDGET);
+        let mut out = Self {
+            arena: vec![],
+            pieces: vec![],
+            segments: vec![],
+            defined,
+            starts: StartAddresses::default(),
+        };
+        budget.reserve(&mut out.starts.0, starts.records().len())?;
+        out.starts.0.extend_from_slice(starts.records());
+        budget.reserve(&mut out.arena, defined as usize)?;
+        let mut a = bounds.start();
+        while a < bounds.end() {
+            check_cancel(control)?;
+            let (data, n) = chunk(a);
+            if let Some(bytes) = data {
+                let n = n.min(u16::MAX as usize);
+                let end = a + n as u64;
+                let i = out.pieces.len();
+                budget.reserve(&mut out.pieces, 1)?;
+                out.pieces.push(Piece {
+                    start: a as u32,
+                    len: n as u16,
+                    offset: out.arena.len(),
+                    line: 0,
+                });
+                out.arena.extend_from_slice(&bytes[..n]);
+                if let Some(last) = out.segments.last_mut().filter(|s| s.end == a) {
+                    last.end = end;
+                    last.piece_end = i + 1;
+                } else {
+                    budget.reserve(&mut out.segments, 1)?;
+                    out.segments.push(Segment {
+                        start: a,
+                        end,
+                        piece_start: i,
+                        piece_end: i + 1,
+                    });
+                }
+                a = end;
+            } else {
+                a += n as u64;
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

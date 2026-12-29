@@ -115,7 +115,12 @@ pub(crate) use compare::{CompareAcceptance, CompareState, Pair};
 use compare::{CompareCopyOrigin, ComparePrompt, CompareReading, Comparing};
 use search::{Action, Waiting};
 pub(crate) use search::{PageAction, Query};
+mod external;
 pub(crate) struct Tab {
+    external: external::Status,
+    requested_read_only: bool,
+    check: u64,
+    paused: bool,
     pub search: search::Search,
     search_busy: bool,
     read_source: Option<bineditor_tool_core::SearchSource>,
@@ -147,6 +152,10 @@ impl Tab {
     fn new(id: DocumentId, doc: Document) -> Self {
         Self {
             id,
+            external: Default::default(),
+            requested_read_only: doc.permission() == Permission::RequestedReadOnly,
+            check: 0,
+            paused: false,
             search: Default::default(),
             search_busy: false,
             read_source: (!doc.can_edit()).then(|| doc.search_source()),
@@ -197,11 +206,14 @@ impl Tab {
             .as_ref()
             .map_or_else(|| self.name(), |path| source_text(path).into())
     }
+    fn checking_capacity(&self) -> bool {
+        self.check != 0 && self.permission == Permission::CapacityReadOnly
+    }
     pub fn cell(&self, byte: u64) -> Cell {
         if !self.position.contains(byte) {
             return Cell::Outside;
         }
-        if self.invalid || self.error.is_some() {
+        if self.invalid || self.checking_capacity() || self.error.is_some() {
             return Cell::Unavailable;
         }
         if let Some(doc) = self.doc.as_ref().filter(|d| d.can_edit()) {
@@ -223,7 +235,7 @@ impl Tab {
     }
     pub fn selection_defined(&self) -> Option<u64> {
         let r = self.position.selection?.range();
-        if self.invalid || self.error.is_some() {
+        if self.invalid || self.checking_capacity() || self.error.is_some() {
             return None;
         }
         if self.format == Format::Binary {
@@ -393,11 +405,12 @@ impl Tab {
         }
     }
     fn invalidate(&mut self) {
+        self.paused = false;
         self.invalid = true;
         self.search.changed();
         self.read_source = None;
         self.refresh();
-        if self.storage == StorageKind::Paged {
+        if self.permission == Permission::CapacityReadOnly {
             self.doc = None
         }
     }
@@ -525,6 +538,7 @@ fn task_with_signal<T: Send + 'static>(
 
 #[derive(Debug)]
 pub(crate) struct OpenRequest {
+    reload: Option<(DocumentId, u64, u64)>,
     pub serial: u64,
     pub path: PathBuf,
     pub options: OpenOptions,
@@ -539,6 +553,7 @@ impl OpenRequest {
             path,
             options,
             expected,
+            reload: None,
             epoch: None,
             serial: operation_id(),
         }
@@ -550,6 +565,7 @@ impl OpenRequest {
             path,
             options,
             expected: Some(expected),
+            reload: None,
             epoch: None,
             serial: operation_id(),
         })
@@ -641,6 +657,7 @@ struct Reading {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct EditTarget {
+    core: u64,
     pub id: DocumentId,
     pub version: u64,
     pub selection: Option<Selection>,
@@ -849,6 +866,9 @@ impl UnseenTransferError {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    checks: external::Checks,
+    reloading: Option<DocumentId>,
+    pub reload_prompt: Option<OpenRequest>,
     pub(crate) lang: Lang,
     pub tabs: Vec<Tab>,
     history: History,
@@ -936,6 +956,10 @@ impl Workspace {
         self.refresh_active();
     }
     fn depart_page(&mut self) {
+        if self.reload_active() {
+            self.cancel_open();
+        }
+        self.reload_prompt = None;
         if self.comparison_active() {
             self.compare_interrupt();
         }
@@ -1123,7 +1147,10 @@ impl Workspace {
     }
     fn start_open(&mut self, mut request: OpenRequest, epoch: u64, ctx: &egui::Context) {
         let epoch = *request.epoch.get_or_insert(epoch);
-        let existing = self.existing();
+        let mut existing = self.existing();
+        if let Some((id, ..)) = request.reload {
+            existing.retain(|e| e.id != id);
+        }
         let path = request.path.clone();
         match task(ctx, "open-document", move |control| {
             let outcome = open_request(&request, &existing, control);
@@ -1167,6 +1194,10 @@ impl Workspace {
         outcome: OpenOutcome,
         ctx: &egui::Context,
     ) {
+        if request.reload.is_some() {
+            self.accept_reload(request, outcome, ctx);
+            return;
+        }
         let focus = request_id_epoch == self.epoch;
         match outcome {
             OpenOutcome::Checked(outcome) => {
@@ -1174,8 +1205,8 @@ impl Workspace {
             }
             OpenOutcome::Failed(Error::Cancelled) => {}
             OpenOutcome::Failed(Error::SourceChanged) => self.record_failure(msg!(
-                "{} · 開啟失敗，來源變更，請再次選檔，已開啟請先關閉舊頁",
-                "{} · Open failed: source changed. Select again, close existing tab first.",
+                "{} · 開啟失敗，來源變更，請再次選檔，已開啟請回原頁重新檢查",
+                "{} · Open failed: source changed. Select again, check any existing tab again.",
                 source_text(&request.path)
             )),
             OpenOutcome::Failed(e) => self.record_failure(msg!(
@@ -1206,8 +1237,8 @@ impl Workspace {
                 }
                 Err(e) => self.record_failure(msg!(
                     lang,
-                    "{} · 來源變更，請關閉舊頁再開：{}",
-                    "{} · Source changed. Close old tab and reopen: {}",
+                    "{} · 來源變更，請回原頁重新檢查：{}",
+                    "{} · Source changed. Check the original tab again: {}",
                     source_text(&request.path),
                     lang.error(&e)
                 )),
@@ -1228,7 +1259,9 @@ impl Workspace {
                 }
                 Ok(None) => {
                     let id = self.next_id();
-                    self.tabs.push(Tab::new(id, *doc));
+                    let mut tab = Tab::new(id, *doc);
+                    tab.requested_read_only = request.options.read_only;
+                    self.tabs.push(tab);
                     if focus || self.active.is_none() {
                         self.activate_result(id);
                     }
@@ -1236,8 +1269,8 @@ impl Workspace {
                 }
                 Err(e) => self.record_failure(msg!(
                     lang,
-                    "{} · 來源變更，請關閉舊頁再開：{}",
-                    "{} · Source changed. Close old tab and reopen: {}",
+                    "{} · 來源變更，請回原頁重新檢查：{}",
+                    "{} · Source changed. Check the original tab again: {}",
                     source_text(&request.path),
                     lang.error(&e)
                 )),
@@ -1387,6 +1420,7 @@ impl Workspace {
     }
     fn target_of(t: &Tab) -> EditTarget {
         EditTarget {
+            core: t.core_id,
             id: t.id,
             version: t.version,
             selection: t.position.selection,
@@ -2708,6 +2742,12 @@ impl Workspace {
         }
     }
     pub fn request_close(&mut self, which: Close) {
+        if let Close::Page(id) = which
+            && self.reloading == Some(id)
+        {
+            self.cancel_open();
+        }
+
         if self.closing() || self.close_prompt.is_some() {
             return;
         }
@@ -2893,6 +2933,7 @@ impl Workspace {
     }
     /// Return the tab needing input correction for this frame only.
     pub fn poll(&mut self, ctx: &egui::Context) -> Option<DocumentId> {
+        self.poll_checks(ctx);
         if self.opening.as_ref().is_some_and(|r| r.job.finished()) {
             let opening = self.opening.take().unwrap();
             let signal = opening.job.signal.clone();
@@ -2925,7 +2966,16 @@ impl Workspace {
                 )),
             }
         }
-        if self.reading.as_ref().is_some_and(|r| r.job.finished()) {
+        if self.opening.is_none() {
+            self.reloading = None;
+        }
+        if self.reading.as_ref().is_some_and(|r| {
+            r.job.finished()
+                && !self
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == r.key.id && t.checking_capacity())
+        }) {
             let reading = self.reading.take().unwrap();
             let cancelled = reading.job.signal.cancelled();
             let closing_tab = self.exit_pending()
@@ -2947,7 +2997,7 @@ impl Workspace {
                             && doc.version() == t.version =>
                     {
                         let invalid = doc.source_invalid();
-                        if !t.invalid {
+                        if !t.invalid || t.paused {
                             t.doc = Some(doc);
                         }
                         match result {
@@ -2957,14 +3007,14 @@ impl Workspace {
                                 let reason = if lost {
                                     msg!(
                                         lang,
-                                        "讀取失敗，來源失效，請關閉再開：{}",
-                                        "Read failed. Source invalid. Close and reopen: {}",
+                                        "讀取失敗，來源失效，請重新檢查並重載：{}",
+                                        "Read failed. Source invalid. Check again and reload: {}",
                                         lang.error(&e)
                                     )
                                 } else {
                                     msg!(lang, "讀取失敗：{}", "Read failed: {}", lang.error(&e))
                                 };
-                                if t.invalid || (!current && !lost) {
+                                if (t.invalid && !t.paused) || (!current && !lost) {
                                     orphan = Some(reason);
                                 } else {
                                     t.view = None;
@@ -3038,6 +3088,7 @@ impl Workspace {
         // The UI has now routed the input collected before the last error
         // could be drawn. Later paste commands are explicit retries.
         self.clipboard_write_failed = false;
+
         self.poll_edit(ctx);
         self.poll_field(ctx);
         self.retire_compare_copy_origin();
@@ -3105,6 +3156,9 @@ impl Workspace {
         correct_search
     }
     pub fn demand_view(&mut self, rows: u64, ctx: &egui::Context) {
+        if self.reload_active() {
+            return;
+        }
         if self.closing() || self.picker_exit_pending || self.close_prompt.is_some() {
             return;
         }
@@ -3121,7 +3175,7 @@ impl Workspace {
             .position
             .top
             .clamp(t.position.first_row(), t.position.max_top(rows));
-        if t.invalid || t.error.is_some() || t.position.bounds.is_empty() {
+        if t.invalid || t.checking_capacity() || t.error.is_some() || t.position.bounds.is_empty() {
             return;
         }
         let range = t.position.visible_range(rows);
@@ -3633,6 +3687,7 @@ pub(crate) struct ProgressReport {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.checks.finish();
         self.drop_compare();
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.

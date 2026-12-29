@@ -2,6 +2,25 @@
 
 [繁體中文](USER_GUIDE.zh-TW.md) · [Project](../../README.md)
 
+## Changes on disk
+
+Returning to the window, a file tab or a comparison checks the named sources
+in the background, including both sides of a comparison. When file identity
+or metadata changes, the status area shows the path and unsaved state.
+You can keep editing the in-memory copy. Desktop saving remains unavailable.
+
+In a comparison choose **Show document**. If the file was deleted or the
+check failed, restore access and select **Check again**. This metadata check
+can miss same-size edits with restored timestamps. Small read-only files keep
+their old snapshot. BIN and Intel HEX files over the editing limit stop
+serving invalid data and require a reload even if the path is restored.
+
+Choose **Reload** to reuse the original format and read-only choice. For
+unsaved edits, choose **Back** to keep them or **Discard and reload**.
+Only success clears this tab’s history and reapplies the size limit.
+If busy, retry after work finishes. Cancelling, a load error or another
+change on disk leaves the old tab intact.
+
 ## Interface language
 
 The editor samples the system language at startup. Windows uses the preferred
@@ -31,7 +50,7 @@ indistinguishable from cancellation on some backends.
 Every successful open creates a tab, except when the original source snapshot
 can be confirmed (including aliases), which returns to the existing tab with
 its original format, permission and selection. If source metadata changes or
-identity cannot be confirmed, close the old tab and open again. Hover on a tab for its path, format and access.
+identity cannot be confirmed, return to that tab and check again. Hover on a tab for its path, format and access.
 Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. No files or preferences are saved.
@@ -296,7 +315,7 @@ clears the results and requires a fresh fixed range. Reopen a paged BIN if
 its identity or metadata checks fail. Same-length changes with restored
 timestamps may escape detection.
 If a page in a paged BIN contradicts the known count or order of matches, the editor hides
-the old data and results. Close and reopen the file before searching again.
+the old data and results. Reload the file before searching again.
 
 When busy, return, wait to search, or cancel the current job first when allowed.
 A new search can replace a waiting search on the same tab. While the worker
@@ -375,10 +394,10 @@ or undo a committed edit.
 After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting request once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
-cannot be verified, close that tab and reopen; ordinary read failure allows
+cannot be verified, check again and reload. An ordinary read failure allows
 retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
 checked again before accepting an open. Memory-loaded files
-show that snapshot; reopening a verified unchanged source retains its tab. Close and reopen for a new snapshot. No source is written.
+show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. No source is written.
 
 The window starts empty. Grid cut,
 saving, exporting and persistent settings are not provided yet.
@@ -427,7 +446,7 @@ window to keep the comparison. Ctrl+W on the comparison closes only it.
 Confirmed closure of either source closes its comparison; returning leaves
 the source and comparison available. A changed source version or BIN base
 requires a new comparison. A paged-file source shown as invalid must be
-closed and reopened. Cancellation retains no partial result; use retry
+reloaded. Cancellation retains no partial result; use retry
 when offered. Shared background work protects only its actual source(s), and
 the single waiting position does not capture a stale source copy. No source
 is modified on disk. Comparison export and merge are not yet available.

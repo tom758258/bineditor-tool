@@ -867,6 +867,59 @@ pub(crate) fn single_fragment(start: u64, bytes: Vec<u8>) -> Result<Vec<Fragment
     Ok(result)
 }
 
+pub(crate) enum SavedModel {
+    Binary(Arc<Originals>),
+    Hex(Arc<HexState>),
+    Replacement(Box<Document>),
+}
+impl Document {
+    pub(crate) fn prepare_baseline(&self, control: &mut dyn Control) -> Result<SavedModel, Error> {
+        self.version.checked_add(1).ok_or(Error::Overflow)?;
+        match &self.storage {
+            Storage::Contiguous(_) => {
+                Ok(SavedModel::Binary(Arc::new(Originals::new(self.defined)?)))
+            }
+            Storage::EditableHex(s) => {
+                let base = intel_hex::Sparse::saved(
+                    s.geom.bounds,
+                    s.geom.defined,
+                    s.starts(),
+                    |a| s.chunk_or_gap(a, s.geom.bounds.end),
+                    control,
+                )?;
+                let mut state = HexState::new(base, control)?;
+                state.geom.anchor = s.geom.anchor;
+                Ok(SavedModel::Hex(Arc::new(state)))
+            }
+            _ => Err(Error::EditUnavailable),
+        }
+    }
+    pub(crate) fn install_saved(
+        &mut self,
+        model: SavedModel,
+        info: SourceInfo,
+        file: std::fs::File,
+        history: &mut History,
+    ) {
+        history.break_group();
+        match model {
+            SavedModel::Binary(base) => self.original = base,
+            SavedModel::Hex(s) => self.storage = Storage::EditableHex(s),
+            SavedModel::Replacement(mut next) => {
+                if matches!(next.storage, Storage::Paged(_)) {
+                    next.storage = Storage::Paged(binary::Paged::new(file, HEX_WORK_BUDGET));
+                }
+                next.source = Some(info);
+                history.forget(self.id);
+                *self = *next;
+                return;
+            }
+        }
+        self.source = Some(info);
+        self.version += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

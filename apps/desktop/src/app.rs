@@ -491,6 +491,7 @@ impl App {
             || self.size_dialog.is_some()
             || self.ws.format_prompt.is_some()
             || self.ws.close_prompt.is_some()
+            || self.ws.reload_prompt.is_some()
             || self.ws.discard_prompt.is_some()
             || self.ws.closing()
             || self.ws.picker_exit_pending()
@@ -2461,6 +2462,34 @@ impl App {
             self.compare_prompt_dialog(ctx, escape);
             return;
         }
+        if let Some(request) = &self.ws.reload_prompt {
+            let mut answer = escape.then_some(false);
+            egui::Modal::new(Id::unique("reload-edits")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 32.).clamp(1., 480.));
+                ui.heading(lang.text("重新載入？", "Reload file?"));
+                ui.label(source_text(&request.path));
+                ui.label(lang.text(
+                    "重新載入會捨棄此頁未儲存的修改與復原、重做歷史。",
+                    "Reloading discards this tab’s unsaved edits and Undo/Redo history.",
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button(lang.text("返回", "Back")).clicked() {
+                        answer = Some(false)
+                    }
+                    if ui
+                        .button(lang.text("捨棄修改並重載", "Discard and reload"))
+                        .clicked()
+                        && !escape
+                    {
+                        answer = Some(true)
+                    }
+                });
+            });
+            if let Some(yes) = answer {
+                self.ws.answer_reload(yes, ctx)
+            }
+            return;
+        }
         if let Some(which) = self.ws.discard_prompt {
             let mut answer = None;
             egui::Modal::new(Id::unique("discard-edits")).show(ctx, |ui| {
@@ -3161,6 +3190,59 @@ impl App {
             self.pending_dialog = None;
         }
     }
+    fn external_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.ws.lang;
+        let compare = self.ws.comparison_active();
+        let mut rows = vec![];
+        for (side, id) in self.ws.visible_sources().into_iter().enumerate() {
+            if let Some(t) = self.ws.tabs.iter().find(|t| t.id == id)
+                && let Some(text) = t.external_notice(lang)
+                && let Some(path) = &t.path
+            {
+                rows.push((id, side, text, source_text(path), t.can_reload()));
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.;
+        egui::Panel::bottom("external-files")
+            .exact_size(12. + rows.len() as f32 * row_height)
+            .resizable(false)
+            .show(ui, |ui| {
+                for (id, side, text, path, ready) in rows {
+                    ui.push_id(id, |ui| {
+                        ui.horizontal(|ui| {
+                            if compare {
+                                ui.strong(["A", "B"][side]);
+                                if ui.button(lang.text("回到文件", "Show document")).clicked() {
+                                    self.ws.switch(id);
+                                }
+                            }
+                            if self.ws.reload_active() {
+                                if ui.button(lang.text("取消重載", "Cancel reload")).clicked() {
+                                    self.ws.cancel_open()
+                                }
+                            } else {
+                                if ui.button(lang.text("重新檢查", "Check again")).clicked() {
+                                    self.ws.recheck(id, ui.ctx())
+                                }
+                                if !compare
+                                    && ready
+                                    && ui.button(lang.text("重新載入", "Reload")).clicked()
+                                {
+                                    self.cancel_edit();
+                                    self.ws.request_reload(id, ui.ctx());
+                                }
+                            }
+                            let details = format!("{text} · {path}");
+                            ui.add(egui::Label::new(details.as_str()).truncate())
+                                .on_hover_text(details);
+                        })
+                    });
+                }
+            });
+    }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let lang = self.ws.lang;
         let ctx = ui.ctx().clone();
@@ -3174,6 +3256,7 @@ impl App {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
+                self.ws.reload_prompt = None;
                 self.open_options = None;
                 self.comparison_ui.pair = None;
                 self.ws.answer_compare(None, &ctx);
@@ -3225,6 +3308,7 @@ impl App {
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.ws.refresh_active();
+            self.ws.check_visible(true, &ctx);
             ctx.request_repaint();
         }
         if !focused {
@@ -3291,6 +3375,8 @@ impl App {
         if previous != self.theme {
             ctx.set_theme(self.theme)
         }
+        self.ws.check_visible(false, &ctx);
+        self.external_panel(ui);
         let narrow = ui.available_width() < 900.0;
         // Reserve a stable status region before drawing the grid. Render it
         // after input so coordinates and values come from the same frame.
@@ -3479,7 +3565,10 @@ impl App {
         // selection change delivered in the same frame. Both grid and status
         // are rendered from the same already-adopted snapshot.
         let active_before = self.ws.active;
-        let version_before = self.ws.active_tab().map(|t| t.content_version());
+        let version_before = self
+            .ws
+            .active_tab()
+            .map(|t| (t.identity(), t.content_version()));
         let work_before = self.ws.busy() || self.picker.is_some();
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
@@ -3522,7 +3611,12 @@ impl App {
         if active_before != self.ws.active {
             self.focus_grid = true;
             self.grid.reset();
-        } else if version_before != self.ws.active_tab().map(|t| t.content_version()) {
+        } else if version_before
+            != self
+                .ws
+                .active_tab()
+                .map(|t| (t.identity(), t.content_version()))
+        {
             // Retire stale hit/drag state without breaking a legitimate
             // typing group that Workspace just committed asynchronously.
             self.grid.reset();
@@ -8319,6 +8413,95 @@ let mono=FontId::monospace(14.0);
         }
         assert_eq!(h.app.ws.comparison().unwrap().pair.ids, [b, a]);
         (h, a, b)
+    }
+    fn wait_reload_button(h: &mut EditUi, label: &str) {
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while find_text(&h.frame(vec![]), label).is_none() {
+            assert!(
+                std::time::Instant::now() < end,
+                "missing {label}: {:?}",
+                h.app.ws.failure
+            );
+        }
+        h.frame(vec![]);
+    }
+    #[test]
+    fn external_focus_reload_back_and_retry() {
+        for lang in [Lang::En, Lang::Zh] {
+            let mut h = EditUi::new();
+            let id = h.open("external.bin", &[0x10, 0x20], false);
+            let old = h.tab().identity();
+            h.click("10");
+            h.typing(Key::A, "a");
+            h.typing(Key::B, "b");
+            assert!(h.tab().modified());
+            h.app.preference = Preference::Fixed(lang);
+            h.app.ws.set_language(lang);
+            h.frame_with_focus(vec![], false);
+            let p = h.temp.0.join("external.bin");
+            std::fs::write(&p, [1, 2, 3]).unwrap();
+            let button = lang.text("重新載入", "Reload");
+            wait_reload_button(&mut h, button);
+            assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+            eprintln!("before {lang:?} {:?}", h.tab().external_notice(lang));
+            h.click(button);
+            h.frame(vec![]);
+            assert!(h.app.ws.reload_prompt.is_some());
+            h.click(lang.text("返回", "Back"));
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+            assert!(h.tab().modified());
+            h.click(button);
+            h.frame(vec![]);
+            h.click(lang.text("捨棄修改並重載", "Discard and reload"));
+            let end = std::time::Instant::now() + Duration::from_secs(10);
+            while h.app.ws.opening() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < end)
+            }
+            assert_eq!(h.tab().id, id);
+            assert_ne!(h.tab().identity(), old);
+            assert_eq!(h.tab().cell(0), Cell::Data(1));
+            assert!(!h.tab().modified());
+            assert_eq!(h.app.ws.history_summary().steps, 0);
+            eprintln!("after {lang:?} same tab {id} new bytes 01 02 03");
+        }
+    }
+    #[test]
+    fn external_comparison_checks_both_sources() {
+        let (mut h, a, b) = re_ui_pair(4);
+        h.app.ws.leave_comparison();
+        h.frame(vec![]);
+        let p = h.temp.0.join("re-ui-a.bin");
+        std::fs::rename(&p, h.temp.0.join("previous")).unwrap();
+        std::fs::write(&p, [77]).unwrap();
+        h.app.ws.enter_comparison();
+        wait_reload_button(&mut h, "Show document");
+        let t = h.app.ws.tabs.iter().find(|t| t.id == a).unwrap();
+        assert!(t.external_notice(Lang::En).unwrap().contains("replaced"));
+        assert_eq!(t.cell(0), Cell::Data(0));
+        h.click("Show document");
+        assert_eq!(h.app.ws.active, Some(a));
+        h.app.ws.enter_comparison();
+        h.frame_with_focus(vec![], false);
+        std::fs::remove_file(h.temp.0.join("re-ui-b.bin")).unwrap();
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while h
+            .app
+            .ws
+            .tabs
+            .iter()
+            .find(|t| t.id == b)
+            .unwrap()
+            .external_notice(Lang::En)
+            .is_none()
+        {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < end);
+        }
+        assert_eq!(find_texts(&h.frame(vec![]), "Show document").len(), 2);
+        h.click("Show document");
+        assert_eq!(h.app.ws.active, Some(b));
+        eprintln!("comparison reentry B replaced, refocus A deleted");
     }
     fn re_ui_press(h: &mut EditUi, label: &str) -> Pos2 {
         let pos = find_text(&h.frame(vec![]), label).unwrap_or_else(|| panic!("missing {label}"));

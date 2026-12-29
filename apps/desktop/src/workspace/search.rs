@@ -673,8 +673,8 @@ impl Workspace {
         let pending = t.read_event();
         t.invalidate();
         t.error = Some(ReadFailure::Reported(msg!(
-            "來源失效，請關閉再開",
-            "Source invalid. Close and reopen."
+            "來源失效，請重新檢查並重載",
+            "Source invalid. Check again and reload."
         )));
         if let Some(r) = &self.reading
             && r.key.id == id
@@ -687,6 +687,13 @@ impl Workspace {
         self.retire_search();
     }
     pub(super) fn collect_search(&mut self) -> Option<DocumentId> {
+        if self.searching.as_ref().is_some_and(|s| {
+            self.tabs
+                .iter()
+                .any(|t| t.id == s.query.id && t.checking_capacity())
+        }) {
+            return None;
+        }
         if let Some(t) = self.active_tab_mut() {
             t.observe_position()
         }
@@ -773,8 +780,8 @@ impl Workspace {
                     self.invalidate_search_source(q.id);
                     self.unseen_transfer_failure(msg!(
                         lang,
-                        "{} · 搜尋結果與來源不符，請關閉再開",
-                        "{} · Search results conflict with the source. Close and reopen.",
+                        "{} · 搜尋結果與來源不符，請重新檢查並重載",
+                        "{} · Search results conflict with the source. Check again and reload.",
                         source.get(lang)
                     ));
                 } else if valid {

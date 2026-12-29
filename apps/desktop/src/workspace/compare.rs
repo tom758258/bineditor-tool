@@ -224,7 +224,11 @@ impl CompareState {
         self.full_revision = operation_id();
         self.set_status(msg!("等待比較", "Waiting to compare"));
     }
-    fn clear_round(&mut self) {
+    pub(super) fn resume_checks(&mut self) {
+        self.recompute = true;
+        self.needs_retry = false;
+    }
+    pub(super) fn clear_round(&mut self) {
         self.retire_round_authority();
         self.read_failed = [false, false];
         self.reset_verification();
@@ -669,8 +673,16 @@ impl Workspace {
                     .all(|k| self.tabs.iter().any(|t| k.matches(t)))
         })
     }
+    fn checking_pair(&self) -> bool {
+        self.comparison.as_ref().is_some_and(|c| {
+            self.tabs
+                .iter()
+                .any(|t| c.pair.ids.contains(&t.id) && t.checking_capacity())
+        })
+    }
     pub fn compare_valid(&self) -> bool {
-        self.compare_round_valid()
+        !self.checking_pair()
+            && self.compare_round_valid()
             && self
                 .comparison
                 .as_ref()
@@ -856,6 +868,9 @@ impl Workspace {
         self.supersede_compare_copy();
     }
     pub fn compare_cell(&self, side: usize, byte: u64) -> Cell {
+        if self.checking_pair() {
+            return Cell::Unavailable;
+        }
         let Some(c) = self.comparison.as_ref() else {
             return Cell::Outside;
         };
@@ -1487,11 +1502,9 @@ impl Workspace {
         self.supersede_compare_copy();
     }
     fn invalidate_compare_side(&mut self, key: SourceKey, reason: Message) {
-        if !self
-            .tabs
-            .iter()
-            .any(|t| t.id == key.id && t.core_id == key.core && t.storage == StorageKind::Paged)
-        {
+        if !self.tabs.iter().any(|t| {
+            t.id == key.id && t.core_id == key.core && t.permission == Permission::CapacityReadOnly
+        }) {
             return;
         }
         self.promote_read(key.id);
@@ -1541,7 +1554,10 @@ impl Workspace {
             if reopen {
                 self.invalidate_compare_side(
                     q.keys[side],
-                    msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                    msg!(
+                        "來源失效，請重新檢查並重載",
+                        "Source invalid. Check again and reload."
+                    ),
                 )
             }
         }
@@ -1603,6 +1619,9 @@ impl Workspace {
         }
     }
     pub(super) fn poll_compare(&mut self, ctx: &egui::Context) {
+        if self.checking_pair() {
+            return;
+        }
         self.reconcile_comparison_view();
         if self.comparing.as_ref().is_some_and(|w| w.job.finished()) {
             let w = self.comparing.take().unwrap();
@@ -1838,7 +1857,10 @@ impl Workspace {
                 {
                     self.invalidate_compare_side(
                         k,
-                        msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                        msg!(
+                            "來源失效，請重新檢查並重載",
+                            "Source invalid. Check again and reload."
+                        ),
                     );
                 }
                 if !matches!(e.error, Error::Cancelled) {
@@ -1874,16 +1896,14 @@ impl Workspace {
                         .and_then(|c| c.searches[side].list.as_ref()),
                 );
                 if !consistent {
-                    if self
-                        .tabs
-                        .iter()
-                        .any(|t| t.core_id == k.core && t.storage == StorageKind::Paged)
-                    {
+                    if self.tabs.iter().any(|t| {
+                        t.core_id == k.core && t.permission == Permission::CapacityReadOnly
+                    }) {
                         self.invalidate_compare_side(
                             k,
                             msg!(
-                                "搜尋結果與來源不符，請關閉再開",
-                                "Search inconsistent. Close and reopen."
+                                "搜尋結果與來源不符，請重新檢查並重載",
+                                "Search inconsistent. Check again and reload."
                             ),
                         )
                     } else if valid && let Some(c) = &mut self.comparison {
@@ -1936,7 +1956,7 @@ impl Workspace {
             }
         }
     }
-    fn reconcile_comparison(&mut self, ctx: &egui::Context) {
+    pub(super) fn reconcile_comparison(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.comparison else { return };
         let current = self.pair_keys(c.pair);
         match current {
@@ -1947,8 +1967,8 @@ impl Workspace {
                     c.needs_retry = true;
                     c.recompute = false;
                     c.set_status(msg!(
-                        "來源失效，請關閉再開",
-                        "Source invalid. Close and reopen."
+                        "來源失效，請重新檢查並重載",
+                        "Source invalid. Check again and reload."
                     ));
                     self.supersede_compare_copy();
                     if let Some(w) = &self.comparing {
@@ -2121,13 +2141,14 @@ impl Workspace {
                 if same && lost {
                     self.invalidate_compare_side(
                         r.key,
-                        msg!("來源失效，請關閉再開", "Source invalid. Close and reopen."),
+                        msg!(
+                            "來源失效，請重新檢查並重載",
+                            "Source invalid. Check again and reload."
+                        ),
                     );
-                } else if let Some(t) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| r.key.matches(t) && t.doc.is_none())
-                {
+                } else if let Some(t) = self.tabs.iter_mut().find(|t| {
+                    (r.key.matches(t) || (t.paused && t.core_id == r.key.core)) && t.doc.is_none()
+                }) {
                     t.doc = Some(doc)
                 }
                 match result {
@@ -2161,8 +2182,8 @@ impl Workspace {
                     _ if lost => {
                         self.unseen_transfer_failure(msg!(
                             lang,
-                            "讀取失敗 · {} · 來源失效，請關閉再開",
-                            "Read failed · {} · Source invalid. Close and reopen.",
+                            "讀取失敗 · {} · 來源失效，請重新檢查並重載",
+                            "Read failed · {} · Source invalid. Check again and reload.",
                             r.label.get(lang)
                         ));
                     }
@@ -2173,11 +2194,9 @@ impl Workspace {
                 // This worker owned the original Document. Losing it is a
                 // real failure even for an in-memory read-only source, but
                 // cannot invalidate any document reopened under a new ID.
-                if let Some(t) = self
-                    .tabs
-                    .iter_mut()
-                    .find(|t| r.key.matches(t) && t.doc.is_none())
-                {
+                if let Some(t) = self.tabs.iter_mut().find(|t| {
+                    (r.key.matches(t) || (t.paused && t.core_id == r.key.core)) && t.doc.is_none()
+                }) {
                     t.invalidate();
                     t.error = Some(ReadFailure::Reported(msg!(
                         "讀取工作異常結束，請關閉再開",
