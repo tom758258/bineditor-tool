@@ -68,7 +68,7 @@ const HIGH_SUMMARY: &[&str] = &[
     "Insert",
     "Unmodified",
     "HEX",
-    "Save unavailable",
+    "Ctrl+S",
 ];
 
 #[test]
@@ -259,7 +259,7 @@ fn sparse_status_outside_and_success_at_representative_viewports() {
                 "Length: 0x5 (5) Bytes",
                 "File defined: 0x3 (3) Bytes",
                 "Modified",
-                "Save unavailable",
+                "Ctrl+S",
             ],
         );
         c_undo(&mut h);
@@ -541,14 +541,14 @@ fn status_summary_sparse_large_span_empty_and_read_only() {
                 "Defined: 0x2 (2)",
                 "Insert",
                 "Unmodified",
-                "Save unavailable",
+                "Ctrl+S",
             ],
         );
         h.app.ws.record_failure("edge limit status error".into());
         let out = h.frame(vec![]);
         assert!(status_readable(&out, "edge limit status error").is_some());
         assert!(status_readable(&out, "0x100000000 (4294967296) addresses").is_some());
-        assert!(status_readable(&out, "Save unavailable").is_some());
+        assert!(status_readable(&out, "Ctrl+S").is_some());
         status_click(&mut h, status_readable(&out, "Dismiss").unwrap());
         h.open("empty.hex", b":00000001FF\n", false);
         status_summary_visible(

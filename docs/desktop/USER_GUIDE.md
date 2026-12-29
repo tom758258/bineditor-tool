@@ -7,7 +7,7 @@
 Returning to the window, a file tab or a comparison checks the named sources
 in the background, including both sides of a comparison. When file identity
 or metadata changes, the status area shows the path and unsaved state.
-You can keep editing the in-memory copy. Desktop saving remains unavailable.
+You can keep editing the in-memory copy. Save checks the original again before replacing it.
 
 In a comparison choose **Show document**. If the file was deleted or the
 check failed, restore access and select **Check again**. This metadata check
@@ -34,7 +34,7 @@ System returns to the language detected at launch. This choice lasts for this
 session only. Restart to use the current system language. Native picker controls
 and OS error details may use the OS language. Close any dialog before switching.
 
-Edits stay in memory. Saving, persistent preferences, the settings shortcut
+Persistent preferences, the settings shortcut
 `Ctrl+,` and built-in help are unavailable.
 
 ## Open and switch files
@@ -226,7 +226,7 @@ are preserved. Only data is imported. Pointers and start records stay unchanged.
 
 Cancel before commit to leave the document unchanged. If the source changes,
 preview it again. Each changed transfer is one Undo/Redo step. Neither file is
-written. Saving and grid cut are unavailable. Discarding edits on close loses them.
+written. Grid cut is unavailable. Discarding edits on close loses them.
 
 ### Delete a range or resize a BIN
 
@@ -280,11 +280,30 @@ baseline removes the marker; evicting history does not. Opened source tabs
 are unsaved when their length or contents differ from their baseline. Unnamed
 tabs remain unsaved even at their original contents.
 
-Memory changes cannot be saved yet. Closing any modified or unnamed tab,
-closing all, or exiting shows Discard / Cancel after any background cleanup;
-only explicit Discard loses changes and the tab's history. Cancel preserves
-the data. Reopening an unchanged source already open preserves its edits and
-history.
+## Save and close
+
+**Ctrl+S** saves the current editable tab. You can also use File, the toolbar
+or the tab’s context menu. Check the path when names match. **Ctrl+Shift+S**
+saves a copy and switches the tab to its new path. For a first save or a copy,
+choose a folder, enter one file name, preview the full path and confirm. An
+existing destination requires separate approval. The extension does not change
+the format. Intel HEX keeps its addresses, gaps and start records. Undo and
+Redo still work relative to the new saved contents.
+
+**File → Save options for this file** offers independent verification and a
+single .bak generation. Both start off each time. Backup applies only when
+replacing the original. If a required backup fails, the original stays in place.
+An unchanged original needs no rewrite. If another program changed the file,
+save a copy to keep both versions. Review the version before explicitly replacing
+it, recreating a missing file or reloading. Reload discards the tab’s history.
+If the result is uncertain, recheck it before trying again. For a completed write
+with adoption pending, **File → Retry adoption only** checks the saved file
+without writing again.
+
+Closing or exiting lists modified and unnamed files. Save, discard or cancel for
+each file in order. Discards take effect together at the end. Cancelling or a
+failure keeps all tabs and leaves earlier saves in effect. After a cleanup
+warning, inspect the path and choose Continue or Return to editing.
 
 ## Find HEX
 
@@ -397,10 +416,10 @@ is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, check again and reload. An ordinary read failure allows
 retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
 checked again before accepting an open. Memory-loaded files
-show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. No source is written.
+show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. Reloading does not write the source.
 
 The window starts empty. Grid cut,
-whole-document saving, comparison export and persistent settings are not provided yet.
+comparison export and persistent settings are not provided yet.
 
 ### Export and recovery
 

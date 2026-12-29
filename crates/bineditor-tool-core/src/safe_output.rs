@@ -21,7 +21,7 @@ use std::{
     time::SystemTime,
 };
 mod adoption;
-pub use adoption::{Adoption, PendingSave, SaveResult};
+pub use adoption::{Adoption, Handoff, PendingSave, SaveResult, SaveWork};
 mod backup;
 mod files;
 mod recovery;

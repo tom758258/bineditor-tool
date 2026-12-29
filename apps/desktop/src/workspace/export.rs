@@ -1,7 +1,9 @@
 // Selection intents expire before acceptance. Once accepted the worker owns
 // the fixed read source and the workspace must always collect its report.
 use super::*;
+pub(crate) mod save;
 use bineditor_tool_core::{output as out, safe_output as disk};
+use save::*;
 use std::{collections::VecDeque, sync::mpsc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -52,7 +54,10 @@ impl disk::Observer for Watch {
     fn confirm(&mut self, q: disk::Question) -> bool {
         if !matches!(
             q.reason,
-            disk::Reason::ResidentSnapshot | disk::Reason::Overwrite
+            disk::Reason::ResidentSnapshot
+                | disk::Reason::Overwrite
+                | disk::Reason::External
+                | disk::Reason::Recreate
         ) {
             return false;
         }
@@ -83,6 +88,8 @@ pub(crate) enum ActionRequest {
     Rescue(disk::Role, PathBuf),
 }
 enum Done {
+    Planned(Box<Prepared>, bool),
+    Saved(Box<Saved>),
     Preview(Spec, Box<out::Plan>),
     Report(Box<disk::Report>, bool),
     Inspect(PathBuf, Option<Box<disk::Recovery>>, Option<bool>),
@@ -91,6 +98,7 @@ enum Done {
 type JobResult = Result<Done, disk::Problem>;
 pub(crate) struct Running {
     pub key: Option<Key>,
+    pub save: Option<Save>,
     pub path: PathBuf,
     pub monitor: Arc<Mutex<Monitor>>,
     pub preview: bool,
@@ -103,6 +111,9 @@ pub(crate) enum Activity {
     Checking,
 }
 impl Running {
+    pub fn target(&self) -> Option<u64> {
+        self.save.map(|k| k.id).or_else(|| self.key.map(|k| k.tab))
+    }
     pub fn show_progress(&self) -> bool {
         self.elapsed() >= Duration::from_millis(300) && !self.job.finished()
     }
@@ -125,7 +136,7 @@ impl Running {
         self.job.signal.since.elapsed()
     }
     pub fn related(&self, c: Close) -> bool {
-        !matches!(c,Close::Page(id) if self.key.map(|k|k.tab)!=Some(id))
+        !matches!(c,Close::Page(id) if self.target()!=Some(id))
     }
     pub fn cancel(&self) {
         if self.preview {
@@ -139,6 +150,7 @@ impl Running {
 }
 #[derive(Default)]
 pub(crate) struct Output {
+    pub saves: Saves,
     session: Arc<Mutex<disk::Session>>,
     pub running: Option<Running>,
     pub ready: Option<(Spec, out::Plan)>,
@@ -206,6 +218,14 @@ fn summary(r: &disk::Report) -> Message {
             _ => l.text("未發布", "Not published"),
         };
         let mut s = format!("{label} · {}", source_text(&r.destination));
+        if let Some(b) = &r.backup {
+            s.push_str(&format!(
+                " · {} {:?} {:?}",
+                source_text(&b.path),
+                b.state,
+                b.errors
+            ));
+        }
         if let Some(e) = &r.problem {
             s.push_str(&format!(" · {}", problem(&r.destination, e).get(l)))
         }
@@ -265,7 +285,12 @@ impl Workspace {
             let mut m = r.monitor.lock().unwrap();
             if m.prompt.as_ref().is_some_and(|q| q.id == id) {
                 let q = m.prompt.take().unwrap();
-                let _ = q.answer.send(yes && r.key == self.export_key());
+                let _ = q.answer.send(
+                    yes && r.save.map_or_else(
+                        || r.key == self.export_key(),
+                        |k| self.tabs.iter().any(|t| k.matches(t)),
+                    ),
+                );
             }
         }
     }
@@ -289,8 +314,11 @@ impl Workspace {
             let result = run(&mut session.lock().unwrap(), &mut watch, &control.signal);
             // Inspect before releasing this worker slot. A waiting request
             // must not displace recovery or cause a write to be replayed.
-            if let Ok(Done::Report(r, _)) = &result
-                && matches!(r.problem, Some(disk::Problem::RecoveryRequired(_)))
+            if let Some(r) = match &result {
+                Ok(Done::Report(r, _)) => Some(r),
+                Ok(Done::Saved(s)) => Some(&s.report),
+                _ => None,
+            } && matches!(r.problem, Some(disk::Problem::RecoveryRequired(_)))
             {
                 probe();
             }
@@ -306,6 +334,7 @@ impl Workspace {
                 }
                 self.output.running = Some(Running {
                     key,
+                    save: None,
                     path,
                     monitor,
                     preview,
@@ -392,7 +421,18 @@ impl Workspace {
         ))
     }
     fn reservations(&self) -> impl FnOnce() -> disk::Reservations + use<> {
-        let sources: Vec<_> = self.tabs.iter().filter_map(|t| t.source.clone()).collect();
+        self.reservations_except(None)
+    }
+    fn reservations_except(
+        &self,
+        except: Option<u64>,
+    ) -> impl FnOnce() -> disk::Reservations + use<> {
+        let sources: Vec<_> = self
+            .tabs
+            .iter()
+            .filter(|t| Some(t.id) != except)
+            .filter_map(|t| t.source.clone())
+            .collect();
         move || {
             let mut res = disk::Reservations::default();
             for s in sources {
@@ -528,6 +568,7 @@ impl Workspace {
         }
         let w = self.output.running.take().unwrap();
         let cancelled = w.job.signal.cancelled();
+        let target = w.target();
         let done = w.job.join.join();
         let mut failed = true;
         let mut invalid = false;
@@ -560,7 +601,24 @@ impl Workspace {
                 ))
             }
         }
+        if let Some(k) = w.save
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == k.id)
+        {
+            t.edit_busy = false
+        }
         match done {
+            Ok(Ok(Done::Planned(p, waited))) => {
+                if !cancelled {
+                    if p.to.is_some() || waited {
+                        self.output.saves.ready = Some(*p)
+                    } else {
+                        self.send_save(*p, ctx)
+                    }
+                    failed = self.output.running.is_none() && self.output.saves.ready.is_none()
+                }
+            }
+            Ok(Ok(Done::Saved(s))) => failed = !self.collect_save(w.save.unwrap(), *s, ctx),
+
             Err(_) => {
                 self.output.disabled = true;
                 self.unseen_transfer_failure(msg!(
@@ -618,16 +676,38 @@ impl Workspace {
                 }
             }
         }
+        if let Some(k) = w.save
+            && (self.output.saves.ready.is_some() || self.output.saves.follow.is_some())
+            && self
+                .closing
+                .or(self.close_prompt)
+                .is_some_and(|c| !matches!(c,Close::Page(page) if page!=k.id))
+        {
+            // A new destination needs a fresh decision, including a new close request.
+            self.closing = None;
+            self.close_prompt = None;
+        }
+        if w.save.is_some() && self.output.saves.batch.saving {
+            if failed {
+                self.stop_batch()
+            } else if self.output.running.is_none()
+                && self.output.saves.ready.is_none()
+                && self.output.saves.follow.is_none()
+                && self.output.saves.batch.warning.is_none()
+            {
+                self.next_file(false)
+            }
+        }
         if failed || invalid {
             if self
                 .closing
-                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=w.key.map(|k|k.tab)))
+                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=target))
             {
                 self.closing = None
             }
             if self
                 .close_prompt
-                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=w.key.map(|k|k.tab)))
+                .is_some_and(|c| !matches!(c,Close::Page(id) if Some(id)!=target))
             {
                 self.close_prompt = None
             }

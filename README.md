@@ -13,15 +13,16 @@ insertion, repetition, selection fill and absolute range deletion (including
 clearing), but not expansion/cropping. Import BIN or Intel HEX from disk into
 either format, relocate data and preserve or fill source gaps. The grid supports
 HEX copy and previewed paste up to 4 MiB of raw bytes. Undo/Redo is per document
-with global limits. All changes are in memory: saving and writing sources
-remain unavailable. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
+with global limits. Use Ctrl+S to save changes in the original format. See the [Desktop user guide](docs/desktop/USER_GUIDE.md).
 
-## Changes on disk
+## Saving and changes on disk
+
+Use **Ctrl+Shift+S** to save a copy and make it the current file. **File → Save options for this file** offers one backup generation and verification. When closing, choose Save, Discard or Cancel for each unsaved file.
 
 Returning to the window, a file tab or a comparison checks the named sources
 in the background, including both sides of a comparison. When file identity
 or metadata changes, the status area shows the path and unsaved state.
-You can keep editing the in-memory copy. Desktop saving remains unavailable.
+You can keep editing the in-memory copy. Save checks the original again before replacing it.
 
 ## Interface language
 
@@ -36,7 +37,7 @@ System returns to the language detected at launch. This choice lasts for this
 session only. Restart to use the current system language. Native picker controls
 and OS error details may use the OS language. Close any dialog before switching.
 
-Edits stay in memory. Saving, persistent preferences, the settings shortcut
+Persistent preferences, the settings shortcut
 `Ctrl+,` and built-in help are unavailable.
 
 ## Development
@@ -221,14 +222,12 @@ Use **File → Export selection** (Ctrl+E) on regular or read-only tabs to expor
 
 ## Limitations
 
-Grid cut, whole-document saving, comparison export, persistent settings,
-Help, packaging and release acceptance remain later phases. The workspace does not
-write sources or persist tabs/settings. Native dialog behavior depends on the
-platform; the embedded UI font covers shipped labels, while arbitrary path
-characters require matching system fonts. Background cancellation cannot
+Grid cut, comparison export, persistent settings,
+help and packaging are unavailable. Tabs and settings do not persist between sessions. Native dialog behavior depends on the
+platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 
-One large job can run alongside a visible read. One open or search request can wait.
+One large job can run alongside a visible read. One additional request can wait. A waiting save needs confirmation before writing.
 Use Withdraw to remove that request. Other tabs still allow small, independent
 edits. Review and resubmit any blocked edit after the job finishes.
 
