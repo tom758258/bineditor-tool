@@ -95,7 +95,7 @@ pub enum StorageKind {
 }
 
 /// A checked half-open byte interval, distinct from displayed group addresses.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ByteRange {
     start: u64,
     end: u64,

@@ -419,6 +419,72 @@ pub struct Receipt {
     pub status: Status,
 }
 
+/// A sealed, one-use selection. The workspace must keep the source reserved
+/// until the transaction returns. No editing or baseline adoption is exposed.
+pub struct SelectionExport {
+    doc: Document,
+    request: crate::safe_output::Request,
+}
+impl Document {
+    pub fn selection_export(
+        &self,
+        plan: Plan,
+        path: std::path::PathBuf,
+        verify: bool,
+    ) -> Result<SelectionExport, Problem> {
+        use crate::safe_output::{Intent, Options, Request};
+        if plan.preview().effect != Effect::Export {
+            return Err(Problem::Stale);
+        }
+        self.accept_output(plan)?;
+        let storage = match &self.storage {
+            Storage::Contiguous(v) => Storage::Contiguous(v.clone()),
+            Storage::EditableHex(v) => Storage::EditableHex(v.clone()),
+            Storage::Sparse(v) => Storage::Sparse(v.clone()),
+            Storage::Paged(v) => Storage::Paged(
+                v.output_handle()
+                    .map_err(|e| Error::io("duplicate view handle", e))?,
+            ),
+        };
+        Ok(SelectionExport {
+            doc: Document {
+                id: self.id,
+                version: self.version,
+                output_invalid: false.into(),
+                original: self.original.clone(),
+                format: self.format,
+                source: self.source.clone(),
+                permission: self.permission,
+                bounds: self.bounds,
+                defined: self.defined,
+                storage,
+            },
+            request: Request::new(
+                plan,
+                Intent::Export(path),
+                Options {
+                    verify,
+                    backup: false,
+                },
+            ),
+        })
+    }
+}
+impl SelectionExport {
+    pub fn cancellation(&self) -> crate::safe_output::Cancellation {
+        self.request.cancellation()
+    }
+    pub fn write(
+        self,
+        session: &mut crate::safe_output::Session,
+        reserved: &crate::safe_output::Reservations,
+        observer: &mut dyn crate::safe_output::Observer,
+    ) -> (crate::safe_output::Report, bool) {
+        let report = session.write(&self.doc, self.request, reserved, observer);
+        (report, self.doc.source_invalid())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -202,6 +202,9 @@ impl Ticket {
     }
 }
 impl Cancellation {
+    pub fn can_cancel(&self) -> bool {
+        self.0.load(Ordering::Acquire) == OPEN
+    }
     /// True only for the request winning the single transition out of preparation.
     pub fn cancel(&self) -> bool {
         self.0
@@ -768,6 +771,10 @@ impl Pending {
 impl Session {
     /// Inspect only. Clearing a freeze never replays a write or asserts what
     /// happened while disconnected. Retained files are left for recovery.
+    pub fn frozen_target(&self, path: &Path) -> bool {
+        self.frozen.iter().any(|p| p.names[0].path == path)
+    }
+
     pub fn recheck(&mut self, path: &Path, observer: &mut dyn Observer) -> Result<Evidence> {
         let f = Folder::new(path)?;
         let i = self

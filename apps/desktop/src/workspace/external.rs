@@ -190,6 +190,7 @@ impl Workspace {
         };
         t.check = 0;
         let old = t.source.as_ref().unwrap();
+        let current = matches!(t.external, Status::Current);
         t.external = match result {
             Ok(Some(s))
                 if (!t.invalid || t.paused)
@@ -202,6 +203,9 @@ impl Workspace {
             Ok(None) => Status::Missing,
             Err(e) => Status::Unknown(Message::error(&e)),
         };
+        if !current || !matches!(t.external, Status::Current) {
+            t.external_epoch = serial;
+        }
         if t.permission != Permission::CapacityReadOnly {
             return;
         }

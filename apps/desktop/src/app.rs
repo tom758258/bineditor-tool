@@ -10,6 +10,7 @@ use bineditor_tool_core::{
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod edit_dialog;
+mod export;
 mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
@@ -192,6 +193,7 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Export,
     Find,
     Replace,
     ComparePick,
@@ -353,6 +355,7 @@ struct Picker {
 mod compare;
 mod search;
 pub(crate) struct App {
+    export: export::Panel,
     search: search::Panel,
     comparison_ui: compare::Panel,
     system_language: Lang,
@@ -440,6 +443,7 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            export: Default::default(),
             search: Default::default(),
             comparison_ui: Default::default(),
             ws: Workspace::default(),
@@ -477,10 +481,12 @@ impl App {
         }
     }
     fn modal(&self) -> bool {
-        self.comparison_ui
-            .pair
-            .as_ref()
-            .is_some_and(|p| !p.suspended)
+        self.output_modal()
+            || self
+                .comparison_ui
+                .pair
+                .as_ref()
+                .is_some_and(|p| !p.suspended)
             || self.ws.comparison_pending().is_some()
             || self.search.pending.is_some()
             || self.open_options.is_some()
@@ -648,6 +654,7 @@ impl App {
             | Command::CompareDifference(_)
             | Command::CompareLayout
             | Command::CompareList => {}
+            Command::Export => self.begin_export(),
             Command::Find => self.open_search(),
             Command::Replace => self.open_replace(),
             Command::Step(back) => self.step(back),
@@ -775,10 +782,12 @@ impl App {
                 }
             }
             Command::Context => {
-                self.grid.context_valid = self
-                    .ws
-                    .active_tab()
-                    .is_some_and(|t| t.position.selection.is_some());
+                self.grid.context_valid = self.ws.active_tab().is_some_and(|t| {
+                    !t.outside_input_blocked
+                        && t.position
+                            .selection
+                            .is_some_and(|s| matches!(t.status_cell(s.cursor), Cell::Data(_)))
+                });
                 self.keyboard_menu = true
             }
         }
@@ -1000,6 +1009,13 @@ impl App {
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
+                        (Key::E, false)
+                            if shortcut
+                                && export::ENABLED
+                                && (grid || !ctx.egui_wants_keyboard_input()) =>
+                        {
+                            Some(Command::Export)
+                        }
                         (Key::I, false) if shortcut => Some(Command::Import),
                         (Key::C, false) if grid && shortcut => Some(Command::Copy),
                         (Key::V, false) if grid && shortcut => Some(Command::Paste),
@@ -1206,6 +1222,14 @@ impl App {
                 {
                     command = Some(Command::Copy);
                     ui.close();
+                }
+                if export::ENABLED
+                    && ui
+                        .add_enabled(enabled, egui::Button::new(export::label(lang)))
+                        .clicked()
+                {
+                    command = Some(Command::Export);
+                    ui.close()
                 }
                 if editable && enabled {
                     ui.separator();
@@ -1533,6 +1557,39 @@ impl App {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
                 let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
+                    if export::ENABLED {
+                        let key = self.ws.export_key();
+                        if ui
+                            .push_id(("export", key), |ui| {
+                                ui.add_enabled(
+                                    key.is_some(),
+                                    egui::Button::new(export::label(lang)),
+                                )
+                            })
+                            .inner
+                            .on_disabled_hover_text(lang.text(
+                                "請在一般或唯讀分頁選取有效資料",
+                                "Select available data on a regular or read-only tab",
+                            ))
+                            .clicked()
+                        {
+                            command = Some(Command::Export);
+                            ui.close()
+                        }
+                        for path in self.ws.output.frozen.clone() {
+                            if ui
+                                .button(format!(
+                                    "{} · {}",
+                                    lang.text("僅重查", "Recheck only"),
+                                    source_text(&path)
+                                ))
+                                .clicked()
+                            {
+                                self.ws.inspect_output(path, true, ui.ctx());
+                                ui.close()
+                            }
+                        }
+                    }
                     if ui
                         .add_enabled(
                             settings,
@@ -2125,6 +2182,7 @@ impl App {
     // Keep actions outside the scrollable message text, so even a very
     // long accumulated failure cannot bury Dismiss, Retry or Withdraw.
     fn work_status_actions(&mut self, ui: &mut egui::Ui) {
+        self.output_status(ui, false);
         let lang = self.ws.lang;
         if self.ws.failure.is_some()
             && ui
@@ -2460,6 +2518,9 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.output_dialog(ctx, escape) {
+            return;
+        }
         if self.ws.comparison_pending().is_some() {
             self.compare_prompt_dialog(ctx, escape);
             return;
@@ -3255,7 +3316,9 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.cancel_edit();
-            if let Some(picker) = &mut self.picker {
+            if self.leave_output() {
+                self.ws.begin_picker_exit()
+            } else if let Some(picker) = &mut self.picker {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
@@ -3280,6 +3343,7 @@ impl App {
                 }
             }
         }
+        self.poll_folder(&ctx);
         if self.ws.exit_ready {
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
@@ -3575,6 +3639,14 @@ impl App {
         let work_before = self.ws.busy() || self.picker.is_some();
         // The floating progress window is an input owner just like the status
         // bar. Process its click before adopting a finished worker result.
+        if let Some(w) = &self.ws.output.running
+            && w.elapsed() >= Duration::from_millis(300)
+            && !self.modal()
+        {
+            egui::Window::new(lang.text("匯出或恢復", "Export or recovery"))
+                .id(Id::unique(("output-progress", w.id())))
+                .show(&ctx, |ui| self.output_status(ui, true));
+        }
         self.pending_edit_window(&ctx);
         self.acknowledge_status(&ctx, status_rows);
         // Finish acknowledging the old layout before changing its byte offsets.
@@ -3667,6 +3739,54 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_export_keyboard_preview_and_write() {
+        for read_only in [false, true] {
+            let mut h = EditUi::new();
+            h.open("input.bin", &[0x81, 0x12, 0x23], read_only);
+            h.app
+                .ws
+                .active_tab_mut()
+                .unwrap()
+                .position
+                .set_selection(Some(crate::model::Selection {
+                    anchor: 2,
+                    cursor: 1,
+                }));
+            h.key(Key::E, EditUi::ctrl(), None);
+            h.app.export.choose(h.temp.0.clone());
+            let dest = h.temp.0.join("selection.bin");
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h.click("Preview");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while h.app.ws.busy() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline)
+            }
+            assert!(!dest.exists());
+            h.frame(vec![]);
+            h.frame(vec![]);
+            assert!(
+                h.app.ws.output.ready.is_some(),
+                "readonly={read_only} failure={:?} modal={}",
+                h.app.ws.failure,
+                h.app.modal()
+            );
+            h.click("Confirm export");
+            while h.app.ws.busy() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline)
+            }
+            assert_eq!(std::fs::read(dest).unwrap(), [0x12, 0x23]);
+            assert_eq!(
+                std::fs::read(h.temp.0.join("input.bin")).unwrap(),
+                [0x81, 0x12, 0x23]
+            );
+            assert_eq!(h.tab().position.selection.unwrap().anchor, 2);
+            assert_eq!(h.tab().editable(), !read_only);
+        }
+    }
     // All fixtures synthetic. These tests derive values from the fixture,
     // not from product hit or clipboard permission code.
     fn ordered_bytes_pair() -> EditUi {

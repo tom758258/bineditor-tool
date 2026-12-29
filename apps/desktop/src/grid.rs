@@ -33,6 +33,7 @@ pub(crate) struct GridState {
     drag_col: u64,
     pub hover: Option<u64>,
     pub context_valid: bool,
+    secondary: Option<(u64, u64, u64, u64, u64)>,
     pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
     pub broke_edit: bool,
 }
@@ -41,6 +42,7 @@ impl GridState {
         self.dragging = false;
         self.hover = None;
         self.context_valid = false;
+        self.secondary = None;
         self.draft = None;
         self.broke_edit = true;
     }
@@ -259,6 +261,7 @@ pub(crate) fn draw(
     // document there is no Byte to extend to, even during edge auto-scroll.
     if !focused || !interactive || tab.position.bounds.is_empty() {
         state.dragging = false;
+        state.secondary = None;
     }
     if interactive && focused {
         if response.hovered() && !state.dragging {
@@ -379,10 +382,44 @@ pub(crate) fn draw(
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
+        let mut released = None;
+        let hit = |p| {
+            layout
+                .hit(p, tab, rows)
+                .filter(|&b| matches!(tab.cell(b), Cell::Data(_)))
+                .map(|b| {
+                    (
+                        tab.id,
+                        tab.identity(),
+                        tab.content_version(),
+                        tab.position.selection_revision(),
+                        b,
+                    )
+                })
+        };
+        ui.input(|i| {
+            for e in &i.events {
+                if let egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed,
+                    ..
+                } = e
+                {
+                    if *pressed {
+                        state.secondary = hit(*pos)
+                    } else if let Some(start) = state.secondary.take()
+                        && hit(*pos) == Some(start)
+                    {
+                        released = Some((*pos, start.4))
+                    }
+                }
+            }
+        });
         if response.secondary_clicked() {
             state.draft = None;
             state.broke_edit = true;
-            let target = pointer.and_then(|p| layout.hit(p, tab, rows));
+            let target = released.map(|(_, byte)| byte);
             state.context_valid = target.is_some();
             if target.is_none() {
                 tab.outside_input_blocked = true;
@@ -397,7 +434,7 @@ pub(crate) fn draw(
                     // A context click inside the existing selection is not a
                     // reselect and keeps its mode/latch.
                     tab.outside_input_blocked = false;
-                    tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+                    tab.hex_input = released.is_some_and(|(p, _)| layout.on_hex(p));
                     tab.tail_stop = false;
                     tab.position.choose(byte, false, rows)
                 }
