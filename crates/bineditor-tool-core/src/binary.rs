@@ -86,6 +86,10 @@ pub(crate) struct Paged {
 }
 
 impl Paged {
+    pub(super) fn output_handle(&self) -> std::io::Result<Self> {
+        // Output reopens the source independently and never seeks on the view handle.
+        Ok(Self::new(self.file.try_clone()?, self.limit))
+    }
     pub(crate) fn new(file: File, limit: usize) -> Self {
         Self {
             file,

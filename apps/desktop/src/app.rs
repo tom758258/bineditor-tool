@@ -10,6 +10,7 @@ use bineditor_tool_core::{
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod edit_dialog;
+mod export;
 mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
@@ -192,6 +193,7 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Export,
     Find,
     Replace,
     ComparePick,
@@ -353,6 +355,7 @@ struct Picker {
 mod compare;
 mod search;
 pub(crate) struct App {
+    export: export::Panel,
     search: search::Panel,
     comparison_ui: compare::Panel,
     system_language: Lang,
@@ -386,6 +389,7 @@ pub(crate) struct App {
     keyboard_menu: bool,
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<(DocumentId, u64)>,
+    export_context: Option<crate::workspace::export::Key>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
     undo_draft_press: Option<DocumentId>,
@@ -440,6 +444,7 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            export: Default::default(),
             search: Default::default(),
             comparison_ui: Default::default(),
             ws: Workspace::default(),
@@ -473,14 +478,17 @@ impl App {
             keyboard_menu: false,
             keyboard_anchor: None,
             context_select_all: None,
+            export_context: None,
             undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
-        self.comparison_ui
-            .pair
-            .as_ref()
-            .is_some_and(|p| !p.suspended)
+        self.output_modal()
+            || self
+                .comparison_ui
+                .pair
+                .as_ref()
+                .is_some_and(|p| !p.suspended)
             || self.ws.comparison_pending().is_some()
             || self.search.pending.is_some()
             || self.open_options.is_some()
@@ -648,6 +656,7 @@ impl App {
             | Command::CompareDifference(_)
             | Command::CompareLayout
             | Command::CompareList => {}
+            Command::Export => self.begin_export(),
             Command::Find => self.open_search(),
             Command::Replace => self.open_replace(),
             Command::Step(back) => self.step(back),
@@ -775,10 +784,11 @@ impl App {
                 }
             }
             Command::Context => {
-                self.grid.context_valid = self
+                self.grid.context_byte = self
                     .ws
                     .active_tab()
-                    .is_some_and(|t| t.position.selection.is_some());
+                    .filter(|t| !t.outside_input_blocked)
+                    .and_then(|t| t.position.selection.map(|s| s.cursor));
                 self.keyboard_menu = true
             }
         }
@@ -1000,6 +1010,11 @@ impl App {
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
+                        (Key::E, false)
+                            if shortcut && (grid || !ctx.egui_wants_keyboard_input()) =>
+                        {
+                            Some(Command::Export)
+                        }
                         (Key::I, false) if shortcut => Some(Command::Import),
                         (Key::C, false) if grid && shortcut => Some(Command::Copy),
                         (Key::V, false) if grid && shortcut => Some(Command::Paste),
@@ -1049,7 +1064,9 @@ impl App {
                                 self.cancel_edit();
                                 None
                             }
-                            (Key::F10, true) | (Key::Menu, false) if grid => Some(Command::Context),
+                            (Key::F10, true) | (Key::Menu, false) if grid && shortcut => {
+                                Some(Command::Context)
+                            }
                             _ => None,
                         }
                     } else {
@@ -1158,14 +1175,17 @@ impl App {
     fn show_context_menu(
         lang: Lang,
         response: &egui::Response,
-        keyboard_menu: &mut bool,
+        requested: Option<egui::Pos2>,
         keyboard_anchor: &mut Option<egui::Pos2>,
-        enabled: bool,
+        cell: Cell,
         editable: bool,
+        origin: Option<crate::workspace::export::Key>,
     ) -> (Option<Command>, bool) {
+        let has_value = matches!(cell, Cell::Data(_));
+        let navigable = has_value || cell == Cell::Gap;
         let popup = egui::Popup::context_menu(response);
-        let popup = if std::mem::take(keyboard_menu) {
-            *keyboard_anchor = Some(response.rect.center());
+        let popup = if let Some(pos) = requested {
+            *keyboard_anchor = Some(pos);
             popup.open_memory(Some(egui::SetOpenCommand::Bool(true)))
         } else {
             if response.secondary_clicked() {
@@ -1184,8 +1204,11 @@ impl App {
         let mut command = None;
         let shown = popup
             .show(|ui| {
+                if !has_value {
+                    ui.label(cell.label(lang));
+                }
                 if ui
-                    .add_enabled(enabled, egui::Button::new(search::commands(lang)[0].0))
+                    .add_enabled(navigable, egui::Button::new(search::commands(lang)[0].0))
                     .clicked()
                 {
                     command = Some(Command::Find);
@@ -1193,7 +1216,7 @@ impl App {
                 }
                 for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                     if ui
-                        .add_enabled(enabled, egui::Button::new(command_labels(lang)[i]))
+                        .add_enabled(navigable, egui::Button::new(command_labels(lang)[i]))
                         .clicked()
                     {
                         command = Some(c);
@@ -1201,13 +1224,26 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new(copy(lang)))
+                    .add_enabled(has_value, egui::Button::new(copy(lang)))
                     .clicked()
                 {
                     command = Some(Command::Copy);
                     ui.close();
                 }
-                if editable && enabled {
+                if ui
+                    .push_id(("context-export", origin), |ui| {
+                        ui.add_enabled(
+                            has_value && origin.is_some(),
+                            egui::Button::new(export::label(lang)),
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    command = Some(Command::Export);
+                    ui.close()
+                }
+                if editable && has_value {
                     ui.separator();
                     for (label, c) in [
                         (paste(lang), Command::Paste),
@@ -1533,6 +1569,46 @@ impl App {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
                 let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
+                    let key = self.ws.export_key();
+                    if ui
+                        .push_id(("export", key), |ui| {
+                            ui.add_enabled(key.is_some(), egui::Button::new(export::label(lang)))
+                        })
+                        .inner
+                        .on_disabled_hover_text(lang.text(
+                            "請在一般或唯讀分頁選取有效資料",
+                            "Select available data on a regular or read-only tab",
+                        ))
+                        .clicked()
+                    {
+                        command = Some(Command::Export);
+                        ui.close()
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.ws.open_incumbent() && self.ws.queued.is_none(),
+                            egui::Button::new(
+                                lang.text("檢查中斷輸出…", "Inspect interrupted output…"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.inspect_destination();
+                        ui.close()
+                    }
+                    for path in self.ws.output.frozen.clone() {
+                        if ui
+                            .button(format!(
+                                "{} · {}",
+                                lang.text("僅重查", "Recheck only"),
+                                source_text(&path)
+                            ))
+                            .clicked()
+                        {
+                            self.ws.inspect_output(path, true, ui.ctx());
+                            ui.close()
+                        }
+                    }
                     if ui
                         .add_enabled(
                             settings,
@@ -2125,6 +2201,7 @@ impl App {
     // Keep actions outside the scrollable message text, so even a very
     // long accumulated failure cannot bury Dismiss, Retry or Withdraw.
     fn work_status_actions(&mut self, ui: &mut egui::Ui) {
+        self.output_status(ui, false);
         let lang = self.ws.lang;
         if self.ws.failure.is_some()
             && ui
@@ -2199,6 +2276,13 @@ impl App {
         let lang = self.ws.lang;
         let mut rows = Vec::new();
         if let Some(error) = &self.ws.failure {
+            if let Some(result) = &self.ws.output.completed {
+                ui.label(format!(
+                    "{} · {}",
+                    lang.text("最近一次輸出", "Latest output"),
+                    result.get(lang)
+                ));
+            }
             rows.extend(Self::failure_rows(ui, error.get(lang)).into_iter().map(
                 |(range, rect)| StatusRow {
                     range,
@@ -2460,6 +2544,9 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.output_dialog(ctx, escape) {
+            return;
+        }
         if self.ws.comparison_pending().is_some() {
             self.compare_prompt_dialog(ctx, escape);
             return;
@@ -3255,7 +3342,9 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.cancel_edit();
-            if let Some(picker) = &mut self.picker {
+            if self.leave_output() {
+                self.ws.begin_picker_exit()
+            } else if let Some(picker) = &mut self.picker {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
@@ -3280,6 +3369,7 @@ impl App {
                 }
             }
         }
+        self.poll_folder(&ctx);
         if self.ws.exit_ready {
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
@@ -3456,13 +3546,27 @@ impl App {
                     interactive && std::mem::take(&mut self.focus_grid),
                 );
                 rows = n;
+                let editable = t.editable();
+                let cell = self
+                    .grid
+                    .context_byte
+                    .filter(|_| interactive)
+                    .map_or(Cell::Outside, |byte| t.status_cell(byte));
+                let key = self.ws.export_key();
+                let requested = std::mem::take(&mut self.keyboard_menu)
+                    .then_some(response.rect.center())
+                    .or(self.grid.context_anchor);
+                if requested.is_some() || response.secondary_clicked() {
+                    self.export_context = key;
+                }
                 command = Self::show_context_menu(
                     lang,
                     &response,
-                    &mut self.keyboard_menu,
+                    requested,
                     &mut self.keyboard_anchor,
-                    interactive && self.grid.context_valid && !t.invalid,
-                    interactive && t.editable() && settings_available,
+                    cell,
+                    interactive && editable && settings_available,
+                    key.filter(|_| key == self.export_context),
                 )
                 .0;
             } else {
@@ -3573,8 +3677,15 @@ impl App {
             .active_tab()
             .map(|t| (t.identity(), t.content_version()));
         let work_before = self.ws.busy() || self.picker.is_some();
-        // The floating progress window is an input owner just like the status
-        // bar. Process its click before adopting a finished worker result.
+        // The status bar owns cancellation even if the details window is collapsed.
+        if let Some(w) = &self.ws.output.running
+            && w.show_progress()
+            && !self.modal()
+        {
+            egui::Window::new(lang.text("匯出或恢復", "Export or recovery"))
+                .id(Id::unique(("output-progress", w.id())))
+                .show(&ctx, |ui| self.output_status(ui, true));
+        }
         self.pending_edit_window(&ctx);
         self.acknowledge_status(&ctx, status_rows);
         // Finish acknowledging the old layout before changing its byte offsets.
@@ -3667,6 +3778,111 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selection_export_file_and_grid_routes() {
+        for i in 0..7 {
+            let mut h = EditUi::new();
+            h.open("test.bin", &[0xa1, 0xb2, 0xc3], false);
+            h.app
+                .ws
+                .active_tab_mut()
+                .unwrap()
+                .position
+                .set_selection(Some(crate::model::Selection {
+                    anchor: 1,
+                    cursor: 0,
+                }));
+            h.frame(vec![]);
+            match i {
+                0 => h.click("File"),
+                1 => h.key(Key::F10, Modifiers::SHIFT, None),
+                2 => h.key(Key::Menu, Modifiers::NONE, None),
+                _ => {
+                    let out = h.frame(vec![]);
+                    let p = find_text(&out, if i % 2 == 1 { "B2" } else { "C3" }).unwrap();
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    };
+                    let mut events = vec![egui::Event::PointerMoved(p), button(true)];
+                    if i < 5 {
+                        h.frame(std::mem::take(&mut events));
+                    }
+                    events.extend([button(false), egui::Event::PointerMoved(Pos2::new(3., 3.))]);
+                    h.frame(events);
+                }
+            }
+            h.frame(vec![]);
+            h.frame(vec![]);
+            h.click(export::label(Lang::En));
+            assert!(h.app.output_modal(), "route {i}");
+            let s = h.tab().position.selection.unwrap();
+            assert_eq!(
+                (s.anchor, s.cursor),
+                if i >= 4 && i % 2 == 0 { (2, 2) } else { (1, 0) }
+            );
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!h.app.output_modal());
+            assert_eq!(std::fs::read_dir(&h.temp.0).unwrap().count(), 1);
+        }
+    }
+    #[test]
+    fn selection_export_keyboard_preview_and_write() {
+        for read_only in [false, true] {
+            let mut h = EditUi::new();
+            h.open("input.bin", &[0x81, 0x12, 0x23], read_only);
+            h.app
+                .ws
+                .active_tab_mut()
+                .unwrap()
+                .position
+                .set_selection(Some(crate::model::Selection {
+                    anchor: 2,
+                    cursor: 1,
+                }));
+            h.key(Key::E, EditUi::ctrl(), None);
+            h.app.export.choose(h.temp.0.clone());
+            let dest = h.temp.0.join("selection.bin");
+            h.frame(vec![]);
+            h.frame(vec![]);
+            if read_only {
+                h.click("Preview");
+            } else {
+                h.click("selection.bin");
+                h.key(Key::Enter, Modifiers::NONE, None);
+                assert!(h.app.ws.output.running.is_none() && h.app.ws.output.ready.is_none());
+                h.key(Key::Enter, Modifiers::NONE, None);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while h.app.ws.busy() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline)
+            }
+            assert!(!dest.exists());
+            h.frame(vec![]);
+            h.frame(vec![]);
+            assert!(
+                h.app.ws.output.ready.is_some(),
+                "readonly={read_only} failure={:?} modal={}",
+                h.app.ws.failure,
+                h.app.modal()
+            );
+            h.click("Confirm export");
+            while h.app.ws.busy() {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < deadline)
+            }
+            assert_eq!(std::fs::read(dest).unwrap(), [0x12, 0x23]);
+            assert_eq!(
+                std::fs::read(h.temp.0.join("input.bin")).unwrap(),
+                [0x81, 0x12, 0x23]
+            );
+            assert_eq!(h.tab().position.selection.unwrap().anchor, 2);
+            assert_eq!(h.tab().editable(), !read_only);
+        }
+    }
     // All fixtures synthetic. These tests derive values from the fixture,
     // not from product hit or clipboard permission code.
     fn ordered_bytes_pair() -> EditUi {
@@ -7125,10 +7341,11 @@ let mono=FontId::monospace(14.0);
                     shown = App::show_context_menu(
                         Lang::En,
                         &response,
-                        &mut app.keyboard_menu,
+                        std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
-                        true,
+                        Cell::Data(0),
                         false,
+                        None,
                     )
                     .1;
                 },
@@ -7288,10 +7505,11 @@ let mono=FontId::monospace(14.0);
                     App::show_context_menu(
                         Lang::En,
                         &response,
-                        &mut app.keyboard_menu,
+                        std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
-                        true,
+                        Cell::Data(0),
                         false,
+                        None,
                     );
                     if focus_text {
                         ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));

@@ -395,6 +395,7 @@ pub(crate) struct Waiting {
     pub(super) action: Action,
 }
 pub(super) enum Action {
+    Export(super::export::Spec),
     Open(OpenRequest),
     Search(Query),
     Compare(super::compare::CompareRequest),
@@ -416,6 +417,13 @@ impl Waiting {
 }
 impl Workspace {
     pub fn waiting_label(&self, r: &Waiting, full: bool) -> String {
+        if matches!(r.action, Action::Export(_)) {
+            return format!(
+                "{} · {}",
+                self.lang.text("等候匯出", "Waiting to export"),
+                source_text(&r.path)
+            );
+        }
         if matches!(r.action, Action::Compare(_)) {
             return format!(
                 "{} · {}",
@@ -581,7 +589,7 @@ impl Workspace {
                 self.withdraw_comparison(q);
                 return;
             }
-            Action::Open(_) => return,
+            Action::Export(_) | Action::Open(_) => return,
         };
         let Some(authority) = q.replacement_authority else {
             return;
@@ -603,6 +611,10 @@ impl Workspace {
         }
     }
     pub(super) fn cancel_incumbent(&mut self) {
+        if let Some(r) = &self.output.running {
+            r.cancel();
+            return;
+        }
         if self.comparing.is_some() {
             self.cancel_compare_job();
         } else if let Some(w) = &self.searching {

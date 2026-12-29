@@ -1,0 +1,687 @@
+use super::*;
+use crate::workspace::{
+    export::{ActionRequest, Activity, Key as Origin, Spec},
+    operation_id,
+};
+use bineditor_tool_core::{
+    output::{Preview, Target},
+    safe_output::{Reason, Role, Stage as Step},
+};
+use std::path::{Path, PathBuf};
+
+pub(super) fn label(l: Lang) -> &'static str {
+    l.text("匯出選區 (Ctrl+E)", "Export selection (Ctrl+E)")
+}
+#[derive(Default)]
+pub(super) struct Panel {
+    draft: Option<Draft>,
+    folder: Option<(u64, JoinHandle<Option<PathBuf>>)>,
+    delete: Option<Option<Role>>,
+    rescue: Option<Role>,
+}
+struct Draft {
+    key: Option<Origin>,
+    serial: u64,
+    dir: Option<PathBuf>,
+    name: String,
+    hex: bool,
+    offset: String,
+    fill: String,
+    verify: bool,
+}
+impl Draft {
+    fn new(key: Option<Origin>, hex: bool) -> Self {
+        Self {
+            key,
+            serial: operation_id(),
+            dir: None,
+            name: if key.is_none() {
+                "recovered.bin"
+            } else if hex {
+                "selection.hex"
+            } else {
+                "selection.bin"
+            }
+            .into(),
+            hex,
+            offset: String::new(),
+            fill: "FF".into(),
+            verify: false,
+        }
+    }
+    fn path(&self) -> Option<PathBuf> {
+        let name = Path::new(&self.name);
+        if name.file_name() != Some(name.as_os_str())
+            || self.name.contains('\0')
+            || self.name.trim().is_empty()
+        {
+            return None;
+        }
+        Some(self.dir.as_ref()?.join(name))
+    }
+    fn spec(&self) -> Option<Spec> {
+        let target = if self.hex {
+            Target::IntelHex(if self.offset.is_empty() {
+                None
+            } else {
+                Some(u64::from_str_radix(self.offset.trim_start_matches("0x"), 16).ok()?)
+            })
+        } else {
+            Target::Binary(Some(u8::from_str_radix(&self.fill, 16).ok()?))
+        };
+        Some(Spec {
+            path: self.path()?,
+            key: self.key?,
+            serial: self.serial,
+            target,
+            verify: self.verify,
+        })
+    }
+    fn restore(s: &Spec) -> Self {
+        let mut d = Self::new(Some(s.key), matches!(s.target, Target::IntelHex(_)));
+        d.name = s.path.file_name().unwrap().to_str().unwrap().into();
+        d.dir = s.path.parent().map(Path::to_owned);
+        d.verify = s.verify;
+        d.serial = s.serial;
+        match s.target {
+            Target::Binary(Some(v)) => d.fill = format!("{v:02X}"),
+            Target::IntelHex(Some(v)) => d.offset = format!("{v:X}"),
+            _ => {}
+        }
+        d
+    }
+}
+fn preview(l: Lang, p: &Preview) -> String {
+    let b = p.effective.unwrap();
+    let m = p.mapped.unwrap();
+    let bineditor_tool_core::output::Scope::Selection(r) = p.scope else {
+        unreachable!()
+    };
+    tr!(
+        l,
+        "原選區 {:X}–{:X} ({} B)\n有效 {:X}–{:X} · 已定義 {} B · 跨度 {} B\n裁去首尾 {} / {} B · 內洞 {} B · 填補 {} B\n輸出 {:X}–{:X} · 檔案 {} B · 省略 03/05 記錄 {}",
+        "Selection {:X}–{:X} ({} B)\nEffective {:X}–{:X} · defined {} B · span {} B\nTrim start/end {} / {} B · gaps {} B · fill {} B\nOutput {:X}–{:X} · file {} B · omitted 03/05 records {}",
+        r.start(),
+        r.end() - 1,
+        r.len(),
+        b.start(),
+        b.end() - 1,
+        p.defined,
+        b.len(),
+        b.start() - r.start(),
+        r.end() - b.end(),
+        p.holes,
+        p.filled,
+        m.start(),
+        m.end() - 1,
+        p.length,
+        p.omitted_starts
+    )
+}
+fn step(l: Lang, s: Step) -> &'static str {
+    use Step::*;
+    match s {
+        Inspect => l.text("檢查", "Inspect"),
+        Source => l.text("來源", "Source"),
+        Target => l.text("目標", "Destination"),
+        Create => l.text("建立暫存", "Create temporary file"),
+        Generate | Backup => l.text("寫入", "Write"),
+        Flush | Sync | Directory | BackupSync => l.text("同步", "Sync"),
+        Close => l.text("關閉檔案", "Close file"),
+        Verify => l.text("驗證", "Verify"),
+        Integrity | BackupVerified => l.text("核對完整性", "Integrity check"),
+        Ready => l.text("提交前檢查", "Final checks"),
+        Publish | Published | BackupPublished => l.text("發布", "Publish"),
+        Reconcile => l.text("核實結果", "Reconcile"),
+    }
+}
+impl App {
+    pub(super) fn inspect_destination(&mut self) {
+        let mut d = Draft::new(None, false);
+        d.name.clear();
+        self.export.draft = Some(d);
+    }
+    pub(super) fn begin_export(&mut self) {
+        let Some(key) = self.ws.export_key() else {
+            self.ws.record_failure(msg!(
+                "請在一般或唯讀分頁選取有效資料",
+                "Select available data in a regular or read-only tab"
+            ));
+            return;
+        };
+        if self.ws.output.running.as_ref().is_some_and(|w| w.preview) {
+            self.ws.record_failure(msg!(
+                "請先完成或取消預覽",
+                "Finish or cancel the preview first"
+            ));
+            return;
+        }
+        if self.ws.waiting_full() {
+            return;
+        }
+        self.ws.output.ready = None;
+        self.export.draft = Some(Draft::new(
+            Some(key),
+            self.ws.active_tab().unwrap().format == Format::IntelHex,
+        ))
+    }
+    pub(super) fn output_modal(&self) -> bool {
+        self.export.draft.is_some()
+            || self.export.folder.is_some()
+            || self.ws.output.ready.is_some()
+            || !self.ws.output.found.is_empty() && !self.ws.open_incumbent()
+            || self
+                .ws
+                .output
+                .running
+                .as_ref()
+                .is_some_and(|w| w.monitor.lock().unwrap().prompt.is_some())
+    }
+    pub(super) fn leave_output(&mut self) -> bool {
+        self.export.draft = None;
+        self.export.delete = None;
+        self.export.rescue = None;
+        self.ws.output.ready = None;
+        self.ws.output.found.clear();
+        self.export.folder.is_some()
+    }
+    pub(super) fn poll_folder(&mut self, ctx: &egui::Context) {
+        if let Some((_, join)) = &self.export.folder {
+            if !join.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            let (serial, join) = self.export.folder.take().unwrap();
+            match join.join() {
+                Ok(Some(dir)) => {
+                    if let Some(d) = &mut self.export.draft
+                        && serial == d.serial
+                    {
+                        d.dir = Some(dir);
+                        d.serial = operation_id();
+                        self.ws.output.ready = None;
+                    }
+                }
+                Err(_) => self
+                    .ws
+                    .unseen_transfer_failure(msg!("無法選取資料夾", "Folder picker failed")),
+                _ => {}
+            }
+            if self.ws.picker_exit_pending() {
+                self.ws.finish_picker_exit()
+            }
+        }
+    }
+    pub(super) fn output_dialog(&mut self, ctx: &egui::Context, esc: bool) -> bool {
+        let l = self.ws.lang;
+        if self.ws.close_prompt.is_some() || self.ws.discard_prompt.is_some() {
+            return false;
+        }
+        if let Some(w) = &self.ws.output.running {
+            let m = w.monitor.lock().unwrap();
+            if let Some(q) = &m.prompt {
+                let id = q.id;
+                let mut reply = esc.then_some(false);
+                let mut cancel = false;
+                egui::Modal::new(Id::unique(("output-question", id))).show(ctx, |ui| {
+                    ui.set_max_width(500.);
+                    ui.heading(if q.reason == Reason::Overwrite {
+                        l.text("覆寫這個版本？", "Overwrite this version?")
+                    } else {
+                        l.text(
+                            "來源已變，使用唯讀舊快照？",
+                            "Source changed. Use the previous read-only snapshot?",
+                        )
+                    });
+                    ui.label(source_text(&q.path));
+                    if let Some(v) = &q.version {
+                        ui.label(format!(
+                            "{} B · {:?} · {:02x?}",
+                            v.length,
+                            v.modified,
+                            &v.digest[..8]
+                        ));
+                    }
+                    ui.label(source_text(&w.path));
+                    if ui.button(l.text("返回", "Back")).clicked() {
+                        reply = Some(false)
+                    }
+                    if ui
+                        .button(l.text("確認此版本", "Confirm this version"))
+                        .clicked()
+                        && !esc
+                        && !edit_dialog::repeated_confirmation(ctx)
+                        && !self.ime
+                        && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+                    {
+                        reply = Some(true)
+                    }
+                    if ui.button(l.text("取消工作", "Cancel job")).clicked() {
+                        cancel = true
+                    }
+                });
+                drop(m);
+                if cancel {
+                    w.cancel()
+                } else if let Some(yes) = reply {
+                    self.ws.answer_output(id, yes)
+                }
+                return true;
+            }
+        }
+        if self.ws.closing()
+            || self.ws.format_prompt.is_some()
+            || self.ws.reload_prompt.is_some()
+            || self.pending_open.is_some()
+            || self.picker.is_some()
+        {
+            return false;
+        }
+        if self.export.folder.is_some() {
+            return true;
+        }
+        if self.export.draft.is_none()
+            && let Some((s, _)) = &self.ws.output.ready
+        {
+            self.export.draft = Some(Draft::restore(s))
+        }
+        if self.export.draft.is_some() {
+            self.export_form(ctx, esc);
+            return true;
+        }
+        if !self.ws.output.found.is_empty() && !self.ws.open_incumbent() {
+            self.recovery_form(ctx, esc);
+            return true;
+        }
+        false
+    }
+    fn export_form(&mut self, ctx: &egui::Context, esc: bool) {
+        let l = self.ws.lang;
+        let mut d = self.export.draft.take().unwrap();
+        if let Some(key) = d.key
+            && self.ws.export_checking(key)
+        {
+            if esc {
+                self.ws.output.ready = None
+            } else {
+                egui::Modal::new(Id::unique("output-wait")).show(ctx, |ui| {
+                    ui.label(l.text("正在核對來源", "Checking source"));
+                });
+                self.export.draft = Some(d)
+            }
+            return;
+        }
+        if d.key.is_some() && d.key != self.ws.export_key() {
+            self.ws.output.ready = None;
+            self.ws.record_failure(msg!(
+                "來源或選區已變，請重新發起",
+                "Source or selection changed. Start again"
+            ));
+            return;
+        }
+        let mut back = esc;
+        let mut pick = false;
+        let mut submit = false;
+        let mut replace = None;
+        let incumbent = self.ws.incumbent();
+        let before = d.spec();
+        let rescue = d.key.is_none();
+        let inspect = rescue && self.export.rescue.is_none();
+        // lost_focus can still describe the previous Enter on the next frame.
+        // Only the field that owned this press should transfer focus.
+        let enter = edit_dialog::fresh_key(ctx, Key::Enter);
+        let owner = ctx.memory(|m| m.focused());
+        let mut changed = false;
+        egui::Modal::new(Id::unique("selection-output")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
+            ui.set_height((ctx.content_rect().height() * 0.8).min(480.));
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.8)
+                .show(ui, |ui| {
+                    ui.heading(if inspect {
+                        l.text("檢查中斷輸出", "Inspect interrupted output")
+                    } else if rescue {
+                        l.text("原樣另存新檔", "Copy raw bytes to a new file")
+                    } else {
+                        label(l)
+                    });
+                    if !rescue && let Some(t) = self.ws.active_tab() {
+                        ui.label(t.source_label().get(l));
+                        if let Some(note) = t.external_notice(l) {
+                            ui.label(note);
+                            ui.label(l.text(
+                                "使用目前記憶體內容，僅可異址匯出",
+                                "Using in-memory data. Choose a different file.",
+                            ));
+                        }
+                    }
+                    pick = ui.button(l.text("選擇資料夾", "Choose folder")).clicked();
+                    ui.label(l.text("檔名（格式獨立）", "File name (independent of format)"));
+                    let mut field = ui.text_edit_singleline(&mut d.name);
+                    changed |= field.changed();
+                    let mut focus = owner == Some(field.id) && enter;
+                    if !rescue {
+                        ui.horizontal(|ui| {
+                            changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
+                            changed |= ui.radio_value(&mut d.hex, true, "Intel HEX").changed();
+                        });
+                        field = if d.hex {
+                            ui.label(l.text(
+                                "新起點（十六進位，空白保留原址及內洞）",
+                                "New start (hex, blank keeps addresses and gaps)",
+                            ));
+                            ui.text_edit_singleline(&mut d.offset)
+                        } else {
+                            ui.label(l.text("內洞填值 00–FF", "Gap fill 00–FF"));
+                            ui.text_edit_singleline(&mut d.fill)
+                        };
+                        changed |= field.changed();
+                        focus |= owner == Some(field.id) && enter;
+                        changed |= ui
+                            .checkbox(&mut d.verify, l.text("寫入後驗證", "Verify after writing"))
+                            .changed();
+                    }
+                    if let Some(p) = d.path() {
+                        ui.label(source_text(&p));
+                    } else {
+                        ui.label(l.text(
+                            "請選資料夾並輸入單一檔名",
+                            "Choose a folder and enter one file name",
+                        ));
+                    }
+                    if changed {
+                        self.ws.output.ready = None;
+                        d.serial = operation_id()
+                    }
+                    let ready = self
+                        .ws
+                        .output
+                        .ready
+                        .as_ref()
+                        .filter(|(s, _)| Some(s) == d.spec().as_ref());
+                    if let Some((_, plan)) = ready {
+                        ui.label(preview(l, plan.preview()));
+                    }
+                    if let Some((_, label)) = self.ws.work_labels(None).0.first() {
+                        ui.label(label);
+                    }
+                    let valid = if rescue {
+                        d.path().is_some() && incumbent.is_none()
+                    } else {
+                        d.spec().is_some()
+                    };
+                    if !valid && d.path().is_some() {
+                        ui.label(l.text(
+                            "請檢查參數或等待工作完成",
+                            "Check options or wait for current job",
+                        ));
+                    }
+                    if ui.button(l.text("返回", "Back")).clicked() {
+                        back = true
+                    }
+                    let action = if inspect {
+                        l.text("只檢查", "Inspect only")
+                    } else if rescue {
+                        l.text("原樣另存", "Copy raw bytes")
+                    } else if ready.is_some() {
+                        l.text("確認匯出", "Confirm export")
+                    } else if incumbent.is_some() {
+                        l.text("等候預覽", "Wait for preview")
+                    } else {
+                        l.text("預覽", "Preview")
+                    };
+                    ui.push_id((d.serial, ready.is_some(), incumbent), |ui| {
+                        let b = ui.add_enabled(valid, egui::Button::new(action));
+                        if focus && valid {
+                            b.request_focus()
+                        }
+                        submit = b.clicked() && !focus;
+                        if !rescue
+                            && valid
+                            && self.ws.can_replace()
+                            && ui
+                                .button(
+                                    l.text("保留位置並取消前件", "Queue and cancel current job"),
+                                )
+                                .clicked()
+                        {
+                            replace = incumbent;
+                            submit = true
+                        }
+                    });
+                });
+        });
+        if back {
+            self.ws.output.ready = None;
+            self.export.rescue = None;
+            return;
+        }
+        if pick {
+            let repaint = ctx.clone();
+            match thread::Builder::new()
+                .name("output-folder".into())
+                .spawn(move || {
+                    let result = rfd::FileDialog::new()
+                        .set_title(l.text("選擇資料夾", "Choose folder"))
+                        .pick_folder();
+                    repaint.request_repaint();
+                    result
+                }) {
+                Ok(j) => self.export.folder = Some((d.serial, j)),
+                Err(e) => self
+                    .ws
+                    .record_failure(msg!("無法選取資料夾 {e}", "Cannot select folder {e}")),
+            }
+        } else if submit
+            && !changed
+            && !self.ime
+            && !ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Ime(_) | egui::Event::Key { repeat: true, .. }
+                    )
+                })
+            })
+        {
+            if inspect {
+                self.ws.inspect_output(d.path().unwrap(), false, ctx)
+            } else if let Some(role) = self.export.rescue.take() {
+                self.ws
+                    .recover(ActionRequest::Rescue(role, d.path().unwrap()), ctx)
+            } else if let Some(s) = before {
+                if self
+                    .ws
+                    .output
+                    .ready
+                    .as_ref()
+                    .is_some_and(|(prev, _)| *prev == s)
+                {
+                    self.ws.send_export(&s, ctx)
+                } else {
+                    self.ws.preview_export(s, replace, ctx)
+                }
+            }
+            return;
+        }
+        self.export.draft = Some(d)
+    }
+    fn recovery_form(&mut self, ctx: &egui::Context, esc: bool) {
+        let l = self.ws.lang;
+        let found = self.ws.output.found.front().unwrap();
+        let v = &found.1;
+        let mut later = false;
+        let mut confirm = false;
+        let deleting = self.export.delete;
+        egui::Modal::new(Id::unique(("recovery", &found.0))).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 520.));
+            ui.heading(l.text("中斷恢復", "Interrupted output"));
+            ui.label(source_text(&found.0));
+            ui.label(if v.published() {
+                l.text("有主件發布證據", "Publication confirmed")
+            } else {
+                l.text("尚無相符的發布證據", "No matching publication evidence")
+            });
+            if let Some(main) = v.target() {
+                ui.label(format!("{} B · {:?}", main.length, main.modified));
+            }
+            let safe = v.conflicts().is_empty();
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.5)
+                .show(ui, |ui| {
+                    for conflict in v.conflicts() {
+                        ui.label(format!(
+                            "{} · {}",
+                            l.text("衝突，停止處理", "Conflict. Actions blocked"),
+                            source_text(conflict)
+                        ));
+                    }
+                    for item in v.remnants() {
+                        ui.separator();
+                        ui.label(format!(
+                            "{} · {} B · {:?} · {}",
+                            role_name(l, item.role),
+                            item.version.length,
+                            item.version.modified,
+                            if item.complete {
+                                l.text("完整", "Complete")
+                            } else {
+                                l.text("不完整原始資料，未修復", "Incomplete raw data, no repairs")
+                            }
+                        ));
+                        ui.label(source_text(&item.path));
+                        if safe && deleting.is_none() {
+                            if ui
+                                .button(l.text("原樣另存新檔", "Copy raw bytes to a new file"))
+                                .clicked()
+                            {
+                                self.export.rescue = Some(item.role);
+                                self.export.draft = Some(Draft::new(None, false))
+                            }
+                            if ui
+                                .button(l.text("刪除此件…", "Delete this item…"))
+                                .clicked()
+                            {
+                                self.export.delete = Some(Some(item.role))
+                            }
+                        }
+                    }
+                    if safe
+                        && v.remnants().is_empty()
+                        && deleting.is_none()
+                        && ui.button(l.text("刪除紀錄…", "Delete record…")).clicked()
+                    {
+                        self.export.delete = Some(None)
+                    }
+                });
+            if let Some(role) = deleting {
+                if let Some(item) = v.remnants().iter().find(|i| Some(i.role) == role) {
+                    ui.label(source_text(&item.path));
+                } else {
+                    ui.label(l.text("只刪除紀錄", "Delete only the record"));
+                }
+                if esc || ui.button(l.text("返回", "Back")).clicked() {
+                    self.export.delete = None
+                } else {
+                    confirm = ui
+                        .push_id("confirm-delete", |ui| {
+                            ui.button(l.text("確認刪除", "Confirm deletion"))
+                        })
+                        .inner
+                        .clicked()
+                }
+            } else {
+                later = esc || ui.button(l.text("稍後處理", "Later")).clicked()
+            }
+        });
+        if later {
+            self.ws.output.found.pop_front();
+            self.export.delete = None;
+            self.export.rescue = None;
+            self.export.draft = None
+        }
+        if confirm
+            && !edit_dialog::repeated_confirmation(ctx)
+            && !self.ime
+            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+            && let Some(role) = self.export.delete.take()
+        {
+            self.ws.recover(ActionRequest::Delete(role), ctx)
+        }
+    }
+    pub(super) fn output_status(&self, ui: &mut egui::Ui, window: bool) {
+        let Some(w) = self
+            .ws
+            .output
+            .running
+            .as_ref()
+            .filter(|w| w.show_progress())
+        else {
+            return;
+        };
+        let l = self.ws.lang;
+        let activity = w.activity();
+        let state = match activity {
+            Activity::Cancelling => Some(l.text("正在取消", "Cancelling")),
+            Activity::Finalizing => Some(l.text(
+                "正在完成輸出，等待結果",
+                "Finalizing output. Waiting for result",
+            )),
+            _ => None,
+        };
+        if !window {
+            if let Some(label) = state {
+                ui.label(label);
+            } else if matches!(activity, Activity::Cancellable) && !self.modal() {
+                ui.push_id(("output-cancel", w.id(), self.gesture_epoch), |ui| {
+                    if ui
+                        .small_button(l.text("取消輸出工作", "Cancel output job"))
+                        .clicked()
+                    {
+                        w.cancel()
+                    }
+                });
+            }
+            return;
+        }
+        if let Some(t) = self
+            .ws
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == w.key.map(|k| k.tab))
+        {
+            ui.label(t.source_label().get(l));
+        }
+        ui.label(source_text(&w.path));
+        let p = w.monitor.lock().unwrap().progress;
+        let label = state
+            .unwrap_or_else(|| p.map_or(l.text("檢查中", "Checking"), |p| step(l, p.stage)));
+        ui.label(format!(
+            "{} · {:.1}s · {} B",
+            label,
+            w.elapsed().as_secs_f32(),
+            p.map_or(0, |p| p.bytes)
+        ));
+        if let Some(p) = p
+            && p.total > 0
+        {
+            ui.add(egui::ProgressBar::new(p.bytes as f32 / p.total as f32).show_percentage());
+        }
+    }
+}
+fn role_name(l: Lang, r: Role) -> &'static str {
+    match r {
+        Role::Output => l.text("輸出暫存", "Output candidate"),
+        Role::Backup => l.text("備份", "Backup"),
+        Role::Identification => l.text("識別紀錄", "Identification"),
+        Role::PreviousBackup => l.text("舊備份", "Previous backup"),
+        Role::PreviousIdentification => l.text("舊識別紀錄", "Previous identification"),
+        Role::Original => l.text("原件", "Original"),
+    }
+}
+#[cfg(test)]
+impl Panel {
+    pub(super) fn choose(&mut self, p: PathBuf) {
+        self.draft.as_mut().unwrap().dir = Some(p)
+    }
+}

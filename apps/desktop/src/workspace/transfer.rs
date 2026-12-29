@@ -789,6 +789,7 @@ impl Workspace {
         }
     }
     pub fn dismiss_failures(&mut self) {
+        self.output.completed = None;
         self.pending_transfer_error = None;
         self.failure = None;
         self.unseen_transfer_errors.retain(|e| e.status.is_none());

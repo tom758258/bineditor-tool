@@ -190,7 +190,7 @@ impl Workspace {
         };
         t.check = 0;
         let old = t.source.as_ref().unwrap();
-        t.external = match result {
+        let next = match result {
             Ok(Some(s))
                 if (!t.invalid || t.paused)
                     && s.same_snapshot(old)
@@ -202,6 +202,19 @@ impl Workspace {
             Ok(None) => Status::Missing,
             Err(e) => Status::Unknown(Message::error(&e)),
         };
+        // Returning from a native picker probes the same source again.
+        // Keep a draft only for an unchanged, identifiable observation.
+        let unchanged = match (&t.external, &next) {
+            (Status::Current, Status::Current) | (Status::Missing, Status::Missing) => true,
+            (Status::Changed(a), Status::Changed(b)) => {
+                a.same_snapshot(b) && a.canonical_path() == b.canonical_path()
+            }
+            _ => false,
+        };
+        t.external = next;
+        if !unchanged {
+            t.external_epoch = serial;
+        }
         if t.permission != Permission::CapacityReadOnly {
             return;
         }

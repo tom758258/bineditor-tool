@@ -115,8 +115,10 @@ pub(crate) use compare::{CompareAcceptance, CompareState, Pair};
 use compare::{CompareCopyOrigin, ComparePrompt, CompareReading, Comparing};
 use search::{Action, Waiting};
 pub(crate) use search::{PageAction, Query};
+pub(crate) mod export;
 mod external;
 pub(crate) struct Tab {
+    external_epoch: u64,
     external: external::Status,
     requested_read_only: bool,
     check: u64,
@@ -152,6 +154,7 @@ impl Tab {
     fn new(id: DocumentId, doc: Document) -> Self {
         Self {
             id,
+            external_epoch: 0,
             external: Default::default(),
             requested_read_only: doc.permission() == Permission::RequestedReadOnly,
             check: 0,
@@ -425,7 +428,7 @@ impl Tab {
 
 // Independent of file names and allocator addresses, including picker requests
 // which can exist before the workspace sees them.
-fn operation_id() -> u64 {
+pub(crate) fn operation_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
@@ -866,6 +869,7 @@ impl UnseenTransferError {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub output: export::Output,
     checks: external::Checks,
     #[cfg(test)]
     pub hold_source_checks: bool,
@@ -1049,7 +1053,11 @@ impl Workspace {
         self.incumbent().is_some()
     }
     pub fn incumbent(&self) -> Option<u64> {
-        self.compare_job_id()
+        self.output
+            .running
+            .as_ref()
+            .map(|r| r.id())
+            .or_else(|| self.compare_job_id())
             .or_else(|| self.opening.as_ref().map(|o| o.job.signal.id))
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
             .or_else(|| self.edit_work.as_ref().map(|w| w.job.signal.id))
@@ -1057,7 +1065,8 @@ impl Workspace {
             .or(self.pending_copy.map(|(id, _)| id))
     }
     pub fn can_replace(&self) -> bool {
-        !self.compare_cancelled()
+        self.output.running.as_ref().is_none_or(|r| r.can_cancel())
+            && !self.compare_cancelled()
             && self.queued.is_none()
             && !self.edit_blocked()
             && self.incumbent().is_some()
@@ -1089,6 +1098,10 @@ impl Workspace {
     pub fn waiting_full(&mut self) -> bool {
         let Some(r) = &self.queued else { return false };
         let name = source_text(&r.path);
+        if matches!(r.action, Action::Export(_)) {
+            self.record_failure(msg!("已有等候匯出 {name}", "Export already waiting {name}"));
+            return true;
+        }
         if matches!(r.action, Action::Compare(_)) {
             self.record_failure(msg!(
                 "已有一件等候比較 · {name}，請先撤回",
@@ -1117,7 +1130,8 @@ impl Workspace {
         }
     }
     pub fn busy(&self) -> bool {
-        self.comparing.is_some()
+        self.output.running.is_some()
+            || self.comparing.is_some()
             || self.comparison_reading.is_some()
             || self.searching()
             || self.opening()
@@ -1154,7 +1168,12 @@ impl Workspace {
             existing.retain(|e| e.id != id);
         }
         let path = request.path.clone();
+        let probe = self.output.open_probe(path.clone());
+        let inspect = request.reload.is_none();
         match task(ctx, "open-document", move |control| {
+            if inspect {
+                probe()
+            }
             let outcome = open_request(&request, &existing, control);
             (request, outcome)
         }) {
@@ -2769,20 +2788,29 @@ impl Workspace {
             }
         }
 
-        let blocked = match which {
-            Close::Page(id) => {
-                self.searching.as_ref().is_some_and(|w| w.query.id == id)
-                    || self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
-                    || self.reading.as_ref().is_some_and(|r| r.key.id == id)
-                    || self
-                        .edit_work
-                        .as_ref()
-                        .is_some_and(|w| w.target() == Some(id))
-            }
-            Close::All | Close::Exit => {
-                self.busy() || self.queued.is_some() || self.format_prompt.is_some()
-            }
-        };
+        if matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if !matches!(which,Close::Page(id) if id!=s.key.tab))
+        {
+            self.queued = None;
+        }
+        let blocked = self
+            .output
+            .running
+            .as_ref()
+            .is_some_and(|w| w.related(which))
+            || match which {
+                Close::Page(id) => {
+                    self.searching.as_ref().is_some_and(|w| w.query.id == id)
+                        || self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
+                        || self.reading.as_ref().is_some_and(|r| r.key.id == id)
+                        || self
+                            .edit_work
+                            .as_ref()
+                            .is_some_and(|w| w.target() == Some(id))
+                }
+                Close::All | Close::Exit => {
+                    self.busy() || self.queued.is_some() || self.format_prompt.is_some()
+                }
+            };
         if blocked
             || self.compare_copy_waiting_close(which)
             || self.compare_close_busy(which)
@@ -2820,6 +2848,12 @@ impl Workspace {
             w.job.cancel()
         }
         self.close_compare_work(which, cancel);
+        if cancel
+            && let Some(w) = &self.output.running
+            && w.related(which)
+        {
+            w.cancel()
+        }
         self.closing = Some(which);
         if matches!(which, Close::All | Close::Exit) {
             if let Some(waiting) = self.queued.take() {
@@ -3110,6 +3144,7 @@ impl Workspace {
         }
         let correct_search = self.collect_search();
         self.poll_compare(ctx);
+        self.poll_output(ctx);
         self.resume_checked_sources(ctx);
 
         if let Some(which) = self.closing {
@@ -3124,7 +3159,15 @@ impl Workspace {
                 }
                 _ => !self.busy(),
             };
-            if ready && !self.compare_close_busy(which) && !self.compare_copy_waiting_close(which) {
+            if ready
+                && !self
+                    .output
+                    .running
+                    .as_ref()
+                    .is_some_and(|r| r.related(which))
+                && !self.compare_close_busy(which)
+                && !self.compare_copy_waiting_close(which)
+            {
                 self.finish_close(which)
             }
         }
@@ -3133,10 +3176,12 @@ impl Workspace {
             && !self.closing()
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
+            && !matches!(&self.queued,Some(Waiting{action:Action::Export(_),..}) if self.active_tab().is_some_and(|t|t.doc.is_none()))
             && self.compare_can_start_waiter()
             && let Some(r) = self.queued.take()
         {
             match r.action {
+                Action::Export(s) => self.start_export_preview(s, ctx),
                 Action::Open(r) => self.start_open(r, self.epoch, ctx),
                 Action::Search(q) => self.start_search(q, ctx),
                 Action::Compare(q) => self.start_compare(q, ctx),
@@ -3471,6 +3516,19 @@ impl Workspace {
     pub fn work_labels(&self, which: Option<Close>) -> (Vec<(u64, String)>, bool) {
         let l = self.lang;
         let (mut labels, mut cancel) = self.compare_work_labels(which);
+        if let Some(w) = &self.output.running
+            && which.is_none_or(|c| w.related(c))
+        {
+            labels.push((
+                w.id(),
+                format!(
+                    "{} · {}",
+                    l.text("匯出或恢復", "Export or recovery"),
+                    source_text(&w.path)
+                ),
+            ));
+            cancel = w.can_cancel();
+        }
         let related = |id| !matches!(which,Some(Close::Page(page)) if id!=Some(page));
         if let Some(w) = &self.searching
             && related(Some(w.query.id))
@@ -3690,6 +3748,7 @@ pub(crate) struct ProgressReport {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.output.stop();
         self.checks.finish();
         self.drop_compare();
         // Normal window closure is deferred in UI. Defensive fallback for a

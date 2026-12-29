@@ -32,7 +32,9 @@ pub(crate) struct GridState {
     last_scroll: f64,
     drag_col: u64,
     pub hover: Option<u64>,
-    pub context_valid: bool,
+    pub context_byte: Option<u64>,
+    pub context_anchor: Option<Pos2>,
+    secondary: Option<(u64, u64, u64, u64, u64)>,
     pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
     pub broke_edit: bool,
 }
@@ -40,7 +42,9 @@ impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.hover = None;
-        self.context_valid = false;
+        self.context_byte = None;
+        self.context_anchor = None;
+        self.secondary = None;
         self.draft = None;
         self.broke_edit = true;
     }
@@ -236,6 +240,7 @@ pub(crate) fn draw(
     }
     tab.layout_adjusted();
     layout.offset = tab.position.horizontal;
+    state.context_anchor = None;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
     if focus {
         response.request_focus()
@@ -259,6 +264,7 @@ pub(crate) fn draw(
     // document there is no Byte to extend to, even during edge auto-scroll.
     if !focused || !interactive || tab.position.bounds.is_empty() {
         state.dragging = false;
+        state.secondary = None;
     }
     if interactive && focused {
         if response.hovered() && !state.dragging {
@@ -379,11 +385,82 @@ pub(crate) fn draw(
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        if response.secondary_clicked() {
+        let mut released = None;
+        let hit = |p| {
+            layout
+                .hit(p, tab, rows)
+                .filter(|&b| matches!(tab.cell(b), Cell::Data(_) | Cell::Gap))
+                .map(|b| {
+                    (
+                        tab.id,
+                        tab.identity(),
+                        tab.content_version(),
+                        tab.position.selection_revision(),
+                        b,
+                    )
+                })
+        };
+        // egui may assign a packed click to the final hover position.
+        // Check both event positions on the actual grid layer instead.
+        let buttons = ui.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => Some((*pos, *button, *pressed)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        });
+        let owns = |pos| {
+            response.enabled()
+                && response.interact_rect.contains(pos)
+                && ui.clip_rect().contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(response.layer_id)
+        };
+        let secondary = egui::PointerButton::Secondary;
+        let mut context_click = response.secondary_clicked();
+        match buttons.as_slice() {
+            [(pos, b, true)]
+                if *b == secondary && owns(*pos) && response.is_pointer_button_down_on() =>
+            {
+                state.secondary = hit(*pos);
+            }
+            [(pos, b, false)] if *b == secondary && owns(*pos) && response.secondary_clicked() => {
+                if let Some(start) = state.secondary.take()
+                    && hit(*pos) == Some(start)
+                {
+                    released = Some((*pos, start.4))
+                }
+            }
+            [(a, b, true), (p, c, false)]
+                if *b == secondary
+                    && *c == secondary
+                    && owns(*a)
+                    && owns(*p)
+                    && ui.input(|i| i.pointer.button_clicked(secondary)) =>
+            {
+                context_click = true;
+                state.secondary = None;
+                if let Some(start) = hit(*a)
+                    && hit(*p) == Some(start)
+                {
+                    released = Some((*p, start.4))
+                }
+            }
+            [] => {}
+            _ => state.secondary = None,
+        }
+        if context_click {
+            state.context_anchor = released.map(|(pos, _)| pos);
             state.draft = None;
             state.broke_edit = true;
-            let target = pointer.and_then(|p| layout.hit(p, tab, rows));
-            state.context_valid = target.is_some();
+            let target = released.map(|(_, byte)| byte);
+            state.context_byte = target;
             if target.is_none() {
                 tab.outside_input_blocked = true;
             }
@@ -397,7 +474,7 @@ pub(crate) fn draw(
                     // A context click inside the existing selection is not a
                     // reselect and keeps its mode/latch.
                     tab.outside_input_blocked = false;
-                    tab.hex_input = pointer.is_some_and(|p| layout.on_hex(p));
+                    tab.hex_input = released.is_some_and(|(p, _)| layout.on_hex(p));
                     tab.tail_stop = false;
                     tab.position.choose(byte, false, rows)
                 }
