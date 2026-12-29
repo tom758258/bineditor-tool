@@ -73,6 +73,7 @@ impl Document {
         };
         Some(Self {
             id: self.id,
+            output_invalid: false.into(),
             version: self.version,
             format: self.format,
             source: self.source.clone(),
