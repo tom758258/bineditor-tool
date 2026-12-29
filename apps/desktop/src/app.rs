@@ -3826,7 +3826,14 @@ mod tests {
             let dest = h.temp.0.join("selection.bin");
             h.frame(vec![]);
             h.frame(vec![]);
-            h.click("Preview");
+            if read_only {
+                h.click("Preview");
+            } else {
+                h.click("selection.bin");
+                h.key(Key::Enter, Modifiers::NONE, None);
+                assert!(h.app.ws.output.running.is_none() && h.app.ws.output.ready.is_none());
+                h.key(Key::Enter, Modifiers::NONE, None);
+            }
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while h.app.ws.busy() {
                 h.frame(vec![]);

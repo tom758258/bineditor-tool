@@ -250,6 +250,9 @@ impl App {
                         .button(l.text("確認此版本", "Confirm this version"))
                         .clicked()
                         && !esc
+                        && !edit_dialog::repeated_confirmation(ctx)
+                        && !self.ime
+                        && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
                     {
                         reply = Some(true)
                     }
@@ -324,18 +327,10 @@ impl App {
         let before = d.spec();
         let rescue = d.key.is_none();
         let inspect = rescue && self.export.rescue.is_none();
-        let enter = ctx.input(|i| {
-            i.events.iter().any(|e| {
-                matches!(
-                    e,
-                    egui::Event::Key {
-                        key: Key::Enter,
-                        pressed: true,
-                        ..
-                    }
-                )
-            })
-        });
+        // lost_focus can still describe the previous Enter on the next frame.
+        // Only the field that owned this press should transfer focus.
+        let enter = edit_dialog::fresh_key(ctx, Key::Enter);
+        let owner = ctx.memory(|m| m.focused());
         let mut changed = false;
         egui::Modal::new(Id::unique("selection-output")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
@@ -364,7 +359,7 @@ impl App {
                     ui.label(l.text("檔名（格式獨立）", "File name (independent of format)"));
                     let mut field = ui.text_edit_singleline(&mut d.name);
                     changed |= field.changed();
-                    let mut focus = field.lost_focus() && enter;
+                    let mut focus = owner == Some(field.id) && enter;
                     if !rescue {
                         ui.horizontal(|ui| {
                             changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
@@ -381,7 +376,7 @@ impl App {
                             ui.text_edit_singleline(&mut d.fill)
                         };
                         changed |= field.changed();
-                        focus |= field.lost_focus() && enter;
+                        focus |= owner == Some(field.id) && enter;
                         changed |= ui
                             .checkbox(&mut d.verify, l.text("寫入後驗證", "Verify after writing"))
                             .changed();
@@ -605,7 +600,12 @@ impl App {
             self.export.rescue = None;
             self.export.draft = None
         }
-        if confirm && let Some(role) = self.export.delete.take() {
+        if confirm
+            && !edit_dialog::repeated_confirmation(ctx)
+            && !self.ime
+            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+            && let Some(role) = self.export.delete.take()
+        {
             self.ws.recover(ActionRequest::Delete(role), ctx)
         }
     }
