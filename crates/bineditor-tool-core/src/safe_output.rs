@@ -571,16 +571,35 @@ struct Candidate {
     file: Option<File>,
     rescue: Option<PathBuf>,
 }
-struct Sink<'a> {
+struct MeasuredFile<'a> {
     file: &'a mut File,
     hash: Sha256,
     count: u64,
 }
-impl Write for Sink<'_> {
+impl<'a> MeasuredFile<'a> {
+    fn new(file: &'a mut File) -> Self {
+        Self {
+            file,
+            hash: Sha256::new(),
+            count: 0,
+        }
+    }
+    fn record(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+        self.count += bytes.len() as u64;
+    }
+}
+impl Read for MeasuredFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.record(&buf[..n]);
+        Ok(n)
+    }
+}
+impl Write for MeasuredFile<'_> {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
         let n = self.file.write(b)?;
-        self.hash.update(&b[..n]);
-        self.count += n as u64;
+        self.record(&b[..n]);
         Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -617,11 +636,7 @@ impl Candidate {
         w: &mut Work,
     ) -> Result<Version> {
         let f = self.file.as_mut().unwrap();
-        let mut sink = Sink {
-            file: f,
-            hash: Sha256::new(),
-            count: 0,
-        };
+        let mut sink = MeasuredFile::new(f);
         let result = job.generate(&mut sink, &mut |s| {
             w.step(Stage::Generate, s.done, s.total).is_err()
         });
@@ -656,13 +671,22 @@ impl Candidate {
             if Stamp::read(&f)? != v.stamp {
                 return Err(Problem::Changed);
             }
-            job.verify(&mut f, &mut |s| {
+            // The semantic verifier reads through physical EOF. Hash those same
+            // bytes because equivalent HEX records can have different encodings.
+            let mut reader = MeasuredFile::new(&mut f);
+            job.verify(&mut reader, &mut |s| {
                 w.step(Stage::Verify, s.done, s.total).is_err()
             })
             .map_err(|e| Problem::Stream(Box::new(e)))?;
-        }
-        // Re-establish raw continuity across closing the writer, independent of semantic verification.
-        if scan(&self.path, Stage::Integrity, w)?.as_ref() != Some(&v) {
+            if reader.count != length
+                || <[u8; 32]>::from(reader.hash.finalize()) != digest
+                || Stamp::read(&f)? != v.stamp
+            {
+                return Err(Problem::Changed);
+            }
+            self.check(ctx, &v)?;
+        } else if scan(&self.path, Stage::Integrity, w)?.as_ref() != Some(&v) {
+            // Without semantic readback, still check continuity across writer close.
             return Err(Problem::Changed);
         }
         Ok(v)
