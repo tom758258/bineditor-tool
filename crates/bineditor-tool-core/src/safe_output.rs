@@ -2,7 +2,7 @@
 //! all other open, incoming and auxiliary paths for the entire call. Changing
 //! the reservation or request requires cancelling and waiting for completion.
 //! Existing-name replacement has a residual race with external writers between
-//! the last check and the OS call. No crash recovery or model adoption here.
+//! the last check and the OS call. Recovery never adopts a document.
 use crate::{
     Document, Error, FileIdentity, Permission, SourceInfo,
     output::{self, Effect, Plan, Scope},
@@ -16,11 +16,17 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::SystemTime,
 };
+mod backup;
 mod files;
+mod recovery;
+pub use backup::Backup;
+use recovery::Journal;
+pub use recovery::{Recovery, Remnant, RescueRequest, Role};
+
 #[cfg(unix)]
 #[path = "safe_output/linux.rs"]
 mod os;
@@ -45,6 +51,11 @@ pub enum Stage {
     Publish,
     Directory,
     Reconcile,
+    Backup,
+    BackupSync,
+    BackupPublished,
+    BackupVerified,
+    Published,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Progress {
@@ -83,6 +94,7 @@ pub enum Intent {
 #[derive(Debug, Default)]
 pub struct Options {
     pub verify: bool,
+    pub backup: bool,
 }
 #[derive(Debug)]
 pub enum Problem {
@@ -100,6 +112,7 @@ pub enum Problem {
     Unsafe,
     Space,
     Frozen,
+    RecoveryRequired(PathBuf),
 }
 impl From<io::Error> for Problem {
     fn from(e: io::Error) -> Self {
@@ -131,6 +144,8 @@ pub struct Evidence {
 }
 #[derive(Debug)]
 pub struct Report {
+    pub backup: Option<Backup>,
+    pub journal: Option<PathBuf>,
     pub state: State,
     pub destination: PathBuf,
     pub stage: Stage,
@@ -220,6 +235,17 @@ struct Work<'a> {
     report: Report,
 }
 impl Work<'_> {
+    fn finish(mut self, result: Result<()>) -> Report {
+        if let Err(e) = result {
+            self.report.problem = Some(e)
+        }
+        self.report.cancelled = self.ticket.0.swap(DONE, Ordering::AcqRel) == CANCEL;
+        if self.report.cancelled && self.report.problem.is_none() {
+            self.report.state = State::NotPublished;
+            self.report.problem = Some(Problem::Cancelled)
+        }
+        self.report
+    }
     fn step(&mut self, stage: Stage, bytes: u64, total: u64) -> Result<()> {
         self.report.stage = stage;
         self.observer.progress(Progress {
@@ -268,15 +294,7 @@ impl Session {
         };
         let mut w = Work::new(observer, ticket, path);
         let result = self.prepare(doc, &plan, intent, options, reserved, &mut w);
-        if let Err(e) = result {
-            w.report.problem = Some(e)
-        }
-        w.report.cancelled = w.ticket.0.swap(DONE, Ordering::AcqRel) == CANCEL;
-        if w.report.cancelled && w.report.problem.is_none() {
-            w.report.state = State::NotPublished;
-            w.report.problem = Some(Problem::Cancelled)
-        }
-        w.report
+        w.finish(result)
     }
 }
 /// Sealed content parameters, no document storage or transferable confirmation.
@@ -308,6 +326,18 @@ struct Context<'a> {
     readonly: Option<(&'a SourceInfo, Option<Version>)>,
 }
 impl Context<'_> {
+    fn fresh(&self, path: &Path, id: FileIdentity) -> Result<()> {
+        if self
+            .reserved
+            .0
+            .iter()
+            .chain(&self.own)
+            .any(|r| r.live(path, self.folder.id, Some(id)))
+        {
+            return Err(Problem::Protected);
+        }
+        Ok(())
+    }
     fn clear(&self, path: &Path, id: Option<FileIdentity>) -> Result<()> {
         if self
             .reserved
@@ -353,17 +383,7 @@ impl Session {
     ) -> Result<()> {
         w.ticket.check()?;
         if !w.report.destination.as_os_str().is_empty() {
-            let p = &w.report.destination;
-            let name = p.file_name().ok_or(Problem::Unsafe)?;
-            if !os::valid(p)
-                || !p
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .ends_with(name.as_encoded_bytes())
-            {
-                return Err(Problem::Unsafe);
-            }
-            w.report.destination = std::path::absolute(p)?;
+            w.report.destination = destination(&w.report.destination)?;
         }
         w.step(Stage::Inspect, 0, 0)?;
         let preview = plan.preview();
@@ -481,30 +501,20 @@ impl Session {
                 w.report.state = State::Unchanged;
                 return Ok(());
             }
-            ctx.folder.space(preview.length)?;
-            w.step(Stage::Create, 0, 0)?;
-            ctx.check()?;
-            let mut candidate = self.create(&ctx, w)?;
-            let result = (|| {
-                let v = candidate.generate(&ctx, generate, verify, preview.length, w)?;
-                if scan(&ctx.folder.target, Stage::Target, w)? != ctx.old {
-                    return Err(Problem::Changed);
-                }
-                if let Some((s, prior)) = &ctx.readonly
-                    && scan(s.path(), Stage::Source, w)? != *prior
-                {
-                    return Err(Problem::Changed);
-                }
-                w.step(Stage::Ready, v.length, v.length)?;
-                ctx.check()?;
-                candidate.check(&ctx, &v)?;
-                if let Some(file) = &guard {
-                    source.unwrap().verify(file)?
-                }
-                self.publish(&ctx, &mut candidate, v, previous, w)
-            })();
-            candidate.finish(&ctx, w);
-            result
+            self.transaction(
+                &ctx,
+                previous,
+                preview.length,
+                save && options.backup && ctx.old.is_some(),
+                w,
+                |candidate, w| candidate.generate(&ctx, generate, verify, preview.length, w),
+                || {
+                    if let Some(file) = &guard {
+                        source.unwrap().verify(file)?;
+                    }
+                    Ok(())
+                },
+            )
         })();
         if let Some(file) = guard
             && let Err(err) = source.unwrap().verify(&file)
@@ -522,28 +532,8 @@ impl Session {
             .iter()
             .any(|x| x.names.iter().any(|n| n.conflicts(path, parent, id)))
     }
-    fn spare(&self, ctx: &Context) -> Result<PathBuf> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        for _ in 0..32 {
-            let name = format!(
-                ".bineditor-{}-{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            );
-            let f = &ctx.folder;
-            let path = f.native.with_file_name(&name);
-            if !os::same(path.as_os_str(), f.native.as_os_str())
-                && ctx.clear(&path, None).is_ok()
-                && !self.blocked(&path, f.id, None)
-                && !f.path.join(&name).try_exists()?
-            {
-                return Ok(path);
-            }
-        }
-        Err(Problem::Protected)
-    }
-    fn create(&self, ctx: &Context, w: &mut Work) -> Result<Candidate> {
-        let name = self.spare(ctx)?;
+    fn create(&self, ctx: &Context, w: &mut Work, name: PathBuf) -> Result<Candidate> {
+        self.available(ctx, &name, None)?;
         let path = ctx.folder.path.join(name.file_name().unwrap());
         let file = os::create(&path, ctx.old.as_ref().map(|v| v.stamp.mode))?;
         let stamp = Stamp::read(&file).inspect_err(|_| w.report.retained.push(name.clone()))?;
@@ -608,16 +598,7 @@ impl Write for MeasuredFile<'_> {
 }
 impl Candidate {
     fn clear_name(&self, ctx: &Context) -> Result<()> {
-        if ctx
-            .reserved
-            .0
-            .iter()
-            .chain(&ctx.own)
-            .any(|r| r.live(&self.name, ctx.folder.id, Some(self.id)))
-        {
-            return Err(Problem::Protected);
-        }
-        Ok(())
+        ctx.fresh(&self.name, self.id)
     }
     fn check(&self, ctx: &Context, v: &Version) -> Result<()> {
         ctx.folder.check()?;
@@ -769,7 +750,9 @@ impl Session {
         let pending = &self.frozen[i];
         let mut w = Work::new(observer, Ticket::default(), f.native.clone());
         let e = pending.inspect(&f, &mut w);
+        // A matching target alone cannot clear a multi-file transaction.
         if e.errors.is_empty()
+            && stat(&recovery::log(&f.target))?.is_none()
             && e.target.as_ref().is_some_and(|v| {
                 pending
                     .old
@@ -788,6 +771,7 @@ impl Session {
         c: &mut Candidate,
         new: Version,
         previous: Option<File>,
+        journal: &mut Journal,
         w: &mut Work,
     ) -> Result<()> {
         let f = &ctx.folder;
@@ -795,8 +779,11 @@ impl Session {
         if let Some(old) = &ctx.old {
             // ReplaceFileW without a backup may lose the old name on partial failure.
             // An exclusive hard link preserves that exact object without copying data.
-            let name = self.spare(ctx)?;
+            let name = journal.name(Role::Original);
+            self.available(ctx, &name, None)?;
+            journal.register(Role::Original, &old.stamp, Some(old.digest))?;
             let path = f.path.join(name.file_name().unwrap());
+            ctx.check()?;
             fs::hard_link(&f.target, &path)?;
             c.rescue = Some(name);
             let mut expected = old.stamp.clone();
@@ -824,7 +811,10 @@ impl Session {
         if let Some(path) = &c.rescue {
             pending.names.push(Protected::new(path, None, Some(f.id)))
         }
-        w.ticket.commit()?;
+        journal.check(f)?;
+        if w.ticket.0.load(Ordering::Acquire) != COMMIT {
+            w.ticket.commit()?;
+        }
         w.report.stage = Stage::Publish;
         let result = os::publish(&c.path, &f.target, ctx.old.is_some());
         w.report.os_success = Some(result.is_ok());
@@ -954,6 +944,8 @@ impl<'a> Work<'a> {
             ticket,
             report: Report {
                 state: State::NotPublished,
+                backup: None,
+                journal: None,
                 destination: path,
                 stage: Stage::Inspect,
                 problem: None,

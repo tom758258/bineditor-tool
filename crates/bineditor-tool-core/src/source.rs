@@ -303,3 +303,12 @@ pub(crate) fn directory(path: &Path) -> std::io::Result<File> {
 pub(crate) fn directory_id(path: &Path) -> std::io::Result<FileIdentity> {
     identity(&directory(path)?)
 }
+
+impl FileIdentity {
+    pub(crate) fn bytes(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[..8].copy_from_slice(&self.volume.to_le_bytes());
+        bytes[8..].copy_from_slice(&self.index.to_le_bytes());
+        bytes
+    }
+}

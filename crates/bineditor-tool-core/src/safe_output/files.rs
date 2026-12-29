@@ -167,12 +167,23 @@ pub(super) struct Folder {
     pub target: PathBuf,
     pub native: PathBuf,
 }
+// Path::file_name and absolute can discard trailing separators and
+// single-dot components. Validate the caller's native spelling first.
+pub(super) fn destination(path: &Path) -> Result<PathBuf> {
+    let name = path.file_name().ok_or(Problem::Unsafe)?;
+    if !os::valid(path)
+        || !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .ends_with(name.as_encoded_bytes())
+    {
+        return Err(Problem::Unsafe);
+    }
+    Ok(std::path::absolute(path)?)
+}
 impl Folder {
     pub fn new(path: &Path) -> Result<Self> {
-        if !os::valid(path) {
-            return Err(Problem::Unsafe);
-        }
-        let native = std::path::absolute(path)?;
+        let native = destination(path)?;
         let parent = native.parent().ok_or(Problem::Unsafe)?;
         let name = native.file_name().ok_or(Problem::Unsafe)?;
         let dir = source::directory(parent)?;
@@ -197,16 +208,19 @@ impl Folder {
         }
         Ok(())
     }
-    pub fn space(&self, len: u64) -> Result<()> {
+    pub fn space(&self, sizes: &[u64]) -> Result<()> {
         let (unit, blocks) = os::space(&self.dir, &self.path)?;
-        capacity(len, unit, blocks)
+        capacity(sizes, unit, blocks)
     }
 }
-pub(super) fn capacity(len: u64, unit: u64, blocks: u64) -> Result<()> {
-    if unit == 0
-        || len.div_ceil(unit).checked_mul(unit).ok_or(Problem::Space)?
-            > blocks.checked_mul(unit).ok_or(Problem::Space)?
-    {
+pub(super) fn capacity(sizes: &[u64], unit: u64, blocks: u64) -> Result<()> {
+    if unit == 0 {
+        return Err(Problem::Space);
+    }
+    let need = sizes.iter().try_fold(0u64, |n, len| {
+        n.checked_add(len.div_ceil(unit)).ok_or(Problem::Space)
+    })?;
+    if need > blocks || need.checked_mul(unit).is_none() {
         return Err(Problem::Space);
     }
     Ok(())
