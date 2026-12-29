@@ -96,7 +96,28 @@ pub(crate) struct Running {
     pub preview: bool,
     job: Task<JobResult>,
 }
+pub(crate) enum Activity {
+    Cancellable,
+    Cancelling,
+    Finalizing,
+    Checking,
+}
 impl Running {
+    pub fn show_progress(&self) -> bool {
+        self.elapsed() >= Duration::from_millis(300) && !self.job.finished()
+    }
+    pub fn activity(&self) -> Activity {
+        let m = self.monitor.lock().unwrap();
+        if m.cancelled || self.preview && self.job.signal.cancelled() {
+            Activity::Cancelling
+        } else if self.preview || m.cancellable() {
+            Activity::Cancellable
+        } else if m.ticket.is_some() {
+            Activity::Finalizing
+        } else {
+            Activity::Checking
+        }
+    }
     pub fn id(&self) -> u64 {
         self.job.signal.id
     }
@@ -113,11 +134,7 @@ impl Running {
         self.monitor.lock().unwrap().cancel()
     }
     pub fn can_cancel(&self) -> bool {
-        if self.preview {
-            !self.job.signal.cancelled()
-        } else {
-            self.monitor.lock().unwrap().cancellable()
-        }
+        matches!(self.activity(), Activity::Cancellable)
     }
 }
 #[derive(Default)]

@@ -32,7 +32,7 @@ pub(crate) struct GridState {
     last_scroll: f64,
     drag_col: u64,
     pub hover: Option<u64>,
-    pub context_valid: bool,
+    pub context_byte: Option<u64>,
     pub context_anchor: Option<Pos2>,
     secondary: Option<(u64, u64, u64, u64, u64)>,
     pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
@@ -42,7 +42,7 @@ impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.hover = None;
-        self.context_valid = false;
+        self.context_byte = None;
         self.context_anchor = None;
         self.secondary = None;
         self.draft = None;
@@ -389,7 +389,7 @@ pub(crate) fn draw(
         let hit = |p| {
             layout
                 .hit(p, tab, rows)
-                .filter(|&b| matches!(tab.cell(b), Cell::Data(_)))
+                .filter(|&b| matches!(tab.cell(b), Cell::Data(_) | Cell::Gap))
                 .map(|b| {
                     (
                         tab.id,
@@ -460,7 +460,7 @@ pub(crate) fn draw(
             state.draft = None;
             state.broke_edit = true;
             let target = released.map(|(_, byte)| byte);
-            state.context_valid = target.is_some();
+            state.context_byte = target;
             if target.is_none() {
                 tab.outside_input_blocked = true;
             }

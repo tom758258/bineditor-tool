@@ -784,12 +784,11 @@ impl App {
                 }
             }
             Command::Context => {
-                self.grid.context_valid = self.ws.active_tab().is_some_and(|t| {
-                    !t.outside_input_blocked
-                        && t.position
-                            .selection
-                            .is_some_and(|s| matches!(t.status_cell(s.cursor), Cell::Data(_)))
-                });
+                self.grid.context_byte = self
+                    .ws
+                    .active_tab()
+                    .filter(|t| !t.outside_input_blocked)
+                    .and_then(|t| t.position.selection.map(|s| s.cursor));
                 self.keyboard_menu = true
             }
         }
@@ -1178,10 +1177,12 @@ impl App {
         response: &egui::Response,
         requested: Option<egui::Pos2>,
         keyboard_anchor: &mut Option<egui::Pos2>,
-        enabled: bool,
+        cell: Cell,
         editable: bool,
         origin: Option<crate::workspace::export::Key>,
     ) -> (Option<Command>, bool) {
+        let has_value = matches!(cell, Cell::Data(_));
+        let navigable = has_value || cell == Cell::Gap;
         let popup = egui::Popup::context_menu(response);
         let popup = if let Some(pos) = requested {
             *keyboard_anchor = Some(pos);
@@ -1203,8 +1204,11 @@ impl App {
         let mut command = None;
         let shown = popup
             .show(|ui| {
+                if !has_value {
+                    ui.label(cell.label(lang));
+                }
                 if ui
-                    .add_enabled(enabled, egui::Button::new(search::commands(lang)[0].0))
+                    .add_enabled(navigable, egui::Button::new(search::commands(lang)[0].0))
                     .clicked()
                 {
                     command = Some(Command::Find);
@@ -1212,7 +1216,7 @@ impl App {
                 }
                 for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
                     if ui
-                        .add_enabled(enabled, egui::Button::new(command_labels(lang)[i]))
+                        .add_enabled(navigable, egui::Button::new(command_labels(lang)[i]))
                         .clicked()
                     {
                         command = Some(c);
@@ -1220,7 +1224,7 @@ impl App {
                     }
                 }
                 if ui
-                    .add_enabled(enabled, egui::Button::new(copy(lang)))
+                    .add_enabled(has_value, egui::Button::new(copy(lang)))
                     .clicked()
                 {
                     command = Some(Command::Copy);
@@ -1229,7 +1233,7 @@ impl App {
                 if ui
                     .push_id(("context-export", origin), |ui| {
                         ui.add_enabled(
-                            enabled && origin.is_some(),
+                            has_value && origin.is_some(),
                             egui::Button::new(export::label(lang)),
                         )
                     })
@@ -1239,7 +1243,7 @@ impl App {
                     command = Some(Command::Export);
                     ui.close()
                 }
-                if editable && enabled {
+                if editable && has_value {
                     ui.separator();
                     for (label, c) in [
                         (paste(lang), Command::Paste),
@@ -3543,7 +3547,11 @@ impl App {
                 );
                 rows = n;
                 let editable = t.editable();
-                let valid = interactive && self.grid.context_valid && !t.invalid;
+                let cell = self
+                    .grid
+                    .context_byte
+                    .filter(|_| interactive)
+                    .map_or(Cell::Outside, |byte| t.status_cell(byte));
                 let key = self.ws.export_key();
                 let requested = std::mem::take(&mut self.keyboard_menu)
                     .then_some(response.rect.center())
@@ -3556,7 +3564,7 @@ impl App {
                     &response,
                     requested,
                     &mut self.keyboard_anchor,
-                    valid,
+                    cell,
                     interactive && editable && settings_available,
                     key.filter(|_| key == self.export_context),
                 )
@@ -3669,10 +3677,9 @@ impl App {
             .active_tab()
             .map(|t| (t.identity(), t.content_version()));
         let work_before = self.ws.busy() || self.picker.is_some();
-        // The floating progress window is an input owner just like the status
-        // bar. Process its click before adopting a finished worker result.
+        // The status bar owns cancellation even if the details window is collapsed.
         if let Some(w) = &self.ws.output.running
-            && w.elapsed() >= Duration::from_millis(300)
+            && w.show_progress()
             && !self.modal()
         {
             egui::Window::new(lang.text("匯出或恢復", "Export or recovery"))
@@ -7336,7 +7343,7 @@ let mono=FontId::monospace(14.0);
                         &response,
                         std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
-                        true,
+                        Cell::Data(0),
                         false,
                         None,
                     )
@@ -7500,7 +7507,7 @@ let mono=FontId::monospace(14.0);
                         &response,
                         std::mem::take(&mut app.keyboard_menu).then_some(response.rect.center()),
                         &mut app.keyboard_anchor,
-                        true,
+                        Cell::Data(0),
                         false,
                         None,
                     );

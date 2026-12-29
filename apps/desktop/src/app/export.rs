@@ -1,6 +1,6 @@
 use super::*;
 use crate::workspace::{
-    export::{ActionRequest, Key as Origin, Spec},
+    export::{ActionRequest, Activity, Key as Origin, Spec},
     operation_id,
 };
 use bineditor_tool_core::{
@@ -610,50 +610,62 @@ impl App {
         }
     }
     pub(super) fn output_status(&self, ui: &mut egui::Ui, window: bool) {
+        let Some(w) = self
+            .ws
+            .output
+            .running
+            .as_ref()
+            .filter(|w| w.show_progress())
+        else {
+            return;
+        };
         let l = self.ws.lang;
-        if let Some(w) = &self.ws.output.running
-            && w.elapsed() >= Duration::from_millis(300)
-        {
-            let p = w.monitor.lock().unwrap().progress;
-            ui.push_id(w.id(), |ui| {
-                if window {
-                    if let Some(t) = self
-                        .ws
-                        .tabs
-                        .iter()
-                        .find(|t| Some(t.id) == w.key.map(|k| k.tab))
-                    {
-                        ui.label(t.source_label().get(l));
-                    }
-                    ui.label(source_text(&w.path));
-                    if let Some(p) = p {
-                        ui.label(format!(
-                            "{} · {:.1}s · {} B",
-                            step(l, p.stage),
-                            w.elapsed().as_secs_f32(),
-                            p.bytes
-                        ));
-                        if p.total > 0 {
-                            ui.add(
-                                egui::ProgressBar::new(p.bytes as f32 / p.total as f32)
-                                    .show_percentage(),
-                            );
-                        }
-                    } else {
-                        ui.label(l.text("檢查中", "Checking"));
-                    }
-                }
-                if w.can_cancel() {
+        let activity = w.activity();
+        let state = match activity {
+            Activity::Cancelling => Some(l.text("正在取消", "Cancelling")),
+            Activity::Finalizing => Some(l.text(
+                "正在完成輸出，等待結果",
+                "Finalizing output. Waiting for result",
+            )),
+            _ => None,
+        };
+        if !window {
+            if let Some(label) = state {
+                ui.label(label);
+            } else if matches!(activity, Activity::Cancellable) && !self.modal() {
+                ui.push_id(("output-cancel", w.id(), self.gesture_epoch), |ui| {
                     if ui
                         .small_button(l.text("取消輸出工作", "Cancel output job"))
                         .clicked()
                     {
                         w.cancel()
                     }
-                } else {
-                    ui.label(l.text("等待結果", "Waiting for result"));
-                }
-            });
+                });
+            }
+            return;
+        }
+        if let Some(t) = self
+            .ws
+            .tabs
+            .iter()
+            .find(|t| Some(t.id) == w.key.map(|k| k.tab))
+        {
+            ui.label(t.source_label().get(l));
+        }
+        ui.label(source_text(&w.path));
+        let p = w.monitor.lock().unwrap().progress;
+        let label = state
+            .unwrap_or_else(|| p.map_or(l.text("檢查中", "Checking"), |p| step(l, p.stage)));
+        ui.label(format!(
+            "{} · {:.1}s · {} B",
+            label,
+            w.elapsed().as_secs_f32(),
+            p.map_or(0, |p| p.bytes)
+        ));
+        if let Some(p) = p
+            && p.total > 0
+        {
+            ui.add(egui::ProgressBar::new(p.bytes as f32 / p.total as f32).show_percentage());
         }
     }
 }
