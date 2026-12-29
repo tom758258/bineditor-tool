@@ -153,9 +153,12 @@ impl ByteRange {
         }
         let start = unit.group_start(first).map_err(|_| Error::Overflow)?;
         let last_start = unit.group_start(last).map_err(|_| Error::Overflow)?;
-        let end = last
-            .checked_add(1)
-            .and_then(|v| v.checked_mul(unit.bytes()))
+        // A real final group can extend beyond the representable exclusive
+        // address while its actual bytes still fit within this span. Clip
+        // only that existing group; an out-of-range group remains invalid.
+        let end = last_start
+            .checked_add(unit.bytes())
+            .or_else(|| (last_start < self.end).then_some(self.end))
             .ok_or(Error::Overflow)?;
         if self.is_empty()
             || last_start >= self.end

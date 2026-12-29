@@ -134,6 +134,17 @@ impl App {
     }
 
     pub(super) fn route_text_clipboard(&mut self, ctx: &egui::Context) {
+        self.route_text_clipboard_with_focus_claim(ctx, None);
+    }
+
+    // Only the actual press that acquires a new comparison field is part
+    // of that frame's owner decision. Subsequent selection gestures still
+    // interrupt earlier requests, as in the ordinary editor.
+    pub(super) fn route_text_clipboard_with_focus_claim(
+        &mut self,
+        ctx: &egui::Context,
+        mut focus_claim: Option<egui::Pos2>,
+    ) {
         if !ctx.egui_wants_keyboard_input()
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
         {
@@ -230,7 +241,15 @@ impl App {
                         }
                         _ => None,
                     };
-                    if pastes > 0 || !held.is_empty() {
+                    let owner_press = matches!(event,
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed:true, .. }
+                            if focus_claim == Some(*pos));
+                    if owner_press {
+                        focus_claim = None;
+                        for paste in &mut held {
+                            paste.pointer = pointer;
+                        }
+                    } else if pastes > 0 || !held.is_empty() {
                         held.clear();
                         pastes = 0;
                         self.ws.field_submit_blocked = true;

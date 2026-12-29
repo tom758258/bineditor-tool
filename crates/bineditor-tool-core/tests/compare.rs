@@ -167,3 +167,81 @@ fn compare_read_only_result_does_not_hold_editable_snapshot() {
     assert_eq!(compare_docs(&c, 0, &d, 0).total(), 0);
     assert_eq!(std::fs::read(file).unwrap(), [1, 2, 3]);
 }
+
+#[test]
+fn compare_display_groups_at_u64_limit() {
+    let t = Temp::new();
+    let mut doc = Document::open(
+        t.write("high.bin", [0x11, 0x22, 0x33]),
+        OpenOptions::default(),
+    )
+    .unwrap();
+    let m = u64::MAX;
+    let mapping = doc.compare_source(m - 3).unwrap().info();
+    let bounds = mapping.aligned_bounds();
+    assert_eq!(bounds, r(m - 3, m));
+    assert_eq!(mapping.to_original(m - 3), Some(0));
+    assert_eq!(mapping.to_original(m - 1), Some(2));
+    assert_eq!(mapping.to_original(m), None);
+    assert_eq!(mapping.to_original(m - 4), None);
+    assert_eq!(mapping.to_aligned(0), Some(m - 3));
+    assert_eq!(mapping.to_aligned(2), Some(m - 1));
+    assert_eq!(mapping.to_aligned(3), None);
+    assert!(matches!(doc.compare_source(m - 2), Err(Error::Overflow)));
+    for (unit, expected_start) in [
+        (AddressUnit::FourBytes, m - 3),
+        (AddressUnit::TwoBytes, m - 1),
+        (AddressUnit::Byte, m - 1),
+    ] {
+        let last = (m - 1) / unit.bytes();
+        let got = bounds.displayed_groups(unit, last, last).unwrap();
+        assert_eq!(got, r(expected_start, m), "{unit:?}");
+        let original_first = mapping.to_original(got.start()).unwrap();
+        let original_last = mapping.to_original(got.end() - 1).unwrap();
+        let original = ByteRange::inclusive(original_first, original_last).unwrap();
+        assert_eq!(
+            doc.read_range(original).unwrap(),
+            [Fragment::Data {
+                start: original_first,
+                bytes: [0x11, 0x22, 0x33][original_first as usize..=original_last as usize]
+                    .to_vec()
+            }]
+        );
+        let first = (m - 3) / unit.bytes();
+        assert_eq!(bounds.displayed_groups(unit, first, last).unwrap(), bounds);
+        assert!(bounds.displayed_groups(unit, first - 1, last).is_err());
+        assert!(bounds.displayed_groups(unit, first, last + 1).is_err());
+        assert!(bounds.displayed_groups(unit, last, first - 1).is_err());
+        assert!(r(m, m).displayed_groups(unit, first, last).is_err());
+
+        // Independent u128 reference across all partial first/last groups near
+        // the address-space edge, including unrepresentable group requests.
+        let n = unit.bytes();
+        for a in m - 9..=m {
+            for b in a..=m {
+                for lo in (m - 12) / n..=(m / n).saturating_add(1) {
+                    for hi in (m - 12) / n..=(m / n).saturating_add(1) {
+                        let expected = if a < b && lo <= hi && lo >= a / n && hi <= (b - 1) / n {
+                            Some(r(
+                                a.max(lo * n),
+                                (u128::from(b).min((u128::from(hi) + 1) * u128::from(n))) as u64,
+                            ))
+                        } else {
+                            None
+                        };
+                        assert_eq!(
+                            r(a, b).displayed_groups(unit, lo, hi).ok(),
+                            expected,
+                            "{unit:?} [{a}, {b}) groups {lo}..={hi}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(matches!(
+        ByteRange::inclusive(m - 1, m),
+        Err(Error::Overflow)
+    ));
+    assert!(matches!(ByteRange::from_len(m, 1), Err(Error::Overflow)));
+}

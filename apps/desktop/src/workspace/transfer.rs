@@ -46,6 +46,8 @@ pub(crate) struct Clipboard {
     text: Option<String>,
     #[cfg(test)]
     fail: bool,
+    #[cfg(test)]
+    writes: u64,
 }
 impl Clipboard {
     #[cfg(not(test))]
@@ -80,6 +82,7 @@ impl Clipboard {
                 return Err(());
             }
             self.text = Some(text);
+            self.writes += 1;
             Ok(())
         }
     }
@@ -372,6 +375,9 @@ impl Workspace {
     }
 
     pub fn copy_target(&self) -> Option<EditTarget> {
+        if self.comparison_active() {
+            return self.compare_copy_target(false);
+        }
         self.active_tab()
             .filter(|t| {
                 !self.edit_blocked()
@@ -383,6 +389,21 @@ impl Workspace {
             .map(Self::target_of)
     }
     pub fn copy(&mut self, ctx: &egui::Context) {
+        // Use the same known-coverage permission as all comparison UI
+        // entries, preserving a precise refusal for direct shortcuts.
+        if self.comparison_active() {
+            if !self.large_available() || self.field_work.is_some() {
+                self.report_copy_failure(message(&Self::busy_error()));
+                return;
+            }
+            let permission = self
+                .comparison()
+                .map(|c| self.compare_copy_permission(&c.view));
+            if let Some(Err(e)) = permission {
+                self.report_copy_failure(message(&e));
+                return;
+            }
+        }
         let Some(target) = self.copy_target() else {
             self.report_copy_failure(msg!(
                 "無法複製，請確認選區",
@@ -402,12 +423,15 @@ impl Workspace {
             }));
             return;
         }
+        self.record_compare_copy_origin();
         self.continue_copy(target, ctx);
     }
     pub(super) fn continue_copy(&mut self, target: EditTarget, ctx: &egui::Context) {
         let range = target.selection.unwrap().range();
         let serial = self.next_id();
-        let tab = self.active_tab_mut().unwrap();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == target.id) else {
+            return;
+        };
         let Some(doc) = tab.doc.as_ref() else {
             // The visible reader temporarily owns the read-only document.
             self.pending_copy = Some((operation_id(), target));
@@ -420,6 +444,10 @@ impl Workspace {
             EditWorkResult::Copy(reader.as_mut().unwrap().copy_hex(range, c))
         }) {
             Ok(job) => {
+                #[cfg(test)]
+                {
+                    self.copy_dispatches += 1;
+                }
                 tab.edit_busy = true;
                 self.edit_work = Some(EditWork {
                     serial,
@@ -449,17 +477,35 @@ impl Workspace {
             t.doc = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
         drop(slot);
+        // The Core can retain the primary read error or cancellation while
+        // its final verification also proves the source invalid. Check the
+        // returned Document, not merely the top-level Result variant.
+        let source_invalid = self.tabs.iter().any(|t| {
+            t.id == target.id
+                && t.version == target.version
+                && t.doc.as_ref().is_some_and(Document::source_invalid)
+        });
         let text = match result {
-            Err(Error::Cancelled) => return self.success(msg!("已取消", "Cancelled")),
+            Err(Error::Cancelled) if !source_invalid => {
+                return self.success(msg!("已取消", "Cancelled"));
+            }
+            Ok(_) if source_invalid => return self.copy_failure(target, Error::SourceChanged),
             Err(e) => return self.copy_failure(target, e),
-            Ok(_) if signal.cancelled() || self.copy_target() != Some(target) => {
+            Ok(_)
+                if signal.cancelled()
+                    || if self.comparison_copy.is_some() {
+                        self.copy_target_for_publish() != Some(target)
+                    } else {
+                        self.copy_target() != Some(target)
+                    } =>
+            {
                 return self.success(msg!("已取消", "Cancelled"));
             }
             Ok(text) => text,
         };
         // The encoded result may have waited for a frame. Recheck paged
         // sources after acceptance, immediately before the OS handoff.
-        let tab = self.active_tab().unwrap();
+        let tab = self.tabs.iter().find(|t| t.id == target.id).unwrap();
         let source = (tab.storage == StorageKind::Paged).then(|| tab.source.clone().unwrap());
         let clipboard = self.clipboard.clone();
         if let Ok(mut p) = signal.progress.lock() {
@@ -486,7 +532,11 @@ impl Workspace {
         });
         match job {
             Ok(job) => {
-                self.active_tab_mut().unwrap().edit_busy = true;
+                self.tabs
+                    .iter_mut()
+                    .find(|t| t.id == target.id)
+                    .unwrap()
+                    .edit_busy = true;
                 self.edit_work = Some(EditWork {
                     serial: self.next_id(),
                     kind: EditWorkKind::Publish { target },
@@ -498,15 +548,30 @@ impl Workspace {
     }
 
     pub(super) fn copy_failure(&mut self, target: EditTarget, e: Error) {
-        if matches!(e, Error::SourceChanged | Error::SourceCheck(_))
-            && self.tabs.iter().any(|t| t.id == target.id)
+        let source_invalid = self.tabs.iter().any(|t| {
+            t.id == target.id
+                && t.version == target.version
+                && (matches!(e, Error::SourceChanged | Error::SourceCheck(_))
+                    || t.doc.as_ref().is_some_and(Document::source_invalid))
+        });
+        let reason = if source_invalid && !matches!(e, Error::SourceChanged | Error::SourceCheck(_))
         {
+            msg!(
+                lang,
+                "{} · 來源失效，請關閉再開",
+                "{} · Source invalid. Close and reopen.",
+                lang.error(&e)
+            )
+        } else {
+            message(&e)
+        };
+        if source_invalid {
             self.promote_read(target.id);
             let t = self.tabs.iter_mut().find(|t| t.id == target.id).unwrap();
             t.invalidate();
-            t.error = Some(ReadFailure::Reported(message(&e)));
+            t.error = Some(ReadFailure::Reported(reason.clone()));
         }
-        self.report_copy_failure(self.target_failure(target, message(&e)));
+        self.report_copy_failure(self.target_failure(target, reason));
     }
 
     pub(super) fn report_copy_failure(&mut self, error: Message) {
@@ -760,6 +825,12 @@ impl Workspace {
     }
     pub(crate) fn clipboard_for_test(&self) -> Arc<Mutex<Clipboard>> {
         self.clipboard.clone()
+    }
+    pub(crate) fn clipboard_writes_for_test(&self) -> u64 {
+        self.clipboard.lock().unwrap().writes
+    }
+    pub(crate) fn clipboard_dispatches_for_test(&self) -> u64 {
+        self.copy_dispatches
     }
     pub(crate) fn clipboard_text(&self) -> Option<String> {
         self.clipboard.lock().unwrap().text.clone()

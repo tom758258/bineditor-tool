@@ -109,7 +109,10 @@ impl ReadFailure {
         }
     }
 }
+mod compare;
 mod search;
+pub(crate) use compare::{CompareAcceptance, CompareState, Pair};
+use compare::{CompareCopyOrigin, ComparePrompt, CompareReading, Comparing};
 use search::{Action, Waiting};
 pub(crate) use search::{PageAction, Query};
 pub(crate) struct Tab {
@@ -851,6 +854,11 @@ pub(crate) struct Workspace {
     history: History,
     pub discard_prompt: Option<Close>,
     pub active: Option<DocumentId>,
+    pub(crate) comparison: Option<CompareState>,
+    comparing: Option<Comparing>,
+    compare_prompt: Option<ComparePrompt>,
+    comparison_copy: Option<CompareCopyOrigin>,
+    comparison_reading: Option<CompareReading>,
     next: u64,
     epoch: u64,
     tab_revision: u64,
@@ -865,6 +873,8 @@ pub(crate) struct Workspace {
     pending_copy: Option<(u64, EditTarget)>,
     paste_after_grid_copy: Option<egui::Id>,
     clipboard: Arc<Mutex<transfer::Clipboard>>,
+    #[cfg(test)]
+    copy_dispatches: u64,
     field_work: Option<transfer::FieldWork>,
     pub(crate) field_submit_blocked: bool,
     field_pending: Option<transfer::FieldRequest>,
@@ -920,6 +930,15 @@ impl Workspace {
         if self.active == Some(id) || !self.tabs.iter().any(|t| t.id == id) {
             return;
         }
+        self.depart_page();
+        self.active = Some(id);
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+        self.refresh_active();
+    }
+    fn depart_page(&mut self) {
+        if self.comparison_active() {
+            self.compare_interrupt();
+        }
         self.supersede_copy();
         self.retire_replace();
         // Switching away retires unconfirmed results even after a round trip.
@@ -948,9 +967,6 @@ impl Workspace {
             old.search.revoke_replacement();
             old.demand = None;
         }
-        self.active = Some(id);
-        self.tab_revision = self.tab_revision.wrapping_add(1);
-        self.refresh_active();
     }
     pub fn retain_edit_focus(&mut self) {
         // An open accepted after editing began must not select another tab.
@@ -968,24 +984,34 @@ impl Workspace {
         }
     }
     pub fn refresh_active(&mut self) {
+        if self.comparison_active() {
+            self.compare_interrupt();
+            return;
+        }
         if let Some(id) = self.active_tab().filter(|t| !t.invalid).map(|t| t.id) {
             self.promote_read(id);
             self.active_tab_mut().unwrap().refresh()
         }
     }
     pub fn cycle(&mut self, reverse: bool) {
-        let Some(i) = self.tabs.iter().position(|t| Some(t.id) == self.active) else {
+        let mut pages: Vec<_> = self.tabs.iter().map(|t| t.id).collect();
+        if let Some(c) = &self.comparison {
+            pages.push(c.page_id);
+        }
+        let Some(i) = pages.iter().position(|&id| Some(id) == self.active) else {
             return;
         };
-        let n = self.tabs.len();
-        self.switch(
-            self.tabs[if reverse {
-                (i + n - 1) % n
-            } else {
-                (i + 1) % n
-            }]
-            .id,
-        );
+        let n = pages.len();
+        let id = pages[if reverse {
+            (i + n - 1) % n
+        } else {
+            (i + 1) % n
+        }];
+        if self.comparison.as_ref().is_some_and(|c| c.page_id == id) {
+            self.enter_comparison()
+        } else {
+            self.switch(id)
+        }
     }
     pub fn opening(&self) -> bool {
         self.opening.is_some()
@@ -997,16 +1023,16 @@ impl Workspace {
         self.incumbent().is_some()
     }
     pub fn incumbent(&self) -> Option<u64> {
-        self.opening
-            .as_ref()
-            .map(|o| o.job.signal.id)
+        self.compare_job_id()
+            .or_else(|| self.opening.as_ref().map(|o| o.job.signal.id))
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
             .or_else(|| self.edit_work.as_ref().map(|w| w.job.signal.id))
             .or_else(|| self.searching.as_ref().map(|w| w.job.signal.id))
             .or(self.pending_copy.map(|(id, _)| id))
     }
     pub fn can_replace(&self) -> bool {
-        self.queued.is_none()
+        !self.compare_cancelled()
+            && self.queued.is_none()
             && !self.edit_blocked()
             && self.incumbent().is_some()
             && !self
@@ -1037,6 +1063,13 @@ impl Workspace {
     pub fn waiting_full(&mut self) -> bool {
         let Some(r) = &self.queued else { return false };
         let name = source_text(&r.path);
+        if matches!(r.action, Action::Compare(_)) {
+            self.record_failure(msg!(
+                "已有一件等候比較 · {name}，請先撤回",
+                "A comparison is waiting · {name}. Withdraw it first."
+            ));
+            return true;
+        }
         if let Some(id) = r.search_id() {
             let label = self.tab_label(id);
             self.record_failure(msg!(
@@ -1058,7 +1091,9 @@ impl Workspace {
         }
     }
     pub fn busy(&self) -> bool {
-        self.searching()
+        self.comparing.is_some()
+            || self.comparison_reading.is_some()
+            || self.searching()
             || self.opening()
             || self.reading.is_some()
             || self.editing()
@@ -2331,7 +2366,7 @@ impl Workspace {
             || self.close_prompt.is_some()
             || matches!(
                 self.closing.or(self.discard_prompt),
-                Some(Close::Page(other)) if other != source
+                Some(Close::Page(other)) if other != source && !self.compare_copy_close_related(other)
             )
     }
 
@@ -2341,9 +2376,7 @@ impl Workspace {
             job,
             ..
         }) = &self.edit_work
-            && self
-                .active_tab()
-                .is_none_or(|t| t.invalid || t.error.is_some() || Self::target_of(t) != *target)
+            && self.copy_target_for_publish() != Some(*target)
         {
             job.cancel();
         }
@@ -2708,7 +2741,11 @@ impl Workspace {
                 self.busy() || self.queued.is_some() || self.format_prompt.is_some()
             }
         };
-        if blocked {
+        if blocked
+            || self.compare_copy_waiting_close(which)
+            || self.compare_close_busy(which)
+            || matches!(which, Close::Page(id) if self.compare_close_related(id) && self.tabs.iter().any(|t|t.id==id))
+        {
             self.close_prompt = Some(which)
         } else {
             self.finish_close(which)
@@ -2740,6 +2777,7 @@ impl Workspace {
         {
             w.job.cancel()
         }
+        self.close_compare_work(which, cancel);
         self.closing = Some(which);
         if matches!(which, Close::All | Close::Exit) {
             if let Some(waiting) = self.queued.take() {
@@ -2777,6 +2815,7 @@ impl Workspace {
         }
     }
     fn remove_closed(&mut self, which: Close) {
+        self.remove_comparison_if_related(which);
         if which != Close::Exit {
             let events: Vec<_> = self
                 .tabs
@@ -2838,6 +2877,9 @@ impl Workspace {
             .progress()
             .filter(|r| r.id == id && r.cancellable && !r.cancelling)
         {
+            if self.cancel_compare_progress(id) {
+                return;
+            }
             if let Some(w) = &self.searching {
                 w.job.cancel()
             } else if r.editing {
@@ -2998,9 +3040,11 @@ impl Workspace {
         self.clipboard_write_failed = false;
         self.poll_edit(ctx);
         self.poll_field(ctx);
+        self.retire_compare_copy_origin();
         if let Some((_, target)) = self.pending_copy
             && !self.edit_blocked()
             && !self.reading.as_ref().is_some_and(|r| r.key.id == target.id)
+            && !self.compare_read_borrowed(target.id)
         {
             self.pending_copy = None;
             if self.copy_target() == Some(target) {
@@ -3012,6 +3056,7 @@ impl Workspace {
             self.field_read_failed = true;
         }
         let correct_search = self.collect_search();
+        self.poll_compare(ctx);
 
         if let Some(which) = self.closing {
             let ready = match which {
@@ -3025,19 +3070,22 @@ impl Workspace {
                 }
                 _ => !self.busy(),
             };
-            if ready {
+            if ready && !self.compare_close_busy(which) && !self.compare_copy_waiting_close(which) {
                 self.finish_close(which)
             }
         }
+        self.yield_reads_for_compare_waiter();
         if !self.open_incumbent()
             && !self.closing()
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
+            && self.compare_can_start_waiter()
             && let Some(r) = self.queued.take()
         {
             match r.action {
                 Action::Open(r) => self.start_open(r, self.epoch, ctx),
                 Action::Search(q) => self.start_search(q, ctx),
+                Action::Compare(q) => self.start_compare(q, ctx),
             }
         }
         if let Some(at) = self.success_at {
@@ -3058,6 +3106,11 @@ impl Workspace {
     }
     pub fn demand_view(&mut self, rows: u64, ctx: &egui::Context) {
         if self.closing() || self.picker_exit_pending || self.close_prompt.is_some() {
+            return;
+        }
+        if self.comparison_reading.is_some()
+            || self.active.is_some_and(|id| self.compare_waiter_needs(id))
+        {
             return;
         }
         let Some(t) = self.active_tab_mut() else {
@@ -3360,8 +3413,7 @@ impl Workspace {
     }
     pub fn work_labels(&self, which: Option<Close>) -> (Vec<(u64, String)>, bool) {
         let l = self.lang;
-        let mut labels = Vec::new();
-        let mut cancel = false;
+        let (mut labels, mut cancel) = self.compare_work_labels(which);
         let related = |id| !matches!(which,Some(Close::Page(page)) if id!=Some(page));
         if let Some(w) = &self.searching
             && related(Some(w.query.id))
@@ -3440,7 +3492,7 @@ impl Workspace {
             }
             if which.is_some() {
                 if let Some(r) = &self.queued
-                    && r.search_id().is_none()
+                    && matches!(r.action, Action::Open(_))
                 {
                     labels.push((
                         r.serial,
@@ -3480,7 +3532,9 @@ impl Workspace {
     pub fn progress(&self) -> Option<ProgressReport> {
         // A release on an already painted control still precedes collection.
         // Never flash a completed short task on a delayed first frame.
-        let (signal, finished) = if let Some(w) = &self.searching {
+        let (signal, finished) = if let Some(pair) = self.compare_progress_signal() {
+            pair
+        } else if let Some(w) = &self.searching {
             (&w.job.signal, w.job.finished())
         } else if let Some(w) = &self.edit_work {
             (&w.job.signal, w.job.finished())
@@ -3498,6 +3552,9 @@ impl Workspace {
         Some(report)
     }
     fn progress_at(&self, now: Instant) -> Option<ProgressReport> {
+        if self.compare_progress_signal().is_some() {
+            return self.compare_progress(now);
+        }
         let lang = self.lang;
         let (opening, editing, tab, signal) = if let Some(w) = &self.searching {
             (
@@ -3576,6 +3633,7 @@ pub(crate) struct ProgressReport {
 }
 impl Drop for Workspace {
     fn drop(&mut self) {
+        self.drop_compare();
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
         if let Some(w) = self.searching.take() {
