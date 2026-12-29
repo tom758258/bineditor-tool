@@ -917,6 +917,9 @@ impl App {
             )
         });
         let shortcut = !pointer_pressed && !has_plain_tab && !tab_command;
+        // Save buttons and dismissed dialogs can leave no focused widget.
+        // Route document commands without taking focus from a text field.
+        let document_shortcut = shortcut && (grid || !ctx.egui_wants_keyboard_input());
         if grid && shortcut {
             let clipboard = ctx.input_mut(|i| {
                 let at = i.events.iter().position(|e| {
@@ -1019,35 +1022,31 @@ impl App {
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
                         (Key::O, false) => Some(Command::Open(false)),
-                        (Key::E, false)
-                            if shortcut && (grid || !ctx.egui_wants_keyboard_input()) =>
-                        {
-                            Some(Command::Export)
-                        }
+                        (Key::E, false) if document_shortcut => Some(Command::Export),
                         (Key::I, false) if shortcut => Some(Command::Import),
                         (Key::C, false) if grid && shortcut => Some(Command::Copy),
                         (Key::V, false) if grid && shortcut => Some(Command::Paste),
                         (Key::N, false) => Some(Command::New),
                         (Key::R, false) => Some(Command::Repeat(EditKind::Overwrite)),
-                        (Key::S, _) if shortcut && (grid || !ctx.egui_wants_keyboard_input()) => {
-                            self.ws.active_tab().map(|t| {
-                                Command::Save(
-                                    t.id,
-                                    if shift {
-                                        SaveMode::Copy
-                                    } else {
-                                        SaveMode::Normal
-                                    },
-                                )
-                            })
-                        }
+                        (Key::S, _) if document_shortcut => self.ws.active_tab().map(|t| {
+                            Command::Save(
+                                t.id,
+                                if shift {
+                                    SaveMode::Copy
+                                } else {
+                                    SaveMode::Normal
+                                },
+                            )
+                        }),
                         (Key::W, false) => self.ws.active.map(|id| Command::Close(Close::Page(id))),
                         (Key::Tab, _) => Some(Command::Cycle(shift)),
                         (Key::G, false) => Some(Command::Jump),
                         (Key::G, true) => Some(Command::Range),
                         (Key::A, false) if grid => Some(Command::All),
-                        (Key::Z, false) if grid => Some(Command::Undo),
-                        (Key::Y, false) | (Key::Z, true) if grid => Some(Command::Redo),
+                        (Key::Z, false) if document_shortcut => Some(Command::Undo),
+                        (Key::Y, false) | (Key::Z, true) if document_shortcut => {
+                            Some(Command::Redo)
+                        }
                         _ => None,
                     }
                 } else {
@@ -3849,9 +3848,13 @@ impl App {
             && w.show_progress()
             && !self.modal()
         {
-            egui::Window::new(lang.text("匯出或恢復", "Export or recovery"))
-                .id(Id::unique(("output-progress", w.id())))
-                .show(&ctx, |ui| self.output_status(ui, true));
+            egui::Window::new(if w.save.is_some() {
+                lang.text("儲存檔案", "Saving file")
+            } else {
+                lang.text("匯出或恢復", "Export or recovery")
+            })
+            .id(Id::unique(("output-progress", w.id())))
+            .show(&ctx, |ui| self.output_status(ui, true));
         }
         self.pending_edit_window(&ctx);
         self.acknowledge_status(&ctx, status_rows);

@@ -370,3 +370,82 @@ fn save_frames_half_digit_and_stale_preview() {
     assert!(!h.temp.0.join("digit-copy.bin").exists());
     assert!(h.tab().modified());
 }
+
+#[test]
+fn save_frames_history_after_buttons_and_return() {
+    let mut h = EditUi::new();
+    h.open("key.bin", &[0x65], false);
+    h.click("65");
+    h.typing(Key::F, "f");
+    h.typing(Key::E, "e");
+    h.click("Save");
+    settle_save(&mut h);
+    assert!(!h.tab().modified());
+    h.key(Key::Z, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    save_copy(&mut h);
+    h.click("Back");
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(!h.tab().modified());
+    save_copy(&mut h);
+    confirm_copy(&mut h);
+    settle_save(&mut h);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    h.click("File");
+    h.click("Save (Ctrl+S)");
+    settle_save(&mut h);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("key-copy.bin")).unwrap(),
+        [0x65]
+    );
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    assert_eq!(std::fs::read(h.temp.0.join("key.bin")).unwrap(), [0xfe]);
+}
+
+#[test]
+fn save_frames_filename_enter_moves_then_previews() {
+    let mut h = EditUi::new();
+    h.open("key.bin", &[1], false);
+    assert!(h.app.ws.overwrite(0, 2, 0));
+    let dest = h.temp.0.join("key-copy.bin");
+    save_copy(&mut h);
+    h.click("key-copy.bin");
+    h.key(Key::Z, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    let enter = |pressed, repeat| egui::Event::Key {
+        key: Key::Enter,
+        physical_key: Some(Key::Enter),
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    };
+    h.frame(vec![enter(true, false)]);
+    assert!(h.ctx.memory(|m| m.focused().is_some()));
+    h.frame(vec![enter(true, true)]);
+    h.frame(vec![enter(false, false)]);
+    assert!(find_text(&h.frame(vec![]), "Preview save").is_some());
+    h.key(Key::Enter, Modifiers::NONE, None);
+    wait_reload_button(&mut h, "Confirm save");
+    assert!(!dest.exists());
+    h.click("Back");
+    assert!(!dest.exists());
+    h.key(Key::Z, EditUi::ctrl(), None);
+    assert!(!h.tab().modified());
+
+    save_copy(&mut h);
+    h.app.export.filename("bad/name");
+    h.frame(vec![]);
+    h.click("bad/name");
+    let field = h.ctx.memory(|m| m.focused()).unwrap();
+    for _ in 0..2 {
+        h.key(Key::Enter, Modifiers::NONE, None);
+        assert!(h.ctx.memory(|m| m.has_focus(field)));
+        assert!(h.app.ws.output.running.is_none());
+    }
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.key(Key::Y, EditUi::ctrl(), None);
+    assert!(h.tab().modified());
+    assert!(!dest.exists());
+}

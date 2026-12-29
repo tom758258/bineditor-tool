@@ -120,6 +120,12 @@ impl App {
         let mut submit = false;
         let mut pick = None;
         let mut changed = false;
+        let can_confirm = !self.ime
+            && !edit_dialog::repeated_confirmation(ctx)
+            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        let enter = can_confirm && edit_dialog::fresh_key(ctx, Key::Enter);
+        let owner = ctx.memory(|m| m.focused());
+        let mut advance = false;
         let mut to = None;
         egui::Modal::new(Id::unique((
             "save",
@@ -175,11 +181,15 @@ impl App {
                                 "File name only. Extension does not change format",
                             ));
                             let field = ui.text_edit_singleline(&mut d.name);
+                            advance = enter && owner == Some(field.id);
                             changed = field.changed();
                             if changed {
                                 d.serial = operation_id()
                             }
                             to = d.path();
+                            if advance && (changed || to.is_none()) {
+                                field.request_focus();
+                            }
                             if let Some(p) = &to {
                                 ui.label(source_text(p));
                             } else {
@@ -190,7 +200,7 @@ impl App {
                             }
                         }
                         options(ui, l, &mut k, named && mode != Mode::Copy);
-                        submit = ui
+                        let action = ui
                             .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
                                 ui.add_enabled(
                                     mode != Mode::Copy || to.is_some(),
@@ -201,8 +211,11 @@ impl App {
                                     }),
                                 )
                             })
-                            .inner
-                            .clicked();
+                            .inner;
+                        if advance && action.enabled() && !changed {
+                            action.request_focus();
+                        }
+                        submit = !advance && action.clicked();
                     }
                     back |= ui.button(l.text("返回", "Back")).clicked();
                 });
@@ -214,12 +227,7 @@ impl App {
             self.ws.stop_batch()
         } else if let Some(serial) = pick {
             self.pick_folder(serial, ctx)
-        } else if submit
-            && !changed
-            && !self.ime
-            && !edit_dialog::repeated_confirmation(ctx)
-            && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
-        {
+        } else if submit && !changed && can_confirm {
             self.export.save = None;
             self.export.draft = None;
             if let Some(p) = self.ws.output.saves.ready.take() {
