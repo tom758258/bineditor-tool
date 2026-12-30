@@ -1260,119 +1260,166 @@ impl App {
         let min_grid = self.comparison_ui.grid.minimum_height(ui, &view);
 
         if c.list_open {
-            let panel_max = ((ui.available_height() - min_grid - 8.)
-                .min(ui.available_height() * 0.55))
-            .max(60.);
-            let panel = egui::Panel::bottom(("difference-list", self.layout.epoch))
-                .resizable(true)
-                .min_size(60.)
-                .default_size(
-                    self.layout
-                        .state
-                        .list
-                        .unwrap_or(if ui.available_height() < 350. {
-                            60_f32
-                        } else {
-                            125_f32
-                        })
-                        .min(panel_max),
-                )
-                .max_size(panel_max)
-                .show(ui, |ui| {
-                    // Own precisely the allocated panel rectangle. The
-                    // header and scrolling body must not expand its min_rect:
-                    // on a short window that would relocate the bottom panel
-                    // outside the parent and leave the list occluded.
-                    let rect = ui.available_rect_before_wrap();
-                    ui.allocate_space(rect.size());
-                    let mut body = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt("difference-list-body")
-                            .max_rect(rect)
-                            .layout(egui::Layout::top_down(egui::Align::Min)),
-                    );
-                    body.shrink_clip_rect(rect);
-                    let ui = &mut body;
-                    let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
-                    let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(l.text("差異區段", "Difference ranges"));
-                        if let Some(total) = total {
-                            let offset = current.map_or(0, |(o, _)| o);
-                            ui.label(if total == 0 {
-                                l.text("無差異", "No differences").to_owned()
+            // The list needs its header, at least one complete item, and
+            // panel margins. When the bottom budget cannot supply both the
+            // list and the two grid rows, keep the list beside the grid.
+            // The temporary side placement must not overwrite the saved
+            // bottom panel size when the user widens or heightens the window.
+            let item_font = egui::TextStyle::Button.resolve(ui.style());
+            let row_height = (ui.fonts_mut(|f| f.row_height(&item_font))
+                + 2. * ui.spacing().button_padding.y)
+                .max(ui.spacing().interact_size.y);
+            let list_min = (2. * row_height + 2. * ui.spacing().item_spacing.y + 16.).max(60.);
+            let panel_max =
+                (ui.available_height() - min_grid - 8.).min(ui.available_height() * 0.55);
+            let beside = panel_max < list_min && ui.available_width() >= 640.;
+            let panel = if beside {
+                let width = (ui.available_width() * 0.36).clamp(210., 260.);
+                egui::Panel::right(("difference-list-side", self.layout.epoch))
+                    .exact_size(width)
+                    .resizable(false)
+            } else {
+                let panel_max = panel_max.max(list_min);
+                egui::Panel::bottom(("difference-list", self.layout.epoch))
+                    .resizable(true)
+                    .min_size(list_min)
+                    .default_size(
+                        self.layout
+                            .state
+                            .list
+                            .unwrap_or(if ui.available_height() < 350. {
+                                list_min
                             } else {
-                                format!(
-                                    "{} / {} · {}",
-                                    offset / 200 + 1,
-                                    (total - 1) / 200 + 1,
-                                    total
-                                )
-                            });
-                            ui.push_id(
-                                ("difference-page-controls", scope, display_scope, offset),
-                                |ui| {
-                                    for (back, enabled, label) in [
-                                        (true, offset > 0, l.text("上一頁", "Previous page")),
-                                        (
-                                            false,
-                                            offset.saturating_add(200) < total,
-                                            l.text("下一頁", "Next page"),
-                                        ),
-                                    ] {
-                                        if ui
-                                            .add_enabled(
-                                                interactive && enabled,
-                                                egui::Button::new(label),
-                                            )
-                                            .clicked()
-                                        {
-                                            flip = Some(back);
-                                        }
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    if let Some((offset, ranges)) = current {
-                        let list_height = ui.available_height().max(0.);
-                        egui::ScrollArea::vertical()
-                            // Use the actual remaining panel height so the
-                            // last list row can be completely scrolled in.
-                            .min_scrolled_height(0.0)
-                            .max_height(list_height)
-                            .auto_shrink([false, false])
-                            .id_salt(("compare-page", revision, offset))
-                            .show_rows(ui, 18., ranges.len(), |ui, rows| {
-                                for i in rows {
-                                    let r = ranges[i];
-                                    let rank = offset + i as u64;
-                                    if ui
-                                        .push_id((scope, row_scope, offset, rank), |ui| {
-                                            ui.add_enabled(
-                                                interactive,
-                                                egui::Button::new(format!(
-                                                    "{}   0x{:X} – 0x{:X}   {} B",
-                                                    rank + 1,
-                                                    r.start(),
-                                                    r.end() - 1,
-                                                    r.len()
-                                                ))
-                                                .selected(c.last_rank() == Some(rank)),
-                                            )
-                                        })
-                                        .inner
-                                        .clicked()
-                                    {
-                                        locate = Some(rank)
-                                    }
-                                }
-                            });
+                                125.
+                            })
+                            .clamp(list_min, panel_max),
+                    )
+                    .max_size(panel_max)
+            }
+            .show(ui, |ui| {
+                // Own precisely the allocated panel rectangle. The
+                // header and scrolling body must not expand its min_rect:
+                // on a short window that would relocate the bottom panel
+                // outside the parent and leave the list occluded.
+                let rect = ui.available_rect_before_wrap();
+                ui.allocate_space(rect.size());
+                let mut body = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("difference-list-body")
+                        .max_rect(rect)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body.shrink_clip_rect(rect);
+                let ui = &mut body;
+                let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
+                let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
+                let list_title = |ui: &mut egui::Ui| {
+                    ui.label(l.text("差異區段", "Difference ranges"));
+                    if let Some(total) = total {
+                        let offset = current.map_or(0, |(o, _)| o);
+                        ui.label(if total == 0 {
+                            l.text("無差異", "No differences").to_owned()
+                        } else {
+                            format!(
+                                "{} / {} · {}",
+                                offset / 200 + 1,
+                                (total - 1) / 200 + 1,
+                                total
+                            )
+                        });
                     }
-                });
-            let height = panel.response.rect.height();
-            if height < panel_max || self.layout.state.list.is_none_or(|h| h <= panel_max) {
-                self.layout.state.list = Some(height.max(60.));
+                };
+                let mut page_controls = |ui: &mut egui::Ui| {
+                    if let Some(total) = total {
+                        let offset = current.map_or(0, |(o, _)| o);
+                        for (back, enabled, label) in [
+                            (true, offset > 0, l.text("上一頁", "Previous page")),
+                            (
+                                false,
+                                offset.saturating_add(200) < total,
+                                l.text("下一頁", "Next page"),
+                            ),
+                        ] {
+                            // A label must not wrap inside a tiny nested UI
+                            // and consume the list's entire vertical budget.
+                            if ui
+                                .push_id(
+                                    (
+                                        "difference-page-controls",
+                                        scope,
+                                        display_scope,
+                                        offset,
+                                        back,
+                                    ),
+                                    |ui| {
+                                        ui.add_enabled(
+                                            interactive && enabled,
+                                            egui::Button::new(label)
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .clicked()
+                            {
+                                flip = Some(back);
+                            }
+                        }
+                    }
+                };
+                if beside {
+                    ui.horizontal_wrapped(list_title);
+                    ui.horizontal_wrapped(&mut page_controls);
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        list_title(ui);
+                        page_controls(ui);
+                    });
+                }
+                if let Some((offset, ranges)) = current {
+                    let list_height = ui.available_height().max(0.);
+                    egui::ScrollArea::vertical()
+                        // Use the actual remaining panel height so the
+                        // last list row can be completely scrolled in.
+                        .min_scrolled_height(0.0)
+                        .max_height(list_height)
+                        .auto_shrink([false, false])
+                        .id_salt(("compare-page", revision, offset))
+                        .show_rows(ui, row_height, ranges.len(), |ui, rows| {
+                            for i in rows {
+                                let r = ranges[i];
+                                let rank = offset + i as u64;
+                                if ui
+                                    .push_id((scope, row_scope, offset, rank), |ui| {
+                                        let label = format!(
+                                            "{}   0x{:X} – 0x{:X}   {} B",
+                                            rank + 1,
+                                            r.start(),
+                                            r.end() - 1,
+                                            r.len()
+                                        );
+                                        ui.add_enabled(
+                                            interactive,
+                                            egui::Button::new(&label)
+                                                .wrap_mode(egui::TextWrapMode::Truncate)
+                                                .selected(c.last_rank() == Some(rank)),
+                                        )
+                                        .on_hover_text(label)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    locate = Some(rank)
+                                }
+                            }
+                        });
+                }
+            });
+            if !beside {
+                let height = panel.response.rect.height();
+                if height < panel_max || self.layout.state.list.is_none_or(|h| h <= panel_max) {
+                    self.layout.state.list = Some(height.max(60.));
+                }
             }
         }
         // Controls above the grid may have selected a different side in

@@ -689,3 +689,245 @@ fn settings_close_unsent_and_explicit_failure_resolution_do_not_retry() {
         }
     }
 }
+
+#[test]
+fn comparison_large_preferences_preserve_two_clickable_panes_and_list() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    let a = h.open("compact-a.bin", &(0..40).map(|i| match i { 2 => 0x02, 6 => 0x51, _ => 0x41 }).collect::<Vec<_>>(), false);
+    let b = h.open("compact-b.bin", &(0..40).map(|i| match i { 2 => 0xbb, 6 => 0x52, _ if i % 2 == 0 => 0x42, _ => 0x41 }).collect::<Vec<_>>(), false);
+    h.app.ws.accept_pair(crate::workspace::Pair { ids: [a, b], bases: [0, 0] }, &h.ctx).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while h.app.ws.busy() || !h.app.ws.compare_valid() {
+        h.frame(vec![]);
+        assert!(std::time::Instant::now() < until);
+    }
+    h.app.preferences.applied.language = Preference::Fixed(Lang::Zh);
+    h.app.preferences.applied.theme = ThemePreference::Light;
+    h.app.preferences.applied.interface_size = 18;
+    h.app.preferences.applied.data_size = 20;
+    h.app.preferences.applied.spacing = 2;
+    h.app.preferences.applied.grid.lines = false;
+    for (width, height, stacked, list, toolbar) in [
+        (680., 440., true, false, true),
+        (680., 440., true, false, false),
+        (680., 440., true, true, true),
+        (680., 440., false, true, true),
+        (680., 440., false, true, false),
+        (1180., 812., true, true, true),
+        (680., 440., true, true, true),
+        (1060., 640., false, false, true),
+    ] {
+        h.screen = egui::vec2(width, height);
+        h.app.layout.state.toolbar = toolbar;
+        let previous_list_size = h.app.layout.state.list;
+        let c = h.app.ws.comparison.as_mut().unwrap();
+        c.view.stacked = stacked;
+        c.view.unit = AddressUnit::FourBytes;
+        c.list_open = list;
+        c.view.horizontal = 0.;
+        c.view.position_at(0);
+        for _ in 0..3 { h.frame(vec![]); }
+        let out = h.frame(vec![]);
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
+        let visible = |needle: &str| status_texts(&out).into_iter()
+            .filter(|(text, rect, clip)| text == needle && clip.intersect(screen).expand(0.1).contains_rect(*rect))
+            .map(|(_, rect, _)| rect)
+            .collect::<Vec<_>>();
+        let addresses = visible("0x00000000");
+        let aa = visible("41");
+        let bb = visible("42");
+        eprintln!("size={width}x{height} stacked={stacked} list={list} toolbar={toolbar} rows={} first A={:?} first B={:?}", h.app.ws.comparison().unwrap().view.visible_rows, aa.first(), bb.first());
+        assert!(h.app.ws.comparison().unwrap().view.visible_rows >= 1);
+        assert!(addresses.len() >= 2, "both visible address rows required");
+        assert!(!aa.is_empty() && !bb.is_empty(), "both visible data rows required");
+        for (side, rect) in [(0, aa[0]), (1, bb[0])] {
+            status_click(&mut h, rect.center());
+            let v = &h.app.ws.comparison().unwrap().view;
+            assert_eq!(v.side, side, "actual click lands in the intended pane");
+            assert_eq!(v.cursor, Some(0), "actual click lands on first byte");
+        }
+        if width == 680. && stacked && !list && !toolbar {
+            for (side, byte) in [(0, "02"), (1, "BB")] {
+                let cell = visible(byte);
+                assert!(!cell.is_empty(), "offset 2 must be visible");
+                status_click(&mut h, cell[0].center());
+                let v = &h.app.ws.comparison().unwrap().view;
+                assert_eq!((v.side, v.cursor), (side, Some(2)));
+            }
+        }
+        if list {
+            let r = visible("1   0x0 – 0x0   1 B");
+            if width == 680. {
+                assert_eq!(h.app.layout.state.list, previous_list_size, "temporary side list does not save a new bottom height");
+            }
+            assert!(!r.is_empty(), "first difference item is fully visible");
+            status_click(&mut h, r[0].center());
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0));
+        }
+    }
+
+    h.screen = egui::vec2(680., 440.);
+    h.app.layout.state.toolbar = true;
+    let c = h.app.ws.comparison.as_mut().unwrap();
+    c.view.stacked = true;
+    c.view.unit = AddressUnit::FourBytes;
+    c.list_open = true;
+    c.view.position_at(0);
+    c.view.horizontal = 0.;
+    for _ in 0..3 { h.frame(vec![]); }
+    let out = h.frame(vec![]);
+    let first_hex = status_readable(&out, "41").unwrap();
+    let top_before = h.app.ws.comparison().unwrap().view.top;
+    for _ in 0..4 {
+        h.frame(vec![
+            egui::Event::PointerMoved(first_hex),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-900., 0.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(h.app.ws.comparison().unwrap().view.horizontal > 0.);
+    let out = h.frame(vec![]);
+    let ascii_a = status_texts(&out).into_iter().find(|(label, r, clip)|
+        label == "Q" && (r.center().y - first_hex.y).abs() < 2. && clip.contains_rect(*r))
+        .expect("unique ASCII Q accessible in the horizontally scrolled compact pane").1.center();
+    status_click(&mut h, ascii_a);
+    let v = &h.app.ws.comparison().unwrap().view;
+    assert_eq!((v.side, v.cursor, v.top), (0, Some(6), top_before));
+    for _ in 0..4 {
+        h.frame(vec![
+            egui::Event::PointerMoved(first_hex),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-900., 0.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    let out = h.frame(vec![]);
+    let ascii_b = status_texts(&out).into_iter().find(|(label, r, clip)|
+        label == "R" && r.center().y > first_hex.y + 40. && clip.contains_rect(*r))
+        .expect("unique ASCII R accessible in the second pane").1.center();
+    status_click(&mut h, ascii_b);
+    let v = &h.app.ws.comparison().unwrap().view;
+    assert_eq!((v.side, v.cursor), (1, Some(6)));
+    let out = h.frame(vec![]);
+    let list_point = status_readable(&out, "1   0x0 – 0x0   1 B").unwrap();
+    let top_before = h.app.ws.comparison().unwrap().view.top;
+    let mut tail = None;
+    for _ in 0..20 {
+        let out = h.frame(vec![
+            egui::Event::PointerMoved(list_point),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -120.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        tail = status_readable(&out, "20   0x26 – 0x26   1 B");
+        if tail.is_some() { break; }
+    }
+    assert_eq!(h.app.ws.comparison().unwrap().view.top, top_before, "list scrolling does not scroll data");
+    status_click(&mut h, tail.expect("last list row is reachable and selectable at the maximum accepted fonts"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x26));
+    // Representative independent font sizes, spacing, and both languages
+    // keep an actual row rather than merely reporting a nonzero count.
+    for (interface, data, spacing, unit, ascii, lang) in [
+        (18, 14, 2, AddressUnit::FourBytes, true, Lang::En),
+        (12, 20, 2, AddressUnit::TwoBytes, true, Lang::En),
+        (16, 16, 0, AddressUnit::Byte, true, Lang::Zh),
+        (18, 20, 2, AddressUnit::Byte, false, Lang::Zh),
+    ] {
+        h.app.preferences.applied.interface_size = interface;
+        h.app.preferences.applied.data_size = data;
+        h.app.preferences.applied.spacing = spacing;
+        h.app.preferences.applied.grid.ascii = ascii;
+        h.app.preferences.applied.language = Preference::Fixed(lang);
+        let c = h.app.ws.comparison.as_mut().unwrap();
+        c.view.unit = unit;
+        c.view.position_at(0);
+        c.view.horizontal = 0.;
+        for _ in 0..3 { h.frame(vec![]); }
+        let out = h.frame(vec![]);
+        let addresses = status_texts(&out).into_iter().filter(|(label, rect, clip)|
+            label == "0x00000000" && clip.contains_rect(*rect)).count();
+        assert!(addresses >= 2, "interface {interface} data {data} spacing {spacing} unit {unit:?} ascii {ascii}");
+        assert!(h.app.ws.comparison().unwrap().view.visible_rows > 0);
+        assert_eq!((h.app.shown_preferences.interface_size, h.app.view.data_size, h.app.view.spacing), (interface,data,spacing));
+        eprintln!("independent font sizes {interface}/{data}; spacing={spacing} unit={unit:?} ASCII={ascii} {lang:?}: both rows");
+    }
+}
+
+#[test]
+fn tall_view_menu_is_scrollable_at_large_interface_size() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.open("menu.bin", &[0x10; 1024], false);
+    h.app.preferences.applied.language = Preference::Fixed(Lang::Zh);
+    h.app.preferences.applied.theme = ThemePreference::Light;
+    h.app.preferences.applied.interface_size = 18;
+    h.frame(vec![]);
+    h.frame(vec![]);
+    h.click("檢視");
+    let out = h.frame(vec![]);
+    let screen = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
+    let pos = status_texts(&out).iter().find(|(label, rect, clip)|
+        label == "重設視窗配置" && clip.intersect(screen).contains_rect(*rect)).unwrap().1.center();
+    let data_top = h.tab().position.top;
+    let mut dark = None;
+    for _ in 0..12 {
+        let output = h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -80.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        dark = status_texts(&output).into_iter().find_map(|(text, rect, clip)| (text == "深色" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
+        if dark.is_some() { break; }
+    }
+    assert_eq!(h.tab().position.top, data_top, "menu wheel must not scroll the underlying document");
+    status_click(&mut h, dark.expect("complete deep theme menu option must be scrollable into view"));
+    h.frame(vec![]);
+    assert_eq!(h.app.preferences.preview().theme, ThemePreference::Dark);
+    assert!(h.app.preferences.draft.is_some());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    h.app.layout.state.toolbar = false;
+    h.frame(vec![]);
+    h.click("檢視");
+    let mut language = None;
+    for _ in 0..12 {
+        let out = h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -80.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        language = status_texts(&out).into_iter().find_map(|(text, rect, clip)|
+            (text == "語言" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
+        if language.is_some() { break; }
+    }
+    status_click(&mut h, language.expect("language submenu is reachable"));
+    h.frame(vec![]);
+    h.click("English");
+    h.frame(vec![]);
+    assert_eq!(h.app.preferences.preview().language, Preference::Fixed(Lang::En));
+    assert!(h.app.preferences.draft.is_some());
+}

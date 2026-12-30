@@ -523,6 +523,13 @@ stacked layout, and select the active A or B side or click a cell. The views
 scroll together in aligned Byte coordinates; display units remain 1, 2, or 4
 Bytes. Undefined gaps and out-of-range cells are distinct from real FF values.
 Orange underlines identify definite differences; pending reads are not data.
+In a short comparison window, pane labels and controls use less space. If the
+full HEX and ASCII rows would still not fit on both sides, horizontal
+scrolling reaches ASCII alongside HEX without reducing the data font size.
+The difference list moves beside the grids when there is not enough height
+for both the list and the data rows; the saved bottom-panel height is retained
+for larger windows. Tall menus can be scrolled to reach their remaining items.
+
 The **Difference list** is collapsible, resizable, and contains at most 200
 complete ranges per page, with inclusive end addresses and actual Byte lengths.
 Flip the list without moving the cursor, or click a range to locate its start.

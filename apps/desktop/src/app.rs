@@ -1660,6 +1660,22 @@ impl App {
             self.compare_gesture(),
         )
     }
+    fn scrollable_menu_button(
+        ui: &mut egui::Ui,
+        title: &str,
+        contents: impl FnOnce(&mut egui::Ui),
+    ) -> egui::InnerResponse<Option<()>> {
+        ui.menu_button(title, |ui| {
+            // Keep tall menus reachable at large UI fonts and short heights.
+            let max_height = (ui.ctx().content_rect().height() - 50.).max(60.);
+            egui::ScrollArea::vertical()
+                .id_salt("menu-scroll")
+                .min_scrolled_height(0.)
+                .max_height(max_height)
+                .auto_shrink([true, true])
+                .show(ui, contents);
+        })
+    }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let lang = self.ws.lang;
         let mut command = None;
@@ -1708,7 +1724,7 @@ impl App {
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-                let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
+                let file = Self::scrollable_menu_button(ui, lang.text("檔案", "File"), |ui| {
                     let save = self.ws.active.and_then(|id| self.ws.save_key(id));
                     for (mode, label) in [
                         (
@@ -1849,7 +1865,7 @@ impl App {
                         }
                     }
                 });
-                let edit = ui.menu_button(lang.text("編輯", "Edit"), |ui| {
+                let edit = Self::scrollable_menu_button(ui, lang.text("編輯", "Edit"), |ui| {
                     for (i, c) in [(5, Command::Range), (6, Command::All)] {
                         if target_item(ui, comparing, selection, command_labels(lang)[i], c)
                             .clicked()
@@ -1948,43 +1964,44 @@ impl App {
                         }
                     }
                 });
-                let search_menu = ui.menu_button(lang.text("搜尋", "Search"), |ui| {
-                    if comparing && let Some(c) = self.ws.comparison() {
-                        ui.label(format!(
-                            "{} · {}",
-                            if c.view.side == 0 { "A" } else { "B" },
-                            c.view.labels[c.view.side]
-                        ));
-                    }
-                    for (label, c) in search::commands(lang) {
+                let search_menu =
+                    Self::scrollable_menu_button(ui, lang.text("搜尋", "Search"), |ui| {
+                        if comparing && let Some(c) = self.ws.comparison() {
+                            ui.label(format!(
+                                "{} · {}",
+                                if c.view.side == 0 { "A" } else { "B" },
+                                c.view.labels[c.view.side]
+                            ));
+                        }
+                        for (label, c) in search::commands(lang) {
+                            if target_item(
+                                ui,
+                                comparing,
+                                searchable
+                                    && (c != Command::Replace || self.ws.edit_target().is_some()),
+                                label,
+                                c,
+                            )
+                            .on_disabled_hover_text(no_source)
+                            .clicked()
+                            {
+                                command = Some(c);
+                                ui.close()
+                            }
+                        }
                         if target_item(
                             ui,
                             comparing,
-                            searchable
-                                && (c != Command::Replace || self.ws.edit_target().is_some()),
-                            label,
-                            c,
+                            selection,
+                            command_labels(lang)[4],
+                            Command::Jump,
                         )
-                        .on_disabled_hover_text(no_source)
                         .clicked()
                         {
-                            command = Some(c);
+                            command = Some(Command::Jump);
                             ui.close()
                         }
-                    }
-                    if target_item(
-                        ui,
-                        comparing,
-                        selection,
-                        command_labels(lang)[4],
-                        Command::Jump,
-                    )
-                    .clicked()
-                    {
-                        command = Some(Command::Jump);
-                        ui.close()
-                    }
-                });
+                    });
                 ui.menu_button(lang.text("比較", "Compare"), |ui| {
                     for (label, c, enabled) in self.compare_commands(lang) {
                         if target_item(ui, true, enabled, label, c).clicked() {
@@ -1993,7 +2010,7 @@ impl App {
                         }
                     }
                 });
-                let tools = ui.menu_button(lang.text("工具", "Tools"), |ui| {
+                let tools = Self::scrollable_menu_button(ui, lang.text("工具", "Tools"), |ui| {
                     if ui
                         .button(lang.text("設定 (Ctrl+,)", "Settings (Ctrl+,)"))
                         .clicked()
@@ -2052,7 +2069,7 @@ impl App {
                         ui.close();
                     }
                 });
-                let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
+                let view = Self::scrollable_menu_button(ui, lang.text("檢視", "View"), |ui| {
                     ui.label(self.layout.mode(lang));
                     if ui
                         .button(lang.text("重設視窗配置", "Reset window layout"))
