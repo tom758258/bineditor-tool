@@ -41,7 +41,7 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 
 ## Personal and portable modes
 
-**View** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
+**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
 
 | Mode | State file |
 | --- | --- |
@@ -282,7 +282,7 @@ platform. Some labels and path characters require matching system fonts. Backgro
 interrupt pending OS I/O.
 
 One large job can run alongside a visible read. One additional request can wait. A waiting save needs confirmation before writing.
-Use Withdraw to remove that request. Other tabs still allow small, independent
+Use **Cancel queued request** to remove that request. Other tabs still allow small, independent
 edits. Review and resubmit any blocked edit after the job finishes.
 
 ## License
