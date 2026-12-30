@@ -119,34 +119,61 @@ fn decode(image: &Option<Image>) -> Result<Data> {
     let Some(image) = image else {
         return Ok(Data::Missing);
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&image.bytes) else {
+    // RawValue scans nested syntax iteratively without converting numbers or
+    // building a recursive tree. Read the version before interpreting any field.
+    type Fields<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
+    let fields = match serde_json::from_slice::<Fields<'_>>(&image.bytes) {
+        Ok(fields) => fields,
+        Err(e) if e.is_io() => return Err(Access),
+        Err(_) => {
+            // A syntactically intact object with undecodable keys is not a
+            // damaged file we can safely rebuild.
+            if let Ok(raw) = serde_json::from_slice::<&serde_json::value::RawValue>(&image.bytes)
+                && raw.get().starts_with('{')
+            {
+                return Err(Access);
+            }
+            return Ok(Data::Broken);
+        }
+    };
+    let Some(version) = fields.get("schema_version").map(|v| v.get()) else {
         return Ok(Data::Broken);
     };
-    let version = &v["schema_version"];
-    if version.as_f64().is_some_and(|x| x > 1.) {
-        return Err(Newer);
-    }
-    if version.as_u64() != Some(1) {
+    if version != "1" {
+        if version != "0" && version.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Newer);
+        }
         return Ok(Data::Broken);
     }
     let mut s = State::default();
-    // Never rotate unrelated fields into the application backup.
-    let mut bad = v.as_object().is_none_or(|o| {
-        o.keys().any(|k| {
-            !KEYS.contains(&k.as_str())
-                && !matches!(
-                    k.as_str(),
-                    "schema_version"
-                        | "width"
-                        | "height"
-                        | "maximized"
-                        | "outer_px"
-                        | "inspector"
-                        | "inspector_width"
-                        | "difference_height"
-                )
-        })
-    });
+    let mut bad = false;
+    let mut v = serde_json::Map::new();
+    for (key, raw) in fields {
+        if key == "schema_version" {
+            continue;
+        }
+        if !KEYS.contains(&key.as_str())
+            && !matches!(
+                key.as_str(),
+                "width"
+                    | "height"
+                    | "maximized"
+                    | "outer_px"
+                    | "inspector"
+                    | "inspector_width"
+                    | "difference_height"
+            )
+        {
+            bad = true;
+            continue;
+        }
+        match serde_json::from_str(raw.get()) {
+            Ok(value) => {
+                v.insert(key, value);
+            }
+            Err(_) => bad = true,
+        }
+    }
     macro_rules! field {
         ($name:literal,$out:expr,$convert:expr) => {
             if let Some(value) = v.get($name) {

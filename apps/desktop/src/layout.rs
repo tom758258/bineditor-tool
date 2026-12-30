@@ -71,7 +71,16 @@ fn reason(e: Problem) -> Message {
 pub fn picker(dirs: impl IntoIterator<Item = Option<PathBuf>>) -> rfd::FileDialog {
     let dialog = rfd::FileDialog::new();
     if let Some(p) = dirs.into_iter().flatten().find(|p| p.read_dir().is_ok()) {
-        dialog.set_directory(p)
+        let dialog = dialog.set_directory(&p);
+        // rfd forwards starting_directory to the portal. Its Zenity fallback
+        // uses only --filename, where a trailing slash denotes a folder.
+        #[cfg(target_os = "linux")]
+        if p.is_absolute()
+            && let Some(folder) = p.join("").to_str()
+        {
+            return dialog.set_file_name(folder);
+        }
+        dialog
     } else {
         dialog
     }
@@ -94,6 +103,65 @@ pub fn reserved(root: Option<&std::path::Path>, path: &std::path::Path) -> bool 
     })
 }
 
+#[derive(Default, Debug, PartialEq)]
+enum Restore {
+    #[default]
+    Idle,
+    Start,
+    Mapped(Instant),
+    Normal(Instant),
+    Placement(Instant),
+    Maximizing(Instant),
+}
+impl Restore {
+    fn advance(&mut self, now: Instant, maximized: bool, want_max: bool) -> Option<RestoreAction> {
+        use Restore::*;
+        let settle = Duration::from_millis(200);
+        match *self {
+            Idle => None,
+            Start => {
+                // Give the compositor a chance to map and place the first frame.
+                *self = Mapped(now);
+                Some(RestoreAction::Wait)
+            }
+            Mapped(start) if now.duration_since(start) >= settle => {
+                *self = Normal(now);
+                Some(RestoreAction::Normalize)
+            }
+            Normal(start)
+                if now.duration_since(start) >= settle
+                    && (!maximized || now.duration_since(start) >= Duration::from_secs(1)) =>
+            {
+                *self = Placement(now);
+                Some(RestoreAction::Place)
+            }
+            Placement(start) if now.duration_since(start) >= settle => {
+                if want_max {
+                    *self = Maximizing(now);
+                    Some(RestoreAction::Maximize)
+                } else {
+                    *self = Idle;
+                    None
+                }
+            }
+            Maximizing(start)
+                if maximized || now.duration_since(start) >= Duration::from_secs(1) =>
+            {
+                *self = Idle;
+                None
+            }
+            _ => Some(RestoreAction::Wait),
+        }
+    }
+}
+#[derive(Debug, PartialEq)]
+enum RestoreAction {
+    Normalize,
+    Place,
+    Maximize,
+    Wait,
+}
+
 type Writer = JoinHandle<(Store, Result<(), Problem>, State)>;
 #[derive(Default)]
 pub struct Layout {
@@ -109,7 +177,7 @@ pub struct Layout {
     sync_pending: bool,
     visible: bool,
     pub epoch: u64,
-    restore: u8,
+    restore: Restore,
     pub closing: bool,
     initial: bool,
     pub root: Option<PathBuf>,
@@ -168,7 +236,7 @@ impl Layout {
         l.visible = l.notice.is_some();
         l.saved = l.state.clone();
         l.seen = l.state.clone();
-        l.restore = 2;
+        l.restore = Restore::Start;
         l.initial = true;
         l
     }
@@ -179,8 +247,8 @@ impl Layout {
         };
         self.epoch += 1;
         self.initial = false;
-        ctx.send_viewport_cmd(Cmd::Maximized(false));
-        self.restore = 2;
+
+        self.restore = Restore::Start;
         ctx.request_repaint();
     }
     pub fn window(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
@@ -188,51 +256,56 @@ impl Layout {
             return;
         };
         let scale = w.scale_factor() as f32;
-        if self.restore > 0 {
-            if self.restore == 2 {
-                let mut s = self.state.clone();
-                let screens: Vec<Screen> = w
-                    .current_monitor()
-                    .into_iter()
-                    .chain(w.primary_monitor())
-                    .chain(w.available_monitors())
-                    .map(|m| {
-                        (
-                            m.position().into(),
-                            m.size().into(),
-                            m.scale_factor() as f32,
-                        )
-                    })
-                    .collect();
-                let positioned = w.outer_position().is_ok();
-                if !positioned {
-                    s.pos = None;
+        if let Some(action) =
+            self.restore
+                .advance(Instant::now(), w.is_maximized(), self.state.maximized)
+        {
+            match action {
+                RestoreAction::Normalize => w.set_maximized(false),
+                RestoreAction::Place => {
+                    let mut s = self.state.clone();
+                    let screens: Vec<Screen> = w
+                        .current_monitor()
+                        .into_iter()
+                        .chain(w.primary_monitor())
+                        .chain(w.available_monitors())
+                        .map(|m| {
+                            (
+                                m.position().into(),
+                                m.size().into(),
+                                m.scale_factor() as f32,
+                            )
+                        })
+                        .collect();
+                    let positioned = w.outer_position().is_ok();
+                    if !positioned {
+                        s.pos = None;
+                    }
+                    if self.epoch > 0 && positioned {
+                        s.pos = screens
+                            .first()
+                            .map(|(o, _, _)| [o[0].saturating_add(24), o[1].saturating_add(24)]);
+                    }
+                    fit(&mut s, &screens);
+                    let scale = s
+                        .pos
+                        .and_then(|p| screens.iter().find(|(o, b, _)| on_screen(p, *o, *b)))
+                        .map_or(scale, |m| m.2);
+                    let mut size = w.inner_size();
+                    size.width = (s.width * scale).round() as u32;
+                    size.height = (s.height * scale).round() as u32;
+                    let _ = w.request_inner_size(size);
+                    if let Some([x, y]) = s.pos {
+                        let mut p = w.outer_position().unwrap_or_default();
+                        p.x = x;
+                        p.y = y;
+                        w.set_outer_position(p);
+                    }
                 }
-                if self.epoch > 0 && positioned {
-                    s.pos = screens
-                        .first()
-                        .map(|(o, _, _)| [o[0].saturating_add(24), o[1].saturating_add(24)]);
-                }
-                fit(&mut s, &screens);
-                if let Some([x, y]) = s.pos {
-                    let mut p = w.outer_position().unwrap_or_default();
-                    p.x = x;
-                    p.y = y;
-                    w.set_outer_position(p);
-                }
-                let scale = s
-                    .pos
-                    .and_then(|p| screens.iter().find(|(o, b, _)| on_screen(p, *o, *b)))
-                    .map_or(scale, |m| m.2);
-                let mut size = w.inner_size();
-                size.width = (s.width * scale).round() as u32;
-                size.height = (s.height * scale).round() as u32;
-                let _ = w.request_inner_size(size);
-            } else if self.state.maximized {
-                ctx.send_viewport_cmd(Cmd::Maximized(true));
+                RestoreAction::Maximize => ctx.send_viewport_cmd(Cmd::Maximized(true)),
+                RestoreAction::Wait => {}
             }
-            self.restore -= 1;
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(32));
             return;
         }
         let size = w.inner_size();
@@ -241,11 +314,6 @@ impl Layout {
             || size.width == 0
             || size.height == 0
         {
-            return;
-        }
-        if self.initial && self.state.maximized && !w.is_maximized() {
-            self.initial = false;
-            ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }
         self.state.maximized = w.is_maximized();
@@ -638,6 +706,82 @@ mod tests {
             fit(&mut s, &[([0, 0], [1280, 900], scale)]);
             assert_eq!(s.pos.unwrap()[0], 0);
             assert!(s.width * scale <= 1280. && s.height * scale <= 900.);
+        }
+    }
+}
+
+#[cfg(test)]
+mod restoration_tests {
+    use super::*;
+    use crate::workspace::tests::Temp;
+    use std::fs;
+
+    #[test]
+    fn restore_normal_geometry_before_requested_maximization() {
+        use RestoreAction::*;
+        for want in [false, true] {
+            let mut r = Restore::Start;
+            let start = Instant::now();
+            let mut step = |ms, max| r.advance(start + Duration::from_millis(ms), max, want);
+            assert_eq!(step(0, false), Some(Wait));
+            assert_eq!(step(200, true), Some(Normalize));
+            assert_eq!(step(401, true), Some(Wait));
+            assert_eq!(step(450, false), Some(Place));
+            assert_eq!(step(500, false), Some(Wait));
+            assert_eq!(step(660, false), want.then_some(Maximize));
+            assert_eq!(step(680, want), None);
+            assert_eq!(step(1800, false), None);
+        }
+    }
+
+    #[test]
+    fn version_precedes_payload_and_bad_fields_stay_local() {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for value in ["1e400", &deep] {
+            let future = format!(r#"{{"next":{value},"schema_version":2}}"#);
+            for name in ["state.json", "state.json.bak"] {
+                let t = Temp::new();
+                let target = t.0.join(name);
+                let mut waiting = Layout::isolated(t.0.clone());
+                let ctx = egui::Context::default();
+                waiting.state.width = 920.;
+                waiting.tick(&ctx, false);
+                fs::write(&target, &future).unwrap();
+                let mut loaded = Layout::isolated(t.0.clone());
+                assert!(loaded.locked());
+                for l in [&mut loaded, &mut waiting] {
+                    l.reset(&ctx);
+                    l.state.inspector = true;
+                    l.tick(&ctx, true);
+                    let limit = Instant::now() + Duration::from_secs(5);
+                    while l.writer.is_some() {
+                        assert!(Instant::now() < limit);
+                        l.tick(&ctx, true);
+                        std::thread::yield_now();
+                    }
+                    assert!(l.locked());
+                    assert_eq!(fs::read_to_string(&target).unwrap(), future);
+                    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+                }
+            }
+            let t = Temp::new();
+            let backup = t.0.join("state.json.bak");
+            let good = br#"{"schema_version":1,"width":920,"height":580,"inspector":false}"#;
+            fs::write(&backup, good).unwrap();
+            fs::write(
+                t.0.join("state.json"),
+                format!(r#"{{"schema_version":1,"width":{value},"height":680,"inspector":true}}"#),
+            )
+            .unwrap();
+            let (store, mut state, warning) = Store::load(t.0.clone());
+            assert!(warning.is_some());
+            assert_eq!(
+                (state.width, state.height, state.inspector),
+                (1060., 680., true)
+            );
+            state.width = 930.;
+            store.unwrap().save(&state).unwrap();
+            assert_eq!(fs::read(backup).unwrap(), good);
         }
     }
 }
