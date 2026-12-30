@@ -200,6 +200,7 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 enum Command {
     Save(u64, SaveMode),
     RetrySave,
+    Bookmark(bookmarks::Action, bookmarks::Target),
     Export,
     Find,
     Replace,
@@ -361,6 +362,13 @@ struct Picker {
     native: bool,
 }
 
+mod bookmarks;
+type ContextCommands = (
+    Result<(), Message>,
+    Option<crate::workspace::export::Key>,
+    Option<(bookmarks::Target, [bool; 4])>,
+);
+
 mod compare;
 mod compare_layout;
 mod recent;
@@ -384,6 +392,7 @@ pub(crate) struct App {
     system_language: Lang,
     preference: Preference,
     recent_ui: recent::Panel,
+    bookmarks_ui: bookmarks::Panel,
     menu_grid_owner: Option<DocumentId>,
     retry_error: Option<Message>,
     ws: Workspace,
@@ -469,6 +478,7 @@ impl App {
         if let Some(err) = app.preferences.error.clone() {
             app.ws.record_failure(err);
         }
+        app.ws.bookmarks = crate::layout::bookmarks::Bookmarks::load(layout.root.clone());
         app.layout = layout;
         app.system_language = Lang::detect(sys_locale::get_locale().as_deref());
         let effective = app.preferences.applied.clone();
@@ -509,6 +519,7 @@ impl App {
             system_language: Lang::En,
             preference: Preference::System,
             recent_ui: Default::default(),
+            bookmarks_ui: Default::default(),
             menu_grid_owner: None,
             retry_error: None,
             grid: GridState::default(),
@@ -543,6 +554,7 @@ impl App {
     }
     fn modal(&self) -> bool {
         self.preferences.draft.is_some()
+            || self.bookmarks_ui.open()
             || self.recent_ui.managing
             || self.ws.recent_retry.is_some()
             || self.ws.array_modal()
@@ -721,6 +733,7 @@ impl App {
             | Command::CompareLayout
             | Command::CompareList => {}
             Command::RetrySave => self.ws.retry_save(ctx),
+            Command::Bookmark(action, target) => self.bookmark_command(action, target, ctx),
             Command::Save(id, mode) => {
                 if let Some(k) = self.ws.save_key(id) {
                     self.begin_save(k, mode, ctx)
@@ -973,6 +986,7 @@ impl App {
                 || self.pattern_dialog.is_some()
                 || self.size_dialog.is_some()
                 || self.transfer.is_some()
+                || self.bookmarks_ui.open()
             {
                 self.route_text_clipboard(ctx);
             }
@@ -1132,6 +1146,9 @@ impl App {
                 }
                 let cmd = if ctrl && !repeat {
                     match (key, shift) {
+                        (Key::F2, false) if grid && shortcut => self
+                            .bookmark_target()
+                            .map(|t| Command::Bookmark(bookmarks::Action::Toggle, t)),
                         (Key::O, false) => Some(Command::Open(false)),
                         (Key::E, false)
                             if shortcut && (grid || !ctx.egui_wants_keyboard_input()) =>
@@ -1187,6 +1204,9 @@ impl App {
                 let cmd = cmd.or(movement.map(|m| Command::Move(m, shift))).or({
                     if plain && !repeat {
                         match (key, shift) {
+                            (Key::F2, back) if grid && shortcut => self
+                                .bookmark_target()
+                                .map(|t| Command::Bookmark(bookmarks::Action::Next(back), t)),
                             (Key::Escape, false) if grid_escape => Some(Command::Collapse),
                             (Key::Insert, false) if grid => Some(Command::ToggleMode),
                             (Key::Enter, false) if grid => Some(Command::Sequence),
@@ -1220,6 +1240,7 @@ impl App {
                     consumed.push((key, modifiers));
                     self.execute(c, ctx);
                     if self.modal()
+                        || matches!(c, Command::Bookmark(..))
                         || self.keyboard_menu
                         || matches!(c, Command::Cycle(_) | Command::Close(_))
                     {
@@ -1310,7 +1331,7 @@ impl App {
         keyboard_anchor: &mut Option<egui::Pos2>,
         cell: Cell,
         editable: bool,
-        (array, origin): (Result<(), Message>, Option<crate::workspace::export::Key>),
+        (array, origin, bookmark): ContextCommands,
     ) -> (Option<Command>, bool) {
         let has_value = matches!(cell, Cell::Data(_));
         let navigable = has_value || cell == Cell::Gap;
@@ -1353,6 +1374,24 @@ impl App {
                         command = Some(c);
                         ui.close()
                     }
+                }
+                if let Some((target, enabled)) = bookmark {
+                    ui.menu_button(lang.text("書籤", "Bookmarks"), |ui| {
+                        for ((label, action), enabled) in
+                            bookmarks::commands(lang).into_iter().zip(enabled)
+                        {
+                            if ui
+                                .push_id((target, label), |ui| {
+                                    ui.add_enabled(enabled, egui::Button::new(label))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                command = Some(Command::Bookmark(action, target));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 if ui
                     .add_enabled(has_value, egui::Button::new(copy(lang)))
@@ -2029,6 +2068,27 @@ impl App {
                             command = Some(Command::Jump);
                             ui.close()
                         }
+                        ui.add_enabled_ui(!comparing && self.bookmark_target().is_some(), |ui| {
+                            ui.menu_button(lang.text("書籤", "Bookmarks"), |ui| {
+                                if let Some(target) = self.bookmark_target() {
+                                    for (label, action) in bookmarks::commands(lang) {
+                                        if ui
+                                            .push_id((target, label), |ui| {
+                                                ui.add_enabled(
+                                                    self.bookmark_enabled(target, action),
+                                                    egui::Button::new(label),
+                                                )
+                                            })
+                                            .inner
+                                            .clicked()
+                                        {
+                                            command = Some(Command::Bookmark(action, target));
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                            });
+                        });
                     });
                 ui.menu_button(lang.text("比較", "Compare"), |ui| {
                     for (label, c, enabled) in self.compare_commands(lang) {
@@ -3034,6 +3094,9 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.bookmark_dialog(ctx, escape) {
+            return;
+        }
         if self.ws.array_modal() {
             self.array_dialog(ctx, escape);
             return;
@@ -4033,6 +4096,7 @@ impl App {
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
                 self.ws.reload_prompt = None;
+                self.bookmarks_ui.close();
                 self.recent_ui.managing = false;
                 self.recent_ui.confirm = None;
                 self.ws.recent_retry = None;
@@ -4058,6 +4122,7 @@ impl App {
         }
         self.poll_folder(&ctx);
         if self.ws.exit_ready {
+            self.layout.flush_before_exit(&ctx);
             self.dropped_files(&ctx, true);
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
@@ -4078,16 +4143,21 @@ impl App {
                         });
                     if ui.button(lang.text("結束", "Exit")).clicked() {
                         self.ws.exit_failure = None;
-                        self.layout.finish(&ctx, lang);
+                        if self.ws.bookmarks.finish(&ctx, lang) {
+                            self.layout.finish(&ctx, lang);
+                        }
                     }
                 });
                 return;
             }
-            self.layout.finish(&ctx, lang);
+            if self.ws.bookmarks.finish(&ctx, lang) {
+                self.layout.finish(&ctx, lang);
+            }
             return;
         }
         self.layout
             .update(&ctx, lang, std::mem::take(&mut self.ws.bad_dir));
+        self.ws.bookmarks.update(&ctx, lang);
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.ws.refresh_active();
@@ -4318,15 +4388,24 @@ impl App {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             if self.ws.comparison_active() {
                 self.compare_central(ui, interactive);
-            } else if let Some(t) = self.ws.active_tab_mut() {
+            } else if let Some(t) = self
+                .ws
+                .tabs
+                .iter_mut()
+                .find(|t| Some(t.id) == self.ws.active)
+            {
+                let marks = self.ws.bookmarks.marks(t.id, t.path.as_deref());
                 let (response, n) = grid::draw(
                     lang,
                     ui,
                     t,
                     &mut self.grid,
                     &self.view,
-                    interactive,
-                    interactive && std::mem::take(&mut self.focus_grid),
+                    (
+                        interactive,
+                        interactive && std::mem::take(&mut self.focus_grid),
+                    ),
+                    marks,
                 );
                 rows = n;
                 let editable = t.editable();
@@ -4348,7 +4427,19 @@ impl App {
                 if requested.is_some() || response.secondary_clicked() {
                     self.export_context = key;
                     self.array_context = Some(context);
+                    self.bookmarks_ui.context = self.bookmark_target();
                 }
+                let bookmark = self
+                    .bookmarks_ui
+                    .context
+                    .filter(|target| Some(*target) == self.bookmark_target())
+                    .map(|target| {
+                        (
+                            target,
+                            bookmarks::commands(lang)
+                                .map(|(_, action)| self.bookmark_enabled(target, action)),
+                        )
+                    });
                 command = Self::show_context_menu(
                     lang,
                     &response,
@@ -4363,6 +4454,7 @@ impl App {
                             Err(msg!("請重新選取", "Select again"))
                         },
                         key.filter(|_| key == self.export_context),
+                        bookmark,
                     ),
                 )
                 .0;
@@ -5854,6 +5946,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::model::Selection;
     use egui::{FontId, Pos2};
     fn find_texts(out: &egui::FullOutput, label: &str) -> Vec<Pos2> {
         fn collect(shape: &egui::Shape, label: &str, matches: &mut Vec<Pos2>) {
@@ -8340,6 +8433,185 @@ mod tests {
         assert_eq!(h.tab().content_version(), 4);
         assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
     }
+    #[test]
+    fn bookmark_keyboard_and_manager_keep_exact_byte_and_history() {
+        let mut h = EditUi::new();
+        let id = h.open("marks.bin", &[0x10, 0x20, 0x30, 0x40], false);
+        let path = h.tab().path.clone().unwrap();
+        h.click("20");
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert_eq!(
+            h.app.ws.bookmarks.marks(id, Some(&path)).unwrap().get(&1),
+            Some(&String::new())
+        );
+        h.click("40");
+        h.key(Key::F2, EditUi::ctrl(), None);
+        h.key(Key::F2, Modifiers::NONE, None);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+        h.key(Key::F2, Modifiers::SHIFT, None);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 3);
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 3, Some("version".into()));
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert!(h.app.bookmarks_ui.open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.bookmarks_ui.open());
+        assert_eq!(
+            h.app
+                .ws
+                .bookmarks
+                .marks(id, Some(&path))
+                .unwrap()
+                .get(&3)
+                .unwrap(),
+            "version"
+        );
+        h.click("40");
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert!(h.app.bookmarks_ui.open());
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        h.click("Confirm removal");
+        assert!(!h.app.bookmarks_ui.open());
+        assert!(
+            !h.app
+                .ws
+                .bookmarks
+                .marks(id, Some(&path))
+                .unwrap()
+                .contains_key(&3)
+        );
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(path).unwrap(), [0x10, 0x20, 0x30, 0x40]);
+        assert!(!h.tab().modified());
+    }
+    #[test]
+    fn bookmarks_preserve_selection_without_target_and_cancel_half_byte() {
+        let mut h = EditUi::new();
+        let id = h.open("selection.bin", &[0x10, 0x20, 0x30, 0x40], false);
+        let path = h.tab().path.clone().unwrap();
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 1, Some(String::new()));
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 99, Some("outside".into()));
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .set_selection(Some(Selection {
+                anchor: 3,
+                cursor: 1,
+            }));
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::F2, Modifiers::NONE, None);
+        assert_eq!(
+            h.tab().position.selection.unwrap(),
+            Selection {
+                anchor: 3,
+                cursor: 1
+            }
+        );
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert!(
+            !h.app
+                .ws
+                .bookmarks
+                .marks(id, Some(&path))
+                .unwrap()
+                .contains_key(&1)
+        );
+        assert!(
+            h.app
+                .ws
+                .bookmarks
+                .marks(id, Some(&path))
+                .unwrap()
+                .contains_key(&99)
+        );
+        h.click("10");
+        h.typing(Key::A, "A");
+        assert!(h.app.grid.draft.is_some());
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 3, Some("destination".into()));
+        h.key(Key::F2, Modifiers::NONE, None);
+        assert!(h.app.grid.draft.is_none());
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 3);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(path).unwrap(), [0x10, 0x20, 0x30, 0x40]);
+    }
+
+    #[test]
+    fn bookmarks_keep_sparse_gap_and_fixed_byte() {
+        let mut h = EditUi::new();
+        let id = h.open(
+            "gap.hex",
+            b":01100000AA45\n:01100300FFED\n:00000001FF\n",
+            false,
+        );
+        let path = h.tab().path.clone().unwrap();
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose(0x1001, false, 2);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert!(
+            h.app
+                .ws
+                .bookmarks
+                .marks(id, Some(&path))
+                .unwrap()
+                .contains_key(&0x1001)
+        );
+        assert_eq!(h.tab().cell(0x1001), Cell::Gap);
+        assert_eq!(h.tab().cell(0x1003), Cell::Data(0xFF));
+        assert_eq!(h.tab().defined_count(), 2);
+        let t = h.app.ws.active_tab_mut().unwrap();
+        t.position.choose(0x1003, false, 2);
+        h.frame(vec![]);
+        h.key(Key::F2, Modifiers::NONE, None);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 0x1001);
+        assert_eq!(h.tab().defined_count(), 2);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+    }
+    #[test]
+    fn bookmark_menu_cannot_retarget_after_tab_switch() {
+        let mut h = EditUi::new();
+        let a = h.open("one.bin", &[1, 2], false);
+        let a_path = h.tab().path.clone().unwrap();
+        let target = h.app.bookmark_target().unwrap();
+        let b = h.open("two.bin", &[3, 4], true);
+        let b_path = h.tab().path.clone().unwrap();
+        h.app
+            .execute(Command::Bookmark(bookmarks::Action::Toggle, target), &h.ctx);
+        assert!(h.app.ws.bookmarks.marks(a, Some(&a_path)).is_none());
+        assert!(h.app.ws.bookmarks.marks(b, Some(&b_path)).is_none());
+        h.key(Key::F2, EditUi::ctrl(), None);
+        assert!(
+            h.app
+                .ws
+                .bookmarks
+                .marks(b, Some(&b_path))
+                .unwrap()
+                .contains_key(&0)
+        );
+        assert!(!h.tab().editable());
+    }
+
     fn settle_save(h: &mut EditUi) {
         let end = std::time::Instant::now() + Duration::from_secs(10);
         while h.app.ws.busy() {
@@ -8348,6 +8620,63 @@ mod tests {
         }
         h.frame(vec![]);
     }
+    #[test]
+    fn bookmark_first_save_unknown_collection_shows_limit_and_keeps_original_store() {
+        for (lang, backup_only) in [(Lang::En, false), (Lang::Zh, true)] {
+            let mut h = EditUi::new();
+            h.app.preferences.applied.language = Preference::Fixed(lang);
+            let root = h.temp.0.join("configuration");
+            std::fs::create_dir(&root).unwrap();
+            let main = root.join("bookmarks.json");
+            let backup = root.join("bookmarks.json.bak");
+            let damaged = if backup_only { &backup } else { &main };
+            std::fs::write(damaged, b"BROKEN").unwrap();
+            h.app.ws.bookmarks = crate::layout::bookmarks::Bookmarks::load(Some(root));
+            h.app
+                .ws
+                .new_bin(4, vec![0xA5], AddressUnit::Byte, &h.ctx)
+                .unwrap();
+            let id = h.app.ws.active.unwrap();
+            h.app.ws.bookmarks.set(id, None, 1, Some("session".into()));
+            h.frame(vec![]);
+            let destination = h.temp.0.join("first.bin");
+            let key = h.app.ws.save_key(id).unwrap();
+            h.app.ws.plan_save(key, Some(destination.clone()), &h.ctx);
+            settle_save(&mut h);
+            assert!(h.app.ws.output.saves.ready.is_some());
+            assert!(h.tab().path.is_none());
+            let note = lang.text(
+                "無法確認或保存目的書籤，變更僅本次有效",
+                "Cannot confirm or save destination bookmarks; changes are session only",
+            );
+            let frame = h.frame(vec![]);
+            assert!(
+                find_text(&frame, note).is_some(),
+                "{lang:?}: preview must display {note}"
+            );
+            h.click(lang.text("確認儲存", "Confirm save"));
+            settle_save(&mut h);
+            assert_eq!(h.tab().path.as_deref(), Some(destination.as_path()));
+            assert_eq!(std::fs::read(&destination).unwrap(), [0xA5; 4]);
+            assert!(!h.tab().modified());
+            assert_eq!(
+                h.app.ws.bookmarks.marks(id, Some(&destination)).unwrap()[&1],
+                "session"
+            );
+            assert!(h.app.ws.bookmarks.marks(id, None).is_none());
+            let mut ready = true;
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ready = h.app.ws.bookmarks.finish(ui.ctx(), lang);
+                })
+                .textures_delta
+                .clear();
+            assert!(!ready);
+            assert_eq!(std::fs::read(damaged).unwrap(), b"BROKEN");
+            assert!(!(if backup_only { &main } else { &backup }).exists());
+        }
+    }
+
     #[test]
     fn save_frames_named_history() {
         let mut h = EditUi::new();
@@ -8418,6 +8747,8 @@ mod tests {
             for lang in [Lang::En,Lang::Zh]{ for label in command_labels(lang).into_iter()
                 .chain([stage_label(lang,Stage::ValidateHexText), stage_label(lang,Stage::DecodeHexText)])
                 .chain(grid_labels(lang))
+                .chain(bookmarks::commands(lang).map(|(label, _)| label))
+                .chain(["書籤尚未保存 重新啟動可能恢復舊紀錄 確定移除 新增／改名目前位置 清空本檔 本次工作階段 循環跳轉 轉換或改址 本次書籤不移植 已從備份恢復書籤 可能是較早一代 無法確認或保存目的書籤 超界"])
                 .chain([checksum::title(lang),"校驗 計算中 複製結果 無可計算資料 逐 Byte 加總取低 位 實算 略過 來源未就緒 重新取得選區"])
                 .chain([array_label(lang),inspection::title(lang),"工具 大端 小端 資料不足 含空缺 空文件 來源失效 讀取中 總量 省略 請重新選取 選區已變更 工作中 正在確認有效資料量 請改用匯出"])
                 .chain(edit_labels(lang))
@@ -8629,7 +8960,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        (Ok(()), None),
+                        (Ok(()), None, None),
                     )
                     .1;
                 },
@@ -8794,7 +9125,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        (Ok(()), None),
+                        (Ok(()), None, None),
                     );
                     if focus_text {
                         ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));

@@ -1,4 +1,5 @@
 //! Desktop-only session layout. No document or egui memory is serialized.
+pub(crate) mod bookmarks;
 pub(crate) mod preferences;
 mod store;
 use crate::i18n::{Lang, Message};
@@ -99,6 +100,15 @@ pub fn picker(dirs: impl IntoIterator<Item = Option<PathBuf>>) -> rfd::FileDialo
     }
 }
 
+pub(crate) const RESERVED_FILES: [&str; 6] = [
+    "state.json",
+    "state.json.bak",
+    "settings.json",
+    "settings.json.bak",
+    "bookmarks.json",
+    "bookmarks.json.bak",
+];
+
 // Called on the existing I/O workers. Account for parent directory aliases too.
 pub fn reserved(root: Option<&std::path::Path>, path: &std::path::Path) -> bool {
     let Some(root) = root else { return false };
@@ -110,14 +120,7 @@ pub fn reserved(root: Option<&std::path::Path>, path: &std::path::Path) -> bool 
             _ => path.to_owned(),
         });
     let root = canonical(root);
-    [
-        "state.json",
-        "state.json.bak",
-        "settings.json",
-        "settings.json.bak",
-    ]
-    .iter()
-    .any(|n| {
+    RESERVED_FILES.iter().any(|n| {
         let target = root.join(n);
         path == target || cfg!(windows) && path.as_os_str().eq_ignore_ascii_case(target.as_os_str())
     })
@@ -494,6 +497,9 @@ impl Layout {
                 });
         }
     }
+    pub(crate) fn flush_before_exit(&mut self, ctx: &egui::Context) {
+        self.tick(ctx, true);
+    }
     pub fn finish(&mut self, ctx: &egui::Context, l: Lang) {
         if self.closing {
             return;
@@ -790,6 +796,8 @@ mod tests {
             "state.json.bak",
             "settings.json",
             "settings.json.bak",
+            "bookmarks.json",
+            "bookmarks.json.bak",
         ] {
             assert!(reserved(Some(&t.0), &t.0.join(name)));
             assert!(!reserved(Some(&t.0), &t.0.join("other").join(name)));

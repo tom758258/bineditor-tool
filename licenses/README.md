@@ -47,3 +47,6 @@ File defaults and grid preference labels add 兩只止證間隔業洞白 from th
 
 Recent-file and drag-and-drop labels add 多從恢拖接放斷書管紀納能近 from the same Noto Sans CJK TC Regular 2.004 source and conversion under OFL terms.
 最近清單及拖放新增字元沿用同一字型來源、轉換與 OFL 授權。
+
+Bookmark labels add 循早植環轉階 from the same Noto Sans CJK TC Regular 2.004 source and conversion under OFL terms.
+書籤標籤沿用同一字型來源、轉換與 OFL 授權。

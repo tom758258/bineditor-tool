@@ -331,8 +331,8 @@ pub(crate) fn draw(
     tab: &mut Tab,
     state: &mut GridState,
     options: &GridOptions,
-    interactive: bool,
-    focus: bool,
+    (interactive, focus): (bool, bool),
+    marks: Option<&crate::layout::bookmarks::Marks>,
 ) -> (Response, u64) {
     let cols = options.row_bytes;
     if tab.position.row_bytes != cols {
@@ -732,8 +732,12 @@ pub(crate) fn draw(
     };
     if let Some(byte) = state.hover {
         let d = tab.position.unit.display_address(byte);
+        let mark = marks
+            .and_then(|m| m.get(&byte))
+            .map(|n| format!("\n{} · {n}", lang.text("書籤", "Bookmark")))
+            .unwrap_or_default();
         response.clone().on_hover_text(format!(
-            "0x{:X} +{} / {} 0x{byte:X} · {}",
+            "0x{:X} +{} / {} 0x{byte:X} · {}{mark}",
             d.address,
             d.offset,
             lang.text("位元組", "Byte"),
@@ -953,6 +957,16 @@ pub(crate) fn draw(
                         }
                     }
                 }
+                if !ascii && marks.is_some_and(|m| m.contains_key(&byte)) {
+                    let r = area.shrink(2.0);
+                    let p = r.right_top() + egui::vec2(-2.0, 2.0);
+                    let color = if visuals.dark_mode {
+                        Color32::from_rgb(120, 220, 255)
+                    } else {
+                        Color32::from_rgb(0, 83, 139)
+                    };
+                    data_painter.circle_filled(p, 1.7, color);
+                }
                 if cursor == Some(byte) {
                     data_painter.rect_stroke(area, 0.0, Stroke::new(1.5, text), StrokeKind::Inside);
                 }
@@ -1048,7 +1062,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (r, _) = draw(Lang::En, ui, tab, state, &opts, true, false);
+                let (r, _) = draw(Lang::En, ui, tab, state, &opts, (true, false), None);
                 grid_rect = r.rect;
                 width = ui
                     .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), '0'))
@@ -1255,7 +1269,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (r, n) = draw(Lang::En, ui, tab, state, &opts, true, false);
+                    let (r, n) = draw(Lang::En, ui, tab, state, &opts, (true, false), None);
                     rect = r.rect;
                     rows = n;
                 },

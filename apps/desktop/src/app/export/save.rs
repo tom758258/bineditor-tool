@@ -207,6 +207,19 @@ impl App {
                     if let Some(p) = ready {
                         ui.label(source_text(p.to.as_ref().or(t.path.as_ref()).unwrap()));
                         ui.label(preview_text(l, p.plan.preview()));
+                        if !named
+                            && let Some(to) = p.to.as_deref()
+                            && let Some(note) = self.ws.bookmarks.first_save_note(
+                                k.id,
+                                to,
+                                matches!(
+                                    p.plan.preview().effect,
+                                    bineditor_tool_core::output::Effect::Compatible
+                                ),
+                            )
+                        {
+                            ui.label(note.get(l));
+                        }
                         ui.label(format!(
                             "{} {} · {} {}",
                             l.text("寫後驗證", "Verify"),
