@@ -154,13 +154,16 @@ pub(super) fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool
     let r = singleline(ui, value);
     (enter && (r.has_focus() || r.lost_focus()), r.changed())
 }
-fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: bool) -> bool {
-    let mut output = super::transfer_dialog::show_field(
-        ui,
-        egui::TextEdit::multiline(text)
-            .desired_rows(2)
-            .desired_width(f32::INFINITY),
-    );
+fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: bool, stable: bool) -> bool {
+    let edit = egui::TextEdit::multiline(text)
+        .desired_rows(2)
+        .desired_width(f32::INFINITY);
+    let edit = if stable {
+        edit.id(egui::Id::unique("sequence-pattern-input"))
+    } else {
+        edit
+    };
+    let mut output = super::transfer_dialog::show_field(ui, edit);
     if fresh {
         output.response.request_focus();
         // The first grid nibble is already in the field, not a replayed
@@ -327,7 +330,6 @@ impl Default for NewDialog {
     }
 }
 impl NewDialog {
-    #[cfg(test)]
     pub(super) fn set_pattern(&mut self, text: &str) {
         self.pattern = text.to_owned();
         self.parsed.invalidate();
@@ -418,7 +420,7 @@ impl NewDialog {
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
                     ui.label(lang.text("初始填值 (HEX)", "Initial pattern (HEX)"));
-                    let pattern_changed = pattern_field(ui, &mut d.pattern, false);
+                    let pattern_changed = pattern_field(ui, &mut d.pattern, false, false);
                     if pattern_changed {
                         d.parsed.invalidate();
                     }
@@ -536,11 +538,13 @@ pub(super) struct PatternDialog {
     pub target: EditTarget,
     pub name: Message,
     pub inline: bool,
+    pub sequence: bool,
     params: Params,
     parsed: ParsedPattern,
     state: State,
     confirmed: bool,
     fresh: bool,
+    restore_pattern_focus: bool,
     rounding: Option<(u64, u64, u64)>,
     error: Option<Message>,
 }
@@ -557,6 +561,7 @@ impl PatternDialog {
             target,
             name,
             inline,
+            sequence: inline,
             params: Params {
                 pattern: initial,
                 quantity: "1".into(),
@@ -569,12 +574,21 @@ impl PatternDialog {
             state: State::Idle,
             confirmed: false,
             fresh: true,
+            restore_pattern_focus: false,
             rounding: None,
             error: None,
         }
     }
+    pub(super) fn float(&mut self, ctx: &egui::Context) {
+        self.inline = false;
+        self.restore_pattern_focus = ctx.memory(|m| {
+            m.focused()
+                .is_none_or(|id| id == egui::Id::unique("sequence-pattern-input"))
+        });
+    }
+
     pub(super) fn first_frame_digit(&mut self, n: u8) {
-        if self.fresh && self.inline {
+        if self.fresh && self.sequence {
             self.params
                 .pattern
                 .push(char::from_digit(n as u32, 16).unwrap().to_ascii_uppercase());
@@ -723,11 +737,21 @@ impl PatternDialog {
             self.params.append = false;
         }
         ui.label(lang.text("HEX 序列", "HEX pattern"));
+        if self.restore_pattern_focus {
+            ui.memory_mut(|m| m.request_focus(egui::Id::unique("sequence-pattern-input")));
+        }
         let pattern_changed = pattern_field(
             ui,
             &mut self.params.pattern,
             std::mem::take(&mut self.fresh),
+            true,
         );
+        if self.restore_pattern_focus {
+            ui.memory_mut(|m| m.request_focus(egui::Id::unique("sequence-pattern-input")));
+            if ui.is_visible() {
+                self.restore_pattern_focus = false;
+            }
+        }
         if pattern_changed {
             self.rounding = None;
             self.parsed.invalidate();
@@ -1003,7 +1027,7 @@ impl PatternDialog {
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
         let mut move_focus = false;
-        ui.heading(if self.inline {
+        ui.heading(if self.sequence {
             lang.text("序列寫入", "Sequence write")
         } else {
             lang.text("重複寫入", "Repeat write")
@@ -1026,20 +1050,29 @@ impl PatternDialog {
                 .min((ui.available_height() - footer).max(64.))
                 .clamp(64., 360.)
         };
-        egui::ScrollArea::vertical()
-            .max_height(height)
-            .show(ui, |ui| {
-                if available >= 780. {
-                    ui.columns(2, |cols| {
+        if available >= 780. {
+            ui.columns(2, |cols| {
+                egui::ScrollArea::vertical()
+                    .id_salt("sequence-controls")
+                    .max_height(height)
+                    .show(&mut cols[0], |ui| {
                         let changed;
-                        (move_focus, changed) = self.controls(lang, &mut cols[0], enter);
+                        (move_focus, changed) = self.controls(lang, ui, enter);
                         self.observe(ws, changed);
                         if allow_submit {
                             self.update_preview(ws, &ctx);
                         }
-                        self.preview_ui(lang, &mut cols[1], ws);
                     });
-                } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("sequence-preview")
+                    .max_height(height)
+                    .show(&mut cols[1], |ui| self.preview_ui(lang, ui, ws));
+            });
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("sequence-controls-preview")
+                .max_height(height)
+                .show(ui, |ui| {
                     let changed;
                     (move_focus, changed) = self.controls(lang, ui, enter);
                     self.observe(ws, changed);
@@ -1048,8 +1081,8 @@ impl PatternDialog {
                     }
                     ui.separator();
                     self.preview_ui(lang, ui, ws);
-                }
-            });
+                });
+        }
         let outside = match &self.state {
             State::Ready(p) => self.outside(p),
             _ => 0,

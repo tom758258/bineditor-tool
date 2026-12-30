@@ -3332,15 +3332,19 @@ impl App {
         if self.pattern_dialog.as_ref().is_some_and(|d| !d.inline) {
             let mut d = self.pattern_dialog.take().unwrap();
             let mut action = DialogAction::Keep;
-            egui::Window::new(lang.text("重複寫入", "Repeat write"))
-                .id(Id::unique("pattern-dialog"))
-                .collapsible(false)
-                .resizable(false)
-                .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
-                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
-                });
+            egui::Window::new(if d.sequence {
+                lang.text("序列寫入", "Sequence write")
+            } else {
+                lang.text("重複寫入", "Repeat write")
+            })
+            .id(Id::unique("pattern-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
+                action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+            });
             if escape && !matches!(action, DialogAction::Pending) {
                 d.cancel(&mut self.ws);
                 action = DialogAction::Close;
@@ -4154,6 +4158,17 @@ impl App {
                 status
             })
             .inner;
+        let control_height = egui::TextStyle::Body.resolve(ui.style()).size;
+        let minimum_sequence = (control_height * 12.).max(190.);
+        let minimum_grid = f32::from(self.view.data_size) * 3. + 55.;
+        let sequence_max = (ui.available_height() - minimum_grid).max(0.);
+        if sequence_max < minimum_sequence
+            && let Some(d) = &mut self.pattern_dialog
+            && d.inline
+        {
+            d.float(&ctx);
+            ctx.request_repaint();
+        }
         if self.pattern_dialog.as_ref().is_some_and(|d| d.inline)
             && let Some(mut d) = self.pattern_dialog.take()
         {
@@ -4161,9 +4176,13 @@ impl App {
             let allow_submit = !self.fresh_escape(&ctx);
             egui::Panel::bottom("sequence-panel")
                 .resizable(true)
-                .default_size((ctx.content_rect().height() * 0.43).clamp(175., 320.))
-                .min_size(140.)
-                .max_size((ctx.content_rect().height() * 0.55).max(140.))
+                .default_size(
+                    (ctx.content_rect().height() * 0.43)
+                        .clamp(minimum_sequence, 320.)
+                        .min(sequence_max),
+                )
+                .min_size(minimum_sequence)
+                .max_size(sequence_max)
                 .show(ui, |ui| {
                     action = d.draw(ui, &mut self.ws, self.ime, allow_submit);
                 });
@@ -5938,9 +5957,14 @@ mod tests {
             if remaining.is_empty() {
                 return;
             }
-            // The path/preview and settings belong to the same vertical
-            // scroll area. Its settings label initially lies within it.
-            let pos = find_text(&out, "HEX pattern")
+            // At normal width the preview scrolls independently of the inputs.
+            let pos = status_texts(&out)
+                .into_iter()
+                .find_map(|(label, rect, clip)| {
+                    (label.starts_with("Target: ") && clip.intersects(rect))
+                        .then_some(clip.intersect(rect).center())
+                })
+                .or_else(|| find_text(&out, "HEX pattern"))
                 .unwrap_or_else(|| panic!("pattern scroll anchor not found: {remaining:?}"));
             for _ in 0..24 {
                 self.frame(vec![
