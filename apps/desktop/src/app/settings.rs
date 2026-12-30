@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) fn categories(lang: Lang) -> [&'static str; 4] {
+    [
+        lang.text("介面外觀", "Appearance"),
+        lang.text("編輯區", "Editor"),
+        lang.text("檔案比較", "Comparison"),
+        lang.text("檔案預設", "File defaults"),
+    ]
+}
 fn setting_label(ui: &mut egui::Ui, label: &str) {
     let width = if ui.available_width() >= 390. {
         174.
@@ -87,12 +95,7 @@ impl App {
             .default_pos(egui::pos2(20., 35.))
             .max_size(screen.size() - egui::vec2(24., 24.))
             .show(ctx, |ui| {
-                let categories = [
-                    lang.text("介面外觀", "Appearance"),
-                    lang.text("編輯區", "Editor"),
-                    lang.text("檔案比較", "Comparison"),
-                    lang.text("檔案預設", "File defaults"),
-                ];
+                let categories = categories(lang);
                 let wide = screen.width() >= 780. && ui.available_width() >= 570.;
                 let show_categories = |ui: &mut egui::Ui, category: &mut u8| {
                     for (index, label) in categories.into_iter().enumerate() {
@@ -249,8 +252,10 @@ impl App {
                                             ui.label("00–FF");
                                         });
                                         ui.label(lang.text("匯入或輸出 BIN 需要補洞時使用", "Used when import or BIN output fills gaps."));
-                                        ui.checkbox(&mut draft.backup, lang.text("覆寫原檔時保留一代 .bak", "Keep one .bak when replacing the original"));
+                                        ui.checkbox(&mut draft.backup, lang.text("覆寫原檔時在同一資料夾保留一代 .bak", "Keep one .bak beside the original when replacing it"));
                                         ui.checkbox(&mut draft.verify, lang.text("寫入後驗證", "Verify after writing"));
+                                        ui.checkbox(&mut draft.record_recent, lang.text("記錄最近開啟的檔案", "Record recent files"));
+                                        ui.label(lang.text("最多保留 10 筆完整路徑。停用後保留原清單，可另行清空。", "Keep up to 10 full paths. Disabling retains the list; you can clear it separately."));
                                         ui.label(lang.text("必要備份失敗會停止覆寫。", "If a required backup fails, replacement stops."));
                                         ui.label(lang.text("寫入後驗證於替換前再次讀取，需額外時間。只改本次可用本次儲存選項。", "Verification rereads the candidate before replacement and takes extra time. Use Save options for this operation only."));
                                     }
@@ -333,6 +338,7 @@ impl App {
                                 draft.gap_fill = defaults.gap_fill;
                                 draft.backup = defaults.backup;
                                 draft.verify = defaults.verify;
+                                draft.record_recent = defaults.record_recent;
                             }
                         }
                     }

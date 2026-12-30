@@ -180,9 +180,8 @@ fn comparison_preferences_apply_only_to_new_pairs() {
         assert!(std::time::Instant::now() < until);
     }
     h.app.ws.comparison.as_mut().unwrap().view.unit = AddressUnit::TwoBytes;
-    h.click("Tools");
-    h.click("Settings (Ctrl+,)");
-    h.frame(vec![]);
+    h.click("View");
+    hover_language(&mut h);
     h.click("Comparison");
     h.frame(vec![]);
     h.click("Stacked");
@@ -875,63 +874,20 @@ fn tall_view_menu_is_scrollable_at_large_interface_size() {
     h.app.preferences.applied.language = Preference::Fixed(Lang::Zh);
     h.app.preferences.applied.theme = ThemePreference::Light;
     h.app.preferences.applied.interface_size = 18;
-    h.frame(vec![]);
-    h.frame(vec![]);
-    h.click("檢視");
-    let out = h.frame(vec![]);
-    let screen = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
-    let pos = status_texts(&out).iter().find(|(label, rect, clip)|
-        label == "重設視窗配置" && clip.intersect(screen).contains_rect(*rect)).unwrap().1.center();
-    let data_top = h.tab().position.top;
-    let mut dark = None;
-    for _ in 0..12 {
-        let output = h.frame(vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0., -80.),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-                modifiers: Modifiers::NONE,
-            },
-        ]);
-        dark = status_texts(&output).into_iter().find_map(|(text, rect, clip)| (text == "主題" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
-        if dark.is_some() { break; }
-    }
-    assert_eq!(h.tab().position.top, data_top, "menu wheel must not scroll the underlying document");
-    status_click(&mut h, dark.expect("theme submenu must be scrollable into view"));
-    h.frame(vec![]);
-    h.click("深色");
-    h.frame(vec![]);
-    assert_eq!(h.app.preferences.preview().theme, ThemePreference::Dark);
-    assert!(h.app.preferences.draft.is_some());
-    h.key(Key::Escape, Modifiers::NONE, None);
-    h.frame(vec![]);
-    h.app.layout.state.toolbar = false;
-    h.frame(vec![]);
-    h.click("檢視");
-    let mut language = None;
-    for _ in 0..12 {
-        let out = h.frame(vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0., -80.),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Unknown,
-                modifiers: Modifiers::NONE,
-            },
-        ]);
-        language = status_texts(&out).into_iter().find_map(|(text, rect, clip)|
-            (text == "語言" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
-        if language.is_some() { break; }
-    }
-    status_click(&mut h, language.expect("language submenu is reachable"));
-    h.frame(vec![]);
-    h.click("English");
-    h.frame(vec![]);
-    assert_eq!(h.app.preferences.preview().language, Preference::Fixed(Lang::En));
-    assert!(h.app.preferences.draft.is_some());
+    h.frame(vec![]);h.frame(vec![]);h.click("檢視");
+    let out=h.frame(vec![]);let pos=status_readable(&out,"重設視窗配置").unwrap();
+    let data_top=h.tab().position.top;
+    for _ in 0..4 {h.frame(vec![egui::Event::PointerMoved(pos),egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,-80.),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:Modifiers::NONE}]);}
+    assert_eq!(h.tab().position.top,data_top,"menu wheel must not scroll the underlying document");
+    for _ in 0..4 {h.frame(vec![egui::Event::PointerMoved(pos),egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,80.),phase:egui::TouchPhase::Move,source:egui::MouseWheelSource::Unknown,modifiers:Modifiers::NONE}]);}
+    hover_language(&mut h);click_appearance(&mut h);
+    h.click("深色");h.frame(vec![]);
+    assert_eq!(h.app.preferences.preview().theme,ThemePreference::Dark);assert!(h.app.preferences.draft.is_some());
+    h.key(Key::Escape,Modifiers::NONE,None);h.frame(vec![]);
+    h.app.layout.state.toolbar=false;h.frame(vec![]);
+    h.click("檢視");hover_language(&mut h);click_appearance(&mut h);
+    h.click("English");h.frame(vec![]);
+    assert_eq!(h.app.preferences.preview().language,Preference::Fixed(Lang::En));assert!(h.app.preferences.draft.is_some());
 }
 
 fn click_visible_in_popup(h: &mut EditUi, label: &str) {
@@ -1682,4 +1638,42 @@ fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
         assert_eq!(h.app.ws.history_summary().steps,0);
         assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(),bytes);
     }
+}
+
+#[test]
+fn settings_categories_share_single_view_entry_and_shortcut_remembers_last() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(680.,440.);
+    h.app.preferences.applied.interface_size=18;
+    for _ in 0..3 {h.frame(vec![]);}
+    let before=h.app.preferences.applied.clone();
+    for (index,name) in ["Appearance","Editor","Comparison","File defaults"].into_iter().enumerate() {
+        h.click("View");hover_language(&mut h);h.click(name);h.frame(vec![]);
+        assert_eq!(h.app.layout.state.settings_category,index as u8);
+        assert_eq!(h.app.preferences.draft.as_ref(),Some(&before));
+        h.key(Key::Escape,Modifiers::NONE,None);h.frame(vec![]);
+        assert!(h.app.preferences.draft.is_none());
+    }
+    h.key(Key::Comma,EditUi::ctrl(),None);h.frame(vec![]);
+    assert_eq!(h.app.layout.state.settings_category,3);
+}
+
+#[test]
+fn recent_entry_empty_workspace_and_file_menu_are_same_record() {
+    let mut h=EditUi::new();
+    h.open("recent-menu.bin", &[0x42],false);
+    h.app.ws.request_close(Close::All);
+    let until=std::time::Instant::now()+Duration::from_secs(10);
+    while !h.app.ws.tabs.is_empty(){h.frame(vec![]);assert!(std::time::Instant::now()<until);}
+    h.frame(vec![]);
+    assert_eq!(h.app.layout.state.recent.len(),1);
+    h.click("recent-menu.bin · BIN");
+    while h.app.picker.is_some()||h.app.ws.busy(){h.frame(vec![]);assert!(std::time::Instant::now()<until);}
+    h.frame(vec![]);assert_eq!(h.tab().cell(0),Cell::Data(0x42));
+    h.click("File");
+    let p=find_text(&h.frame(vec![]),"Recent files").unwrap();h.frame(vec![egui::Event::PointerMoved(p)]);
+    for _ in 0..6{h.frame(vec![]);}
+    h.click("Manage recent files…");h.frame(vec![]);assert!(h.app.recent_ui.managing);
+    h.click("Remove");h.frame(vec![]);assert!(h.app.layout.state.recent.is_empty());
+    assert_eq!(h.tab().cell(0),Cell::Data(0x42));
 }
