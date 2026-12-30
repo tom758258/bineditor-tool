@@ -554,7 +554,12 @@ impl Workspace {
         move || {
             let mut res = disk::Reservations::default();
             if let Some(root) = root {
-                for name in ["state.json", "state.json.bak"] {
+                for name in [
+                    "state.json",
+                    "state.json.bak",
+                    "settings.json",
+                    "settings.json.bak",
+                ] {
                     let _ = res.reserve(&root.join(name));
                 }
             }

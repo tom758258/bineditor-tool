@@ -311,6 +311,7 @@ enum GridPress {
 #[derive(Default)]
 pub(crate) struct CompareGrid {
     drag: Option<Drag>,
+    wheel_owner: bool,
     press: Option<GridPress>,
     pub options: GridOptions,
 }
@@ -338,6 +339,7 @@ pub(crate) fn grid_id(side: usize) -> Id {
 impl CompareGrid {
     pub fn reset(&mut self) {
         self.drag = None;
+        self.wheel_owner = false;
         self.press = None;
     }
     fn update_drag(
@@ -390,6 +392,10 @@ impl CompareGrid {
             let byte = byte.clamp(b.start(), b.end() - 1);
             drag.col = byte % 16;
             view.drag_to(drag.side, drag.anchor, byte);
+            // The pointer already addresses the displayed HEX or ASCII
+            // cell. Re-revealing its HEX column before release would move
+            // a different byte underneath the still-held pointer.
+            view.reveal_column = false;
             drag.selection_epoch = view.selection_epoch;
         }
         if held {
@@ -399,9 +405,13 @@ impl CompareGrid {
     /// Reserve one complete data row (HEX, ASCII when enabled, address,
     /// pane title and headers) on *both* sides before a sibling panel uses
     /// the remaining height. Uses exactly the drawing geometry below.
+    #[cfg(test)]
     pub fn minimum_height(&self, ui: &egui::Ui, view: &CompareView) -> f32 {
-        let g = GridGeometry::measure(ui, view, &self.options, &FontId::monospace(14.0));
+        let g = GridGeometry::measure(ui, view, &self.options, ui.available_size());
         g.minimum_height(view.stacked)
+    }
+    pub fn fits(&self, ui: &egui::Ui, view: &CompareView, size: Vec2) -> bool {
+        GridGeometry::measure(ui, view, &self.options, size).fits(size, view.stacked)
     }
     pub fn draw(
         &mut self,
@@ -412,8 +422,8 @@ impl CompareGrid {
         interactive: bool,
     ) -> GridOutput {
         let before = (view.top, view.horizontal, view.selection_epoch);
-        let font = FontId::monospace(14.0);
-        let geometry = GridGeometry::measure(ui, view, &self.options, &font);
+        let (font, _, _) = self.options.font_metrics(ui);
+        let geometry = GridGeometry::measure(ui, view, &self.options, ui.available_size());
         let GridGeometry {
             width,
             body_width,
@@ -426,6 +436,7 @@ impl CompareGrid {
             line,
             header,
             title,
+            title_in_header,
             row_height,
             below,
             spacing,
@@ -434,7 +445,32 @@ impl CompareGrid {
         let height = geometry.pane_height(ui.available_height(), view.stacked);
         // Read only whole visible rows. Do not claim a row that is clipped
         // by a sibling panel or by the window being smaller than supported.
-        let visible_rows = ((height - title - header) / row_height).floor().max(0.) as u64;
+        let visible_rows = if geometry.fits(ui.available_size(), view.stacked) {
+            ((height - title - header) / row_height).floor().max(0.) as u64
+        } else {
+            0
+        };
+        if visible_rows == 0 {
+            view.visible_rows = 0;
+            self.reset();
+            ui.label(lang.text(
+                "視窗過小，請調整視窗大小",
+                "Not enough space; enlarge the window",
+            ));
+            let responses = std::array::from_fn(|side| {
+                ui.interact(
+                    Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                    grid_id(side),
+                    Sense::hover(),
+                )
+            });
+            return GridOutput {
+                responses,
+                hover: None,
+                context: None,
+                scroll_owned: [false; 2],
+            };
+        }
         let was_visible = view.cursor.is_some_and(|b| {
             b / 16 >= view.top && b / 16 < view.top.saturating_add(view.visible_rows)
         });
@@ -475,6 +511,7 @@ impl CompareGrid {
             group_gap: gap,
             unit,
             header,
+            title_in_header,
             line,
             row: row_height,
             ascii: self.options.ascii,
@@ -553,7 +590,11 @@ impl CompareGrid {
             l.offset = view.horizontal;
             l
         });
-        if interactive && self.drag.is_none() && responses.iter().any(Response::hovered) {
+        if crate::grid::wheel_owned(
+            ui,
+            &mut self.wheel_owner,
+            interactive && self.drag.is_none() && responses.iter().any(Response::hovered),
+        ) {
             if delta.y.abs() > 0.01 {
                 scroll_owned[1] = true;
                 let n = if delta.y.abs() < line {
@@ -585,12 +626,23 @@ impl CompareGrid {
         for l in &mut layouts {
             l.offset = view.horizontal;
         }
+        let title_rects = std::array::from_fn::<_, 2, _>(|side| {
+            let end = if title_in_header {
+                Pos2::new(
+                    (panes[side].left() + left).min(panes[side].right()),
+                    panes[side].top() + header / 2.,
+                )
+            } else {
+                Pos2::new(panes[side].right(), layouts[side].rect.top())
+            };
+            Rect::from_min_max(panes[side].min, end)
+        });
         let titles: [Response; 2] = std::array::from_fn(|side| {
-            let rect = Rect::from_min_max(
-                panes[side].min,
-                Pos2::new(panes[side].right(), layouts[side].rect.top()),
-            );
-            ui.interact(rect, grid_id(side).with("side"), Sense::click())
+            ui.interact(
+                title_rects[side],
+                grid_id(side).with("side"),
+                Sense::click(),
+            )
         });
         // Both vertical bars write the shared u64 top row.
         let bars = layouts.map(|l| {
@@ -639,12 +691,33 @@ impl CompareGrid {
         // require the admitted primary gesture for a pointer proposal.
         let mut proposed = view.horizontal;
         let slider = (max_x > 0.).then(|| {
-            ui.add_enabled(
-                interactive,
-                egui::Slider::new(&mut proposed, 0.0..=max_x)
-                    .show_value(false)
-                    .text(lang.text("水平", "Horizontal")),
-            )
+            let label = lang.text("水平", "Horizontal");
+            if geometry.controls < GridGeometry::CONTROLS {
+                // In the final compact fallback this is a scrollbar, not
+                // another data row. Its accessible name and hover hint remain.
+                ui.scope(|ui| {
+                    ui.style_mut()
+                        .text_styles
+                        .insert(egui::TextStyle::Body, FontId::proportional(10.));
+                    ui.spacing_mut().interact_size.y = 14.;
+                    let r = ui.add_enabled(
+                        interactive,
+                        egui::Slider::new(&mut proposed, 0.0..=max_x).show_value(false),
+                    );
+                    r.widget_info(|| {
+                        egui::WidgetInfo::slider(interactive, f64::from(proposed), label)
+                    });
+                    r.on_hover_text(label)
+                })
+                .inner
+            } else {
+                ui.add_enabled(
+                    interactive,
+                    egui::Slider::new(&mut proposed, 0.0..=max_x)
+                        .show_value(false)
+                        .text(label),
+                )
+            }
         });
         let clip = ui.clip_rect();
         let owns_point = |r: &Response, p: Pos2| {
@@ -792,6 +865,7 @@ impl CompareGrid {
                                     view.location_epoch[side] =
                                         view.location_epoch[side].wrapping_add(1);
                                 }
+                                view.reveal_column = false;
                                 responses[side].request_focus();
                                 break;
                             }
@@ -856,6 +930,7 @@ impl CompareGrid {
                                 {
                                     view.set_side(side);
                                     view.choose_group(byte);
+                                    view.reveal_column = false;
                                 } else {
                                     self.update_drag(view, layouts[side], pos, time, false);
                                 }
@@ -906,6 +981,7 @@ impl CompareGrid {
                                             view.location_epoch[side].wrapping_add(1);
                                     }
                                 }
+                                view.reveal_column = false;
                                 context = Some(GridContext {
                                     side,
                                     hit,
@@ -981,27 +1057,6 @@ impl CompareGrid {
                 2.,
                 visuals.widgets.inactive.fg_stroke.color,
             );
-            let label = format!(
-                "{}{}  {}",
-                if side == 0 { "A" } else { "B" },
-                if side == view.side {
-                    lang.text(" · 作用側", " · Active")
-                } else {
-                    ""
-                },
-                view.labels[side]
-            );
-            let label_painter = ui.painter().with_clip_rect(Rect::from_min_max(
-                panes[side].min,
-                Pos2::new(panes[side].right(), layouts[side].rect.top()),
-            ));
-            label_painter.text(
-                Pos2::new(panes[side].left() + 4., panes[side].top() + title / 2.),
-                Align2::LEFT_CENTER,
-                label,
-                FontId::proportional(13.),
-                visuals.text_color(),
-            );
             if side == view.side {
                 ui.painter().rect_stroke(
                     panes[side],
@@ -1063,6 +1118,27 @@ impl CompareGrid {
                 &values,
             );
         }
+        for side in 0..2 {
+            let label = format!(
+                "{}{}  {}",
+                if side == 0 { "A" } else { "B" },
+                if side == view.side {
+                    lang.text(" · 作用側", " · Active")
+                } else {
+                    ""
+                },
+                view.labels[side]
+            );
+            let label_painter = ui.painter().with_clip_rect(title_rects[side]);
+            label_painter.text(
+                Pos2::new(title_rects[side].left() + 4., title_rects[side].center().y),
+                Align2::LEFT_CENTER,
+                &label,
+                FontId::proportional(13.),
+                visuals.text_color(),
+            );
+            titles[side].clone().on_hover_text(label);
+        }
         if before != (view.top, view.horizontal, view.selection_epoch) {
             ui.ctx().request_repaint();
         }
@@ -1089,6 +1165,7 @@ struct GridGeometry {
     line: f32,
     header: f32,
     title: f32,
+    title_in_header: bool,
     row_height: f32,
     below: bool,
     spacing: f32,
@@ -1097,14 +1174,14 @@ struct GridGeometry {
 impl GridGeometry {
     // Keep room for the optional horizontal slider and sibling spacing.
     const CONTROLS: f32 = 24.;
-    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, font: &FontId) -> Self {
-        let cw = ui.fonts_mut(|f| f.glyph_width(font, '0')).max(7.0);
+    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, size: Vec2) -> Self {
+        let (_, cw, font_height) = options.font_metrics(ui);
         let unit = view.unit.bytes();
         let digits = format!("{:X}", view.union_bounds().end().saturating_sub(1) / unit)
             .len()
             .max(8);
         let left = (digits as f32 + 2.) * cw + 6.;
-        let available = ui.available_width();
+        let available = size.x;
         let spacing = 6.;
         let width = if view.stacked {
             available
@@ -1114,7 +1191,7 @@ impl GridGeometry {
         .max(1.);
         // On a short window even a wide stacked pane needs compact padding
         // so the ASCII can remain beside HEX instead of using a second row.
-        // The 14pt data font is retained; short windows use compact row metrics for readability.
+        // Short windows retain the selected data font and use compact row metrics for readability.
         let compact = width < 500. || ui.ctx().content_rect().height() <= 500.;
         let cell = cw * 2. + if compact { 1. } else { 6. };
         let ascii_cell = cw + 1.;
@@ -1123,17 +1200,20 @@ impl GridGeometry {
         let body_width = (width - 18.).max(1.);
         let below = options.ascii && left + hex_width + 8. + 16. * ascii_cell > body_width;
         let short = ui.ctx().content_rect().height() <= 500.;
-        let line = if short { 18. } else { 20. };
+        let line = (f32::from(options.data_size)
+            + if short { 4. } else { 6. }
+            + [-2., 0., 5.][usize::from(options.spacing.min(2))])
+        .max(font_height);
         let header = if options.columns {
             if unit > 1 && options.sub_columns {
-                if short { 32. } else { 35. }
+                line * 1.75
             } else {
-                if short { 18. } else { 20. }
+                line
             }
         } else {
             0.
         };
-        let title = if short { 18. } else { 20. };
+        let title = line;
         let row_height = if below { line * 2. } else { line };
         let data_width = if options.ascii && !below {
             hex_width + 8. + 16. * ascii_cell
@@ -1145,7 +1225,7 @@ impl GridGeometry {
         } else {
             0.
         };
-        Self {
+        let mut geometry = Self {
             width,
             body_width,
             left,
@@ -1157,11 +1237,55 @@ impl GridGeometry {
             line,
             header,
             title,
+            title_in_header: false,
             row_height,
             below,
             spacing,
             controls,
+        };
+        // A large-font comparison can be shorter than two full panes.
+        // Reclaim title/header padding first, retaining the selected fonts
+        // and data row spacing. Only if two complete rows still cannot fit
+        // use the same synchronized horizontal scroll for ASCII and HEX.
+        let available_height = size.y;
+        if short
+            && (options.data_size > 14
+                || egui::TextStyle::Body.resolve(ui.style()).size > 14.
+                || options.spacing > 1)
+            && geometry.minimum_height(view.stacked) > available_height
+        {
+            let title_line = ui.fonts_mut(|f| f.row_height(&FontId::proportional(13.))) + 2.;
+            geometry.title = geometry.title.min(title_line);
+            if options.columns {
+                geometry.header = if unit > 1 && options.sub_columns {
+                    font_height * 2.
+                } else {
+                    font_height
+                };
+            }
+            if geometry.below && geometry.minimum_height(view.stacked) > available_height {
+                geometry.below = false;
+                geometry.row_height = line;
+                geometry.controls = Self::CONTROLS;
+            }
+            if geometry.minimum_height(view.stacked) > available_height
+                && options.columns
+                && unit > 1
+                && options.sub_columns
+            {
+                // Two header lines already exist. The left column can hold
+                // the pane name on the first and Address on the second.
+                geometry.title = 0.;
+                geometry.title_in_header = true;
+            }
+            if view.stacked && geometry.minimum_height(view.stacked) > available_height {
+                geometry.spacing = 2.;
+                if geometry.controls > 0. {
+                    geometry.controls = 18.;
+                }
+            }
         }
+        geometry
     }
     fn minimum_height(self, stacked: bool) -> f32 {
         let pane = self.title + self.header + self.row_height;
@@ -1171,6 +1295,11 @@ impl GridGeometry {
             } else {
                 pane
             }
+    }
+    fn fits(self, size: Vec2, stacked: bool) -> bool {
+        size.x > 0.
+            && self.body_width - self.left >= self.cell
+            && size.y >= self.minimum_height(stacked)
     }
     fn pane_height(self, available: f32, stacked: bool) -> f32 {
         if stacked {
@@ -1191,6 +1320,7 @@ struct Layout {
     group_gap: f32,
     unit: u64,
     header: f32,
+    title_in_header: bool,
     line: f32,
     row: f32,
     ascii: bool,
@@ -1336,8 +1466,10 @@ fn paint(
             Pos2::new(
                 l.rect.left() + 3.,
                 l.rect.top()
-                    + if l.unit > 1 && options.sub_columns {
-                        l.header * 0.285714
+                    + if l.title_in_header {
+                        l.header * 0.75
+                    } else if l.unit > 1 && options.sub_columns {
+                        l.header * 0.25
                     } else {
                         l.header / 2.
                     },
@@ -1355,7 +1487,7 @@ fn paint(
                         x + l.cell / 2.,
                         l.rect.top()
                             + if l.unit > 1 && options.sub_columns {
-                                l.header * 0.285714
+                                l.header * 0.25
                             } else {
                                 l.header / 2.
                             },
@@ -1368,7 +1500,7 @@ fn paint(
             }
             if l.unit > 1 && options.sub_columns {
                 data.text(
-                    Pos2::new(x + l.cell / 2., l.rect.top() + l.header * 0.714286),
+                    Pos2::new(x + l.cell / 2., l.rect.top() + l.header * 0.75),
                     Align2::CENTER_CENTER,
                     format!("{col:X}"),
                     font.clone(),
@@ -1382,7 +1514,7 @@ fn paint(
                     l.ascii_x(0),
                     l.rect.top()
                         + if l.unit > 1 && options.sub_columns {
-                            l.header * 0.285714
+                            l.header * 0.25
                         } else {
                             l.header / 2.
                         },
@@ -1721,6 +1853,33 @@ mod tests {
             assert!(v.top > 0, "scrolling second pane advances both panes");
         }
     }
+    #[test]
+    fn geometry_fit_rejects_one_point_less_than_complete_cell_or_row() {
+        let ctx = egui::Context::default();
+        crate::app::configure_fonts(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 440.))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut view = CompareView::new([r(0, 64); 2]);
+                view.stacked = true;
+                view.unit = AddressUnit::FourBytes;
+                let grid = CompareGrid::default();
+                let size = Vec2::new(200., 400.);
+                let g = GridGeometry::measure(ui, &view, &grid.options, size);
+                let width = g.left + g.cell + 18.;
+                let exact = GridGeometry::measure(ui, &view, &grid.options, Vec2::new(width, 400.));
+                let height = exact.minimum_height(true);
+                assert!(grid.fits(ui, &view, Vec2::new(width, height)));
+                assert!(!grid.fits(ui, &view, Vec2::new(width - 1., height)));
+                assert!(!grid.fits(ui, &view, Vec2::new(width, height - 1.)));
+            },
+        );
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn viewport_budget_matches_actual_complete_rows_and_recovers() {
         use egui::RawInput;

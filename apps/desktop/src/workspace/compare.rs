@@ -798,27 +798,30 @@ impl Workspace {
         let id = old.as_ref().map_or_else(|| self.next_id(), |c| c.page_id);
         let returning = old.as_ref().and_then(|c| c.return_to);
         let mut c = CompareState::new(id, pair, keys, returning);
-        if let Some(old) = old {
+        c.view.unit = self.default_unit;
+        c.view.stacked = self.default_stacked;
+        c.list_open = self.default_list.unwrap_or(true);
+        if let Some(old) = old
+            && (old.pair.ids == pair.ids || old.pair.ids == [pair.ids[1], pair.ids[0]])
+        {
             c.list_open = old.list_open;
-            if old.pair.ids == pair.ids || old.pair.ids == [pair.ids[1], pair.ids[0]] {
-                c.view.unit = old.view.unit;
-                c.view.stacked = old.view.stacked;
-                c.view.horizontal = old.view.horizontal;
-                let side = old.view.side;
-                let j = usize::from(old.pair.ids[side] == pair.ids[1]);
-                c.view.side = j;
-                let cursor = old.view.cursor.and_then(|v| {
-                    if old.pair.ids == pair.ids {
-                        old.keys[side]
-                            .original(v)
-                            .and_then(|p| p.checked_add(keys[j].base))
-                    } else {
-                        Some(v)
-                    }
-                });
-                if let Some(v) = cursor {
-                    c.view.position_at(v);
+            c.view.unit = old.view.unit;
+            c.view.stacked = old.view.stacked;
+            c.view.horizontal = old.view.horizontal;
+            let side = old.view.side;
+            let j = usize::from(old.pair.ids[side] == pair.ids[1]);
+            c.view.side = j;
+            let cursor = old.view.cursor.and_then(|v| {
+                if old.pair.ids == pair.ids {
+                    old.keys[side]
+                        .original(v)
+                        .and_then(|p| p.checked_add(keys[j].base))
+                } else {
+                    Some(v)
                 }
+            });
+            if let Some(v) = cursor {
+                c.view.position_at(v);
             }
         }
         self.comparison = Some(c);

@@ -49,7 +49,7 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 | Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
 | Portable | `config/state.json` beside the executable or external image |
 
-**View → Reset window layout** restores the normal window (1060 × 640 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
+**View → Reset window layout** restores the normal window (1920 × 1080 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
 
 Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
 
@@ -72,14 +72,27 @@ UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
 order. Chinese locales use Traditional Chinese. Other or unavailable locales
 use English. A missing translation falls back to the complete English message.
 
-Choose **View → Language** (檢視 → 語言) and select **System**, **繁體中文** or
-**English**. The radio button marks your preference. All tabs update immediately.
-System returns to the language detected at launch. This choice lasts for this
-session only. Restart to use the current system language. Native picker controls
-and OS error details may use the OS language. Close any dialog before switching.
+Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor and
+comparison preferences. **View → Language**, theme and display options
+open the same settings window. System uses the language detected at launch;
+explicit language/theme choices remain after restart when saved. Interface
+font size and data font size are independent. **Apply** saves the complete
+set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
+restores the last applied values. Reset page and Reset all change the draft
+only. New documents and new comparisons use the applied defaults; existing
+documents and the current comparison keep their own unit and arrangement.
 
-Persistent preferences, the settings shortcut
-`Ctrl+,` and built-in help are unavailable.
+The toolbar uses line icons with localized hover names and shortcut hints.
+Use **View → Toolbar** to hide or show it; the selection is remembered.
+The main menu and shortcuts remain available when the toolbar is hidden,
+including **View → Address unit** for the active document. Settings and
+window layout are stored separately in `settings.json` and `state.json`
+in the active personal or portable configuration directory. If settings
+cannot be saved, the window reports the error; where safe, **Use for this
+session** applies values without claiming a persistent save. Native picker
+controls and OS details may still use the operating system language.
+
+Built-in help is unavailable.
 
 ## Development
 

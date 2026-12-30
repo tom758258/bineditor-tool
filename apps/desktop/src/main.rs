@@ -19,7 +19,10 @@ fn main() -> ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
-            .with_inner_size([layout.state.width.min(1060.), layout.state.height.min(640.)]),
+            .with_inner_size([
+                layout.state.width.min(1920.),
+                layout.state.height.min(1080.),
+            ]),
         renderer: eframe::Renderer::Wgpu,
         // Keep repeat and read errors observable for grid shortcuts.
         clipboard_shortcuts: false,

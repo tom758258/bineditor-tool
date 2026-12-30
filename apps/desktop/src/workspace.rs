@@ -898,6 +898,9 @@ impl UnseenTransferError {
 #[derive(Default)]
 pub(crate) struct Workspace {
     pub dirs: [Option<PathBuf>; 4],
+    pub default_unit: bineditor_tool_core::AddressUnit,
+    pub default_stacked: bool,
+    pub default_list: Option<bool>,
     pub bad_dir: bool,
     pub state_root: Option<PathBuf>,
     pub output: export::Output,
@@ -1355,6 +1358,7 @@ impl Workspace {
                 Ok(None) => {
                     let id = self.next_id();
                     let mut tab = Tab::new(id, *doc);
+                    tab.position.unit = self.default_unit;
                     tab.requested_read_only = request.options.read_only;
                     self.tabs.push(tab);
                     self.remember(0, &request.path);

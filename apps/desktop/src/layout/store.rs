@@ -110,12 +110,12 @@ fn read(path: &Path) -> Result<Option<Image>> {
     Ok(Some(Image { id, bytes }))
 }
 
-enum Data {
+enum Data<T> {
     Missing,
     Broken,
-    Current(State, bool),
+    Current(T, bool),
 }
-fn decode(image: &Option<Image>) -> Result<Data> {
+fn decode<T: Stored>(image: &Option<Image>) -> Result<Data<T>> {
     let Some(image) = image else {
         return Ok(Data::Missing);
     };
@@ -145,25 +145,13 @@ fn decode(image: &Option<Image>) -> Result<Data> {
         }
         return Ok(Data::Broken);
     }
-    let mut s = State::default();
     let mut bad = false;
     let mut v = serde_json::Map::new();
     for (key, raw) in fields {
         if key == "schema_version" {
             continue;
         }
-        if !KEYS.contains(&key.as_str())
-            && !matches!(
-                key.as_str(),
-                "width"
-                    | "height"
-                    | "maximized"
-                    | "outer_px"
-                    | "inspector"
-                    | "inspector_width"
-                    | "difference_height"
-            )
-        {
+        if !T::allowed(&key) {
             bad = true;
             continue;
         }
@@ -174,84 +162,128 @@ fn decode(image: &Option<Image>) -> Result<Data> {
             Err(_) => bad = true,
         }
     }
-    macro_rules! field {
-        ($name:literal,$out:expr,$convert:expr) => {
-            if let Some(value) = v.get($name) {
-                if let Some(x) = ($convert)(value) {
-                    $out = x;
-                } else {
-                    bad = true;
-                }
-            }
-        };
-    }
-    let number = |min: f32| {
-        move |v: &serde_json::Value| {
-            v.as_f64()
-                .map(|x| x as f32)
-                .filter(|x| *x >= min && *x <= 32768.)
-        }
-    };
-    field!("width", s.width, number(320.));
-    field!("height", s.height, number(240.));
-    field!("maximized", s.maximized, serde_json::Value::as_bool);
-    field!("inspector", s.inspector, serde_json::Value::as_bool);
-    field!("inspector_width", s.inspector_width, number(160.));
-    field!("difference_height", s.list, |v| number(60.)(v).map(Some));
-    field!("outer_px", s.pos, |v: &serde_json::Value| {
-        let a = v.as_array().filter(|a| a.len() == 2)?;
-        Some(Some([
-            i32::try_from(a[0].as_i64()?).ok()?,
-            i32::try_from(a[1].as_i64()?).ok()?,
-        ]))
-    });
-    for (slot, key) in s.dirs.iter_mut().zip(KEYS) {
-        if let Some(value) = v.get(key) {
-            *slot = value
-                .as_str()
-                .filter(|p| !p.contains('\0'))
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute());
-            bad |= slot.is_none();
-        }
-    }
-    Ok(Data::Current(s, bad))
-}
-fn encode(s: &State) -> Result<Vec<u8>> {
-    let mut v = serde_json::json!({"schema_version":1,"width":s.width,"height":s.height,"maximized":s.maximized,"inspector":s.inspector,"inspector_width":s.inspector_width});
-    if let Some(pos) = s.pos {
-        v["outer_px"] = pos.into();
-    }
-    if let Some(h) = s.list {
-        v["difference_height"] = h.into();
-    }
-    for (dir, key) in s.dirs.iter().zip(KEYS) {
-        if let Some(path) = dir.as_ref().and_then(|p| p.to_str()) {
-            v[key] = path.into();
-        }
-    }
-    let bytes = serde_json::to_vec_pretty(&v).map_err(|_| Write)?;
-    if bytes.len() as u64 > LIMIT {
-        return Err(Write);
-    }
-    Ok(bytes)
+    let (state, invalid) = T::decode(v);
+    Ok(Data::Current(state, bad || invalid))
 }
 
-pub(super) struct Store {
+pub(super) trait Stored: Default + Clone {
+    const MAIN: &'static str;
+    const BACKUP: &'static str;
+    fn allowed(key: &str) -> bool;
+    fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool);
+    fn encode(&self) -> Result<Vec<u8>>;
+}
+
+impl Stored for State {
+    const MAIN: &'static str = MAIN;
+    const BACKUP: &'static str = BACKUP;
+    fn allowed(key: &str) -> bool {
+        KEYS.contains(&key)
+            || matches!(
+                key,
+                "width"
+                    | "height"
+                    | "maximized"
+                    | "outer_px"
+                    | "inspector"
+                    | "inspector_width"
+                    | "difference_height"
+                    | "settings_category"
+                    | "toolbar"
+            )
+    }
+    fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool) {
+        let mut s = State::default();
+        let mut bad = false;
+        macro_rules! field {
+            ($name:literal,$out:expr,$convert:expr) => {
+                if let Some(value) = v.get($name) {
+                    if let Some(x) = ($convert)(value) {
+                        $out = x;
+                    } else {
+                        bad = true;
+                    }
+                }
+            };
+        }
+        let number = |min: f32| {
+            move |v: &serde_json::Value| {
+                v.as_f64()
+                    .map(|x| x as f32)
+                    .filter(|x| *x >= min && *x <= 32768.)
+            }
+        };
+        field!("width", s.width, number(320.));
+        field!("height", s.height, number(240.));
+        field!("maximized", s.maximized, serde_json::Value::as_bool);
+        field!("inspector", s.inspector, serde_json::Value::as_bool);
+        field!("inspector_width", s.inspector_width, number(160.));
+        field!("difference_height", s.list, |v| number(60.)(v).map(Some));
+        field!("outer_px", s.pos, |v: &serde_json::Value| {
+            let a = v.as_array().filter(|a| a.len() == 2)?;
+            Some(Some([
+                i32::try_from(a[0].as_i64()?).ok()?,
+                i32::try_from(a[1].as_i64()?).ok()?,
+            ]))
+        });
+        for (slot, key) in s.dirs.iter_mut().zip(KEYS) {
+            if let Some(value) = v.get(key) {
+                *slot = value
+                    .as_str()
+                    .filter(|p| !p.contains('\0'))
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute());
+                bad |= slot.is_none();
+            }
+        }
+        field!(
+            "settings_category",
+            s.settings_category,
+            |v: &serde_json::Value| v.as_u64().filter(|n| *n <= 2).map(|n| n as u8)
+        );
+        field!("toolbar", s.toolbar, serde_json::Value::as_bool);
+        (s, bad)
+    }
+    fn encode(&self) -> Result<Vec<u8>> {
+        let s = self;
+        let mut v = serde_json::json!({"schema_version":1,"width":s.width,"height":s.height,"maximized":s.maximized,"inspector":s.inspector,"inspector_width":s.inspector_width});
+        if let Some(pos) = s.pos {
+            v["outer_px"] = pos.into();
+        }
+        if let Some(h) = s.list {
+            v["difference_height"] = h.into();
+        }
+        for (dir, key) in s.dirs.iter().zip(KEYS) {
+            if let Some(path) = dir.as_ref().and_then(|p| p.to_str()) {
+                v[key] = path.into();
+            }
+        }
+        v["settings_category"] = s.settings_category.into();
+        v["toolbar"] = s.toolbar.into();
+        let bytes = serde_json::to_vec_pretty(&v).map_err(|_| Write)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err(Write);
+        }
+        Ok(bytes)
+    }
+}
+
+pub(super) struct Store<T: Stored = State> {
+    marker: std::marker::PhantomData<T>,
     pub root: PathBuf,
     main: Option<Image>,
     backup: Option<Image>,
     #[cfg(test)]
     pub fault: Option<Problem>,
 }
-impl Store {
-    pub fn load(root: PathBuf) -> (Option<Self>, State, Option<Message>) {
-        let mut state = State::default();
+impl<T: Stored> Store<T> {
+    pub fn load(root: PathBuf) -> (Option<Self>, T, Option<Message>) {
+        let mut state = T::default();
         let mut notice = None;
         let result = (|| {
             check_root(&root)?;
-            let main = read(&root.join(MAIN))?;
-            let current = decode(&main)?;
+            let main = read(&root.join(T::MAIN))?;
+            let current = decode::<T>(&main)?;
             if let Data::Current(s, bad) = &current {
                 state = s.clone();
                 if *bad {
@@ -261,8 +293,8 @@ impl Store {
                     ));
                 }
             }
-            let backup = read(&root.join(BACKUP))?;
-            let previous = decode(&backup)?;
+            let backup = read(&root.join(T::BACKUP))?;
+            let previous = decode::<T>(&backup)?;
             if !matches!(current, Data::Current(..)) {
                 if let Data::Current(s, false) = previous {
                     state = s;
@@ -279,6 +311,7 @@ impl Store {
             }
             Ok(Self {
                 root,
+                marker: std::marker::PhantomData,
                 main,
                 backup,
                 #[cfg(test)]
@@ -292,10 +325,10 @@ impl Store {
     }
     fn verify(&self) -> Result<()> {
         check_root(&self.root)?;
-        for (name, expected) in [(MAIN, &self.main), (BACKUP, &self.backup)] {
+        for (name, expected) in [(T::MAIN, &self.main), (T::BACKUP, &self.backup)] {
             let now = read(&self.root.join(name))?;
             if &now != expected {
-                decode(&now)?;
+                decode::<T>(&now)?;
                 return Err(Changed);
             }
         }
@@ -316,7 +349,7 @@ impl Store {
             .as_nanos();
         let path = self
             .root
-            .join(format!("state.json.{kind}-{stamp}-{}", std::process::id()));
+            .join(format!("{}.{kind}-{stamp}-{}", T::MAIN, std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -364,17 +397,17 @@ impl Store {
             .filter(|i| i.id == tmp.id && i.bytes == bytes)
             .ok_or(Unknown)
     }
-    pub fn save(&mut self, state: &State) -> Result<()> {
+    pub fn save(&mut self, state: &T) -> Result<()> {
         self.verify()?;
         fs::create_dir_all(&self.root).map_err(|_| Access)?;
         self.verify()?;
-        let bytes = encode(state)?;
+        let bytes = state.encode()?;
         // Retrying a directory sync must not rotate the just-published state.
         if self.main.as_ref().is_some_and(|i| i.bytes == bytes) {
             return self.sync_directory();
         }
         let tmp = self.stage(&bytes, "tmp")?;
-        let current = decode(&self.main)?;
+        let current = decode::<T>(&self.main)?;
         if let Some(old) = &self.main {
             match current {
                 Data::Broken => {
@@ -384,7 +417,7 @@ impl Store {
                         .owned = false;
                 }
                 Data::Current(_, false) => {
-                    if matches!(decode(&self.backup)?, Data::Broken)
+                    if matches!(decode::<T>(&self.backup)?, Data::Broken)
                         && let Some(b) = &self.backup
                     {
                         self.stage(&b.bytes, "damaged-backup")
@@ -392,15 +425,16 @@ impl Store {
                             .owned = false;
                     }
                     let backup = self.stage(&old.bytes, "tmp")?;
-                    self.backup = Some(self.publish(backup, BACKUP, &old.bytes, Backup)?);
+                    self.backup = Some(self.publish(backup, T::BACKUP, &old.bytes, Backup)?);
                 }
                 _ => {}
             }
         }
-        self.main = Some(self.publish(tmp, MAIN, &bytes, Replace)?);
+        self.main = Some(self.publish(tmp, T::MAIN, &bytes, Replace)?);
         self.sync_directory()
     }
     fn sync_directory(&self) -> Result<()> {
+        self.guard(Cleanup)?;
         #[cfg(unix)]
         File::open(&self.root)
             .and_then(|f| f.sync_all())

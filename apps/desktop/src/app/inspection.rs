@@ -36,13 +36,13 @@ impl App {
 
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
         let l = self.ws.lang;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading(title(l));
             if ui.button("×").clicked() {
                 self.inspecting = false;
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.big_endian, false, l.text("小端", "Little endian"));
             ui.selectable_value(&mut self.big_endian, true, l.text("大端", "Big endian"));
         });

@@ -26,7 +26,25 @@ fn choose_language(h: &mut EditUi, label: &str) {
     status_click(h, items[0]);
     h.frame(vec![]);
     assert!(!egui::Popup::is_any_open(&h.ctx));
+    confirm_preferences(h);
 }
+fn confirm_preferences(h: &mut EditUi) {
+    for _ in 0..4 {h.frame(vec![]);}
+    if h.app.preferences.draft.is_some() {
+        let label=if h.app.ws.lang==Lang::Zh {"確定"}else{"OK"};
+        let out=h.frame(vec![]);
+        let pos=status_texts(&out).iter().find_map(|(text,rect,clip)| (text==label && clip.contains_rect(*rect)).then_some(rect.center())).expect("visible settings confirmation");
+        status_click(h,pos);
+        let until=std::time::Instant::now()+Duration::from_secs(5);
+        while h.app.preferences.draft.is_some() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now()<until);
+            std::thread::yield_now();
+        }
+        h.frame(vec![]);
+    }
+}
+
 #[test]
 fn language_menu_round_trip_and_escape() {
     for system in [Lang::En, Lang::Zh] {
@@ -489,6 +507,8 @@ fn language_view_preserves_grid_keyboard_owner() {
     };
     h.frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
     h.frame(vec![pointer(false), shortcut(true), shortcut(false)]);
+    assert_eq!(state(&h), saved);
+    confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
     assert_eq!(state(&h), saved);
     redo(&mut h);
@@ -508,6 +528,7 @@ fn language_view_preserves_grid_keyboard_owner() {
     assert_eq!(h.tab().cell(9), Cell::Data(0xbb));
     h.click("View");
     h.click("Light");
+    confirm_preferences(&mut h);
     undo(&mut h);
     assert_eq!(h.tab().cell(9), Cell::Data(9));
     assert_eq!(h.tab().id, id);
@@ -540,6 +561,7 @@ fn language_view_does_not_claim_unowned_input() {
     open_language(&mut h);
     h.app.ws.switch(other);
     h.click("English");
+    confirm_preferences(&mut h);
     h.frame(vec![]);
     assert_eq!(h.app.ws.lang, Lang::En);
     assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
@@ -587,6 +609,7 @@ fn language_view_cross_menu_keyboard_owner() {
     hover(&mut h, "View");
     hover_language(&mut h);
     h.click("繁體中文");
+    confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
     assert_eq!(state(&h), saved);
     h.key(Key::Y, EditUi::ctrl(), None);
@@ -598,6 +621,7 @@ fn language_view_cross_menu_keyboard_owner() {
     }
     hover_language(&mut h);
     h.click("English");
+    confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::En);
     for _ in 0..2 {
         h.typing(Key::B, "b");
@@ -606,6 +630,7 @@ fn language_view_cross_menu_keyboard_owner() {
     h.click("Edit");
     hover(&mut h, "View");
     h.click("Light");
+    confirm_preferences(&mut h);
     h.key(Key::Z, EditUi::ctrl(), None);
     // Ending a menu session must not lend its focus to the next one.
     let saved = state(&h);
@@ -620,6 +645,7 @@ fn language_view_cross_menu_keyboard_owner() {
     hover(&mut h, "View");
     hover_language(&mut h);
     h.click("繁體中文");
+    confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
     h.key(Key::Y, EditUi::ctrl(), None);
     assert!(!h.ctx.memory(|m| m.has_focus(grid::grid_id())));
@@ -659,6 +685,7 @@ fn search_field_clipboard_language_and_first_key() {
     h.frame(vec![egui::Event::PointerMoved(view)]);
     hover_language(&mut h);
     h.click("繁體中文");
+    confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
     assert!(h.app.owns_search(&h.ctx));
     h.typing(Key::F, "f");

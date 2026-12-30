@@ -5,19 +5,31 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Vec2,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GridOptions {
     pub lines: bool,
+    pub data_size: u8,
+    pub spacing: u8,
     pub ascii: bool,
     pub hover: bool,
     pub current_row: bool,
     pub columns: bool,
     pub sub_columns: bool,
 }
+impl GridOptions {
+    pub(crate) fn font_metrics(&self, ui: &egui::Ui) -> (FontId, f32, f32) {
+        let font = FontId::monospace(f32::from(self.data_size));
+        let (width, height) =
+            ui.fonts_mut(|f| (f.glyph_width(&font, '0').max(7.), f.row_height(&font)));
+        (font, width, height)
+    }
+}
 impl Default for GridOptions {
     fn default() -> Self {
         Self {
             lines: true,
+            data_size: 14,
+            spacing: 1,
             ascii: true,
             hover: true,
             current_row: true,
@@ -26,9 +38,30 @@ impl Default for GridOptions {
         }
     }
 }
+/// egui smooth wheel deltas can outlive the frame in which the actual
+/// wheel event occurred. Do not adopt that tail when the pointer moves
+/// from a menu or auxiliary panel onto a data grid.
+pub(crate) fn wheel_owned(ui: &egui::Ui, retained: &mut bool, eligible: bool) -> bool {
+    let (fresh, press) = ui.input(|i| {
+        (
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. })),
+            i.pointer.any_pressed(),
+        )
+    });
+    if !eligible || press && !fresh {
+        *retained = false;
+    } else if fresh {
+        *retained = true;
+    }
+    *retained
+}
+
 #[derive(Default)]
 pub(crate) struct GridState {
     dragging: bool,
+    wheel_owner: bool,
     last_scroll: f64,
     drag_col: u64,
     pub hover: Option<u64>,
@@ -41,6 +74,7 @@ pub(crate) struct GridState {
 impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
+        self.wheel_owner = false;
         self.hover = None;
         self.context_byte = None;
         self.context_anchor = None;
@@ -161,8 +195,7 @@ pub(crate) fn draw(
     focus: bool,
 ) -> (Response, u64) {
     let previous = (tab.position.selection, tab.position.top, state.hover);
-    let font = FontId::monospace(14.0);
-    let char_width = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(7.0);
+    let (font, char_width, font_height) = options.font_metrics(ui);
     let unit = tab.position.unit.bytes();
     let digits = format!("{:X}", tab.position.bounds.end().saturating_sub(1) / unit)
         .len()
@@ -171,12 +204,13 @@ pub(crate) fn draw(
     let cell = char_width * 2.0 + 6.0;
     let ascii_cell = char_width + 3.0;
     let group_gap = 3.0;
-    let line = 24.0;
+    let line = (f32::from(options.data_size) + [6., 10., 15.][usize::from(options.spacing.min(2))])
+        .max(font_height);
     let header = if options.columns {
         if unit > 1 && options.sub_columns {
-            42.0
+            line * 1.75
         } else {
-            23.0
+            line - 1.
         }
     } else {
         0.0
@@ -266,8 +300,13 @@ pub(crate) fn draw(
         state.dragging = false;
         state.secondary = None;
     }
+    let wheel = wheel_owned(
+        ui,
+        &mut state.wheel_owner,
+        interactive && focused && response.hovered() && !state.dragging,
+    );
     if interactive && focused {
-        if response.hovered() && !state.dragging {
+        if wheel {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 let amount = if scroll.abs() < line {

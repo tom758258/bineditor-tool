@@ -361,9 +361,17 @@ struct Picker {
 }
 
 mod compare;
+mod compare_layout;
+mod settings;
+mod toolbar;
+use toolbar::Icon;
 mod search;
 pub(crate) struct App {
     layout: crate::layout::Layout,
+    preferences: crate::layout::preferences::Settings,
+    shown_preferences: crate::layout::preferences::Preferences,
+    settings_close_requested: bool,
+    settings_focus: Option<(Option<DocumentId>, Id)>,
     show_checksum: bool,
     pending_checksum: Option<crate::workspace::checksum::Request>,
     inspecting: bool,
@@ -455,14 +463,39 @@ impl App {
         app.inspecting = layout.state.inspector;
         app.ws.dirs = layout.state.dirs.clone();
         app.ws.state_root = layout.root.clone();
+        app.preferences = crate::layout::preferences::Settings::load(layout.root.clone());
+        if let Some(err) = app.preferences.error.clone() {
+            app.ws.record_failure(err);
+        }
         app.layout = layout;
         app.system_language = Lang::detect(sys_locale::get_locale().as_deref());
-        app.ws.set_language(app.system_language);
+        let effective = app.preferences.applied.clone();
+        app.preference = effective.language;
+        app.ws
+            .set_language(effective.language.resolve(app.system_language));
+        app.theme = effective.theme;
+        #[cfg(target_os = "linux")]
+        app.system_theme
+            .update(ctx, app.theme, app.theme != ThemePreference::System);
+        #[cfg(not(target_os = "linux"))]
+        ctx.set_theme(app.theme);
+        ctx.all_styles_mut(|style| {
+            for (kind, font) in &mut style.text_styles {
+                if *kind != egui::TextStyle::Monospace {
+                    font.size = f32::from(effective.interface_size);
+                }
+            }
+        });
+        app.shown_preferences.interface_size = 0;
         app
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
             layout: Default::default(),
+            preferences: Default::default(),
+            shown_preferences: Default::default(),
+            settings_close_requested: false,
+            settings_focus: None,
             show_checksum: false,
             pending_checksum: None,
             inspecting: false,
@@ -507,7 +540,8 @@ impl App {
         }
     }
     fn modal(&self) -> bool {
-        self.ws.array_modal()
+        self.preferences.draft.is_some()
+            || self.ws.array_modal()
             || self.output_modal()
             || self
                 .comparison_ui
@@ -702,7 +736,9 @@ impl App {
                 if !self.settings_available() {
                     return;
                 }
-                self.new_dialog = Some(NewDialog::default());
+                let mut dialog = NewDialog::default();
+                dialog.unit = self.preferences.applied.unit;
+                self.new_dialog = Some(dialog);
                 self.grid.reset();
             }
             Command::ToggleMode => {
@@ -845,6 +881,42 @@ impl App {
                     _ => {}
                 }
             }
+        }
+        if self.preferences.draft.is_some() {
+            if !self.ime
+                && !egui::Popup::is_any_open(ctx)
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                if self.preferences.reset_confirm {
+                    self.preferences.reset_confirm = false;
+                } else {
+                    self.preferences.cancel();
+                }
+            }
+            return;
+        }
+        if !self.modal()
+            && !self.ime
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| {
+                i.focused
+                    && i.events.iter().any(|e| {
+                        matches!(e,
+                egui::Event::Key { key: Key::Comma, modifiers, pressed: true, repeat:false, .. }
+                if modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd)
+                    })
+            })
+            && !events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+            && ctx.memory(|m| {
+                m.focused().is_none_or(|id| {
+                    id == grid::grid_id()
+                        || id == crate::compare_grid::grid_id(0)
+                        || id == crate::compare_grid::grid_id(1)
+                })
+            })
+        {
+            self.open_preferences(ctx);
+            return;
         }
         if self.ws.comparison_active()
             && (self.ime
@@ -1589,6 +1661,22 @@ impl App {
             self.compare_gesture(),
         )
     }
+    fn scrollable_menu_button(
+        ui: &mut egui::Ui,
+        title: &str,
+        contents: impl FnOnce(&mut egui::Ui),
+    ) -> egui::InnerResponse<Option<()>> {
+        ui.menu_button(title, |ui| {
+            // Keep tall menus reachable at large UI fonts and short heights.
+            let max_height = (ui.ctx().content_rect().height() - 50.).max(60.);
+            egui::ScrollArea::vertical()
+                .id_salt("menu-scroll")
+                .min_scrolled_height(0.)
+                .max_height(max_height)
+                .auto_shrink([true, true])
+                .show(ui, contents);
+        })
+    }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let lang = self.ws.lang;
         let mut command = None;
@@ -1637,7 +1725,7 @@ impl App {
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-                let file = ui.menu_button(lang.text("檔案", "File"), |ui| {
+                let file = Self::scrollable_menu_button(ui, lang.text("檔案", "File"), |ui| {
                     let save = self.ws.active.and_then(|id| self.ws.save_key(id));
                     for (mode, label) in [
                         (
@@ -1778,7 +1866,7 @@ impl App {
                         }
                     }
                 });
-                let edit = ui.menu_button(lang.text("編輯", "Edit"), |ui| {
+                let edit = Self::scrollable_menu_button(ui, lang.text("編輯", "Edit"), |ui| {
                     for (i, c) in [(5, Command::Range), (6, Command::All)] {
                         if target_item(ui, comparing, selection, command_labels(lang)[i], c)
                             .clicked()
@@ -1877,52 +1965,82 @@ impl App {
                         }
                     }
                 });
-                let search_menu = ui.menu_button(lang.text("搜尋", "Search"), |ui| {
-                    if comparing && let Some(c) = self.ws.comparison() {
-                        ui.label(format!(
-                            "{} · {}",
-                            if c.view.side == 0 { "A" } else { "B" },
-                            c.view.labels[c.view.side]
-                        ));
-                    }
-                    for (label, c) in search::commands(lang) {
+                let search_menu =
+                    Self::scrollable_menu_button(ui, lang.text("搜尋", "Search"), |ui| {
+                        if comparing && let Some(c) = self.ws.comparison() {
+                            ui.label(format!(
+                                "{} · {}",
+                                if c.view.side == 0 { "A" } else { "B" },
+                                c.view.labels[c.view.side]
+                            ));
+                        }
+                        for (label, c) in search::commands(lang) {
+                            if target_item(
+                                ui,
+                                comparing,
+                                searchable
+                                    && (c != Command::Replace || self.ws.edit_target().is_some()),
+                                label,
+                                c,
+                            )
+                            .on_disabled_hover_text(no_source)
+                            .clicked()
+                            {
+                                command = Some(c);
+                                ui.close()
+                            }
+                        }
                         if target_item(
                             ui,
                             comparing,
-                            searchable
-                                && (c != Command::Replace || self.ws.edit_target().is_some()),
-                            label,
-                            c,
+                            selection,
+                            command_labels(lang)[4],
+                            Command::Jump,
                         )
-                        .on_disabled_hover_text(no_source)
                         .clicked()
                         {
-                            command = Some(c);
+                            command = Some(Command::Jump);
                             ui.close()
                         }
-                    }
-                    if target_item(
-                        ui,
-                        comparing,
-                        selection,
-                        command_labels(lang)[4],
-                        Command::Jump,
-                    )
-                    .clicked()
-                    {
-                        command = Some(Command::Jump);
-                        ui.close()
-                    }
-                });
+                    });
                 ui.menu_button(lang.text("比較", "Compare"), |ui| {
                     for (label, c, enabled) in self.compare_commands(lang) {
-                        if target_item(ui, true, enabled, label, c).clicked() {
+                        let response = if c == Command::CompareList {
+                            let open = self.ws.comparison().is_some_and(|c| c.list_open);
+                            let r = ui
+                                .push_id(("difference-list-menu", command_scope), |ui| {
+                                    ui.add_enabled(enabled, egui::Button::new(label).selected(open))
+                                })
+                                .inner;
+                            if open
+                                && self
+                                    .comparison_ui
+                                    .dock_plan
+                                    .is_some_and(|p| p.shared.is_some())
+                            {
+                                r.on_hover_text(
+                                    lang.text("可在右欄切換", "Switch in the right panel"),
+                                )
+                            } else {
+                                r
+                            }
+                        } else {
+                            target_item(ui, true, enabled, label, c)
+                        };
+                        if response.clicked() {
                             command = Some(c);
-                            ui.close()
+                            ui.close();
                         }
                     }
                 });
-                let tools = ui.menu_button(lang.text("工具", "Tools"), |ui| {
+                let tools = Self::scrollable_menu_button(ui, lang.text("工具", "Tools"), |ui| {
+                    if ui
+                        .button(lang.text("設定 (Ctrl+,)", "Settings (Ctrl+,)"))
+                        .clicked()
+                    {
+                        self.open_preferences(ui.ctx());
+                        ui.close();
+                    }
                     let target = self
                         .ws
                         .active_tab()
@@ -1974,7 +2092,7 @@ impl App {
                         ui.close();
                     }
                 });
-                let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
+                let view = Self::scrollable_menu_button(ui, lang.text("檢視", "View"), |ui| {
                     ui.label(self.layout.mode(lang));
                     if ui
                         .button(lang.text("重設視窗配置", "Reset window layout"))
@@ -1984,25 +2102,74 @@ impl App {
                         self.layout.reset(ui.ctx());
                         ui.close();
                     }
+                    let inspector = ui.checkbox(&mut self.inspecting, inspection::title(lang));
+                    let inspector = if self.inspecting
+                        && comparing
+                        && self
+                            .comparison_ui
+                            .dock_plan
+                            .is_some_and(|p| p.shared.is_some())
+                    {
+                        inspector
+                            .on_hover_text(lang.text("可在右欄切換", "Switch in the right panel"))
+                    } else {
+                        inspector
+                    };
+                    if inspector.clicked() {
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui
-                        .checkbox(&mut self.inspecting, inspection::title(lang))
+                        .checkbox(
+                            &mut self.layout.state.toolbar,
+                            lang.text("工具列", "Toolbar"),
+                        )
                         .clicked()
                     {
                         ui.close();
                     }
-                    ui.separator();
-                    for (value, label) in [
-                        &mut self.view.lines,
-                        &mut self.view.ascii,
-                        &mut self.view.hover,
-                        &mut self.view.current_row,
-                        &mut self.view.columns,
-                        &mut self.view.sub_columns,
+                    if let Some(t) = self.ws.active_tab_mut() {
+                        ui.menu_button(lang.text("顯示單位", "Address unit"), |ui| {
+                            for (unit, label) in unit_options(lang) {
+                                if ui
+                                    .selectable_label(t.position.unit == unit, label)
+                                    .clicked()
+                                {
+                                    t.set_address_unit(unit);
+                                    self.focus_grid = true;
+                                    self.grid.draft = None;
+                                    self.grid.broke_edit = true;
+                                    ui.close();
+                                }
+                            }
+                        });
+                    }
+                    for (index, (value, label)) in [
+                        self.view.lines,
+                        self.view.ascii,
+                        self.view.hover,
+                        self.view.current_row,
+                        self.view.columns,
+                        self.view.sub_columns,
                     ]
                     .into_iter()
                     .zip(grid_labels(lang))
+                    .enumerate()
                     {
-                        ui.checkbox(value, label);
+                        let mut chosen = value;
+                        if ui.checkbox(&mut chosen, label).clicked() {
+                            let p = self.open_preferences(ui.ctx());
+                            match index {
+                                0 => p.grid.lines = chosen,
+                                1 => p.grid.ascii = chosen,
+                                2 => p.grid.hover = chosen,
+                                3 => p.grid.current_row = chosen,
+                                4 => p.grid.columns = chosen,
+                                _ => p.grid.sub_columns = chosen,
+                            }
+                            self.layout.state.settings_category = 1;
+                            ui.close();
+                        }
                     }
                     ui.separator();
                     ui.menu_button(lang.text("語言", "Language"), |ui| {
@@ -2012,19 +2179,27 @@ impl App {
                             (Preference::Fixed(Lang::En), "English"),
                         ] {
                             if ui.radio(self.preference == choice, label).clicked() {
-                                self.next_preference = Some(choice);
+                                if self.preference != choice {
+                                    self.open_preferences(ui.ctx()).language = choice;
+                                    self.layout.state.settings_category = 0;
+                                } else {
+                                    self.next_preference = Some(choice);
+                                }
                                 ui.close_kind(egui::UiKind::Menu);
                             }
                         }
-                        ui.separator();
-                        ui.label(lang.text(
-                            "僅本次使用，重新啟動後跟隨系統",
-                            "For this session only. Restart to use the system language.",
-                        ));
                     });
                     ui.separator();
                     for (theme, label) in theme_options(lang) {
-                        ui.selectable_value(&mut self.theme, theme, label);
+                        if ui.selectable_label(self.theme == theme, label).clicked() {
+                            if theme != self.theme {
+                                self.open_preferences(ui.ctx()).theme = theme;
+                                self.layout.state.settings_category = 0;
+                            } else {
+                                self.next_preference = Some(self.preference);
+                            }
+                            ui.close();
+                        }
                     }
                 });
                 // Clicking any title releases grid focus later in this frame.
@@ -2055,187 +2230,259 @@ impl App {
                 }
             })
         });
-        ui.add_enabled_ui(enabled, |ui| {
-            if comparing && ui.ctx().content_rect().height() <= 500. && ui.max_rect().width() < 800.
-            {
-                ui.style_mut()
-                    .text_styles
-                    .insert(egui::TextStyle::Button, egui::FontId::proportional(12.));
-                ui.spacing_mut().button_padding = egui::vec2(2., 1.);
-                ui.spacing_mut().item_spacing = egui::vec2(4., 2.);
-                ui.spacing_mut().interact_size.y = 18.;
-            }
-            ui.horizontal_wrapped(|ui| {
-                if comparing {
-                    if let Some(c) = self.compare_toolbar(ui) {
-                        command = Some(c);
-                    }
-                    return;
-                }
-                if ui
-                    .push_id(("ordinary-comparison", command_scope), |ui| {
-                        ui.button(lang.text("比較", "Compare"))
-                            .on_hover_text("Ctrl+M")
-                    })
-                    .inner
-                    .clicked()
+        if self.layout.state.toolbar {
+            ui.add_enabled_ui(enabled, |ui| {
+                if comparing
+                    && ui.ctx().content_rect().height() <= 500.
+                    && ui.max_rect().width() < 800.
                 {
-                    command = Some(Command::ComparePick);
+                    ui.style_mut()
+                        .text_styles
+                        .insert(egui::TextStyle::Button, egui::FontId::proportional(12.));
+                    ui.spacing_mut().button_padding = egui::vec2(2., 1.);
+                    ui.spacing_mut().item_spacing = egui::vec2(4., 2.);
+                    ui.spacing_mut().interact_size.y = 18.;
                 }
-                if ui
-                    .add_enabled(settings, egui::Button::new(lang.text("新增", "New")))
-                    .on_hover_text("Ctrl+N")
-                    .on_disabled_hover_text(settings_hint)
-                    .clicked()
-                {
-                    command = Some(Command::New);
-                }
-                let save = self.ws.active.and_then(|id| self.ws.save_key(id));
-                if ui
-                    .push_id(("save", command_scope, save), |ui| {
-                        ui.add_enabled(save.is_some(), egui::Button::new(lang.text("儲存", "Save")))
-                    })
-                    .inner
-                    .on_hover_text("Ctrl+S")
-                    .clicked()
-                    && let Some(k) = save
-                {
-                    command = Some(Command::Save(k.id, SaveMode::Normal))
-                }
-                if ui
-                    .button(lang.text("開啟", "Open"))
-                    .on_hover_text(command_labels(lang)[0])
-                    .clicked()
-                {
-                    command = Some(Command::Open(false))
-                }
-                if ui
-                    .add_enabled(
-                        searchable,
-                        egui::Button::new(lang.text("搜尋 HEX", "Find HEX")),
-                    )
-                    .on_hover_text("Ctrl+F")
-                    .on_disabled_hover_text(no_source)
-                    .clicked()
-                {
-                    command = Some(Command::Find)
-                }
-                if ui
-                    .add_enabled(selection, egui::Button::new(lang.text("跳至", "Go to")))
-                    .on_hover_text(command_labels(lang)[4])
-                    .clicked()
-                {
-                    command = Some(Command::Jump)
-                }
-                for (label, c) in [
-                    (lang.text("復原", "Undo"), Command::Undo),
-                    (lang.text("重做", "Redo"), Command::Redo),
-                ] {
-                    let (available, hint) = self.history_action(c == Command::Redo);
-                    let undo = c == Command::Undo;
-                    let draft_press =
-                        undo && draft_at_press.is_some_and(|id| Some(id) == self.ws.active);
-                    // A draft-only Undo stays enabled for this gesture even
-                    // after the generic pointer cancellation clears the draft.
-                    let draft_gesture = undo
-                        && self
-                            .undo_draft_press
-                            .is_some_and(|id| Some(id) == self.ws.active);
-                    let response = ui
-                        .add_enabled(
-                            available || draft_press || draft_gesture,
-                            egui::Button::new(label),
-                        )
-                        .on_hover_text(&hint)
-                        .on_disabled_hover_text(&hint);
-                    let pointer_click = response.clicked_by(egui::PointerButton::Primary);
-                    if draft_press && (response.is_pointer_button_down_on() || pointer_click) {
-                        self.undo_draft_press = draft_at_press;
-                    }
-                    if response.clicked() {
-                        // Keyboard/accessibility activation is not the pending
-                        // pointer gesture and must not consume its intent.
-                        if undo && pointer_click && self.undo_draft_press.take().is_some() {
-                            self.cancel_edit();
-                            self.focus_grid = true;
-                            ui.ctx().request_repaint();
-                        } else {
+                ui.horizontal_wrapped(|ui| {
+                    if comparing {
+                        if let Some(c) = self.compare_toolbar(ui) {
                             command = Some(c);
                         }
+                        return;
                     }
-                }
-                if ui
-                    .add_enabled(
-                        editable && settings && selection,
-                        egui::Button::new(lang.text("重複寫入", "Repeat")),
+                    if toolbar::button(
+                        ui,
+                        settings,
+                        Icon::New,
+                        lang.text("新增", "New"),
+                        "Ctrl+N",
+                        settings_hint,
+                        false,
                     )
-                    .on_hover_text("Ctrl+R")
-                    .on_disabled_hover_text(if !settings {
-                        settings_hint
-                    } else {
-                        self.edit_disabled_hint(true)
-                    })
                     .clicked()
-                {
-                    command = Some(Command::Repeat(EditKind::Overwrite));
-                }
-                if let Some(t) = self.ws.active_tab() {
-                    let label = if t.mode == EditMode::Insert {
-                        lang.text("插入", "Insert")
-                    } else {
-                        lang.text("覆寫", "Overwrite")
-                    };
-                    // Both mode labels occupy the same width, including
-                    // fractional scaling near a toolbar wrap boundary.
-                    let font = egui::TextStyle::Button.resolve(ui.style());
-                    let width = ui.fonts_mut(|f| {
-                        [lang.text("覆寫", "Overwrite"), lang.text("插入", "Insert")]
-                            .iter()
-                            .map(|text| {
-                                f.layout_no_wrap((*text).into(), font.clone(), egui::Color32::WHITE)
-                                    .size()
-                                    .x
-                            })
-                            .fold(0.0, f32::max)
-                    }) + 2.0 * ui.spacing().button_padding.x;
-                    let button = egui::Button::new(label)
-                        .wrap_mode(egui::TextWrapMode::Extend)
-                        .min_size(egui::vec2(width, 0.0));
+                    {
+                        command = Some(Command::New);
+                    }
+                    if toolbar::button(
+                        ui,
+                        true,
+                        Icon::Open,
+                        lang.text("開啟", "Open"),
+                        "Ctrl+O",
+                        "",
+                        false,
+                    )
+                    .clicked()
+                    {
+                        command = Some(Command::Open(false));
+                    }
+                    let save = self.ws.active.and_then(|id| self.ws.save_key(id));
                     if ui
-                        .add_enabled(editable, button)
-                        .on_hover_text("Insert")
-                        .on_disabled_hover_text(self.edit_disabled_hint(false))
+                        .push_id(("save", command_scope, save), |ui| {
+                            toolbar::button(
+                                ui,
+                                save.is_some(),
+                                Icon::Save,
+                                lang.text("儲存", "Save"),
+                                "Ctrl+S",
+                                lang.text("目前沒有可儲存的文件", "No document can be saved"),
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                        && let Some(k) = save
+                    {
+                        command = Some(Command::Save(k.id, SaveMode::Normal));
+                    }
+                    ui.separator();
+                    for (label, c) in [
+                        (lang.text("復原", "Undo"), Command::Undo),
+                        (lang.text("重做", "Redo"), Command::Redo),
+                    ] {
+                        let (available, hint) = self.history_action(c == Command::Redo);
+                        let undo = c == Command::Undo;
+                        let draft_press =
+                            undo && draft_at_press.is_some_and(|id| Some(id) == self.ws.active);
+                        // A draft-only Undo stays enabled for this gesture even
+                        // after the generic pointer cancellation clears the draft.
+                        let draft_gesture = undo
+                            && self
+                                .undo_draft_press
+                                .is_some_and(|id| Some(id) == self.ws.active);
+                        let response = ui
+                            .push_id((command_scope, label), |ui| {
+                                toolbar::button(
+                                    ui,
+                                    available || draft_press || draft_gesture,
+                                    if undo { Icon::Undo } else { Icon::Redo },
+                                    label,
+                                    if undo {
+                                        "Ctrl+Z"
+                                    } else {
+                                        "Ctrl+Y / Ctrl+Shift+Z"
+                                    },
+                                    toolbar::Hint::Always(&hint),
+                                    false,
+                                )
+                            })
+                            .inner;
+                        let pointer_click = response.clicked_by(egui::PointerButton::Primary);
+                        if draft_press && (response.is_pointer_button_down_on() || pointer_click) {
+                            self.undo_draft_press = draft_at_press;
+                        }
+                        if response.clicked() {
+                            // Keyboard/accessibility activation is not the pending
+                            // pointer gesture and must not consume its intent.
+                            if undo && pointer_click && self.undo_draft_press.take().is_some() {
+                                self.cancel_edit();
+                                self.focus_grid = true;
+                                ui.ctx().request_repaint();
+                            } else {
+                                command = Some(c);
+                            }
+                        }
+                    }
+                    ui.separator();
+                    if ui
+                        .push_id((command_scope, "find"), |ui| {
+                            toolbar::button(
+                                ui,
+                                searchable,
+                                Icon::Find,
+                                lang.text("搜尋 HEX", "Find HEX"),
+                                "Ctrl+F",
+                                no_source,
+                                false,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
-                        command = Some(Command::ToggleMode);
+                        command = Some(Command::Find);
                     }
-                }
-                if let Some(t) = self.ws.active_tab_mut() {
-                    egui::ComboBox::from_id_salt("address-unit")
-                        .selected_text(
-                            unit_options(lang)
+                    if ui
+                        .push_id((command_scope, "go"), |ui| {
+                            toolbar::button(
+                                ui,
+                                selection,
+                                Icon::Go,
+                                lang.text("跳至", "Go to"),
+                                "Ctrl+G",
+                                no_source,
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        command = Some(Command::Jump);
+                    }
+                    ui.separator();
+                    if ui
+                        .push_id((command_scope, "repeat"), |ui| {
+                            toolbar::button(
+                                ui,
+                                editable && settings && selection,
+                                Icon::Repeat,
+                                lang.text("重複寫入", "Repeat"),
+                                "Ctrl+R",
+                                if !settings {
+                                    settings_hint
+                                } else {
+                                    self.edit_disabled_hint(true)
+                                },
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        command = Some(Command::Repeat(EditKind::Overwrite));
+                    }
+                    if ui
+                        .push_id(("ordinary-comparison", command_scope), |ui| {
+                            toolbar::button(
+                                ui,
+                                true,
+                                Icon::Compare,
+                                lang.text("比較", "Compare"),
+                                "Ctrl+M",
+                                "",
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        command = Some(Command::ComparePick);
+                    }
+                    ui.separator();
+                    if let Some(t) = self.ws.active_tab() {
+                        let label = if t.mode == EditMode::Insert {
+                            lang.text("插入", "Insert")
+                        } else {
+                            lang.text("覆寫", "Overwrite")
+                        };
+                        // Both mode labels occupy the same width, including
+                        // fractional scaling near a toolbar wrap boundary.
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let width = ui.fonts_mut(|f| {
+                            [lang.text("覆寫", "Overwrite"), lang.text("插入", "Insert")]
                                 .iter()
-                                .find(|(u, _)| *u == t.position.unit)
-                                .unwrap()
-                                .1,
-                        )
-                        .show_ui(ui, |ui| {
-                            for (unit, label) in unit_options(lang) {
-                                if ui
-                                    .selectable_label(t.position.unit == unit, label)
-                                    .clicked()
-                                {
-                                    t.set_address_unit(unit);
-                                    ui.close();
-                                    self.focus_grid = true;
-                                    self.grid.draft = None;
-                                    self.grid.broke_edit = true;
+                                .map(|text| {
+                                    f.layout_no_wrap(
+                                        (*text).into(),
+                                        font.clone(),
+                                        egui::Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x
+                                })
+                                .fold(0.0, f32::max)
+                        }) + 2.0 * ui.spacing().button_padding.x;
+                        let button = egui::Button::new(label)
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(egui::vec2(width, 0.0));
+                        if ui
+                            .push_id((command_scope, "mode"), |ui| {
+                                ui.add_enabled(editable, button)
+                            })
+                            .inner
+                            .on_hover_text("Insert")
+                            .on_disabled_hover_text(self.edit_disabled_hint(false))
+                            .clicked()
+                        {
+                            command = Some(Command::ToggleMode);
+                        }
+                    }
+                    if let Some(t) = self.ws.active_tab_mut() {
+                        egui::ComboBox::from_id_salt(("address-unit", command_scope))
+                            .selected_text(
+                                unit_options(lang)
+                                    .iter()
+                                    .find(|(u, _)| *u == t.position.unit)
+                                    .unwrap()
+                                    .1,
+                            )
+                            .show_ui(ui, |ui| {
+                                for (unit, label) in unit_options(lang) {
+                                    if ui
+                                        .selectable_label(t.position.unit == unit, label)
+                                        .clicked()
+                                    {
+                                        t.set_address_unit(unit);
+                                        ui.close();
+                                        self.focus_grid = true;
+                                        self.grid.draft = None;
+                                        self.grid.broke_edit = true;
+                                    }
                                 }
-                            }
-                        });
-                }
-            })
-        });
+                            });
+                    }
+                })
+            });
+        }
         if let Some(c) = command
             && self.compare_pointer_allowed()
         {
@@ -3460,6 +3707,10 @@ impl App {
             )))
             .collapsible(false)
             .default_width(360.)
+            .default_pos(egui::pos2(
+                (ctx.content_rect().right() - 580.).max(12.),
+                (ctx.content_rect().bottom() - 240.).max(60.),
+            ))
             .show(ctx, |ui| {
                 if let Some(e) = &self.pending_error {
                     let target = match self.pending_dialog.as_ref() {
@@ -3631,8 +3882,50 @@ impl App {
             });
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
-        let lang = self.ws.lang;
         let ctx = ui.ctx().clone();
+        let settings_was_busy = self.preferences.busy();
+        self.preferences.poll(&ctx);
+        self.restore_settings_focus(&ctx);
+        let mut effective = self.preferences.preview().clone();
+        if !matches!(effective.interface_size, 12 | 14 | 16 | 18) {
+            effective.interface_size = self.preferences.applied.interface_size;
+        }
+        if !matches!(effective.data_size, 12 | 14 | 16 | 18 | 20) {
+            effective.data_size = self.preferences.applied.data_size;
+        }
+        if effective.spacing > 2 {
+            effective.spacing = self.preferences.applied.spacing;
+        }
+
+        if self.shown_preferences != effective {
+            let old_theme = self.theme;
+            self.preference = effective.language;
+            self.ws
+                .set_language(effective.language.resolve(self.system_language));
+            self.theme = effective.theme;
+            self.view = effective.grid.clone();
+            self.view.data_size = effective.data_size;
+            self.view.spacing = effective.spacing;
+            #[cfg(target_os = "linux")]
+            self.system_theme
+                .update(&ctx, self.theme, old_theme != self.theme);
+            #[cfg(not(target_os = "linux"))]
+            if self.theme != old_theme {
+                ctx.set_theme(self.theme);
+            }
+            ctx.all_styles_mut(|style| {
+                for (kind, font) in &mut style.text_styles {
+                    if *kind != egui::TextStyle::Monospace {
+                        font.size = f32::from(effective.interface_size);
+                    }
+                }
+            });
+            self.shown_preferences = effective.clone();
+        }
+        self.ws.default_unit = self.preferences.applied.unit;
+        self.ws.default_stacked = self.preferences.applied.stacked;
+        self.ws.default_list = Some(self.preferences.applied.list);
+        let lang = self.ws.lang;
         self.begin_comparison_frame();
         self.layout.state.dirs.clone_from(&self.ws.dirs);
         self.layout.state.inspector = self.inspecting;
@@ -3642,9 +3935,39 @@ impl App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        if ctx.input(|i| i.viewport().close_requested())
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested && self.preferences.draft.is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if settings_was_busy {
+                // A completed worker is still the owner of this close request.
+                // Decide from its collected result, not from the post-poll busy flag.
+                self.settings_close_requested = true;
+            } else if !self.preferences.apply_failed
+                && !self.preferences.sync_pending
+                && !self.preferences.uncertain
+            {
+                self.preferences.cancel();
+                self.settings_close_requested = true;
+            }
+        }
+        if self.settings_close_requested
+            && !self.preferences.busy()
+            && self.preferences.draft.is_some()
+        {
+            if self.preferences.apply_failed
+                || self.preferences.sync_pending
+                || self.preferences.uncertain
+            {
+                self.settings_close_requested = false;
+            } else {
+                self.preferences.cancel();
+            }
+        }
+        if (close_requested || self.settings_close_requested)
+            && self.preferences.draft.is_none()
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
+            self.settings_close_requested = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.ws.array_modal() {
                 self.ws.cancel_array();
@@ -3783,7 +4106,9 @@ impl App {
             ctx.set_theme(self.theme)
         }
         self.ws.check_visible(false, &ctx);
-        self.external_panel(ui);
+        ui.add_enabled_ui(self.preferences.draft.is_none(), |ui| {
+            self.external_panel(ui)
+        });
         let narrow = ui.available_width() < 900.0;
         // Reserve a stable status region before drawing the grid. Render it
         // after input so coordinates and values come from the same frame.
@@ -3795,6 +4120,7 @@ impl App {
         } else {
             128.
         };
+        let height = height + f32::from(effective.interface_size.saturating_sub(14)) * 3.;
         let mut status_ui = egui::Panel::bottom("status")
             .exact_size(height)
             .resizable(false)
@@ -3847,13 +4173,12 @@ impl App {
         let mut command = None;
         let mut rows = 1;
         // Reserve the panel first, then paint from the selection accepted by this frame.
-        let panel = self.inspecting.then(|| {
+        let panel = (self.inspecting && !self.ws.comparison_active()).then(|| {
             let max = (ui.available_width() - 180.).max(160.);
+            let actual = self.layout.state.inspector_width.clamp(160., max);
             let panel = egui::Panel::right(("inspector", self.layout.epoch))
-                .default_size(self.layout.state.inspector_width.min(max))
-                .max_size(max)
-                .min_size(160.)
-                .resizable(true)
+                .exact_size(actual)
+                .resizable(false)
                 .show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     ui.allocate_space(rect.size());
@@ -3861,9 +4186,22 @@ impl App {
                     panel.set_clip_rect(rect);
                     panel
                 });
-            let width = panel.response.rect.width();
-            if width < max || self.layout.state.inspector_width <= max {
-                self.layout.state.inspector_width = width.max(160.);
+            if let Some(width) = compare_layout::resize(
+                ui,
+                panel.response.rect,
+                true,
+                ui.scope_id().with((
+                    "ordinary-inspector-resize",
+                    self.layout.epoch,
+                    panel.response.rect.right().to_bits(),
+                    panel.response.rect.bottom().to_bits(),
+                )),
+                interactive,
+            ) {
+                let width = width.clamp(160., max);
+                if (width - actual).abs() > 0.01 {
+                    self.layout.state.inspector_width = width;
+                }
             }
             panel.inner
         });
@@ -3976,10 +4314,14 @@ impl App {
             });
         }
         status_ui.spacing_mut().item_spacing.y = 1.0;
-        self.progress_status(&mut status_ui);
+        status_ui.add_enabled_ui(self.preferences.draft.is_none(), |ui| {
+            self.progress_status(ui)
+        });
         // Compact readable text throughout the status body; actions retain
         // their normal control size.
-        status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.0));
+        status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(f32::from(
+            effective.interface_size.saturating_sub(2),
+        )));
         if !self.ws.comparison_active()
             && self.ws.active_tab().is_some_and(|t| {
                 t.editable() && t.format == Format::IntelHex && t.mode == EditMode::Insert
@@ -4047,6 +4389,8 @@ impl App {
             .show(&ctx, |ui| self.output_status(ui, true));
         }
         self.pending_edit_window(&ctx);
+        self.settings_window(&ctx);
+        self.restore_settings_focus(&ctx);
         self.acknowledge_status(&ctx, status_rows);
         // Finish acknowledging the old layout before changing its byte offsets.
         let view_selected = self.next_preference.is_some() || self.theme != previous;
@@ -4083,7 +4427,10 @@ impl App {
         }
         self.collect_edit_completion();
         if active_before != self.ws.active {
-            self.focus_grid = true;
+            if self.preferences.draft.is_some() {
+                self.settings_focus = None;
+            }
+            self.focus_grid = self.preferences.draft.is_none();
             self.grid.reset();
         } else if version_before
             != self
@@ -4152,6 +4499,10 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    thread_local! { static TOOLBAR_TARGETS: std::cell::RefCell<Vec<(String, egui::Rect, egui::Rect)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    pub(super) fn toolbar_target(label: &str, rect: egui::Rect, clip: egui::Rect) {
+        TOOLBAR_TARGETS.with(|targets| targets.borrow_mut().push((label.to_owned(), rect, clip)));
+    }
     #[test]
     fn window_state_exit_retry_or_leave() {
         for retry in [true, false] {
@@ -5409,6 +5760,20 @@ mod tests {
         for shape in &out.shapes {
             collect(&shape.shape, label, &mut matches);
         }
+        TOOLBAR_TARGETS.with(|targets| {
+            for (_, rect, _) in targets
+                .borrow()
+                .iter()
+                .filter(|(name, rect, clip)| name == label && clip.contains_rect(*rect))
+            {
+                let pos = rect.center();
+                let index = matches
+                    .iter()
+                    .position(|p| p.y > pos.y)
+                    .unwrap_or(matches.len());
+                matches.insert(index, pos);
+            }
+        });
         matches
     }
     fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
@@ -5425,16 +5790,20 @@ mod tests {
         fn new() -> Self {
             let ctx = egui::Context::default();
             configure_fonts(&ctx);
-            let app = App::empty(&ctx);
+            let temp = crate::workspace::tests::Temp::new();
+            let mut app = App::empty(&ctx);
+            app.preferences =
+                crate::layout::preferences::Settings::load(Some(temp.0.join("preferences")));
             Self {
                 ctx,
                 app,
                 time: 0.,
                 screen: egui::vec2(1000., 700.),
-                temp: crate::workspace::tests::Temp::new(),
+                temp,
             }
         }
         fn frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            TOOLBAR_TARGETS.with(|targets| targets.borrow_mut().clear());
             self.frame_with_focus(events, true)
         }
         fn frame_with_focus(
@@ -5442,6 +5811,7 @@ mod tests {
             events: Vec<egui::Event>,
             focused: bool,
         ) -> egui::FullOutput {
+            TOOLBAR_TARGETS.with(|targets| targets.borrow_mut().clear());
             self.time += 0.04;
             let mut out = self.ctx.run_ui(
                 egui::RawInput {
@@ -5620,6 +5990,7 @@ mod tests {
     include!("app/status_review_tests.rs");
     include!("app/transfer_tests.rs");
     include!("app/language_tests.rs");
+    include!("app/settings_tests.rs");
     #[test]
     fn actual_comparison_pair_readonly_keys_and_return() {
         let mut h = EditUi::new();
@@ -6880,9 +7251,15 @@ mod tests {
         // the regular editor. Neither a close nor A→B→A can revive the old
         // press on the ordinary Compare button.
         let press = |h: &mut EditUi| {
-            let pos = find_texts(&h.frame(vec![]), "Compare")
-                .into_iter()
-                .max_by(|a, b| a.y.total_cmp(&b.y))
+            h.frame(vec![]);
+            let pos = TOOLBAR_TARGETS
+                .with(|targets| {
+                    targets
+                        .borrow()
+                        .iter()
+                        .find(|(name, r, clip)| name == "Compare" && clip.contains_rect(*r))
+                        .map(|(_, r, _)| r.center())
+                })
                 .expect("ordinary Compare toolbar");
             h.frame(vec![
                 egui::Event::PointerMoved(pos),
@@ -9994,6 +10371,17 @@ let mono=FontId::monospace(14.0);
             for s in &out.shapes {
                 inner(&s.shape, s.clip_rect.intersect(screen), label, &mut found);
             }
+            TOOLBAR_TARGETS.with(|targets| {
+                found.extend(
+                    targets
+                        .borrow()
+                        .iter()
+                        .filter(|(name, r, clip)| {
+                            name == label && clip.intersect(screen).contains_rect(*r)
+                        })
+                        .map(|(_, r, _)| *r),
+                )
+            });
             found
         }
         let mut h = EditUi::new();
