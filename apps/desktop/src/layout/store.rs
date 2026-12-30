@@ -155,6 +155,25 @@ fn decode<T: Stored>(image: &Option<Image>) -> Result<Data<T>> {
             bad = true;
             continue;
         }
+        // Recent records are independent; a single undecodable JSON value
+        // (e.g. an out-of-range number) must not discard otherwise valid rows.
+        if key == "recent"
+            && T::MAIN == MAIN
+            && let Ok(rows) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+        {
+            let rows = rows
+                .into_iter()
+                .map(|row| match serde_json::from_str(row.get()) {
+                    Ok(row) => row,
+                    Err(_) => {
+                        bad = true;
+                        serde_json::Value::Null
+                    }
+                })
+                .collect::<Vec<_>>();
+            v.insert(key, serde_json::Value::Array(rows));
+            continue;
+        }
         match serde_json::from_str(raw.get()) {
             Ok(value) => {
                 v.insert(key, value);
@@ -172,6 +191,12 @@ pub(super) trait Stored: Default + Clone {
     fn allowed(key: &str) -> bool;
     fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool);
     fn encode(&self) -> Result<Vec<u8>>;
+    fn recovered(&mut self) -> Message {
+        msg!(
+            "主檔損壞或不存在，已讀取備份",
+            "Main file missing or damaged. Loaded backup."
+        )
+    }
 }
 
 impl Stored for State {
@@ -190,6 +215,7 @@ impl Stored for State {
                     | "difference_height"
                     | "settings_category"
                     | "toolbar"
+                    | "recent"
             )
     }
     fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool) {
@@ -242,7 +268,47 @@ impl Stored for State {
             |v: &serde_json::Value| v.as_u64().filter(|n| *n <= 3).map(|n| n as u8)
         );
         field!("toolbar", s.toolbar, serde_json::Value::as_bool);
+        if let Some(raw) = v.get("recent") {
+            if let Some(items) = raw.as_array() {
+                for item in items {
+                    let parse = || {
+                        let path = item.get("path")?.as_str()?;
+                        let path = (!path.contains('\0')).then(|| PathBuf::from(path))?;
+                        if !path.is_absolute() || path.file_name().is_none() {
+                            return None;
+                        }
+                        let format = match item.get("format")?.as_str()? {
+                            "bin" => bineditor_tool_core::Format::Binary,
+                            "hex" => bineditor_tool_core::Format::IntelHex,
+                            _ => return None,
+                        };
+                        Some(Recent {
+                            path,
+                            format,
+                            read_only: item.get("read_only")?.as_bool()?,
+                        })
+                    };
+                    if let Some(entry) = parse()
+                        && s.recent.len() < 10
+                        && !s.recent.iter().any(|e| e.path == entry.path)
+                    {
+                        s.recent.push(entry);
+                    } else {
+                        bad = true;
+                    }
+                }
+            } else {
+                bad = true;
+            }
+        }
         (s, bad)
+    }
+    fn recovered(&mut self) -> Message {
+        self.recent.clear();
+        msg!(
+            "已從備份恢復視窗狀態，最近清單已留空",
+            "Recovered window state from backup. Recent files left empty."
+        )
     }
     fn encode(&self) -> Result<Vec<u8>> {
         let s = self;
@@ -260,6 +326,10 @@ impl Stored for State {
         }
         v["settings_category"] = s.settings_category.into();
         v["toolbar"] = s.toolbar.into();
+        let recent: Option<Vec<_>> = s.recent.iter().map(|e| {
+            Some(serde_json::json!({"path":e.path.to_str()?, "format":match e.format { bineditor_tool_core::Format::Binary => "bin", bineditor_tool_core::Format::IntelHex => "hex" }, "read_only":e.read_only}))
+        }).collect();
+        v["recent"] = recent.ok_or(Write)?.into();
         let bytes = serde_json::to_vec_pretty(&v).map_err(|_| Write)?;
         if bytes.len() as u64 > LIMIT {
             return Err(Write);
@@ -298,10 +368,7 @@ impl<T: Stored> Store<T> {
             if !matches!(current, Data::Current(..)) {
                 if let Data::Current(s, false) = previous {
                     state = s;
-                    notice = Some(msg!(
-                        "主檔損壞或不存在，已讀取備份",
-                        "Main file missing or damaged. Loaded backup."
-                    ));
+                    notice = Some(state.recovered());
                 } else if main.is_some() || backup.is_some() {
                     notice = Some(msg!(
                         "無有效狀態，已用預設值",
@@ -452,5 +519,49 @@ impl Drop for Temporary {
         if self.owned && identity(&self.path) == Ok(self.id) {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod recent_tests {
+    use super::*;
+    use crate::workspace::tests::Temp;
+    use bineditor_tool_core::Format;
+    #[test]
+    fn recent_fields_validate_per_entry_and_recovery_does_not_resurrect() {
+        let t = Temp::new();
+        let path = t.0.join("sample.otp");
+        let good = serde_json::json!({"path":path,"format":"hex","read_only":false});
+        let value = serde_json::json!({"width":1050,"recent":[good.clone(),{"path":"relative","format":"bin","read_only":false},good.clone(),{"path":path,"format":"auto","read_only":true},{"path":path,"format":"bin","read_only":"false"}]});
+        let (state, bad) = State::decode(value.as_object().unwrap().clone());
+        assert!(bad);
+        assert_eq!(state.width, 1050.);
+        assert_eq!(state.recent.len(), 1);
+        assert_eq!(state.recent[0].format, Format::IntelHex);
+        assert!(!state.recent[0].read_only);
+        let bytes = state.encode().unwrap();
+        fs::write(t.0.join(BACKUP), &bytes).unwrap();
+        fs::write(t.0.join(MAIN), b"broken").unwrap();
+        let (store, restored, notice) = Store::<State>::load(t.0.clone());
+        assert!(store.is_some());
+        assert_eq!(restored.width, 1050.);
+        assert!(restored.recent.is_empty());
+        assert!(notice.is_some());
+        assert_eq!(fs::read(t.0.join(MAIN)).unwrap(), b"broken");
+        assert_eq!(fs::read(t.0.join(BACKUP)).unwrap(), bytes);
+    }
+    #[test]
+    fn recent_list_caps_at_ten_and_leaves_old_schema_default() {
+        let t = Temp::new();
+        let items:Vec<_>=(0..12).map(|n|serde_json::json!({"path":t.0.join(format!("{n}.bin")),"format":"bin","read_only":true})).collect();
+        let mut map = serde_json::Map::new();
+        map.insert("recent".into(), items.into());
+        let (state, bad) = State::decode(map);
+        assert!(bad);
+        assert_eq!(state.recent.len(), 10);
+        assert!(state.recent.iter().all(|e| e.read_only));
+        let (old, bad) = State::decode(serde_json::Map::new());
+        assert!(!bad);
+        assert!(old.recent.is_empty());
     }
 }
