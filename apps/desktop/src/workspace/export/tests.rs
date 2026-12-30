@@ -306,3 +306,173 @@ fn output_diagnostics_distinguish_pure_cancellation_and_final_check_failure() {
     assert!(mixed.get(Lang::Zh).contains("作業失敗"));
     assert!(mixed.get(Lang::Zh).contains("SourceChanged"));
 }
+
+#[test]
+fn bookmark_path_adoption_follows_actual_save_and_reopen() {
+    let (mut w, c, t) = setup();
+    let id = w.active.unwrap();
+    let a = t.0.join("A.bin");
+    let b = t.0.join("B.bin");
+    w.bookmarks.set(id, None, 2, Some("source mark".into()));
+    w.bookmarks
+        .set(id, Some(&b), 1, Some("destination mark".into()));
+    let save_to = |w: &mut Workspace, path: &Path| {
+        let k = w.save_key(id).unwrap();
+        w.plan_save(k, Some(path.to_owned()), &c);
+        finish(w, &c);
+        let p = w.output.saves.ready.take().expect("save preview");
+        w.send_save(p, &c);
+        finish(w, &c);
+        assert_eq!(w.active_tab().unwrap().path.as_deref(), Some(path));
+        assert_eq!(fs::read(path).unwrap(), [1, 2, 3, 4]);
+    };
+    save_to(&mut w, &a);
+    assert!(w.bookmarks.marks(id, None).is_none());
+    assert_eq!(w.bookmarks.marks(id, Some(&a)).unwrap()[&2], "source mark");
+    #[cfg(unix)]
+    {
+        let alias = t.0.join("alias.bin");
+        fs::hard_link(&a, &alias).unwrap();
+        let count = w.tabs.len();
+        w.launch_open(OpenRequest::new(alias.clone(), OpenOptions::default()), &c);
+        finish(&mut w, &c);
+        assert_eq!(w.tabs.len(), count);
+        assert_eq!(w.active_tab().unwrap().path.as_deref(), Some(a.as_path()));
+        assert!(w.bookmarks.marks(id, Some(&alias)).is_none());
+    }
+    save_to(&mut w, &b);
+    assert_eq!(
+        w.bookmarks.marks(id, Some(&b)).unwrap()[&1],
+        "destination mark"
+    );
+    assert!(!w.bookmarks.marks(id, Some(&b)).unwrap().contains_key(&2));
+    assert_eq!(w.bookmarks.marks(id, Some(&a)).unwrap()[&2], "source mark");
+    w.request_close(Close::All);
+    finish(&mut w, &c);
+    for (path, byte) in [(&a, 2), (&b, 1)] {
+        w.launch_open(OpenRequest::new(path.clone(), OpenOptions::default()), &c);
+        finish(&mut w, &c);
+        let tab = w.active_tab().unwrap();
+        assert_eq!(tab.path.as_ref(), Some(path));
+        assert!(
+            w.bookmarks
+                .marks(tab.id, tab.path.as_deref())
+                .unwrap()
+                .contains_key(&byte)
+        );
+    }
+}
+
+#[test]
+fn bookmarks_do_not_shift_on_edits_or_undo_and_reappear_after_growth() {
+    let mut w = Workspace::default();
+    let c = egui::Context::default();
+    let t = Temp::new();
+    let original = t.0.join("fixed.bin");
+    let bytes: Vec<_> = (0..64u8).collect();
+    fs::write(&original, &bytes).unwrap();
+    w.launch_open(
+        OpenRequest::new(original.clone(), OpenOptions::default()),
+        &c,
+    );
+    finish(&mut w, &c);
+    let id = w.active.unwrap();
+    w.bookmarks
+        .set(id, Some(&original), 0x20, Some("fixed".into()));
+    let target = w.edit_target().unwrap();
+    let data = vec![0xA1, 0xA2, 0xA3];
+    let preview = w.preview(target, 0, &data, 3, EditMode::Insert).unwrap();
+    w.submit(target, &preview, data.clone(), &c).unwrap();
+    assert_eq!(w.active_tab().unwrap().cell(0x20), Cell::Data(0x1D));
+    assert_eq!(w.active_tab().unwrap().cell(0x23), Cell::Data(0x20));
+    assert_eq!(
+        w.bookmarks.marks(id, Some(&original)).unwrap()[&0x20],
+        "fixed"
+    );
+    let key = w.save_key(id).unwrap();
+    w.plan_save(key, None, &c);
+    finish(&mut w, &c);
+    let expected: Vec<_> = data.into_iter().chain(bytes).collect();
+    assert_eq!(fs::read(&original).unwrap(), expected);
+    w.request_close(Close::All);
+    finish(&mut w, &c);
+    w.launch_open(
+        OpenRequest::new(original.clone(), OpenOptions::default()),
+        &c,
+    );
+    finish(&mut w, &c);
+    let id = w.active.unwrap();
+    assert_eq!(w.active_tab().unwrap().cell(0x20), Cell::Data(0x1D));
+    let target = w.edit_target().unwrap();
+    let request = EditRequest::Crop { target: 32 };
+    let preview = w.resize_preview(target, request).unwrap();
+    w.submit_resize(target, &preview, request, &c).unwrap();
+    assert!(!w.active_tab().unwrap().position.contains(0x20));
+    assert_eq!(
+        w.bookmarks.marks(id, Some(&original)).unwrap()[&0x20],
+        "fixed"
+    );
+    w.history_move_with_context(false, &c);
+    assert!(w.active_tab().unwrap().position.contains(0x20));
+    assert_eq!(
+        w.bookmarks.marks(id, Some(&original)).unwrap()[&0x20],
+        "fixed"
+    );
+    w.history_move_with_context(true, &c);
+    assert!(!w.active_tab().unwrap().position.contains(0x20));
+    assert_eq!(
+        w.bookmarks.marks(id, Some(&original)).unwrap()[&0x20],
+        "fixed"
+    );
+}
+
+#[test]
+fn bookmarks_store_paths_are_protected_through_open_save_and_export() {
+    let (mut w, c, t) = setup();
+    let root = t.0.join("settings");
+    fs::create_dir(&root).unwrap();
+    let main = root.join("bookmarks.json");
+    let backup = root.join("bookmarks.json.bak");
+    fs::write(&main, b"KEEP").unwrap();
+    w.state_root = Some(root);
+    let id = w.active.unwrap();
+    w.launch_open(
+        OpenRequest::new(
+            main.clone(),
+            OpenOptions {
+                format: FormatChoice::Explicit(Format::Binary),
+                ..Default::default()
+            },
+        ),
+        &c,
+    );
+    finish(&mut w, &c);
+    assert_eq!(w.active, Some(id));
+    assert_eq!(w.tabs.len(), 1);
+    for protected in [&main, &backup] {
+        let k = w.save_key(id).unwrap();
+        w.plan_save(k, Some(protected.clone()), &c);
+        finish(&mut w, &c);
+        assert!(w.output.saves.ready.is_none());
+        let s = spec(&w, protected);
+        w.preview_export(s, None, &c);
+        finish(&mut w, &c);
+        assert!(w.output.ready.is_none());
+    }
+    assert_eq!(fs::read(&main).unwrap(), b"KEEP");
+    assert!(!backup.exists());
+    let safe = t.0.join("bookmarks.json");
+    fs::write(&safe, [1, 2, 3]).unwrap();
+    w.launch_open(
+        OpenRequest::new(
+            safe,
+            OpenOptions {
+                format: FormatChoice::Explicit(Format::Binary),
+                ..Default::default()
+            },
+        ),
+        &c,
+    );
+    finish(&mut w, &c);
+    assert_eq!(w.tabs.len(), 2);
+}

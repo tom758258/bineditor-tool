@@ -322,6 +322,7 @@ impl Workspace {
             ));
             return false;
         };
+        let first_path = t.path.is_none();
         let d = t.doc.as_mut().unwrap();
         match h.install(d, &mut self.history) {
             disk::Adoption::Pending { reason, retry } => {
@@ -356,6 +357,10 @@ impl Workspace {
             t.external_epoch = operation_id();
             t.search.edited();
             t.refresh();
+        }
+        if first_path {
+            self.bookmarks.adopt_first(k.id, &r.destination, !rebuilt);
+            self.bookmarks.tick(ctx);
         }
         if save_as {
             self.remember(1, &r.destination);

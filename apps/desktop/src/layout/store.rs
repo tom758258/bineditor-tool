@@ -174,6 +174,60 @@ fn decode<T: Stored>(image: &Option<Image>) -> Result<Data<T>> {
             v.insert(key, serde_json::Value::Array(rows));
             continue;
         }
+        if T::MAIN == "bookmarks.json"
+            && key == "files"
+            && let Ok(rows) = serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw.get())
+        {
+            let rows = rows
+                .into_iter()
+                .map(|row| {
+                    let Ok(group) = serde_json::from_str::<Fields<'_>>(row.get()) else {
+                        bad = true;
+                        return serde_json::Value::Null;
+                    };
+                    let mut out = serde_json::Map::new();
+                    if let Some(path) = group
+                        .get("path")
+                        .and_then(|v| serde_json::from_str(v.get()).ok())
+                    {
+                        out.insert("path".into(), path);
+                    }
+                    if let Some(marks) = group.get("marks").and_then(|v| {
+                        serde_json::from_str::<Vec<&serde_json::value::RawValue>>(v.get()).ok()
+                    }) {
+                        let marks = marks
+                            .into_iter()
+                            .map(|mark| {
+                                let Ok(fields) = serde_json::from_str::<Fields<'_>>(mark.get())
+                                else {
+                                    bad = true;
+                                    return serde_json::Value::Null;
+                                };
+                                let mut item = serde_json::Map::new();
+                                for key in ["byte", "name"] {
+                                    if let Some(value) = fields.get(key) {
+                                        item.insert(
+                                            key.into(),
+                                            serde_json::from_str(value.get()).unwrap_or_else(
+                                                |_| {
+                                                    bad = true;
+                                                    serde_json::Value::Null
+                                                },
+                                            ),
+                                        );
+                                    }
+                                }
+                                serde_json::Value::Object(item)
+                            })
+                            .collect();
+                        out.insert("marks".into(), serde_json::Value::Array(marks));
+                    }
+                    serde_json::Value::Object(out)
+                })
+                .collect();
+            v.insert(key, serde_json::Value::Array(rows));
+            continue;
+        }
         match serde_json::from_str(raw.get()) {
             Ok(value) => {
                 v.insert(key, value);

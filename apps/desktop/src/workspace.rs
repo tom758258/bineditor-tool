@@ -290,6 +290,9 @@ impl Tab {
             && self.count_request() == key.count
             && self.cursor_request(key.range) == key.cursor
     }
+    pub fn bookmark_epoch(&self) -> u64 {
+        self.external_epoch
+    }
     pub fn content_version(&self) -> u64 {
         self.version
     }
@@ -922,6 +925,7 @@ pub(crate) struct Workspace {
     pub default_list: Option<bool>,
     pub bad_dir: bool,
     pub state_root: Option<PathBuf>,
+    pub bookmarks: crate::layout::bookmarks::Bookmarks,
     pub output: export::Output,
     checks: external::Checks,
     #[cfg(test)]
@@ -3059,6 +3063,7 @@ impl Workspace {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                     self.history.forget(self.tabs[i].core_id);
                     self.tabs.remove(i);
+                    self.bookmarks.forget(id);
                     if self.active == Some(id) {
                         self.active = None;
                         self.tab_revision = self.tab_revision.wrapping_add(1);
@@ -3072,6 +3077,7 @@ impl Workspace {
             }
             Close::All | Close::Exit => {
                 for t in &self.tabs {
+                    self.bookmarks.forget(t.id);
                     self.history.forget(t.core_id);
                 }
                 self.tabs.clear();
