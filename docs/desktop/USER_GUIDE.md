@@ -28,8 +28,8 @@ UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
 order. Chinese locales use Traditional Chinese. Other or unavailable locales
 use English. A missing translation falls back to the complete English message.
 
-Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor and
-comparison preferences. **View → Language**, theme and display options
+Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor, comparison and
+file defaults. **View → Language**, **View → Theme** and display options
 open the same settings window. System uses the language detected at launch;
 explicit language/theme choices remain after restart when saved. Interface
 font size and data font size are independent. **Apply** saves the complete
@@ -228,9 +228,9 @@ are preserved. Only data is imported. Pointers and start records stay unchanged.
 
 - **Overwrite** must fit entirely inside the destination. For example, writing
   AA — — BB over 11 22 33 44 keeps AA 22 33 BB. Enable **Fill source gaps**
-  for AA FF FF BB or set another fill byte. An explicit FF always writes FF.
+  for AA FF FF BB at the factory gap fill, or set another fill byte. An explicit FF always writes FF.
 - **Insert** shifts the tail once by the full span. Gaps in the source are
-  filled (default FF). **Append** targets the end. An empty BIN or EOF-only
+  filled (the applied gap fill, FF at installation). **Append** targets the end. An empty BIN or EOF-only
   HEX starts at zero. A cleared HEX retains its previous first address.
 - Review the inclusive range, actual writes, differences, fill, movement and
   history cost. Confirm writes outside a multibyte selection separately.
@@ -353,7 +353,7 @@ Use a different path for conversions and moves. Subsequent Ctrl+S saves to the n
   (zero for BIN), or enter a byte address such as 0 to move all segments together.
   For relocated HEX, confirm that 03/05 execution addresses stay unchanged.
 - BIN starts at the first defined byte. Internal gaps become real bytes (FF by
-  default, or 00–FF). Execution records are omitted. Above 256 MiB the tab
+  at installation, or the applied gap fill/another 00–FF value). Execution records are omitted. Above 256 MiB the tab
   becomes paged and read-only.
 - Keeping format and addresses preserves position and history. A successful
   change resets only this tab’s undo and redo and selects its first byte, if any.
@@ -361,7 +361,7 @@ Use a different path for conversions and moves. Subsequent Ctrl+S saves to the n
   base of zero. You can set a different BIN base.
 
 **File → Save options for this file** offers independent verification and a
-single .bak generation. Both start off each time. Backup applies only when
+single .bak generation. Both use the applied file defaults (off at installation). Backup applies only when
 replacing the original. If a required backup fails, the original stays in place.
 An unchanged original needs no rewrite. If another program changed the file,
 save a copy to keep both versions. Review the version before explicitly replacing
@@ -417,13 +417,13 @@ to confirm a pending prompt. F3 still works after you close the search window.
 
 ## Navigate and select
 
-Each row contains 16 absolute bytes. The unit dropdown selects 1, 2 or 4
+Ordinary and read-only documents display 16 or 32 absolute bytes per row (16 by default); comparison keeps 16 per side. The unit dropdown selects 1, 2 or 4
 bytes per display address. The main column header is the group index and the
 optional second tier shows byte indices. HEX and ASCII refer to the same
 bytes. `—` means a sparse gap, `··` or blank is outside the file, and `…`
 means the value is not available yet. An explicit `FF` remains `FF`.
-View switches grid lines, ASCII, hover, current-row highlight, columns,
-subcolumns and System / Light / Dark themes. Narrow windows place ASCII
+Settings controls grid intervals (follow address unit or every byte). View switches grid lines, ASCII, hover, current-row highlight, columns,
+subcolumns and the Theme submenu (System / Light / Dark). Narrow windows place ASCII
 below each HEX row; horizontal scrolling keeps the left address visible.
 
 - Ctrl+G: jump. Choose HEX/DEC and display address or exact Byte address.
@@ -433,7 +433,7 @@ below each HEX row; horizontal scrolling keeps the left address visible.
   selected unit. Display group ranges clip only existing edge groups.
   Switching a precise Byte selection to whole groups shows both ranges and
   requires confirmation if expanded.
-- Left/Right moves one byte; Up/Down moves one 16-byte row. Home/End moves to
+- Left/Right moves one byte; Up/Down moves one displayed row. Home/End moves to
   the current row boundary, Ctrl+Home/End to the first/last byte, and Page
   Up/Down by visible rows. Holding Shift extends from the anchor. Ctrl+A
   selects the active document. Esc collapses a multiselection when focused
@@ -488,16 +488,16 @@ retry. Previous tabs are retained after a failed or cancelled open. Source ident
 checked again before accepting an open. Memory-loaded files
 show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. Reloading does not write the source.
 
-The window starts empty. Grid cut and persistent preferences are not provided yet.
+The window starts empty. Grid cut is not provided. Preferences are saved independently.
 
 ### Export and recovery
 
 In a comparison, select bytes on A or B. File and Ctrl+E start with the active side. The grid menu uses the side and data byte you clicked, keeping the range if you clicked inside it. The export uses current in-memory bytes, including unsaved edits. Check the source path and both byte ranges. A BIN file uses its original offset for Intel HEX output by default, even when the comparison base differs. Intel HEX uses absolute addresses.
 
-Switching sides in the dialog keeps only the folder and verification choice. It resets the name and format to the new source defaults, clears the start and restores FF fill. Preview again and confirm. Neither side can be overwritten. The active side and selections stay in place.
+Switching sides in the dialog keeps only the folder and verification choice. It resets the name and format to the new source defaults, clears the start and restores the applied gap fill (FF at installation). Preview again and confirm. Neither side can be overwritten. The active side and selections stay in place.
 
 1. Select bytes on a regular, new or read-only tab. Choose **File → Export selection** or press **Ctrl+E**. You can also right-click a data byte or use Shift+F10 or the Menu key in the grid. Right-clicking outside the selection selects that address. At an undefined address you can still search, go to an address or select a range. Copy and export are unavailable from that menu. For a selection spanning gaps, use File or Ctrl+E.
-2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with FF by default. Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
+2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with the applied gap fill (FF at installation). Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
 3. Optionally enable verification for this export. Preview the size, addresses and gap counts. Waiting for another job never sends the export automatically. Confirm the preview and answer any previous-snapshot and overwrite questions separately. Choose a different file from every open source.
 4. Watch the result before closing. For a long export, use **Cancel output job** in the status bar. The floating window shows details. Once commit begins, wait for the result. A warning can mean output already exists. If the result is unknown, recheck from File before retrying. Even exporting all bytes leaves your path, history and unsaved edits unchanged. No backup is created.
 
@@ -565,3 +565,7 @@ reloaded. Cancellation retains no partial result; use retry
 when offered. Shared background work protects only its actual source(s), and
 the single waiting position does not capture a stale source copy. No source
 is modified on disk. Comparison does not allow editing, replacement or merging.
+
+### File defaults
+
+Set the default new-file fill, gap fill, backup and verification in Tools → Settings → File defaults. Use complete two-digit HEX values. Newly opened operations capture applied defaults; individual changes do not alter settings. Save As never backs up the original; selecting the same original and accepting a switch to normal Save restores the earlier operation backup choice. In the comparison export dialog, switching side retains verification, resets gap fill to the applied default, and requires a new preview. The sequence panel uses the bottom region when space is sufficient, otherwise floats with the same draft.

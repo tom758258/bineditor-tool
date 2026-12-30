@@ -123,7 +123,7 @@ fn unit_options(lang: Lang) -> [(AddressUnit, &'static str); 3] {
 }
 fn theme_options(lang: Lang) -> [(ThemePreference, &'static str); 3] {
     [
-        (ThemePreference::System, lang.text("系統", "System")),
+        (ThemePreference::System, lang.text("跟隨系統", "System")),
         (ThemePreference::Light, lang.text("淺色", "Light")),
         (ThemePreference::Dark, lang.text("深色", "Dark")),
     ]
@@ -738,6 +738,7 @@ impl App {
                 }
                 let mut dialog = NewDialog::default();
                 dialog.unit = self.preferences.applied.unit;
+                dialog.set_pattern(&self.preferences.applied.new_fill);
                 self.new_dialog = Some(dialog);
                 self.grid.reset();
             }
@@ -1483,7 +1484,9 @@ impl App {
                     Ok(Some(Ok(r))) if import.is_some() => {
                         let target = import.unwrap();
                         if self.ws.target_valid(target) {
-                            self.transfer = Some(TransferDialog::file(target, r));
+                            let mut dialog = TransferDialog::file(target, r);
+                            dialog.set_default_fill(&self.preferences.applied.gap_fill);
+                            self.transfer = Some(dialog);
                             ctx.request_repaint();
                         } else {
                             self.ws
@@ -1747,7 +1750,16 @@ impl App {
                     ] {
                         if ui
                             .push_id((command_scope, save, mode, label), |ui| {
-                                ui.add_enabled(save.is_some(), egui::Button::new(label))
+                                let response =
+                                    ui.add_enabled(save.is_some(), egui::Button::new(label));
+                                if mode == SaveMode::Normal && save.is_some_and(|k| k.backup) {
+                                    response.on_hover_text(lang.text(
+                                        "覆寫原檔時保留一代 .bak",
+                                        "Keep one .bak when replacing the original",
+                                    ))
+                                } else {
+                                    response
+                                }
                             })
                             .inner
                             .clicked()
@@ -2190,17 +2202,19 @@ impl App {
                         }
                     });
                     ui.separator();
-                    for (theme, label) in theme_options(lang) {
-                        if ui.selectable_label(self.theme == theme, label).clicked() {
-                            if theme != self.theme {
-                                self.open_preferences(ui.ctx()).theme = theme;
-                                self.layout.state.settings_category = 0;
-                            } else {
-                                self.next_preference = Some(self.preference);
+                    ui.menu_button(lang.text("主題", "Theme"), |ui| {
+                        for (theme, label) in theme_options(lang) {
+                            if ui.radio(self.theme == theme, label).clicked() {
+                                if theme != self.theme {
+                                    self.open_preferences(ui.ctx()).theme = theme;
+                                    self.layout.state.settings_category = 0;
+                                } else {
+                                    self.next_preference = Some(self.preference);
+                                }
+                                ui.close_kind(egui::UiKind::Menu);
                             }
-                            ui.close();
                         }
-                    }
+                    });
                 });
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
@@ -2285,7 +2299,19 @@ impl App {
                                 Icon::Save,
                                 lang.text("儲存", "Save"),
                                 "Ctrl+S",
-                                lang.text("目前沒有可儲存的文件", "No document can be saved"),
+                                if save.is_some_and(|k| k.backup) {
+                                    toolbar::Hint::Always(lang.text(
+                                        "覆寫原檔時保留一代 .bak",
+                                        "Keep one .bak when replacing the original",
+                                    ))
+                                } else {
+                                    toolbar::Hint::Disabled(
+                                        lang.text(
+                                            "目前沒有可儲存的文件",
+                                            "No document can be saved",
+                                        ),
+                                    )
+                                },
                                 false,
                             )
                         })
@@ -3330,15 +3356,19 @@ impl App {
         if self.pattern_dialog.as_ref().is_some_and(|d| !d.inline) {
             let mut d = self.pattern_dialog.take().unwrap();
             let mut action = DialogAction::Keep;
-            egui::Window::new(lang.text("重複寫入", "Repeat write"))
-                .id(Id::unique("pattern-dialog"))
-                .collapsible(false)
-                .resizable(false)
-                .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
-                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
-                });
+            egui::Window::new(if d.sequence {
+                lang.text("序列寫入", "Sequence write")
+            } else {
+                lang.text("重複寫入", "Repeat write")
+            })
+            .id(Id::unique("pattern-dialog"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
+                action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+            });
             if escape && !matches!(action, DialogAction::Pending) {
                 d.cancel(&mut self.ws);
                 action = DialogAction::Close;
@@ -3893,6 +3923,9 @@ impl App {
         if !matches!(effective.data_size, 12 | 14 | 16 | 18 | 20) {
             effective.data_size = self.preferences.applied.data_size;
         }
+        if !matches!(effective.grid.row_bytes, 16 | 32) {
+            effective.grid.row_bytes = self.preferences.applied.grid.row_bytes;
+        }
         if effective.spacing > 2 {
             effective.spacing = self.preferences.applied.spacing;
         }
@@ -3922,7 +3955,19 @@ impl App {
             });
             self.shown_preferences = effective.clone();
         }
+        if matches!(self.view.row_bytes, 16 | 32) {
+            self.ws.row_bytes = self.view.row_bytes;
+            for tab in &mut self.ws.tabs {
+                if tab.position.row_bytes != self.view.row_bytes {
+                    tab.position
+                        .change_row_bytes(self.view.row_bytes, tab.visible_rows);
+                    tab.layout_adjusted();
+                }
+            }
+        }
         self.ws.default_unit = self.preferences.applied.unit;
+        self.ws.default_backup = self.preferences.applied.backup;
+        self.ws.default_verify = self.preferences.applied.verify;
         self.ws.default_stacked = self.preferences.applied.stacked;
         self.ws.default_list = Some(self.preferences.applied.list);
         let lang = self.ws.lang;
@@ -4120,7 +4165,50 @@ impl App {
         } else {
             128.
         };
-        let height = height + f32::from(effective.interface_size.saturating_sub(14)) * 3.;
+        let mut height = height + f32::from(effective.interface_size.saturating_sub(14)) * 3.;
+        // Share the ordinary grid's actual width and minimum height with the
+        // surrounding layout, including the inspector and central margins.
+        // Only reclaim unused status capacity if a complete data row and
+        // horizontal control otherwise cannot fit. The result depends on
+        // geometry/appearance, never on progress or error visibility.
+        let inspector_width = (self.inspecting && !self.ws.comparison_active()).then(|| {
+            self.layout
+                .state
+                .inspector_width
+                .clamp(160., (ui.available_width() - 180.).max(160.))
+        });
+        let ordinary_grid_min = if !self.ws.comparison_active() {
+            self.ws.active_tab().map(|tab| {
+                let margins = egui::Frame::central_panel(ui.style()).total_margin().sum();
+                grid::minimum_view_height(
+                    ui,
+                    tab,
+                    &self.view,
+                    (ui.available_width() - inspector_width.unwrap_or(0.) - margins.x).max(0.),
+                ) + margins.y
+                    + ui.spacing().item_spacing.y
+            })
+        } else {
+            None
+        };
+        if let Some(grid_min) = ordinary_grid_min {
+            let summary_font =
+                egui::FontId::proportional(f32::from(effective.interface_size.saturating_sub(2)));
+            let summary_line = ui.fonts_mut(|f| f.row_height(&summary_font));
+            // Fixed action row, primary summary with room to wrap, and a
+            // scrollable message row. HEX has an additional defined-count
+            // and fixed shift warning (Insert), so retain their necessary rows.
+            let summary_rows = self.ws.active_tab().map_or(4., |t| {
+                if t.format == Format::IntelHex {
+                    if t.mode == EditMode::Insert { 6. } else { 5. }
+                } else {
+                    4.
+                }
+            });
+            let status_min =
+                24. + summary_line * summary_rows + ui.spacing().item_spacing.y * 3. + 8.;
+            height = height.min((ui.available_height() - grid_min).max(status_min).floor());
+        }
         let mut status_ui = egui::Panel::bottom("status")
             .exact_size(height)
             .resizable(false)
@@ -4137,6 +4225,16 @@ impl App {
                 status
             })
             .inner;
+        let minimum_sequence = PatternDialog::minimum_docked_height(ui);
+        let minimum_grid = ordinary_grid_min.unwrap_or(f32::from(self.view.data_size) * 3. + 55.);
+        let sequence_max = (ui.available_height() - minimum_grid).max(0.);
+        if sequence_max < minimum_sequence
+            && let Some(d) = &mut self.pattern_dialog
+            && d.inline
+        {
+            d.float(&ctx);
+            ctx.request_repaint();
+        }
         if self.pattern_dialog.as_ref().is_some_and(|d| d.inline)
             && let Some(mut d) = self.pattern_dialog.take()
         {
@@ -4144,9 +4242,13 @@ impl App {
             let allow_submit = !self.fresh_escape(&ctx);
             egui::Panel::bottom("sequence-panel")
                 .resizable(true)
-                .default_size((ctx.content_rect().height() * 0.43).clamp(175., 320.))
-                .min_size(140.)
-                .max_size((ctx.content_rect().height() * 0.55).max(140.))
+                .default_size(
+                    (ctx.content_rect().height() * 0.40)
+                        .max(minimum_sequence)
+                        .min(sequence_max),
+                )
+                .min_size(minimum_sequence)
+                .max_size(sequence_max)
                 .show(ui, |ui| {
                     action = d.draw(ui, &mut self.ws, self.ime, allow_submit);
                 });
@@ -4173,9 +4275,8 @@ impl App {
         let mut command = None;
         let mut rows = 1;
         // Reserve the panel first, then paint from the selection accepted by this frame.
-        let panel = (self.inspecting && !self.ws.comparison_active()).then(|| {
+        let panel = inspector_width.map(|actual| {
             let max = (ui.available_width() - 180.).max(160.);
-            let actual = self.layout.state.inspector_width.clamp(160., max);
             let panel = egui::Panel::right(("inspector", self.layout.epoch))
                 .exact_size(actual)
                 .resizable(false)
@@ -5921,9 +6022,14 @@ mod tests {
             if remaining.is_empty() {
                 return;
             }
-            // The path/preview and settings belong to the same vertical
-            // scroll area. Its settings label initially lies within it.
-            let pos = find_text(&out, "HEX pattern")
+            // At normal width the preview scrolls independently of the inputs.
+            let pos = status_texts(&out)
+                .into_iter()
+                .find_map(|(label, rect, clip)| {
+                    (label.starts_with("Target: ") && clip.intersects(rect))
+                        .then_some(clip.intersect(rect).center())
+                })
+                .or_else(|| find_text(&out, "HEX pattern"))
                 .unwrap_or_else(|| panic!("pattern scroll anchor not found: {remaining:?}"));
             for _ in 0..24 {
                 self.frame(vec![

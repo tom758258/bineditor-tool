@@ -40,6 +40,7 @@ pub(crate) struct Spec {
     pub target: out::Target,
     pub path: PathBuf,
     pub verify: bool,
+    pub gap_fill_draft: String,
     pub serial: u64,
 }
 pub(crate) struct Prompt {
@@ -109,7 +110,7 @@ pub(crate) enum ActionRequest {
 enum Done {
     Planned(Box<Prepared>, bool),
     Saved(Box<Saved>),
-    Preview(Spec, Box<out::Plan>),
+    Preview(Box<Spec>, Box<out::Plan>),
     Report(Box<disk::Report>, bool),
     Inspect(PathBuf, Option<Box<disk::Recovery>>, Option<bool>),
     Error(Message, bool),
@@ -179,6 +180,8 @@ pub(crate) struct Output {
     pub found: VecDeque<Found>,
     pub frozen: Vec<PathBuf>,
     pub completed: Option<Message>,
+    #[cfg(test)]
+    pub last_core_options: Option<(bool, bool)>,
     opened: Arc<Mutex<VecDeque<Result<Found, Message>>>>,
     disabled: bool,
 }
@@ -212,7 +215,14 @@ fn problem(path: &Path, e: &disk::Problem) -> Message {
                 Protected => l.text("受保護，請另選新檔", "Protected. Choose a new file"),
                 Changed => l.text("版本已變更，請重查", "Version changed. Check again"),
                 Frozen => l.text("結果未明，請重查", "Outcome unknown. Recheck"),
-                Declined(_) | Cancelled => l.text("已停止", "Stopped"),
+                Declined(_)
+                | Cancelled
+                | Core(Error::Cancelled)
+                | Plan(out::Problem::Core(Error::Cancelled)) => l.text("已停止", "Stopped"),
+                Stream(f)
+                    if f.final_check.is_none()
+                        && matches!(f.problem, out::Problem::Core(Error::Cancelled)) =>
+                    l.text("已取消", "Cancelled"),
                 _ => l.text(
                     "作業失敗，請檢查路徑與檔案",
                     "Operation failed. Check the path and file"
@@ -518,7 +528,7 @@ impl Workspace {
                     });
                     signal.cancelled()
                 }) {
-                    Ok(plan) => Ok(Done::Preview(s, Box::new(plan))),
+                    Ok(plan) => Ok(Done::Preview(Box::new(s), Box::new(plan))),
                     Err(e) => Ok(Done::Error(
                         msg!(
                             "無法預覽，請檢查選區及位址 {e:?}",
@@ -593,6 +603,10 @@ impl Workspace {
             self.stale_export();
             return;
         };
+        #[cfg(test)]
+        {
+            self.output.last_core_options = Some((s.verify, false));
+        }
         let res = self.reservations();
         self.launch_output(
             ctx,
@@ -767,7 +781,7 @@ impl Workspace {
             Ok(Ok(Done::Error(e, _))) => self.unseen_transfer_failure(e),
             Ok(Ok(Done::Preview(s, p))) => {
                 if !cancelled && self.current_export(s.key) {
-                    self.output.ready = Some((s, *p));
+                    self.output.ready = Some((*s, *p));
                     failed = false
                 } else if !cancelled {
                     self.stale_export()

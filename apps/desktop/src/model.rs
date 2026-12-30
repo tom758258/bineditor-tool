@@ -41,6 +41,7 @@ pub(crate) struct Position {
     pub selection: Option<Selection>,
     selection_revision: u64,
     pub top: u64,
+    pub row_bytes: u64,
     pub horizontal: f32,
     pub reveal_column: bool,
 }
@@ -52,6 +53,7 @@ impl Position {
             selection: (!bounds.is_empty()).then(|| Selection::single(bounds.start())),
             selection_revision: 0,
             top: bounds.start() / 16,
+            row_bytes: 16,
             horizontal: 0.0,
             reveal_column: false,
         }
@@ -96,14 +98,31 @@ impl Position {
     pub fn contains(&self, byte: u64) -> bool {
         byte >= self.bounds.start() && byte < self.bounds.end()
     }
+    pub fn change_row_bytes(&mut self, row_bytes: u64, visible: u64) {
+        if self.row_bytes == row_bytes || !matches!(row_bytes, 16 | 32) {
+            return;
+        }
+        let old_top = self.top.saturating_mul(self.row_bytes);
+        let was_visible = self.selection.is_some_and(|s| {
+            s.cursor / self.row_bytes >= self.top
+                && s.cursor / self.row_bytes < self.top.saturating_add(visible)
+        });
+        self.row_bytes = row_bytes;
+        self.top = (old_top / row_bytes).clamp(self.first_row(), self.max_top(visible));
+        self.horizontal = 0.;
+        if was_visible && let Some(s) = self.selection {
+            self.reveal(s.cursor, visible);
+            self.reveal_column = true;
+        }
+    }
     pub fn first_row(&self) -> u64 {
-        self.bounds.start() / 16
+        self.bounds.start() / self.row_bytes
     }
     pub fn last_row(&self) -> u64 {
         if self.bounds.is_empty() {
             self.first_row()
         } else {
-            (self.bounds.end() - 1) / 16
+            (self.bounds.end() - 1) / self.row_bytes
         }
     }
     pub fn row_count(&self) -> u64 {
@@ -125,7 +144,7 @@ impl Position {
             .clamp(self.first_row(), self.max_top(visible));
     }
     pub fn reveal(&mut self, byte: u64, visible: u64) {
-        let row = byte / 16;
+        let row = byte / self.row_bytes;
         if row < self.top {
             self.top = row;
         } else if row >= self.top.saturating_add(visible) {
@@ -188,26 +207,26 @@ impl Position {
             return;
         };
         let p = s.cursor;
-        let col = p % 16;
-        let row = p / 16;
+        let col = p % self.row_bytes;
+        let row = p / self.row_bytes;
         let next = match m {
             Move::Left => p.saturating_sub(1),
             Move::Right => p.saturating_add(1),
-            Move::Up => p.saturating_sub(16),
-            Move::Down => p.saturating_add(16),
-            Move::Home => p / 16 * 16,
-            Move::End => p / 16 * 16 + 15,
+            Move::Up => p.saturating_sub(self.row_bytes),
+            Move::Down => p.saturating_add(self.row_bytes),
+            Move::Home => p / self.row_bytes * self.row_bytes,
+            Move::End => p / self.row_bytes * self.row_bytes + (self.row_bytes - 1),
             Move::First => self.bounds.start(),
             Move::Last => self.bounds.end() - 1,
             Move::PageUp => row
                 .saturating_sub(visible)
                 .max(self.first_row())
-                .saturating_mul(16)
+                .saturating_mul(self.row_bytes)
                 .saturating_add(col),
             Move::PageDown => row
                 .saturating_add(visible)
                 .min(self.last_row())
-                .saturating_mul(16)
+                .saturating_mul(self.row_bytes)
                 .saturating_add(col),
         }
         .clamp(self.bounds.start(), self.bounds.end() - 1);
@@ -218,11 +237,11 @@ impl Position {
         if self.bounds.is_empty() {
             return self.bounds;
         }
-        let start = (self.top * 16).max(self.bounds.start());
+        let start = (self.top * self.row_bytes).max(self.bounds.start());
         let end = self
             .top
             .saturating_add(rows)
-            .saturating_mul(16)
+            .saturating_mul(self.row_bytes)
             .min(self.bounds.end());
         ByteRange::new(start, end.max(start)).expect("bounded rows")
     }

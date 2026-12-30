@@ -2806,6 +2806,7 @@ mod tests {
             target: bineditor_tool_core::output::Target::Binary(None),
             path: temp.0.join("out.bin"),
             verify: true,
+            gap_fill_draft: "FF".into(),
             serial: operation_id(),
         };
         w.comparison.as_mut().unwrap().view_cache[1] = None;

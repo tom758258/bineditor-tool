@@ -82,6 +82,7 @@ impl Draft {
             serial: self.serial,
             target,
             verify: self.verify,
+            gap_fill_draft: self.fill.clone(),
         })
     }
     fn restore(s: &Spec) -> Self {
@@ -89,6 +90,7 @@ impl Draft {
         d.name = s.path.file_name().unwrap().to_str().unwrap().into();
         d.dir = s.path.parent().map(Path::to_owned);
         d.verify = s.verify;
+        d.fill.clone_from(&s.gap_fill_draft);
         d.serial = s.serial;
         match s.target {
             Target::Binary(Some(v)) => d.fill = format!("{v:02X}"),
@@ -167,10 +169,13 @@ impl App {
             return;
         }
         self.ws.output.ready = None;
-        self.export.draft = Some(Draft::new(
+        let mut draft = Draft::new(
             Some(key),
             self.ws.export_tab(key).unwrap().format == Format::IntelHex,
-        ))
+        );
+        draft.fill.clone_from(&self.preferences.applied.gap_fill);
+        draft.verify = self.preferences.applied.verify;
+        self.export.draft = Some(draft)
     }
     pub(super) fn output_modal(&self) -> bool {
         self.export.save.is_some()
@@ -479,6 +484,7 @@ impl App {
                                     );
                                     next.dir = d.dir.take();
                                     next.verify = d.verify;
+                                    next.fill.clone_from(&self.preferences.applied.gap_fill);
                                     d = next;
                                     changed = true;
                                 }

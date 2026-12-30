@@ -25,6 +25,10 @@ pub(crate) struct Preferences {
     pub unit: AddressUnit,
     pub stacked: bool,
     pub list: bool,
+    pub new_fill: String,
+    pub gap_fill: String,
+    pub backup: bool,
+    pub verify: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -38,23 +42,47 @@ impl Default for Preferences {
             unit: AddressUnit::Byte,
             stacked: false,
             list: true,
+            new_fill: "20".into(),
+            gap_fill: "FF".into(),
+            backup: false,
+            verify: false,
         }
     }
 }
+pub(crate) fn fill_byte(s: &str) -> Option<u8> {
+    let s = s.trim();
+    (s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| u8::from_str_radix(s, 16).ok())
+        .flatten()
+}
 impl Preferences {
+    fn normalize(&mut self) {
+        if let Some(b) = fill_byte(&self.new_fill) {
+            self.new_fill = format!("{b:02X}");
+        }
+        if let Some(b) = fill_byte(&self.gap_fill) {
+            self.gap_fill = format!("{b:02X}");
+        }
+    }
+
     pub fn valid(&self) -> bool {
         matches!(self.interface_size, 12 | 14 | 16 | 18)
             && matches!(self.data_size, 12 | 14 | 16 | 18 | 20)
             && self.spacing <= 2
+            && matches!(self.grid.row_bytes, 16 | 32)
+            && fill_byte(&self.new_fill).is_some()
+            && fill_byte(&self.gap_fill).is_some()
     }
 }
-const FIELDS: [&str; 14] = [
+const FIELDS: [&str; 20] = [
     "language",
     "theme",
     "interface_size",
     "data_size",
     "spacing",
     "lines",
+    "grid_per_byte",
+    "bytes_per_row",
     "ascii",
     "hover",
     "current_row",
@@ -63,6 +91,10 @@ const FIELDS: [&str; 14] = [
     "unit",
     "stacked",
     "difference_list",
+    "new_fill",
+    "gap_fill",
+    "backup",
+    "verify",
 ];
 impl Stored for Preferences {
     const MAIN: &'static str = "settings.json";
@@ -127,6 +159,16 @@ impl Stored for Preferences {
             }
         );
         field!("lines", p.grid.lines, serde_json::Value::as_bool);
+        field!(
+            "grid_per_byte",
+            p.grid.grid_per_byte,
+            serde_json::Value::as_bool
+        );
+        field!(
+            "bytes_per_row",
+            p.grid.row_bytes,
+            |v: &serde_json::Value| v.as_u64().filter(|n| matches!(n, 16 | 32))
+        );
         field!("ascii", p.grid.ascii, serde_json::Value::as_bool);
         field!("hover", p.grid.hover, serde_json::Value::as_bool);
         field!(
@@ -145,6 +187,14 @@ impl Stored for Preferences {
         });
         field!("stacked", p.stacked, serde_json::Value::as_bool);
         field!("difference_list", p.list, serde_json::Value::as_bool);
+        field!("new_fill", p.new_fill, |v: &serde_json::Value| {
+            u8::try_from(v.as_u64()?).ok().map(|b| format!("{b:02X}"))
+        });
+        field!("gap_fill", p.gap_fill, |v: &serde_json::Value| {
+            u8::try_from(v.as_u64()?).ok().map(|b| format!("{b:02X}"))
+        });
+        field!("backup", p.backup, serde_json::Value::as_bool);
+        field!("verify", p.verify, serde_json::Value::as_bool);
         (p, bad)
     }
     fn encode(&self) -> Result<Vec<u8>, Problem> {
@@ -165,9 +215,9 @@ impl Stored for Preferences {
             "schema_version": 1, "language": language, "theme":theme,
             "interface_size":self.interface_size,"data_size":self.data_size,
             "spacing":(["compact","standard","loose"][usize::from(self.spacing)]),
-            "lines":self.grid.lines,"ascii":self.grid.ascii,"hover":self.grid.hover,
+            "lines":self.grid.lines,"grid_per_byte":self.grid.grid_per_byte,"bytes_per_row":self.grid.row_bytes,"ascii":self.grid.ascii,"hover":self.grid.hover,
             "current_row":self.grid.current_row,"columns":self.grid.columns,"sub_columns":self.grid.sub_columns,
-            "unit":self.unit.bytes(),"stacked":self.stacked,"difference_list":self.list
+            "unit":self.unit.bytes(),"stacked":self.stacked,"difference_list":self.list,"new_fill":fill_byte(&self.new_fill),"gap_fill":fill_byte(&self.gap_fill),"backup":self.backup,"verify":self.verify
         })).map_err(|_| Problem::Write)
     }
 }
@@ -255,12 +305,14 @@ impl Settings {
         }
     }
     pub fn apply(&mut self, close: bool, ctx: &egui::Context) {
-        let Some(draft) = self.draft.clone() else {
+        let Some(mut draft) = self.draft.clone() else {
             return;
         };
         if self.busy() || self.uncertain || !draft.valid() {
             return;
         }
+        draft.normalize();
+        self.draft = Some(draft.clone());
         self.close_on_success = close;
         if self.store.is_some() && !self.sync_pending && !self.once && draft == self.persisted {
             self.applied = draft;
@@ -365,7 +417,9 @@ impl Settings {
         if self.busy() || self.uncertain || self.sync_pending || !self.write_failed {
             return;
         }
-        if let Some(draft) = self.draft.clone().filter(Preferences::valid) {
+        if let Some(mut draft) = self.draft.clone().filter(Preferences::valid) {
+            draft.normalize();
+            self.draft = Some(draft.clone());
             self.applied = draft;
             self.once = true;
             self.apply_failed = false;
@@ -387,6 +441,20 @@ mod tests {
             std::thread::yield_now();
         }
     }
+    #[test]
+    fn file_defaults_reject_invalid_hex_and_decode_each_field_independently() {
+        for bad in ["", "A", "GG", "100", "FF 03", "ＡＡ"] {
+            assert!(fill_byte(bad).is_none());
+        }
+        assert_eq!(fill_byte(" a5 "), Some(165));
+        let (value, bad) = Preferences::decode(serde_json::from_str(r#"{"new_fill":0,"gap_fill":256,"backup":true,"verify":false,"bytes_per_row":32,"grid_per_byte":true}"#).unwrap());
+        assert!(bad);
+        assert_eq!(value.new_fill, "00");
+        assert_eq!(value.gap_fill, "FF");
+        assert!(value.backup && !value.verify && value.grid.grid_per_byte);
+        assert_eq!(value.grid.row_bytes, 32);
+    }
+
     #[test]
     fn explicit_settings_commit_cancel_and_previous_backup() {
         let dir = Temp::new();

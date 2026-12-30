@@ -304,7 +304,9 @@ fn phase3c_confirmation_reset_context_and_field_isolation() {
         .ctx
         .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.), '0'))
         .max(7.);
-    let cell = width * 2. + 6.;
+    let base = width * 2. + 6.;
+    let factor = ((rect.width() - (10. * width + 12.) - 45. - 12.) / (16. * (base + width + 3.))).max(1.);
+    let cell = base * factor;
     let x = rect.left() + width * 10. + 12. + 7. * (cell + 3.) + cell / 2.;
     phase3b_context_at(&mut h, egui::pos2(x, rect.top() + 23. + 12.));
     assert!(find_text(&h.frame(vec![]), "Delete range").is_none());

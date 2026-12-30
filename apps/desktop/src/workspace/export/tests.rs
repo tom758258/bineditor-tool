@@ -34,6 +34,7 @@ fn spec(w: &Workspace, p: &Path) -> Spec {
         path: p.into(),
         target: out::Target::Binary(None),
         verify: true,
+        gap_fill_draft: "FF".into(),
         serial: operation_id(),
     }
 }
@@ -273,4 +274,35 @@ fn selection_recovery_after_interruption() {
             assert!(!dest.exists())
         }
     }
+}
+
+#[test]
+fn output_diagnostics_distinguish_pure_cancellation_and_final_check_failure() {
+    let path = Path::new("test.bin");
+    let stream = |final_check| {
+        disk::Problem::Stream(Box::new(out::Failure {
+            origin: out::Origin {
+                id: 1,
+                version: 0,
+                permission: bineditor_tool_core::Permission::Editable,
+                format: Format::Binary,
+            },
+            status: out::Status {
+                operation: out::Operation::Verify,
+                done: 1,
+                total: 2,
+            },
+            problem: out::Problem::Core(Error::Cancelled),
+            final_check,
+        }))
+    };
+    let pure = problem(path, &stream(None));
+    let mixed = problem(path, &stream(Some(Box::new(Error::SourceChanged))));
+    assert!(pure.get(Lang::En).contains("Cancelled"));
+    assert!(!pure.get(Lang::En).contains("Operation failed"));
+    assert!(!pure.get(Lang::Zh).contains("作業失敗"));
+    assert!(mixed.get(Lang::En).contains("Operation failed"));
+    assert!(mixed.get(Lang::En).contains("SourceChanged"));
+    assert!(mixed.get(Lang::Zh).contains("作業失敗"));
+    assert!(mixed.get(Lang::Zh).contains("SourceChanged"));
 }
