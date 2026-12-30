@@ -8621,6 +8621,63 @@ mod tests {
         h.frame(vec![]);
     }
     #[test]
+    fn bookmark_first_save_unknown_collection_shows_limit_and_keeps_original_store() {
+        for (lang, backup_only) in [(Lang::En, false), (Lang::Zh, true)] {
+            let mut h = EditUi::new();
+            h.app.preferences.applied.language = Preference::Fixed(lang);
+            let root = h.temp.0.join("configuration");
+            std::fs::create_dir(&root).unwrap();
+            let main = root.join("bookmarks.json");
+            let backup = root.join("bookmarks.json.bak");
+            let damaged = if backup_only { &backup } else { &main };
+            std::fs::write(damaged, b"BROKEN").unwrap();
+            h.app.ws.bookmarks = crate::layout::bookmarks::Bookmarks::load(Some(root));
+            h.app
+                .ws
+                .new_bin(4, vec![0xA5], AddressUnit::Byte, &h.ctx)
+                .unwrap();
+            let id = h.app.ws.active.unwrap();
+            h.app.ws.bookmarks.set(id, None, 1, Some("session".into()));
+            h.frame(vec![]);
+            let destination = h.temp.0.join("first.bin");
+            let key = h.app.ws.save_key(id).unwrap();
+            h.app.ws.plan_save(key, Some(destination.clone()), &h.ctx);
+            settle_save(&mut h);
+            assert!(h.app.ws.output.saves.ready.is_some());
+            assert!(h.tab().path.is_none());
+            let note = lang.text(
+                "無法確認或保存目的書籤，變更僅本次有效",
+                "Cannot confirm or save destination bookmarks; changes are session only",
+            );
+            let frame = h.frame(vec![]);
+            assert!(
+                find_text(&frame, note).is_some(),
+                "{lang:?}: preview must display {note}"
+            );
+            h.click(lang.text("確認儲存", "Confirm save"));
+            settle_save(&mut h);
+            assert_eq!(h.tab().path.as_deref(), Some(destination.as_path()));
+            assert_eq!(std::fs::read(&destination).unwrap(), [0xA5; 4]);
+            assert!(!h.tab().modified());
+            assert_eq!(
+                h.app.ws.bookmarks.marks(id, Some(&destination)).unwrap()[&1],
+                "session"
+            );
+            assert!(h.app.ws.bookmarks.marks(id, None).is_none());
+            let mut ready = true;
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ready = h.app.ws.bookmarks.finish(ui.ctx(), lang);
+                })
+                .textures_delta
+                .clear();
+            assert!(!ready);
+            assert_eq!(std::fs::read(damaged).unwrap(), b"BROKEN");
+            assert!(!(if backup_only { &main } else { &backup }).exists());
+        }
+    }
+
+    #[test]
     fn save_frames_named_history() {
         let mut h = EditUi::new();
         h.open("named.bin", &[0x10, 0x20], false);

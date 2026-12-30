@@ -235,6 +235,9 @@ fn decode<T: Stored>(image: &Option<Image>) -> Result<Data<T>> {
             Err(_) => bad = true,
         }
     }
+    if !T::valid_root(&v) {
+        return Ok(Data::Broken);
+    }
     let (state, invalid) = T::decode(v);
     Ok(Data::Current(state, bad || invalid))
 }
@@ -243,6 +246,9 @@ pub(super) trait Stored: Default + Clone {
     const MAIN: &'static str;
     const BACKUP: &'static str;
     fn allowed(key: &str) -> bool;
+    fn valid_root(_fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+        true
+    }
     fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool);
     fn encode(&self) -> Result<Vec<u8>>;
     fn recovered(&mut self) -> Message {
@@ -397,6 +403,7 @@ pub(super) struct Store<T: Stored = State> {
     pub root: PathBuf,
     main: Option<Image>,
     backup: Option<Image>,
+    loaded_known: bool,
     #[cfg(test)]
     pub fault: Option<Problem>,
 }
@@ -419,6 +426,9 @@ impl<T: Stored> Store<T> {
             }
             let backup = read(&root.join(T::BACKUP))?;
             let previous = decode::<T>(&backup)?;
+            let loaded_known = matches!(current, Data::Current(..))
+                || matches!(previous, Data::Current(_, false))
+                || (main.is_none() && backup.is_none());
             if !matches!(current, Data::Current(..)) {
                 if let Data::Current(s, false) = previous {
                     state = s;
@@ -435,6 +445,7 @@ impl<T: Stored> Store<T> {
                 marker: std::marker::PhantomData,
                 main,
                 backup,
+                loaded_known,
                 #[cfg(test)]
                 fault: None,
             })
@@ -443,6 +454,11 @@ impl<T: Stored> Store<T> {
             Ok(store) => (Some(store), state, notice),
             Err(e) => (None, state, Some(reason(e))),
         }
+    }
+    // The ordinary state/settings callers may recover by saving their defaults.
+    // Bookmarks must distinguish a fresh empty store from unknown path groups.
+    pub(super) fn loaded_known(&self) -> bool {
+        self.loaded_known
     }
     fn verify(&self) -> Result<()> {
         check_root(&self.root)?;

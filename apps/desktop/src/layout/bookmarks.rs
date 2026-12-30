@@ -12,6 +12,9 @@ impl store::Stored for Files {
     fn allowed(key: &str) -> bool {
         key == "files"
     }
+    fn valid_root(fields: &serde_json::Map<String, serde_json::Value>) -> bool {
+        fields.get("files").is_some_and(serde_json::Value::is_array)
+    }
     fn decode(v: serde_json::Map<String, serde_json::Value>) -> (Self, bool) {
         let mut files = Self::default();
         let mut bad = false;
@@ -120,7 +123,13 @@ pub(crate) struct Bookmarks {
 impl Bookmarks {
     pub fn load(root: Option<PathBuf>) -> Self {
         let (store, files, notice) = match root {
-            Some(root) => Store::<Files>::load(root),
+            Some(root) => {
+                let (store, files, notice) = Store::<Files>::load(root);
+                // An unreadable collection without a valid backup cannot
+                // establish that a destination path has no bookmarks. Keep
+                // this session's marks in memory; do not replace either file.
+                (store.filter(Store::loaded_known), files, notice)
+            }
             None => (None, Files::default(), Some(reason(Problem::Location))),
         };
         Self {
@@ -494,6 +503,122 @@ mod tests {
         assert!(b.locked());
         assert_eq!(fs::read(main).unwrap(), external);
     }
+    #[test]
+    fn unknown_collection_never_publishes_first_save_session_marks() {
+        for (main, backup) in [
+            (Some(&b"BROKEN"[..]), None),
+            (None, Some(&b"BROKEN"[..])),
+            (Some(&b"BROKEN"[..]), Some(&b"BROKEN backup"[..])),
+            (Some(&br#"{"schema_version":1}"#[..]), None),
+            (Some(&br#"{"schema_version":1,"files":null}"#[..]), None),
+            (Some(&br#"{"schema_version":9,"files":[]}"#[..]), None),
+        ] {
+            let t = Temp::new();
+            let root = t.0.join("cfg");
+            fs::create_dir(&root).unwrap();
+            let main_path = root.join("bookmarks.json");
+            let backup_path = root.join("bookmarks.json.bak");
+            if let Some(bytes) = main {
+                fs::write(&main_path, bytes).unwrap();
+            }
+            if let Some(bytes) = backup {
+                fs::write(&backup_path, bytes).unwrap();
+            }
+            let destination = t.0.join("new.bin");
+            let ctx = egui::Context::default();
+            let mut book = Bookmarks::load(Some(root.clone()));
+            assert!(book.notice.is_some() && book.locked());
+            book.set(1, None, 5, Some("session".into()));
+            let note = book.first_save_note(1, &destination, true).unwrap();
+            assert!(note.get(Lang::En).contains("session only"));
+            assert!(note.get(Lang::Zh).contains("僅本次有效"));
+            book.adopt_first(1, &destination, true);
+            book.tick(&ctx);
+            assert!(book.writer.is_none());
+            assert_eq!(book.marks(1, Some(&destination)).unwrap()[&5], "session");
+            let mut ready = true;
+            ctx.run_ui(Default::default(), |ui| {
+                ready = book.finish(ui.ctx(), Lang::En);
+            })
+            .textures_delta
+            .clear();
+            assert!(!ready);
+            assert_eq!(fs::read(&main_path).ok().as_deref(), main);
+            assert_eq!(fs::read(&backup_path).ok().as_deref(), backup);
+            assert!(
+                Bookmarks::load(Some(root))
+                    .marks(1, Some(&destination))
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn valid_collection_sources_still_accept_and_recover_known_groups() {
+        for mode in [
+            "fresh",
+            "current",
+            "partial records",
+            "recovered",
+            "recovered root",
+        ] {
+            let t = Temp::new();
+            let root = t.0.join("cfg");
+            fs::create_dir(&root).unwrap();
+            let old = t.0.join("old.bin");
+            let new = t.0.join("new.bin");
+            let main = root.join("bookmarks.json");
+            let backup = root.join("bookmarks.json.bak");
+            let value = if mode == "partial records" {
+                serde_json::json!({"schema_version":1,"files":[
+                    {"path":old,"marks":[{"byte":8,"name":123},{"byte":"broken"},{"byte":9}]},
+                    {"path":"relative","marks":[{"byte":1}]}
+                ]})
+            } else {
+                serde_json::json!({"schema_version":1,"files":[{"path":old,"marks":[{"byte":8,"name":"existing"}]}]})
+            };
+            let damaged = if mode == "recovered root" {
+                &br#"{"schema_version":1,"files":null}"#[..]
+            } else {
+                &b"BROKEN"[..]
+            };
+            if mode.starts_with("recovered") {
+                fs::write(&main, damaged).unwrap();
+                fs::write(&backup, serde_json::to_vec(&value).unwrap()).unwrap();
+            } else if mode != "fresh" {
+                fs::write(&main, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+            let mut book = Bookmarks::load(Some(root.clone()));
+            assert!(!book.locked(), "{mode}");
+            if mode != "fresh" {
+                book.set(1, None, 5, Some("do not mix".into()));
+                assert!(book.first_save_note(1, &old, true).is_some());
+                book.adopt_first(1, &old, true);
+                assert!(book.marks(1, Some(&old)).unwrap().contains_key(&8));
+                assert!(!book.marks(1, Some(&old)).unwrap().contains_key(&5));
+                if mode == "partial records" {
+                    assert_eq!(book.marks(1, Some(&old)).unwrap()[&8], "");
+                    assert!(book.notice.is_some());
+                }
+            }
+            book.set(2, None, 7, Some("new".into()));
+            assert!(book.first_save_note(2, &new, true).is_none(), "{mode}");
+            book.adopt_first(2, &new, true);
+            drain(&mut book, &egui::Context::default());
+            let restored = Bookmarks::load(Some(root.clone()));
+            assert_eq!(restored.marks(2, Some(&new)).unwrap()[&7], "new");
+            if mode.starts_with("recovered") {
+                assert_eq!(
+                    fs::read(&backup).unwrap(),
+                    serde_json::to_vec(&value).unwrap()
+                );
+                assert!(fs::read_dir(&root).unwrap().any(|entry| {
+                    fs::read(entry.unwrap().path()).is_ok_and(|bytes| bytes == damaged)
+                }));
+            }
+        }
+    }
+
     #[test]
     fn first_save_moves_only_compatible_unnamed_group_to_empty_destination() {
         let t = Temp::new();
