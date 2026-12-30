@@ -358,6 +358,7 @@ enum PendingDialog {
 struct Picker {
     join: JoinHandle<Option<Result<OpenRequest, Message>>>,
     ignored: bool,
+    native: bool,
 }
 
 mod compare;
@@ -1456,6 +1457,7 @@ impl App {
                 self.picker = Some(Picker {
                     join,
                     ignored: false,
+                    native: true,
                 })
             }
             Err(e) => {
@@ -1471,12 +1473,19 @@ impl App {
         if self.picker.as_ref().is_some_and(|p| p.join.is_finished()) {
             let picker = self.picker.take().unwrap();
             let result = picker.join.join();
+            let worker_failure = || {
+                if picker.native {
+                    msg!("選檔工作異常結束", "File picker failed")
+                } else {
+                    msg!("來源查驗工作異常結束", "File source check failed")
+                }
+            };
             let import = self.import_target.take();
             self.focus_grid = true;
             if self.ws.picker_exit_pending() {
                 let failure = match result {
                     Ok(Some(Err(e))) => Some(e),
-                    Err(_) => Some(msg!("選檔工作異常結束", "File picker failed")),
+                    Err(_) => Some(worker_failure()),
                     _ => None,
                 };
                 if let Some(error) = failure {
@@ -1515,9 +1524,7 @@ impl App {
                         "未選取檔案，可再試",
                         "No file selected. Retry available."
                     )),
-                    Err(_) => self
-                        .ws
-                        .unseen_transfer_failure(msg!("選檔工作異常結束", "File picker failed")),
+                    Err(_) => self.ws.unseen_transfer_failure(worker_failure()),
                 }
             }
             if self.ws.picker_exit_pending() {
@@ -3397,13 +3404,19 @@ impl App {
             }
             return;
         }
-        if self.picker.is_some() {
+        if let Some(picker) = &mut self.picker {
             egui::Modal::new(Id::unique("file-picker-pending")).show(ctx, |ui| {
-                ui.label(lang.text("等待原生選檔", "Waiting for native file dialog"));
+                ui.label(if picker.native {
+                    lang.text("等待原生選檔", "Waiting for native file dialog")
+                } else {
+                    lang.text("正在查驗來源", "Checking file source")
+                });
                 if ui.button(lang.text("撤回結果", "Discard result")).clicked() {
-                    self.picker.as_mut().unwrap().ignored = true;
+                    picker.ignored = true;
                 }
-                ui.label(lang.text("請關閉原生視窗", "Close the native dialog to continue"));
+                if picker.native {
+                    ui.label(lang.text("請關閉原生視窗", "Close the native dialog to continue"));
+                }
             });
             return;
         }
@@ -3898,6 +3911,12 @@ impl App {
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // A drop received while an earlier interaction owns this frame is
+        // rejected even if polling or keys close that interaction in this pass.
+        let drop_blocked = self.modal()
+            || self.ws.queued.is_some()
+            || self.ws.exit_ready
+            || ctx.input(|i| i.viewport().close_requested());
         let settings_was_busy = self.preferences.busy();
         self.preferences.poll(&ctx);
         self.restore_settings_focus(&ctx);
@@ -4039,6 +4058,7 @@ impl App {
         }
         self.poll_folder(&ctx);
         if self.ws.exit_ready {
+            self.dropped_files(&ctx, true);
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
                     let screen = ctx.content_rect();
@@ -4120,7 +4140,7 @@ impl App {
         self.sync_replace_tab();
         self.check_field_focus(&ctx);
         self.keys(&ctx);
-        self.dropped_files(&ctx);
+        self.dropped_files(&ctx, drop_blocked);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
             self.menu(ui, draft_at_press);
@@ -6237,6 +6257,7 @@ mod tests {
                     Some(OpenRequest::selected(path, opts).map_err(|e| Message::error(&e)))
                 }),
                 ignored: false,
+                native: true,
             });
             let end = std::time::Instant::now() + Duration::from_secs(5);
             while h.app.picker.is_some() || h.app.ws.opening() {
@@ -6295,6 +6316,7 @@ mod tests {
                 Some(OpenRequest::selected(late, opts).map_err(|e| Message::error(&e)))
             }),
             ignored: false,
+            native: true,
         });
         h.frame(vec![]);
         h.click("Discard result");
@@ -8704,6 +8726,7 @@ let mono=FontId::monospace(14.0);
                 )
             }),
             ignored: false,
+            native: true,
         });
         let end = std::time::Instant::now() + Duration::from_secs(5);
         while app.ws.opening() {
@@ -9125,6 +9148,7 @@ let mono=FontId::monospace(14.0);
                 )
             }),
             ignored: false,
+            native: true,
         });
         while !app.picker.as_ref().unwrap().join.is_finished() {
             assert!(std::time::Instant::now() < deadline);
@@ -9587,6 +9611,7 @@ let mono=FontId::monospace(14.0);
                     _ => Some(Err("picker failure".into())),
                 }),
                 ignored: false,
+                native: true,
             });
             while !app.picker.as_ref().unwrap().join.is_finished() {
                 assert!(std::time::Instant::now() < deadline);

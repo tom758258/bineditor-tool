@@ -424,7 +424,7 @@ bytes. `—` means a sparse gap, `··` or blank is outside the file, and `…`
 means the value is not available yet. An explicit `FF` remains `FF`.
 Settings controls grid intervals (follow address unit or every byte). View switches grid lines, ASCII, hover, current-row highlight, columns,
 subcolumns. Theme is in View → Settings → Appearance. Narrow windows place ASCII
-below each HEX row; horizontal scrolling keeps the left address visible.
+below each HEX row. If height is still insufficient, ASCII remains alongside HEX and is reached by horizontal scrolling, keeping the left address visible.
 
 - Ctrl+G: jump. Choose HEX/DEC and display address or exact Byte address.
   Display addresses locate the first byte of the group; if it is outside the

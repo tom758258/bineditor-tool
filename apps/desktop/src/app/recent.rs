@@ -153,6 +153,7 @@ impl App {
                 self.picker = Some(Picker {
                     join,
                     ignored: false,
+                    native: false,
                 })
             }
             Err(e) => self
@@ -310,7 +311,7 @@ impl App {
             }
         }
     }
-    pub(super) fn dropped_files(&mut self, ctx: &egui::Context) {
+    pub(super) fn dropped_files(&mut self, ctx: &egui::Context, blocked_at_entry: bool) {
         let (hovered, dropped) = ctx.input_mut(|i| {
             (
                 i.raw.hovered_files.len(),
@@ -327,7 +328,12 @@ impl App {
             return;
         }
         let many = std::mem::take(&mut self.recent_ui.hover_many) || dropped.len() > 1;
-        if many {
+        if blocked_at_entry {
+            self.ws.success(msg!(
+                "請先完成目前操作",
+                "Finish the current operation first"
+            ));
+        } else if many {
             self.ws
                 .success(msg!("請一次拖放一個檔案", "Drop one file at a time"));
         } else if dropped[0].path().is_absolute() {
@@ -504,6 +510,294 @@ mod tests {
         }
         fn bytes(&self) -> Result<Vec<u8>, String> {
             panic!("drop should use path only")
+        }
+    }
+    fn dropped(path: &std::path::Path, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            dropped_files: vec![std::sync::Arc::new(Drop(path.to_owned()))],
+            events,
+            ..Default::default()
+        }
+    }
+    fn key(key: Key, modifiers: Modifiers) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .collect()
+    }
+    fn dirty_fixture() -> (App, egui::Context, Temp, PathBuf) {
+        let (mut app, ctx, temp) = fixture();
+        let original = temp.0.join("existing.bin");
+        let target = temp.0.join("drop.bin");
+        std::fs::write(&original, [0x11, 0x22]).unwrap();
+        std::fs::write(&target, [0x42]).unwrap();
+        app.open_path(original.clone(), None, &ctx);
+        settle(&mut app, &ctx);
+        assert!(app.ws.overwrite(0, 0xAA, 1));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0xAA));
+        assert_eq!(app.ws.history_summary().steps, 1);
+        (app, ctx, temp, target)
+    }
+    #[test]
+    fn drop_is_rejected_in_settings_escape_frame_and_fresh_drop_can_open() {
+        let (mut app, ctx, temp, target) = dirty_fixture();
+        let original = app.ws.active_tab().unwrap().id;
+        let selection = app.ws.active_tab().unwrap().position.selection;
+        let history = app.ws.history_summary();
+        let recent = app.layout.state.recent.clone();
+        app.open_preferences(&ctx);
+        run(&mut app, &ctx, Default::default());
+        run(
+            &mut app,
+            &ctx,
+            dropped(&target, key(Key::Escape, Modifiers::NONE)),
+        );
+        settle(&mut app, &ctx);
+        assert!(app.preferences.draft.is_none());
+        assert!(app.picker.is_none());
+        assert!(app.ws.queued.is_none());
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.ws.active_tab().unwrap().id, original);
+        assert_eq!(app.ws.active_tab().unwrap().position.selection, selection);
+        assert_eq!(app.ws.history_summary(), history);
+        assert_eq!(app.layout.state.recent, recent);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0xAA));
+        assert_eq!(
+            std::fs::read(temp.0.join("existing.bin")).unwrap(),
+            [0x11, 0x22]
+        );
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x42));
+        assert_eq!(app.layout.state.recent[0].path, target);
+    }
+    #[test]
+    fn drop_is_rejected_in_settings_completed_apply_frame_even_if_recording_stops() {
+        let (mut app, ctx, temp, target) = dirty_fixture();
+        let root = temp.0.join("settings");
+        app.preferences = crate::layout::preferences::Settings::load(Some(root.clone()));
+        let recent = app.layout.state.recent.clone();
+        let history = app.ws.history_summary();
+        let original = app.ws.active_tab().unwrap().id;
+        app.open_preferences(&ctx).record_recent = false;
+        app.preferences.apply(true, &ctx);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !app.preferences.result_ready() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert!(app.preferences.draft.is_some());
+        assert!(app.preferences.applied.record_recent);
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        settle(&mut app, &ctx);
+        assert!(!app.preferences.applied.record_recent);
+        assert!(app.preferences.draft.is_none());
+        assert!(app.picker.is_none());
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.ws.active_tab().unwrap().id, original);
+        assert_eq!(app.ws.history_summary(), history);
+        assert_eq!(app.layout.state.recent, recent);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0xAA));
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x42));
+        assert_eq!(app.layout.state.recent, recent); // recording disabled; explicit fresh open still legal
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(persisted["record_recent"], false);
+    }
+    #[test]
+    fn drop_respects_new_and_existing_modal_and_native_picker_completion() {
+        let (mut app, ctx, _temp, target) = dirty_fixture();
+        ctx.memory_mut(|m| m.request_focus(grid::grid_id()));
+        run(
+            &mut app,
+            &ctx,
+            dropped(&target, key(Key::Comma, Modifiers::CTRL)),
+        );
+        assert!(app.preferences.draft.is_some());
+        assert!(app.picker.is_none());
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        assert!(app.preferences.draft.is_some());
+        assert!(app.picker.is_none());
+        run(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                events: key(Key::Escape, Modifiers::NONE),
+                ..Default::default()
+            },
+        );
+        assert!(app.preferences.draft.is_none());
+        // Native picker returns in the same frame; the dropped path is still rejected.
+        app.picker = Some(Picker {
+            join: thread::spawn(|| None),
+            ignored: false,
+            native: true,
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !app.picker.as_ref().unwrap().join.is_finished() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        settle(&mut app, &ctx);
+        assert!(app.picker.is_none());
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.layout.state.recent.len(), 1);
+        // With another format decision and one waiter already in place, a drop cannot replace either.
+        app.ws.format_prompt = Some(OpenRequest::new(target.clone(), OpenOptions::default()));
+        let other = target.with_file_name("waiting.bin");
+        std::fs::write(&other, [0x9B]).unwrap();
+        app.ws.launch_open(
+            OpenRequest::new(other.clone(), OpenOptions::default()),
+            &ctx,
+        );
+        assert!(app.ws.queued.is_some());
+        run(
+            &mut app,
+            &ctx,
+            dropped(&target, key(Key::Escape, Modifiers::NONE)),
+        );
+        settle(&mut app, &ctx);
+        assert!(app.ws.format_prompt.is_none());
+        assert!(app.ws.queued.is_none());
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x9B));
+        assert_eq!(app.layout.state.recent[0].path, other);
+        assert!(!app.layout.state.recent.iter().any(|e| e.path == target));
+    }
+    #[test]
+    fn drop_with_exit_request_does_not_start_or_defer_open() {
+        let (mut app, ctx, temp, target) = dirty_fixture();
+        let recent = app.layout.state.recent.clone();
+        let history = app.ws.history_summary();
+        let mut raw = dropped(&target, vec![]);
+        raw.viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        run(&mut app, &ctx, raw);
+        assert!(app.picker.is_none());
+        assert!(app.ws.queued.is_none());
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert!(app.ws.discard_prompt.is_some() || app.ws.close_prompt.is_some());
+        run(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                events: key(Key::Escape, Modifiers::NONE),
+                ..Default::default()
+            },
+        );
+        settle(&mut app, &ctx);
+        assert!(app.picker.is_none());
+        assert_eq!(app.ws.tabs.len(), 1);
+        assert_eq!(app.ws.history_summary(), history);
+        assert_eq!(app.layout.state.recent, recent);
+        assert_eq!(
+            std::fs::read(temp.0.join("existing.bin")).unwrap(),
+            [0x11, 0x22]
+        );
+    }
+    #[test]
+    fn known_path_probe_and_native_picker_render_distinct_bilingual_messages() {
+        fn has_text(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) => t.galley.text().contains(label),
+                egui::Shape::Vec(v) => v.iter().any(|s| has_text(s, label)),
+                _ => false,
+            }
+        }
+        for (lang, probe, native, close) in [
+            (
+                Lang::En,
+                "Checking file source",
+                "Waiting for native file dialog",
+                "Close the native dialog to continue",
+            ),
+            (Lang::Zh, "正在查驗來源", "等待原生選檔", "請關閉原生視窗"),
+        ] {
+            let (mut app, ctx, _temp) = fixture();
+            app.preferences.applied.language = Preference::Fixed(lang);
+            for is_native in [false, true] {
+                let (send, receive) = std::sync::mpsc::channel();
+                app.picker = Some(Picker {
+                    join: thread::spawn(move || {
+                        let _ = receive.recv();
+                        None
+                    }),
+                    ignored: false,
+                    native: is_native,
+                });
+                for _ in 0..3 {
+                    run(&mut app, &ctx, Default::default());
+                }
+                let mut out = ctx.run_ui(Default::default(), |ui| app.frame(ui));
+                out.textures_delta.clear();
+                let shown = |label| out.shapes.iter().any(|s| has_text(&s.shape, label));
+                assert_eq!(shown(probe), !is_native);
+                assert_eq!(shown(native), is_native);
+                assert_eq!(shown(close), is_native);
+                send.send(()).unwrap();
+                settle(&mut app, &ctx);
+            }
+        }
+    }
+    #[test]
+    fn picker_worker_failure_reports_native_or_known_path_identity() {
+        for native in [true, false] {
+            for exiting in [true, false] {
+                let (mut app, ctx, _temp) = fixture();
+                app.picker = Some(Picker {
+                    join: thread::spawn(|| panic!("injected probe worker failure")),
+                    ignored: false,
+                    native,
+                });
+                if exiting {
+                    app.ws.begin_picker_exit();
+                }
+                let until = Instant::now() + Duration::from_secs(10);
+                while !app.picker.as_ref().unwrap().join.is_finished() {
+                    assert!(Instant::now() < until);
+                    std::thread::yield_now();
+                }
+                app.poll_picker(&ctx);
+                let actual = app
+                    .ws
+                    .exit_failure
+                    .as_ref()
+                    .or(app.ws.failure.as_ref())
+                    .expect("failure visible");
+                assert_eq!(
+                    actual.get(Lang::En),
+                    if native {
+                        "File picker failed"
+                    } else {
+                        "File source check failed"
+                    }
+                );
+                assert_eq!(
+                    actual.get(Lang::Zh),
+                    if native {
+                        "選檔工作異常結束"
+                    } else {
+                        "來源查驗工作異常結束"
+                    }
+                );
+                assert!(app.ws.tabs.is_empty());
+                assert!(app.layout.state.recent.is_empty());
+            }
         }
     }
     #[test]

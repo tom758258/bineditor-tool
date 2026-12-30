@@ -130,6 +130,7 @@ fn transfer_picker(h: &mut EditUi, name: &str) {
             Some(OpenRequest::selected(path, OpenOptions::default()).map_err(|e|Message::error(&e)))
         }),
         ignored: false,
+        native: true,
     });
     phase3b_wait(h, |h| h.app.picker.is_none());
 }
@@ -954,6 +955,7 @@ fn transfer_picker_failure_survives_cancelled_exit_until_shown() {
     h.app.picker = Some(Picker {
         join: thread::spawn(|| Some(Err("picker error".into()))),
         ignored: false,
+        native: true,
     });
     h.app.ws.begin_picker_exit();
     phase3b_wait(&mut h, |h| h.app.ws.discard_prompt.is_some());
