@@ -17,7 +17,7 @@ pub(super) fn label(l: Lang) -> &'static str {
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) return_focus: bool,
-    save: Option<(Save, save::Mode, u64)>,
+    pub(super) save: Option<(Save, save::Mode, u64)>,
     confirm: Option<u64>,
     draft: Option<Draft>,
     folder: Option<(u64, JoinHandle<Option<PathBuf>>)>,

@@ -630,7 +630,7 @@ impl App {
             (
                 l.text("選擇比較檔案 (Ctrl+M)", "Choose comparison files (Ctrl+M)"),
                 Command::ComparePick,
-                true,
+                !self.help.active,
             ),
             (
                 l.text("返回編輯", "Return to editing"),
@@ -791,7 +791,16 @@ impl App {
         let _ = lang;
         true
     }
-    fn compare_search_has_focus(&self, ctx: &egui::Context) -> bool {
+    pub(super) fn restore_comparison_help_field(&mut self, id: Id) {
+        if self.comparison_ui.search_open
+            && self.ws.comparison().is_some_and(|c| {
+                id == Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()))
+            })
+        {
+            self.comparison_ui.search_focus = true;
+        }
+    }
+    pub(super) fn compare_search_has_focus(&self, ctx: &egui::Context) -> bool {
         self.comparison_ui.search_open
             && self.ws.comparison().is_some_and(|c| {
                 ctx.memory(|m| {

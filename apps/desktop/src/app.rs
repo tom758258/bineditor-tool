@@ -11,6 +11,7 @@ use bineditor_tool_core::{
 };
 mod checksum;
 mod edit_dialog;
+mod help;
 mod inspection;
 use inspection::array_label;
 mod export;
@@ -198,6 +199,10 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
+    Help,
+    HelpShortcuts,
+    About,
+    HelpClose,
     Save(u64, SaveMode),
     RetrySave,
     Bookmark(bookmarks::Action, bookmarks::Target),
@@ -377,6 +382,7 @@ mod toolbar;
 use toolbar::Icon;
 mod search;
 pub(crate) struct App {
+    help: help::Help,
     layout: crate::layout::Layout,
     preferences: crate::layout::preferences::Settings,
     shown_preferences: crate::layout::preferences::Preferences,
@@ -503,6 +509,7 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            help: Default::default(),
             layout: Default::default(),
             preferences: Default::default(),
             shown_preferences: Default::default(),
@@ -553,7 +560,8 @@ impl App {
         }
     }
     fn modal(&self) -> bool {
-        self.preferences.draft.is_some()
+        self.help.front_open()
+            || self.preferences.draft.is_some()
             || self.bookmarks_ui.open()
             || self.recent_ui.managing
             || self.ws.recent_retry.is_some()
@@ -715,6 +723,37 @@ impl App {
         if self.modal() {
             return;
         }
+        match command {
+            Command::Help => {
+                self.open_manual(ctx, None);
+                return;
+            }
+            Command::HelpShortcuts => {
+                self.open_manual(ctx, Some("shortcuts"));
+                return;
+            }
+            Command::About => {
+                self.open_about(ctx);
+                return;
+            }
+            Command::HelpClose => {
+                self.close_manual(ctx);
+                return;
+            }
+            Command::Cycle(back) if self.help.open => {
+                self.cycle_help_pages(ctx, back);
+                return;
+            }
+            Command::Close(Close::All) if self.help.open => {
+                self.help.close_all = true;
+            }
+            _ => {}
+        }
+        if self.help.active
+            && !matches!(command, Command::New | Command::Open(_) | Command::Close(_))
+        {
+            return;
+        }
         if matches!(command, Command::Undo | Command::Collapse) && self.grid.draft.is_some() {
             self.cancel_edit();
             self.focus_grid = true;
@@ -727,6 +766,7 @@ impl App {
             return;
         }
         match command {
+            Command::Help | Command::HelpShortcuts | Command::About | Command::HelpClose => {}
             Command::ComparePick
             | Command::CompareReturn
             | Command::CompareDifference(_)
@@ -1732,7 +1772,7 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let lang = self.ws.lang;
         let mut command = None;
-        let any = self.ws.active.is_some();
+        let any = self.ws.active.is_some() || self.help.open;
         let comparing = self.ws.comparison_active();
         let command_scope = self.command_scope();
         let searchable = self.ws.active_tab().is_some_and(|t| !t.invalid) || comparing;
@@ -1907,7 +1947,11 @@ impl App {
                         (1, Command::Open(true), true),
                         (
                             2,
-                            Command::Close(Close::Page(self.ws.active.unwrap_or(0))),
+                            if self.help.active {
+                                Command::HelpClose
+                            } else {
+                                Command::Close(Close::Page(self.ws.active.unwrap_or(0)))
+                            },
                             any,
                         ),
                         (3, Command::Close(Close::All), any),
@@ -2192,7 +2236,10 @@ impl App {
                         self.layout.reset(ui.ctx());
                         ui.close();
                     }
-                    let inspector = ui.checkbox(&mut self.inspecting, inspection::title(lang));
+                    let inspector = ui.add_enabled(
+                        !self.help.active,
+                        egui::Checkbox::new(&mut self.inspecting, inspection::title(lang)),
+                    );
                     let inspector = if self.inspecting
                         && comparing
                         && self
@@ -2262,10 +2309,32 @@ impl App {
                         }
                     }
                 });
+                let help_menu =
+                    Self::scrollable_menu_button(ui, lang.text("說明", "Help"), |ui| {
+                        for (label, c) in [
+                            (
+                                lang.text("使用手冊 (F1)", "User manual (F1)"),
+                                Command::Help,
+                            ),
+                            (
+                                lang.text("快捷鍵", "Keyboard shortcuts"),
+                                Command::HelpShortcuts,
+                            ),
+                            (
+                                lang.text("關於 BinEditor Tool", "About BinEditor Tool"),
+                                Command::About,
+                            ),
+                        ] {
+                            if ui.button(label).clicked() {
+                                command = Some(c);
+                                ui.close();
+                            }
+                        }
+                    });
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
-                let menu_visible = [file, edit, search_menu, tools, view]
+                let menu_visible = [file, edit, search_menu, tools, view, help_menu]
                     .iter()
                     .any(|menu| menu.inner.is_some());
                 if !menu_visible
@@ -2476,7 +2545,7 @@ impl App {
                         .push_id(("ordinary-comparison", command_scope), |ui| {
                             toolbar::button(
                                 ui,
-                                true,
+                                !self.help.active,
                                 Icon::Compare,
                                 lang.text("比較", "Compare"),
                                 "Ctrl+M",
@@ -2568,6 +2637,8 @@ impl App {
         let mut choose_pair = None;
         let mut save = None;
         let mut compare_return = false;
+        let mut manual_select = false;
+        let mut manual_close = false;
         let enabled = (!self.modal() || self.transfer.is_some() && !self.ime)
             && self.compare_pointer_allowed();
         let command_scope = self.command_scope();
@@ -2625,7 +2696,7 @@ impl App {
                                         if ui
                                             .push_id((command_scope, key, mode), |ui| {
                                                 ui.add_enabled(
-                                                    key.is_some(),
+                                                    key.is_some() && !self.help.active,
                                                     egui::Button::new(label),
                                                 )
                                             })
@@ -2639,11 +2710,12 @@ impl App {
 
                                     if ui
                                         .push_id(("comparison-pair", command_scope), |ui| {
-                                            ui.button(
-                                                lang.text(
+                                            ui.add_enabled(
+                                                !self.help.active,
+                                                egui::Button::new(lang.text(
                                                     "選擇比較檔案",
                                                     "Choose comparison files",
-                                                ),
+                                                )),
                                             )
                                         })
                                         .inner
@@ -2713,6 +2785,23 @@ impl App {
                                 }
                             });
                         }
+                        if self.help.open {
+                            ui.push_id("manual-tab", |ui| {
+                                let r = ui.selectable_label(
+                                    self.help.active,
+                                    lang.text("使用手冊", "User manual"),
+                                );
+                                manual_select |= r.clicked();
+                                manual_close |= r.middle_clicked();
+                                r.context_menu(|ui| {
+                                    if ui.button(lang.text("關閉", "Close")).clicked() {
+                                        manual_close = true;
+                                        ui.close();
+                                    }
+                                });
+                                manual_close |= ui.small_button("×").clicked();
+                            });
+                        }
                     })
                 })
         });
@@ -2732,17 +2821,17 @@ impl App {
             self.open_pair(Some(id));
         }
         if compare_return {
+            self.help.active = false;
             self.ws.leave_comparison();
             self.focus_grid = true;
         }
+        if manual_close {
+            self.close_manual(ui.ctx());
+        } else if manual_select {
+            self.open_manual(ui.ctx(), None);
+        }
         if let Some(id) = select {
-            if self.ws.comparison().is_some_and(|c| c.page_id == id) {
-                self.ws.enter_comparison();
-            } else {
-                self.ws.switch(id);
-            }
-            self.grid.reset();
-            self.focus_grid = true
+            self.select_help_page(id);
         }
         if let Some(id) = close {
             self.execute(Command::Close(Close::Page(id)), ui.ctx())
@@ -3972,6 +4061,15 @@ impl App {
                 }
             });
     }
+    fn foreground_help_frame(&mut self, ctx: &egui::Context) {
+        self.dropped_files(ctx, true);
+        self.draw_help_front(ctx);
+        self.ws.poll(ctx);
+        self.poll_picker(ctx);
+        self.collect_recent(ctx);
+        self.sync_replace_tab();
+        self.collect_edit_completion();
+    }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // A drop received while an earlier interaction owns this frame is
@@ -3982,7 +4080,9 @@ impl App {
             || ctx.input(|i| i.viewport().close_requested());
         let settings_was_busy = self.preferences.busy();
         self.preferences.poll(&ctx);
-        self.restore_settings_focus(&ctx);
+        if !self.help.front_open() {
+            self.restore_settings_focus(&ctx);
+        }
         let mut effective = self.preferences.preview().clone();
         if !matches!(effective.interface_size, 12 | 14 | 16 | 18) {
             effective.interface_size = self.preferences.applied.interface_size;
@@ -3997,6 +4097,9 @@ impl App {
             effective.spacing = self.preferences.applied.spacing;
         }
 
+        if self.preferences.draft.is_some() {
+            self.keep_help_settings_location();
+        }
         if self.shown_preferences != effective {
             let old_theme = self.theme;
             self.preference = effective.language;
@@ -4021,6 +4124,9 @@ impl App {
                 }
             });
             self.shown_preferences = effective.clone();
+        }
+        if self.preferences.draft.is_none() {
+            self.keep_help_settings_location();
         }
         if matches!(self.view.row_bytes, 16 | 32) {
             self.ws.row_bytes = self.view.row_bytes;
@@ -4181,6 +4287,16 @@ impl App {
             egui::Popup::close_all(&ctx);
         }
         self.was_focused = focused;
+        if close_requested {
+            self.help.dismiss_for_exit(&ctx);
+        } else {
+            self.restore_help_focus(&ctx);
+            self.help_f1(&ctx);
+            if self.help.front_open() {
+                self.foreground_help_frame(&ctx);
+                return;
+            }
+        }
         // The context popup is rendered beside an already-painted grid.
         // Commit its selection command before drawing the following frame,
         // keeping the selection highlights and status on the same snapshot.
@@ -4209,13 +4325,21 @@ impl App {
         };
         self.sync_replace_tab();
         self.check_field_focus(&ctx);
-        self.keys(&ctx);
+        if self.help.active && !self.modal() {
+            self.manual_keys(&ctx);
+        } else {
+            self.keys(&ctx);
+        }
         self.dropped_files(&ctx, drop_blocked);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
             self.menu(ui, draft_at_press);
             self.tabs(ui);
         });
+        if self.help.front_open() {
+            self.foreground_help_frame(&ctx);
+            return;
+        }
         self.sync_replace_tab();
         self.prune_comparison_context(&ctx);
         // A released/canceled press cannot suppress a later, unrelated Undo.
@@ -4250,12 +4374,13 @@ impl App {
         // Only reclaim unused status capacity if a complete data row and
         // horizontal control otherwise cannot fit. The result depends on
         // geometry/appearance, never on progress or error visibility.
-        let inspector_width = (self.inspecting && !self.ws.comparison_active()).then(|| {
-            self.layout
-                .state
-                .inspector_width
-                .clamp(160., (ui.available_width() - 180.).max(160.))
-        });
+        let inspector_width =
+            (self.inspecting && !self.help.active && !self.ws.comparison_active()).then(|| {
+                self.layout
+                    .state
+                    .inspector_width
+                    .clamp(160., (ui.available_width() - 180.).max(160.))
+            });
         let ordinary_grid_min = if !self.ws.comparison_active() {
             self.ws.active_tab().map(|tab| {
                 let margins = egui::Frame::central_panel(ui.style()).total_margin().sum();
@@ -4386,7 +4511,9 @@ impl App {
             panel.inner
         });
         egui::CentralPanel::default_margins().show(ui, |ui| {
-            if self.ws.comparison_active() {
+            if self.help.active {
+                self.draw_manual(ui);
+            } else if self.ws.comparison_active() {
                 self.compare_central(ui, interactive);
             } else if let Some(t) = self
                 .ws
@@ -4500,7 +4627,8 @@ impl App {
             self.cancel_edit();
         }
         self.ws.set_inspecting(self.inspecting);
-        if self.ws.comparison_active() {
+        if self.help.active {
+        } else if self.ws.comparison_active() {
             self.compare_search_window(&ctx);
             if focused {
                 self.ws.demand_comparison_view(&ctx);
@@ -4537,7 +4665,9 @@ impl App {
                 edit_dialog::hex_shift_warning(lang)
             ));
         }
-        if self.ws.comparison_active() {
+        if self.help.active {
+            status_ui.label(lang.text("使用手冊", "User manual"));
+        } else if self.ws.comparison_active() {
             self.compare_status(&mut status_ui)
         } else {
             self.status(&mut status_ui)
@@ -4623,7 +4753,20 @@ impl App {
             ctx.request_repaint();
         }
         self.collect_edit_completion();
+        if self.help.close_all
+            && !self.ws.closing()
+            && self.ws.close_prompt.is_none()
+            && self.ws.discard_prompt.is_none()
+        {
+            if self.ws.tabs.is_empty() && self.ws.comparison().is_none() {
+                self.close_manual(&ctx);
+            }
+            self.help.close_all = false;
+        }
         if active_before != self.ws.active {
+            if self.ws.active.is_some() {
+                self.help.active = false;
+            }
             if self.preferences.draft.is_some() {
                 self.settings_focus = None;
             }
@@ -6443,6 +6586,169 @@ mod tests {
         );
     }
 
+    #[test]
+    fn help_manual_tab_has_no_document_command_target() {
+        let mut h = EditUi::new();
+        let a = h.open("manual-a.bin", &[0x12, 0x34], false);
+        let b = h.open("manual-b.bin", &[0xAB, 0xCD], true);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.active && h.app.help.open);
+        assert_eq!(h.app.ws.active, None);
+        for key in [Key::S, Key::H, Key::Z, Key::F2, Key::F7] {
+            h.key(key, EditUi::ctrl(), None);
+        }
+        h.frame(vec![
+            egui::Event::Text("FF".into()),
+            egui::Event::Paste("AA".into()),
+        ]);
+        assert!(h.app.help.active);
+        assert_eq!(h.app.ws.tabs.len(), 2);
+        assert!(h.app.ws.tabs.iter().all(|t| !t.modified()));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("manual-a.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(a));
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(b));
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert!(h.app.help.active);
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert!(!h.app.help.open);
+        assert_eq!(h.app.ws.active, Some(b));
+    }
+    #[test]
+    fn help_comparison_search_b_preserves_text_and_three_escape_layers() {
+        let (mut h, _, _) = comparison_gesture_pair(3);
+        h.click("B");
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("35 4".into())]);
+        let c = h.app.ws.comparison().unwrap();
+        assert_eq!(c.view.side, 1);
+        assert_eq!(c.searches[1].text, "35 4");
+        let owner = Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()));
+        let prior = (c.view.cursor, c.view.selection, c.view.side);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        assert!(h.app.ws.comparison_active());
+        h.frame(vec![egui::Event::Text("FF".into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.help.front_open());
+        assert!(h.app.comparison_ui.search_open);
+        h.frame(vec![]);
+        assert!(h.ctx.memory(|m| m.has_focus(owner)));
+        let c = h.app.ws.comparison().unwrap();
+        assert_eq!(c.searches[1].text, "35 4");
+        assert_eq!((c.view.cursor, c.view.selection, c.view.side), prior);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.comparison_ui.search_open);
+        assert!(h.app.ws.comparison_active());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.ws.comparison_active());
+        assert_eq!(h.app.ws.tabs.len(), 2);
+    }
+    #[test]
+    fn help_context_returns_to_actual_comparison_caret_and_about_copy_is_private() {
+        let (mut h, _, _) = comparison_gesture_pair(3);
+        h.click("B");
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("35 4".into())]);
+        h.key(Key::Home, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.click("Read full chapter");
+        h.frame(vec![]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("A".into())]);
+        assert_eq!(h.app.ws.comparison().unwrap().searches[1].text, "3A5 4");
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.ws.test_clipboard(Some("clipboard-secret"), false);
+        let count = h.app.ws.clipboard_writes_for_test();
+        h.screen = egui::vec2(680., 440.);
+        h.click("Help");
+        h.click("About BinEditor Tool");
+        assert!(h.app.help.front_open());
+        assert_eq!(h.app.ws.clipboard_writes_for_test(), count);
+        let pos = find_text(&h.frame(vec![]), "Copy version information").unwrap();
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            comparison_gesture_button(pos, true),
+        ]);
+        // Normal application ui() sends egui's text output through the
+        // existing native clipboard queue. The common test frame helper
+        // intentionally leaves output commands in FullOutput instead.
+        h.time += 0.04;
+        let _ = h.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+                time: Some(h.time),
+                focused: true,
+                events: vec![comparison_gesture_button(pos, false)],
+                ..Default::default()
+            },
+            |ui| {
+                h.app.frame(ui);
+                h.app.send_text_output(ui.ctx());
+            },
+        );
+        comparison_gesture_idle(&mut h);
+        let text = h.app.ws.clipboard_text().unwrap();
+        assert!(
+            text.starts_with(concat!("BinEditor Tool ", env!("CARGO_PKG_VERSION"), "\n")),
+            "actual clipboard: {text:?}"
+        );
+        assert_eq!(h.app.ws.clipboard_writes_for_test(), count + 1);
+        for private in [
+            "clipboard-secret",
+            "gesture-a.bin",
+            "gesture-b.bin",
+            "3A5 4",
+        ] {
+            assert!(!text.contains(private));
+        }
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.ws.comparison_active());
+    }
+    #[test]
+    fn help_manual_search_routes_keys_and_wraps_visible_count() {
+        let mut h = EditUi::new();
+        let a = h.open("query-isolation.bin", &[0x12, 0x34], false);
+        let before = h.app.ws.active_tab().unwrap().content_version();
+        h.frame(vec![
+            comparison_gesture_key(Key::F1, Modifiers::NONE, true),
+            egui::Event::Text("AA".into()),
+            egui::Event::Paste("FF".into()),
+            comparison_gesture_key(Key::F1, Modifiers::NONE, false),
+        ]);
+        assert!(h.app.help.active);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("crc".into())]);
+        let count = include_str!("../../../docs/desktop/USER_GUIDE.md")
+            .to_ascii_lowercase()
+            .matches("crc")
+            .count();
+        assert!(count > 1);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, &format!("1 / {count}")).is_some());
+        h.key(Key::F3, Modifiers::SHIFT, None);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, &format!("{count} / {count}")).is_some());
+        assert!(find_text(&out, "Wrapped").is_some());
+        h.key(Key::F3, Modifiers::NONE, None);
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, &format!("1 / {count}")).is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.help.active);
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(a));
+        assert_eq!(h.app.ws.active_tab().unwrap().content_version(), before);
+        assert!(!h.app.ws.active_tab().unwrap().modified());
+    }
     #[test]
     fn actual_comparison_side_copy_and_search_priority() {
         let mut h = EditUi::new();

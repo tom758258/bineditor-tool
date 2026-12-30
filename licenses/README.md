@@ -50,3 +50,19 @@ Recent-file and drag-and-drop labels add 多從恢拖接放斷書管紀納能近
 
 Bookmark labels add 循早植環轉階 from the same Noto Sans CJK TC Regular 2.004 source and conversion under OFL terms.
 書籤標籤沿用同一字型來源、轉換與 OFL 授權。
+
+## Offline manual
+
+The manual renderer uses pulldown-cmark 0.13.6 ([MIT](PulldownCmark-MIT.txt))
+and the existing image decoder's PNG feature (image 0.25.10, [MIT](Image-MIT.txt)).
+Canonical guide text, synthetic diagrams and the About PNG are included as
+local project assets. The UI font additionally covers the guide's Traditional
+Chinese characters from [Noto Sans CJK TC Regular 2.004](https://github.com/notofonts/noto-cjk/blob/Sans2.004/Sans/OTF/TraditionalChinese/NotoSansCJKtc-Regular.otf),
+with the same OFL and quadratic conversion as the existing subset.
+
+離線手冊使用上述 Markdown 與 PNG 套件，授權同上。說明文字、示意圖及關於圖示
+內嵌於程式。手冊繁中字元沿用原有字型來源、授權及轉換方式。
+Desktop directly links [egui/eframe](Egui-MIT.txt) and the additional direct
+[desktop component notices](Desktop-direct.txt); actual component versions
+are available from the offline About window.
+桌面程式直接使用的 egui／eframe 與其他元件授權聲明可在上列檔案及離線關於視窗查閱。

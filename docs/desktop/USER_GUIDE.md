@@ -2,54 +2,12 @@
 
 [繁體中文](USER_GUIDE.zh-TW.md) · [Project](../../README.md)
 
-## Changes on disk
+<a id="quick-start"></a>
+## Quick start
 
-Returning to the window, a file tab or a comparison checks the named sources
-in the background, including both sides of a comparison. When file identity
-or metadata changes, the status area shows the path and unsaved state.
-You can keep editing the in-memory copy. Save checks the original again before replacing it.
+Open or create a document from File, then select Bytes in the grid. Edits stay in memory until a confirmed save. F1 opens Help for the active context; a foreground operation gets a summary and can expand or return without losing valid input. The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches.
 
-In a comparison choose **Show document**. If the file was deleted or the
-check failed, restore access and select **Check again**. This metadata check
-can miss same-size edits with restored timestamps. Small read-only files keep
-their old snapshot. BIN and Intel HEX files over the editing limit stop
-serving invalid data and require a reload even if the path is restored.
-
-Choose **Reload** to reuse the original format and read-only choice. For
-unsaved edits, choose **Back** to keep them or **Discard and reload**.
-Only success clears this tab’s history and reapplies the size limit.
-If busy, retry after work finishes. Cancelling, a load error or another
-change on disk leaves the old tab intact.
-
-## Interface language
-
-The editor samples the system language at startup. Windows uses the preferred
-UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
-order. Chinese locales use Traditional Chinese. Other or unavailable locales
-use English. A missing translation falls back to the complete English message.
-
-Choose **View → Settings** and select Appearance, Editor, Comparison or File defaults.
-`Ctrl+,` opens the last category. Language and theme are in Appearance; display options
-continue to use the same settings window. System uses the language detected at launch;
-explicit language/theme choices remain after restart when saved. Interface
-font size and data font size are independent. **Apply** saves the complete
-set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
-restores the last applied values. Reset page and Reset all change the draft
-only. New documents and new comparisons use the applied defaults; existing
-documents and the current comparison keep their own unit and arrangement.
-
-The toolbar uses line icons with localized hover names and shortcut hints.
-Use **View → Toolbar** to hide or show it; the selection is remembered.
-The main menu and shortcuts remain available when the toolbar is hidden,
-including **View → Address unit** for the active document. Settings and
-window layout are stored separately in `settings.json` and `state.json`
-in the active personal or portable configuration directory. If settings
-cannot be saved, the window reports the error; where safe, **Use for this
-session** applies values without claiming a persistent save. Native picker
-controls and OS details may still use the operating system language.
-
-Built-in help is unavailable.
-
+<a id="open"></a>
 ## Open and switch files
 
 Use File → Open, Ctrl+O, the toolbar or the empty workspace. Choose Auto,
@@ -68,6 +26,60 @@ Ctrl+Tab / Ctrl+Shift+Tab cycles tabs. Ctrl+W closes the active tab; a tab's
 X, middle click or context menu closes that tab. File → Close all returns to
 the empty workspace. Restarting does not restore documents.
 
+<a id="recent"></a>
+## Recent files and drag-and-drop
+
+**File → Recent files** and the empty workspace show the same ten most recent successfully opened paths, newest first. Restarting does not reopen documents. Reopening an entry uses its last successful explicit format and requested read-only choice. Capacity is evaluated again. If a remembered format cannot parse the file, choose whether to select another format or return. Other errors retain the list and the current document.
+
+**View → Settings → File defaults → Record recent files** is enabled initially. Turning it off retains and pauses updates to the list; re-enabling does not backfill. Manage recent files removes individual items immediately or clears the whole list after confirmation. Full paths live in the active `state.json`; clear is not secure erasure of backups or previous picker directories. Recovering from a backup restores window state with an empty recent list. Failed state saves affect the current session only and exiting without saving can show the earlier list on restart.
+
+Drop one file onto the main window to open it without changing the current edits or comparison. `.bin` and `.hex` (case-insensitive) open automatically; other extensions or no extension ask for the format. Use the existing Open or Open read-only menu when an explicit format or access mode is needed. Directories and identifiable multiple-file drops are rejected. Windows and Linux X11 provide file drop events; native Wayland support is not established. If dropping is unavailable, use Open or Recent files. The original-file backup, when selected, is one `.bak` beside the original.
+
+<a id="navigate"></a>
+## Navigate and select
+
+Ordinary and read-only documents display 16 or 32 absolute bytes per row (16 by default); comparison keeps 16 per side. The unit dropdown selects 1, 2 or 4
+bytes per display address. The main column header is the group index and the
+optional second tier shows byte indices. HEX and ASCII refer to the same
+bytes. `—` means a sparse gap, `··` or blank is outside the file, and `…`
+means the value is not available yet. An explicit `FF` remains `FF`.
+Settings controls grid intervals (follow address unit or every byte). View switches grid lines, ASCII, hover, current-row highlight, columns,
+subcolumns. Theme is in View → Settings → Appearance. Narrow windows place ASCII
+below each HEX row. If height is still insufficient, ASCII remains alongside HEX and is reached by horizontal scrolling, keeping the left address visible.
+
+- Ctrl+G: jump. Choose HEX/DEC and display address or exact Byte address.
+  Display addresses locate the first byte of the group; if it is outside the
+  document, use Byte mode. A gap inside the document may be selected.
+- Ctrl+Shift+G: select range. Choose inclusive end or nonzero length in the
+  selected unit. Display group ranges clip only existing edge groups.
+  Switching a precise Byte selection to whole groups shows both ranges and
+  requires confirmation if expanded.
+- Left/Right moves one byte; Up/Down moves one displayed row. Home/End moves to
+  the current row boundary, Ctrl+Home/End to the first/last byte, and Page
+  Up/Down by visible rows. Holding Shift extends from the anchor. Ctrl+A
+  selects the active document. Esc collapses a multiselection when focused
+  on the grid; modal cancellation never changes the underlying selection.
+- Click HEX or ASCII to set the cursor, Shift-click to extend, double-click
+  to select the existing bytes of one display group. Drag extends in either
+  direction and scrolls near an edge. Wheel scrolling moves the view only.
+  Right-click inside a selection preserves it; outside, a valid byte is
+  located first. Shift+F10 or the Menu key opens the grid context menu. Esc
+  dismisses it. Tab/Shift+Tab moves
+  focus between controls.
+
+The two logical summary lines show the inclusive displayed-address endpoints,
+selected address count, selected Bytes and the file length, in hexadecimal and
+decimal. HEX also shows the selected and whole-file defined Byte counts.
+The second line shows address, group offset, actual Byte address and value at
+the pointer (or cursor when the pointer leaves), file format, mode, and
+modified/save state. Both lines remain visible without scrolling and may wrap
+when the window is narrow.
+
+![HEX, ASCII and gaps](help/hex-ascii.png)
+
+The HEX and ASCII cells share one Byte. The second cell is real FF; the gap is shown as —.
+
+<a id="editing"></a>
 ## Create BIN and edit BIN or Intel HEX in memory
 
 BIN (length) and Intel HEX (defined bytes) support memory edits up to
@@ -149,7 +161,8 @@ Esc, Backspace, Ctrl+Z, movement, selection, mode or tab changes and focus
 loss cancel a half-Byte draft. Text controls retain local text editing:
 Ctrl+A/Z/Y, copy, cut, paste and deletion apply to text, not the file.
 
-### Import a file or copy and paste HEX
+<a id="transfer"></a>
+## Import a file or copy and paste HEX
 
 Choose **File → Import file** (Ctrl+I) on an editable BIN or Intel HEX tab.
 Select the external file and check its format. Auto recognizes only .bin and
@@ -241,7 +254,8 @@ Cancel before commit to leave the document unchanged. If the source changes,
 preview it again. Each changed transfer is one Undo/Redo step. Neither file is
 written. Grid cut is unavailable. Discarding edits on close loses them.
 
-### Delete a range or resize a BIN
+<a id="resize"></a>
+## Delete a range or resize a BIN
 
 Select a real Byte or range, then press Delete while the grid is focused,
 choose Edit → Delete range, or use the editable grid context menu. This only
@@ -272,109 +286,7 @@ and confirmation. Once a file is cleared, its tab remains available: expand,
 append, or undo/redo to restore content. Commands requiring an existing Byte
 are unavailable on an empty file. No source bytes are changed on disk.
 
-## Whole-file and selection checksums
-
-Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Choose a method and press **Calculate**. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
-
-BIN starts at offset zero. Intel HEX spans the lowest through highest defined address. The calculation includes unsaved edits and visits each defined byte once in ascending address order. It skips gaps, including those at the ends of a fixed range, and excludes record text and metadata. The counted and skipped byte totals add up to the span. Empty files and ranges containing only gaps have no result. A single defined 00 gives a valid Checksum8 of `0x00`.
-
-| Method | Bits | Poly | Init | RefIn / RefOut | XorOut | ASCII `123456789` |
-|---|---:|---|---|---|---|---|
-| CRC-16/MODBUS | 16 | 0x8005 | 0xFFFF | true / true | 0x0000 | `0x4B37` |
-| CRC-32/ISO-HDLC | 32 | 0x04C11DB7 | 0xFFFFFFFF | true / true | 0xFFFFFFFF | `0xCBF43926` |
-
-The example uses nine bytes without a newline. MODBUS displays the numeric value in normal order. Checksum8, Checksum16 and Checksum32 sum unsigned bytes and keep the low 8, 16 or 32 bits. For `FF 02`, the results are `0x01`, `0x0101` and `0x00000101`. **Copy result** sends just the displayed hexadecimal value, including leading zeros. Calculation leaves the document and clipboard unchanged.
-
-Esc or closing the window hides it. Use the status bar to withdraw a waiting calculation or cancel a running one. Wait for it to stop before changing parameters. Return to the source tab to review its result. A memory document uses the current tab contents even if the disk file changed. If a paged source fails verification, check it again or reload it.
-
-## Personal and portable modes
-
-**View** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
-
-| Mode | State file |
-| --- | --- |
-| Windows personal | `%APPDATA%\bineditor-tool\state.json` |
-| Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
-| Portable | `config/state.json` beside the executable or external image |
-
-**View → Reset window layout** restores the normal window (1920 × 1080 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
-
-Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
-
-Window changes are combined after about one second; deliberate recent-list changes are saved promptly. All pending state is flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state and recent files. Neither choice repeats a document save.
-
-## Data inspector and C arrays
-
-Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
-
-Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
-
-At the first byte of `12 34 56 78`, the 16-bit value is `0x3412` in little endian and `0x1234` in big endian. Inspection extends beyond the selection. Each width reports gaps, pending reads or insufficient data independently. Comparisons use the active side. Subtract that side’s base from the comparison address for BIN offsets. Intel HEX addresses stay absolute.
-
-Right-click inside a selection to keep it or on another valid byte to select only that byte. Shift+F10 uses the focused cell. Copy includes unsaved edits in ascending byte order regardless of drag direction or 1/2/4 B display units. Up to 32 B are shown in full. Longer previews show the first and last 16 B and the omitted count. Press Esc to cancel. Wait for “Copied as C array” before switching tabs. Output uses up to 16 items per line and cannot be pasted directly as HEX.
-
-```c
-const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
-```
-
-## Undo, Redo and closing
-
-Undo (Ctrl+Z; first cancels a draft, also from the toolbar) and Redo (Ctrl+Y
-or Ctrl+Shift+Z) are available from the Edit menu or toolbar. Consecutive
-complete Bytes typed in the same mode, with at most 1,000 ms between adjacent
-automatic advances and no intervening command, share a history entry.
-Each confirmed batch has its own entry. Undo/Redo are per tab, and all size-changing
-operations can be undone and redone, including transitions to and from an empty BIN.
-All tabs and both stacks together retain at most 200 entries and 512 MiB
-of history, evicting whole oldest reachable entries as necessary after
-a successful preparation. A too-large single entry is rejected without
-modifying content. History is not saved to disk.
-
-Orange underlines mark actual differences at the **same Byte address**
-compared to the opened snapshot or the initial fill of an unnamed document.
-New tail Bytes always receive a marker. Insertion does not automatically mark
-every shifted Byte if its value at that address is unchanged. Deleted baseline addresses have no visible cell but remain tracked. Returning to the
-baseline removes the marker; evicting history does not. Opened source tabs
-are unsaved when their length or contents differ from their baseline. Unnamed
-tabs remain unsaved even at their original contents.
-
-## Save and close
-
-**Ctrl+S** saves the current editable tab. You can also use File, the toolbar
-or the tab’s context menu. Check the path when names match. **Ctrl+Shift+S**
-saves a copy and switches the tab to its new path. For a first save or a copy,
-choose a folder, enter one file name, preview the full path and confirm. An
-existing destination requires separate approval. The extension does not change
-the format. Use **File → Save in another format** or the same Save As dialog
-to select the format explicitly. Check the source, destination and file size.
-Use a different path for conversions and moves. Subsequent Ctrl+S saves to the new path.
-
-- Intel HEX preserves gaps. Leave the hexadecimal start blank for original addresses
-  (zero for BIN), or enter a byte address such as 0 to move all segments together.
-  For relocated HEX, confirm that 03/05 execution addresses stay unchanged.
-- BIN starts at the first defined byte. Internal gaps become real bytes (FF by
-  at installation, or the applied gap fill/another 00–FF value). Execution records are omitted. Above 256 MiB the tab
-  becomes paged and read-only.
-- Keeping format and addresses preserves position and history. A successful
-  change resets only this tab’s undo and redo and selects its first byte, if any.
-  Comparisons retain their pair, using absolute HEX addresses or a new BIN
-  base of zero. You can set a different BIN base.
-
-**File → Save options for this file** offers independent verification and a
-single .bak generation. Both use the applied file defaults (off at installation). Backup applies only when
-replacing the original. If a required backup fails, the original stays in place.
-An unchanged original needs no rewrite. If another program changed the file,
-save a copy to keep both versions. Review the version before explicitly replacing
-it, recreating a missing file or reloading. Reload discards the tab’s history.
-If the result is uncertain, recheck it before trying again. For a completed write
-with adoption pending, **File → Retry adoption only** checks the saved file
-without writing again.
-
-Closing or exiting lists modified and unnamed files. Save, discard or cancel for
-each file in order. Discards take effect together at the end. Cancelling or a
-failure keeps all tabs and leaves earlier saves in effect. After a cleanup
-warning, inspect the path and choose Continue or Return to editing.
-
+<a id="find"></a>
 ## Find HEX
 
 Press **Ctrl+F** or use **Search → Find HEX**, the toolbar or the grid context menu.
@@ -415,98 +327,12 @@ from moving the cursor. “Cursor unchanged” means the address was found but t
 editor kept your position. After switching back to the app, click Search again
 to confirm a pending prompt. F3 still works after you close the search window.
 
-## Navigate and select
-
-Ordinary and read-only documents display 16 or 32 absolute bytes per row (16 by default); comparison keeps 16 per side. The unit dropdown selects 1, 2 or 4
-bytes per display address. The main column header is the group index and the
-optional second tier shows byte indices. HEX and ASCII refer to the same
-bytes. `—` means a sparse gap, `··` or blank is outside the file, and `…`
-means the value is not available yet. An explicit `FF` remains `FF`.
-Settings controls grid intervals (follow address unit or every byte). View switches grid lines, ASCII, hover, current-row highlight, columns,
-subcolumns. Theme is in View → Settings → Appearance. Narrow windows place ASCII
-below each HEX row. If height is still insufficient, ASCII remains alongside HEX and is reached by horizontal scrolling, keeping the left address visible.
-
-- Ctrl+G: jump. Choose HEX/DEC and display address or exact Byte address.
-  Display addresses locate the first byte of the group; if it is outside the
-  document, use Byte mode. A gap inside the document may be selected.
-- Ctrl+Shift+G: select range. Choose inclusive end or nonzero length in the
-  selected unit. Display group ranges clip only existing edge groups.
-  Switching a precise Byte selection to whole groups shows both ranges and
-  requires confirmation if expanded.
-- Left/Right moves one byte; Up/Down moves one displayed row. Home/End moves to
-  the current row boundary, Ctrl+Home/End to the first/last byte, and Page
-  Up/Down by visible rows. Holding Shift extends from the anchor. Ctrl+A
-  selects the active document. Esc collapses a multiselection when focused
-  on the grid; modal cancellation never changes the underlying selection.
-- Click HEX or ASCII to set the cursor, Shift-click to extend, double-click
-  to select the existing bytes of one display group. Drag extends in either
-  direction and scrolls near an edge. Wheel scrolling moves the view only.
-  Right-click inside a selection preserves it; outside, a valid byte is
-  located first. Shift+F10 or the Menu key opens the grid context menu. Esc
-  dismisses it. Tab/Shift+Tab moves
-  focus between controls.
-
-The two logical summary lines show the inclusive displayed-address endpoints,
-selected address count, selected Bytes and the file length, in hexadecimal and
-decimal. HEX also shows the selected and whole-file defined Byte counts.
-The second line shows address, group offset, actual Byte address and value at
-the pointer (or cursor when the pointer leaves), file format, mode, and
-modified/save state. Both lines remain visible without scrolling and may wrap
-when the window is narrow.
-
-## Busy, cancellation and errors
-
-One large job can run alongside one visible read. Scroll to request the latest
-view or switch tabs to make a small, independent edit. A large change such as
-inserting one Byte at the start of a long file may need to wait. Review the
-input and submit it again yourself when the busy job finishes.
-
-When opening another file, choose **Wait then open**, **Cancel current then open**
-when available, or **Return**. Opening, searching, comparing, calculating checksums, saving and exporting share one waiting slot. **Withdraw** removes just
-that request. A format question keeps its place until answered. If the selected
-file changes or disappears while waiting, select it again. Moving to another
-tab or editing there keeps the new file from taking focus.
-
-For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Withdraw** to see the full path.
-If a path cannot be shown as Unicode, look for a quoted path with escapes such as `\xFE`. A literal leading quote is escaped too.
-
-After 300 ms, check the operation, source, stage and elapsed time above the
-status summary or in the operation window. A percentage applies to the current
-stage. Sparse edits show **Working** when no Byte total is available.
-If a new error arrives while you hold **Dismiss**, review the list and click again.
-Choosing **Return** at the close prompt lets a pending copy finish if its source and selection are still valid.
-
-**Cancel** takes effect before commit and cleanup must finish before
-handoff. It cannot interrupt an OS call, recall a delivered clipboard write
-or undo a committed edit.
-
-After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
-Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting request once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
-is displayed for acknowledgement before exit. If a paged source is changed or
-cannot be verified, check again and reload. An ordinary read failure allows
-retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
-checked again before accepting an open. Memory-loaded files
-show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. Reloading does not write the source.
-
-The window starts empty. Grid cut is not provided. Preferences are saved independently.
-
-### Export and recovery
-
-In a comparison, select bytes on A or B. File and Ctrl+E start with the active side. The grid menu uses the side and data byte you clicked, keeping the range if you clicked inside it. The export uses current in-memory bytes, including unsaved edits. Check the source path and both byte ranges. A BIN file uses its original offset for Intel HEX output by default, even when the comparison base differs. Intel HEX uses absolute addresses.
-
-Switching sides in the dialog keeps only the folder and verification choice. It resets the name and format to the new source defaults, clears the start and restores the applied gap fill (FF at installation). Preview again and confirm. Neither side can be overwritten. The active side and selections stay in place.
-
-1. Select bytes on a regular, new or read-only tab. Choose **File → Export selection** or press **Ctrl+E**. You can also right-click a data byte or use Shift+F10 or the Menu key in the grid. Right-clicking outside the selection selects that address. At an undefined address you can still search, go to an address or select a range. Copy and export are unavailable from that menu. For a selection spanning gaps, use File or Ctrl+E.
-2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with the applied gap fill (FF at installation). Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
-3. Optionally enable verification for this export. Preview the size, addresses and gap counts. Waiting for another job never sends the export automatically. Confirm the preview and answer any previous-snapshot and overwrite questions separately. Choose a different file from every open source.
-4. Watch the result before closing. For a long export, use **Cancel output job** in the status bar. The floating window shows details. Once commit begins, wait for the result. A warning can mean output already exists. If the result is unknown, recheck from File before retrying. Even exporting all bytes leaves your path, history and unsaved edits unchanged. No backup is created.
-
-Reopen the destination or choose **File → Inspect interrupted output** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
-
-### Replace HEX
+<a id="replace"></a>
+## Replace HEX
 
 In an editable BIN or Intel HEX document, choose Search → Replace HEX (Ctrl+H). Enter equally long complete HEX byte patterns. Locate a match first to replace it once, or preview all replacements within the whole file or fixed selection and confirm once. From AA AA AA, replacing AA AA with 11 22 gives 11 22 AA for all, or AA 11 22 for the second match alone. Holes are not bytes. Replacement always overwrites equal-length bytes, even in grid Insert mode: later addresses do not move, and Intel HEX address bounds, gaps and start records remain unchanged. Each successful batch is one memory-only undoable change; fixed ranges must be explicitly renewed after editing. Replacement text remains while the same document and replacement panel stay open, but old matches and previews cannot be reused. Moving the selection away and back still invalidates an unconfirmed preview; a boundary search cannot restore a revoked match. If you start Previous or Next while holding a replacement or preview confirmation button, finish the search and click again; the earlier gesture is not submitted. Collapse replacement, close search or switch documents to clear the replacement text. Read-only documents cannot replace.
 
+<a id="compare"></a>
 ## Read-only comparison
 
 Use **Compare → Choose comparison files (Ctrl+M)**, the Compare toolbar button,
@@ -566,21 +392,275 @@ when offered. Shared background work protects only its actual source(s), and
 the single waiting position does not capture a stale source copy. No source
 is modified on disk. Comparison does not allow editing, replacement or merging.
 
-### File defaults
+![Comparison A/B and differences](help/comparison.png)
 
-Set the default new-file fill, gap fill, backup and verification in View → Settings → File defaults. Use complete two-digit HEX values. Newly opened operations capture applied defaults; individual changes do not alter settings. Save As never backs up the original; selecting the same original and accepting a switch to normal Save restores the earlier operation backup choice. In the comparison export dialog, switching side retains verification, resets gap fill to the applied default, and requires a new preview. The sequence panel uses the bottom region when space is sufficient, otherwise floats with the same draft.
+B is the active side in this example; F7 or Shift+F7 locates the next or previous difference.
 
+<a id="checksum"></a>
+## Whole-file and selection checksums
 
-## Recent files and drag-and-drop
+Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Choose a method and press **Calculate**. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
 
-**File → Recent files** and the empty workspace show the same ten most recent successfully opened paths, newest first. Restarting does not reopen documents. Reopening an entry uses its last successful explicit format and requested read-only choice. Capacity is evaluated again. If a remembered format cannot parse the file, choose whether to select another format or return. Other errors retain the list and the current document.
+BIN starts at offset zero. Intel HEX spans the lowest through highest defined address. The calculation includes unsaved edits and visits each defined byte once in ascending address order. It skips gaps, including those at the ends of a fixed range, and excludes record text and metadata. The counted and skipped byte totals add up to the span. Empty files and ranges containing only gaps have no result. A single defined 00 gives a valid Checksum8 of `0x00`.
 
-**View → Settings → File defaults → Record recent files** is enabled initially. Turning it off retains and pauses updates to the list; re-enabling does not backfill. Manage recent files removes individual items immediately or clears the whole list after confirmation. Full paths live in the active `state.json`; clear is not secure erasure of backups or previous picker directories. Recovering from a backup restores window state with an empty recent list. Failed state saves affect the current session only and exiting without saving can show the earlier list on restart.
+| Method | Bits | Poly | Init | RefIn / RefOut | XorOut | ASCII `123456789` |
+|---|---:|---|---|---|---|---|
+| CRC-16/MODBUS | 16 | 0x8005 | 0xFFFF | true / true | 0x0000 | `0x4B37` |
+| CRC-32/ISO-HDLC | 32 | 0x04C11DB7 | 0xFFFFFFFF | true / true | 0xFFFFFFFF | `0xCBF43926` |
 
-Drop one file onto the main window to open it without changing the current edits or comparison. `.bin` and `.hex` (case-insensitive) open automatically; other extensions or no extension ask for the format. Use the existing Open or Open read-only menu when an explicit format or access mode is needed. Directories and identifiable multiple-file drops are rejected. Windows and Linux X11 provide file drop events; native Wayland support is not established. If dropping is unavailable, use Open or Recent files. The original-file backup, when selected, is one `.bak` beside the original.
+The example uses nine bytes without a newline. MODBUS displays the numeric value in normal order. Checksum8, Checksum16 and Checksum32 sum unsigned bytes and keep the low 8, 16 or 32 bits. For `FF 02`, the results are `0x01`, `0x0101` and `0x00000101`. **Copy result** sends just the displayed hexadecimal value, including leading zeros. Calculation leaves the document and clipboard unchanged.
 
+Esc or closing the window hides it. Use the status bar to withdraw a waiting calculation or cancel a running one. Wait for it to stop before changing parameters. Return to the source tab to review its result. A memory document uses the current tab contents even if the disk file changed. If a paged source fails verification, check it again or reload it.
+
+<a id="inspector"></a>
+## Data inspector and C arrays
+
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
+
+Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
+
+At the first byte of `12 34 56 78`, the 16-bit value is `0x3412` in little endian and `0x1234` in big endian. Inspection extends beyond the selection. Each width reports gaps, pending reads or insufficient data independently. Comparisons use the active side. Subtract that side’s base from the comparison address for BIN offsets. Intel HEX addresses stay absolute.
+
+Right-click inside a selection to keep it or on another valid byte to select only that byte. Shift+F10 uses the focused cell. Copy includes unsaved edits in ascending byte order regardless of drag direction or 1/2/4 B display units. Up to 32 B are shown in full. Longer previews show the first and last 16 B and the omitted count. Press Esc to cancel. Wait for “Copied as C array” before switching tabs. Output uses up to 16 items per line and cannot be pasted directly as HEX.
+
+```c
+const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
+```
+
+<a id="bookmarks"></a>
 ## Fixed Byte bookmarks
 
 Choose Search → Bookmarks or use the grid context menu. Ctrl+F2 toggles the cursor's exact Byte; removing a named mark requires confirmation. F2 and Shift+F2 cycle forward/backward, skipping out-of-range marks until their address becomes valid again. In Manage bookmarks, name or rename the current Byte, select a mark to jump to or remove, and confirm before clearing this file. Names are optional. Intel HEX holes within the address span can be marked without defining data. A bookmark does not modify bytes, dirty state or history. Read-only documents support marks; comparison does not.
 
 Marks stay at the same absolute Byte even after edits or address-unit changes. Bookmarks are stored by the accepted full path independently of recent files and preferences in bookmarks.json and its one-generation .bak under the current personal/portable configuration location. An unnamed document's marks are session-only. On the first compatible save, they transfer only when the destination has no marks; conversion, relocation or an existing destination group does not transfer them. Save As for an already named document always uses the destination's own group after successful adoption; selection export does not change groups. If bookmark storage is unavailable, the firmware result remains separate and the application reports the bookmark save limitation.
+
+<a id="history"></a>
+## Undo, Redo and closing
+
+Undo (Ctrl+Z; first cancels a draft, also from the toolbar) and Redo (Ctrl+Y
+or Ctrl+Shift+Z) are available from the Edit menu or toolbar. Consecutive
+complete Bytes typed in the same mode, with at most 1,000 ms between adjacent
+automatic advances and no intervening command, share a history entry.
+Each confirmed batch has its own entry. Undo/Redo are per tab, and all size-changing
+operations can be undone and redone, including transitions to and from an empty BIN.
+All tabs and both stacks together retain at most 200 entries and 512 MiB
+of history, evicting whole oldest reachable entries as necessary after
+a successful preparation. A too-large single entry is rejected without
+modifying content. History is not saved to disk.
+
+Orange underlines mark actual differences at the **same Byte address**
+compared to the opened snapshot or the initial fill of an unnamed document.
+New tail Bytes always receive a marker. Insertion does not automatically mark
+every shifted Byte if its value at that address is unchanged. Deleted baseline addresses have no visible cell but remain tracked. Returning to the
+baseline removes the marker; evicting history does not. Opened source tabs
+are unsaved when their length or contents differ from their baseline. Unnamed
+tabs remain unsaved even at their original contents.
+
+<a id="save"></a>
+## Save and close
+
+**Ctrl+S** saves the current editable tab. You can also use File, the toolbar
+or the tab’s context menu. Check the path when names match. **Ctrl+Shift+S**
+saves a copy and switches the tab to its new path. For a first save or a copy,
+choose a folder, enter one file name, preview the full path and confirm. An
+existing destination requires separate approval. The extension does not change
+the format. Use **File → Save in another format** or the same Save As dialog
+to select the format explicitly. Check the source, destination and file size.
+Use a different path for conversions and moves. Subsequent Ctrl+S saves to the new path.
+
+- Intel HEX preserves gaps. Leave the hexadecimal start blank for original addresses
+  (zero for BIN), or enter a byte address such as 0 to move all segments together.
+  For relocated HEX, confirm that 03/05 execution addresses stay unchanged.
+- BIN starts at the first defined byte. Internal gaps become real bytes (FF by
+  at installation, or the applied gap fill/another 00–FF value). Execution records are omitted. Above 256 MiB the tab
+  becomes paged and read-only.
+- Keeping format and addresses preserves position and history. A successful
+  change resets only this tab’s undo and redo and selects its first byte, if any.
+  Comparisons retain their pair, using absolute HEX addresses or a new BIN
+  base of zero. You can set a different BIN base.
+
+**File → Save options for this file** offers independent verification and a
+single .bak generation. Both use the applied file defaults (off at installation). Backup applies only when
+replacing the original. If a required backup fails, the original stays in place.
+An unchanged original needs no rewrite. If another program changed the file,
+save a copy to keep both versions. Review the version before explicitly replacing
+it, recreating a missing file or reloading. Reload discards the tab’s history.
+If the result is uncertain, recheck it before trying again. For a completed write
+with adoption pending, **File → Retry adoption only** checks the saved file
+without writing again.
+
+Closing or exiting lists modified and unnamed files. Save, discard or cancel for
+each file in order. Discards take effect together at the end. Cancelling or a
+failure keeps all tabs and leaves earlier saves in effect. After a cleanup
+warning, inspect the path and choose Continue or Return to editing.
+
+<a id="export"></a>
+## Export and recovery
+
+In a comparison, select bytes on A or B. File and Ctrl+E start with the active side. The grid menu uses the side and data byte you clicked, keeping the range if you clicked inside it. The export uses current in-memory bytes, including unsaved edits. Check the source path and both byte ranges. A BIN file uses its original offset for Intel HEX output by default, even when the comparison base differs. Intel HEX uses absolute addresses.
+
+Switching sides in the dialog keeps only the folder and verification choice. It resets the name and format to the new source defaults, clears the start and restores the applied gap fill (FF at installation). Preview again and confirm. Neither side can be overwritten. The active side and selections stay in place.
+
+1. Select bytes on a regular, new or read-only tab. Choose **File → Export selection** or press **Ctrl+E**. You can also right-click a data byte or use Shift+F10 or the Menu key in the grid. Right-clicking outside the selection selects that address. At an undefined address you can still search, go to an address or select a range. Copy and export are unavailable from that menu. For a selection spanning gaps, use File or Ctrl+E.
+2. Choose a folder and enter one file name. The extension does not select the format. BIN starts at the first defined byte and fills internal gaps with the applied gap fill (FF at installation). Intel HEX preserves gaps and addresses. Enter a hexadecimal start such as 0 to relocate the first defined byte. Both formats trim outer gaps and omit execution start records.
+3. Optionally enable verification for this export. Preview the size, addresses and gap counts. Waiting for another job never sends the export automatically. Confirm the preview and answer any previous-snapshot and overwrite questions separately. Choose a different file from every open source.
+4. Watch the result before closing. For a long export, use **Cancel output job** in the status bar. The floating window shows details. Once commit begins, wait for the result. A warning can mean output already exists. If the result is unknown, recheck from File before retrying. Even exporting all bytes leaves your path, history and unsaved edits unchanged. No backup is created.
+
+Reopen the destination or choose **File → Inspect interrupted output** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
+
+<a id="external-change"></a>
+## Changes on disk
+
+Returning to the window, a file tab or a comparison checks the named sources
+in the background, including both sides of a comparison. When file identity
+or metadata changes, the status area shows the path and unsaved state.
+You can keep editing the in-memory copy. Save checks the original again before replacing it.
+
+In a comparison choose **Show document**. If the file was deleted or the
+check failed, restore access and select **Check again**. This metadata check
+can miss same-size edits with restored timestamps. Small read-only files keep
+their old snapshot. BIN and Intel HEX files over the editing limit stop
+serving invalid data and require a reload even if the path is restored.
+
+Choose **Reload** to reuse the original format and read-only choice. For
+unsaved edits, choose **Back** to keep them or **Discard and reload**.
+Only success clears this tab’s history and reapplies the size limit.
+If busy, retry after work finishes. Cancelling, a load error or another
+change on disk leaves the old tab intact.
+
+<a id="busy"></a>
+## Busy, cancellation and errors
+
+One large job can run alongside one visible read. Scroll to request the latest
+view or switch tabs to make a small, independent edit. A large change such as
+inserting one Byte at the start of a long file may need to wait. Review the
+input and submit it again yourself when the busy job finishes.
+
+When opening another file, choose **Wait then open**, **Cancel current then open**
+when available, or **Return**. Opening, searching, comparing, calculating checksums, saving and exporting share one waiting slot. **Withdraw** removes just
+that request. A format question keeps its place until answered. If the selected
+file changes or disappears while waiting, select it again. Moving to another
+tab or editing there keeps the new file from taking focus.
+
+For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Withdraw** to see the full path.
+If a path cannot be shown as Unicode, look for a quoted path with escapes such as `\xFE`. A literal leading quote is escaped too.
+
+After 300 ms, check the operation, source, stage and elapsed time above the
+status summary or in the operation window. A percentage applies to the current
+stage. Sparse edits show **Working** when no Byte total is available.
+If a new error arrives while you hold **Dismiss**, review the list and click again.
+Choosing **Return** at the close prompt lets a pending copy finish if its source and selection are still valid.
+
+**Cancel** takes effect before commit and cleanup must finish before
+handoff. It cannot interrupt an OS call, recall a delivered clipboard write
+or undo a committed edit.
+
+After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
+Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting request once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
+is displayed for acknowledgement before exit. If a paged source is changed or
+cannot be verified, check again and reload. An ordinary read failure allows
+retry. Previous tabs are retained after a failed or cancelled open. Source identity and snapshot metadata are
+checked again before accepting an open. Memory-loaded files
+show that snapshot; reopening a verified unchanged source retains its tab. Use Reload for a new snapshot. Reloading does not write the source.
+
+The window starts empty. Grid cut is not provided. Preferences are saved independently.
+
+<a id="settings"></a>
+## Interface language
+
+The editor samples the system language at startup. Windows uses the preferred
+UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
+order. Chinese locales use Traditional Chinese. Other or unavailable locales
+use English. A missing translation falls back to the complete English message.
+
+Choose **View → Settings** and select Appearance, Editor, Comparison or File defaults.
+`Ctrl+,` opens the last category. Language and theme are in Appearance; display options
+continue to use the same settings window. System uses the language detected at launch;
+explicit language/theme choices remain after restart when saved. Interface
+font size and data font size are independent. **Apply** saves the complete
+set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
+restores the last applied values. Reset page and Reset all change the draft
+only. New documents and new comparisons use the applied defaults; existing
+documents and the current comparison keep their own unit and arrangement.
+
+The toolbar uses line icons with localized hover names and shortcut hints.
+Use **View → Toolbar** to hide or show it; the selection is remembered.
+The main menu and shortcuts remain available when the toolbar is hidden,
+including **View → Address unit** for the active document. Settings and
+window layout are stored separately in `settings.json` and `state.json`
+in the active personal or portable configuration directory. If settings
+cannot be saved, the window reports the error; where safe, **Use for this
+session** applies values without claiming a persistent save. Native picker
+controls and OS details may still use the operating system language.
+
+Offline Help is available from the Help menu.
+
+<a id="file-defaults"></a>
+## File defaults
+
+Set the default new-file fill, gap fill, backup and verification in View → Settings → File defaults. Use complete two-digit HEX values. Newly opened operations capture applied defaults; individual changes do not alter settings. Save As never backs up the original; selecting the same original and accepting a switch to normal Save restores the earlier operation backup choice. In the comparison export dialog, switching side retains verification, resets gap fill to the applied default, and requires a new preview. The sequence panel uses the bottom region when space is sufficient, otherwise floats with the same draft.
+
+<a id="configuration"></a>
+## Personal and portable modes
+
+**View** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
+
+| Mode | State file |
+| --- | --- |
+| Windows personal | `%APPDATA%\bineditor-tool\state.json` |
+| Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
+| Portable | `config/state.json` beside the executable or external image |
+
+**View → Reset window layout** restores the normal window (1920 × 1080 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
+
+Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
+
+Window changes are combined after about one second; deliberate recent-list changes are saved promptly. All pending state is flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state and recent files. Neither choice repeats a document save.
+
+<a id="shortcuts"></a>
+## Keyboard shortcuts
+
+| Key | Action | Context |
+| --- | --- | --- |
+| Ctrl+O | Open file | Workspace |
+| Ctrl+N | New BIN | Workspace |
+| Ctrl+W | Close active tab | Workspace |
+| Ctrl+Tab | Next tab | Workspace |
+| Ctrl+Shift+Tab | Previous tab | Workspace |
+| Ctrl+S | Save | Editable file |
+| Ctrl+Shift+S | Save As | Editable file |
+| Ctrl+E | Export selection | Document / comparison |
+| Ctrl+I | Import | Editable file |
+| Ctrl+C | Copy text or HEX | Focused field or grid |
+| Ctrl+V | Paste text or HEX | Focused field or editable grid |
+| Ctrl+Z | Undo | Editable grid or text field |
+| Ctrl+Y | Redo | Editable grid or text field |
+| Ctrl+Shift+Z | Redo | Editable grid or text field |
+| Ctrl+G | Go to | Document / comparison |
+| Ctrl+Shift+G | Select range | Document / comparison |
+| Ctrl+A | Select all | Focused field or grid |
+| Ctrl+R | Repeat write | Editable document |
+| Ctrl+F | Find HEX or manual text | Active page |
+| F3 | Next match | Active page |
+| Shift+F3 | Previous match | Active page |
+| Ctrl+H | Replace HEX | Editable document |
+| Ctrl+M | Choose comparison | Workspace outside Help |
+| F7 | Next difference | Comparison |
+| Shift+F7 | Previous difference | Comparison |
+| Ctrl+F2 | Toggle bookmark | Document grid |
+| F2 | Next bookmark | Document grid |
+| Shift+F2 | Previous bookmark | Document grid |
+| Shift+F10 | Context menu | Focused grid |
+| Ctrl+, | Settings | Workspace |
+| F1 | Contextual Help | Active context |
+| Insert | Toggle overwrite/insert | Editable HEX grid |
+| Enter | Enter HEX sequence | Editable HEX grid |
+| Delete | Delete selection | Editable HEX grid |
+| Backspace | Cancel half-byte input | Focused grid |
+| Esc | Cancel topmost interaction or collapse selection | Focused context |
+| Menu | Context menu | Focused grid |
+| Left / Right / Up / Down | Move cursor | Focused grid |
+| Shift+Left / Right / Up / Down | Extend selection | Focused grid |
+| Home / End | Move to row boundary | Focused grid |
+| Ctrl+Home / Ctrl+End | Move to first/last Byte | Focused grid |
+| PageUp / PageDown | Move by page | Focused grid |
