@@ -396,7 +396,7 @@ impl App {
             self.comparison_ui.pair_serial,
         )))
         .show(ctx, |ui| {
-            ui.heading(lang.text("選擇比較檔案", "Choose comparison files"));
+            if dialog_heading(ui, lang.text("選擇比較檔案", "Choose comparison files")) { cancel = true; return; }
             ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 560.));
             ui.label(lang.text(
                 "比較目前記憶體內容，不修改來源",
@@ -480,7 +480,7 @@ impl App {
             if let Some(e) = &d.error {
                 ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
-            ui.horizontal_wrapped(|ui| {
+            dialog_actions(ui, |ui| {
                 let ready = d.ids[0].is_some() && d.ids[1].is_some() && d.ids[0] != d.ids[1];
                 let incumbent = self.ws.incumbent();
                 let reusable = d
@@ -638,12 +638,12 @@ impl App {
                 active,
             ),
             (
-                l.text("上一差異 (Shift+F7)", "Previous difference (Shift+F7)"),
+                l.text("上一段差異 (Shift+F7)", "Previous difference (Shift+F7)"),
                 Command::CompareDifference(true),
                 ready,
             ),
             (
-                l.text("下一差異 (F7)", "Next difference (F7)"),
+                l.text("下一段差異 (F7)", "Next difference (F7)"),
                 Command::CompareDifference(false),
                 ready,
             ),
@@ -1122,12 +1122,12 @@ impl App {
                 true,
             ),
             (
-                l.text("上一差異", "Previous difference"),
+                l.text("上一段差異", "Previous difference"),
                 Command::CompareDifference(true),
                 self.ws.compare_valid(),
             ),
             (
-                l.text("下一差異", "Next difference"),
+                l.text("下一段差異", "Next difference"),
                 Command::CompareDifference(false),
                 self.ws.compare_valid(),
             ),
@@ -1673,6 +1673,7 @@ impl App {
             let mut focus_pending = menu.focus_pending;
             let shown = popup
                 .show(|ui| {
+                    menu_rows(ui);
                     ui.label(format!(
                         "{} · {}",
                         if context_side == 0 { "A" } else { "B" },
@@ -1696,25 +1697,30 @@ impl App {
                             self.ws.compare_cell(context_side, byte).label(l)
                         ));
                     }
+                    ui.separator();
                     for (label, cmd, allowed) in [
-                        (l.text("搜尋 HEX", "Find HEX"), Command::Find, true),
                         (
-                            l.text("跳至", "Go to"),
+                            l.text("搜尋 HEX (Ctrl+F)", "Find HEX (Ctrl+F)"),
+                            Command::Find,
+                            true,
+                        ),
+                        (
+                            l.text("跳至 (Ctrl+G)", "Go to (Ctrl+G)"),
                             Command::Jump,
                             !view.bounds[context_side].is_empty(),
                         ),
                         (
-                            l.text("選取範圍", "Select range"),
+                            l.text("選取範圍 (Ctrl+Shift+G)", "Select range (Ctrl+Shift+G)"),
                             Command::Range,
                             !view.bounds[context_side].is_empty(),
                         ),
                         (
-                            l.text("全選", "Select all"),
+                            l.text("全選 (Ctrl+A)", "Select all (Ctrl+A)"),
                             Command::All,
                             !view.bounds[context_side].is_empty(),
                         ),
                         (
-                            l.text("複製 HEX", "Copy HEX"),
+                            l.text("複製 HEX (Ctrl+C)", "Copy HEX (Ctrl+C)"),
                             Command::Copy,
                             spatial_copy && self.ws.compare_copy_available(view),
                         ),
@@ -1733,12 +1739,12 @@ impl App {
                             }) && self.ws.array_permission().is_ok(),
                         ),
                         (
-                            l.text("上一差異", "Previous difference"),
+                            l.text("上一段差異 (Shift+F7)", "Previous difference (Shift+F7)"),
                             Command::CompareDifference(true),
                             self.ws.compare_valid(),
                         ),
                         (
-                            l.text("下一差異", "Next difference"),
+                            l.text("下一段差異 (F7)", "Next difference (F7)"),
                             Command::CompareDifference(false),
                             self.ws.compare_valid(),
                         ),
@@ -1748,12 +1754,19 @@ impl App {
                             true,
                         ),
                     ] {
+                        if matches!(
+                            cmd,
+                            Command::Range
+                                | Command::Copy
+                                | Command::CompareDifference(true)
+                                | Command::CompareReturn
+                        ) {
+                            ui.separator();
+                        }
                         let response = ui
                             .push_id(
                                 (menu.scope, self.compare_command_semantic(cmd), label),
-                                |ui| {
-                                    ui.add_enabled(interactive && allowed, egui::Button::new(label))
-                                },
+                                |ui| ui.add_enabled(interactive && allowed, menu_button(label)),
                             )
                             .inner;
                         if cmd == Command::Array

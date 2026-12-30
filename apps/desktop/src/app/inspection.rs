@@ -156,7 +156,10 @@ impl App {
         }
         egui::Modal::new(Id::unique("array-preview")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(1., 600.));
-            ui.heading(array_label(l));
+            if dialog_heading(ui, array_label(l)) {
+                cancel = true;
+                return;
+            }
             let preview = self.ws.array_preview().filter(|_| !checking);
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() - 150.).max(32.))
@@ -191,7 +194,7 @@ impl App {
                         ui.label(l.text("讀取中", "Pending"));
                     }
                 });
-            ui.horizontal(|ui| {
+            dialog_actions(ui, |ui| {
                 let ready = preview.is_some()
                     && !checking
                     && !self.ime

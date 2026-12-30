@@ -20,6 +20,57 @@ mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
 use transfer_dialog::TransferDialog;
+// Menu shortcuts are presentation only; commands and keyboard routing remain unchanged.
+fn menu_button(label: &str) -> egui::Button<'_> {
+    let (name, shortcut) = menu_label_parts(label);
+    let button = egui::Button::new(name).wrap();
+    match shortcut {
+        Some(keys) => button.shortcut_text(keys),
+        None => button,
+    }
+}
+
+fn menu_label_parts(label: &str) -> (&str, Option<&str>) {
+    if let Some((name, keys)) = label.rsplit_once(" (")
+        && let Some(keys) = keys.strip_suffix(')')
+        && (keys.starts_with("Ctrl+")
+            || keys.starts_with("Shift+F")
+            || matches!(
+                keys,
+                "F1" | "F2" | "F3" | "F7" | "Insert" | "Enter" | "Delete"
+            ))
+    {
+        return (name, Some(keys));
+    }
+    (label, None)
+}
+
+fn menu_rows(ui: &mut egui::Ui) {
+    // Native menu widgets retain focus, selection and popup lifetime.
+    ui.spacing_mut().button_padding = egui::vec2(8., 1.);
+    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
+    ui.spacing_mut().item_spacing.y = 1.;
+    let preferred = 320. * egui::TextStyle::Button.resolve(ui.style()).size / 14.;
+    ui.set_max_width((ui.ctx().content_rect().width() - 36.).clamp(160., preferred));
+}
+// Modal forms use the same safe cancel result for the title-bar X.
+fn dialog_heading(ui: &mut egui::Ui, title: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.heading(title);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.small_button("×").clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+fn dialog_actions(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    ui.with_layout(
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        add,
+    );
+}
 fn import(lang: Lang) -> &'static str {
     lang.text("匯入檔案 (Ctrl+I)", "Import file (Ctrl+I)")
 }
@@ -146,7 +197,7 @@ fn grid_labels(lang: Lang) -> [&'static str; 6] {
         lang.text("懸停提示", "Hover"),
         lang.text("目前列", "Current row"),
         lang.text("欄標", "Columns"),
-        lang.text("次欄號", "Byte subcolumns"),
+        lang.text("位元組欄號", "Byte column numbers"),
     ]
 }
 fn edit_labels(lang: Lang) -> [&'static str; 2] {
@@ -1396,33 +1447,34 @@ impl App {
         let mut command = None;
         let shown = popup
             .show(|ui| {
+                menu_rows(ui);
                 if !has_value {
                     ui.label(cell.label(lang));
+                    ui.separator();
                 }
                 if ui
-                    .add_enabled(navigable, egui::Button::new(search::commands(lang)[0].0))
+                    .add_enabled(navigable, menu_button(search::commands(lang)[0].0))
                     .clicked()
                 {
                     command = Some(Command::Find);
                     ui.close()
                 }
-                for (i, c) in [(4, Command::Jump), (5, Command::Range), (6, Command::All)] {
-                    if ui
-                        .add_enabled(navigable, egui::Button::new(command_labels(lang)[i]))
-                        .clicked()
-                    {
-                        command = Some(c);
-                        ui.close()
-                    }
+                if ui
+                    .add_enabled(navigable, menu_button(command_labels(lang)[4]))
+                    .clicked()
+                {
+                    command = Some(Command::Jump);
+                    ui.close();
                 }
                 if let Some((target, enabled)) = bookmark {
                     ui.menu_button(lang.text("書籤", "Bookmarks"), |ui| {
+                        menu_rows(ui);
                         for ((label, action), enabled) in
                             bookmarks::commands(lang).into_iter().zip(enabled)
                         {
                             if ui
                                 .push_id((target, label), |ui| {
-                                    ui.add_enabled(enabled, egui::Button::new(label))
+                                    ui.add_enabled(enabled, menu_button(label))
                                 })
                                 .inner
                                 .clicked()
@@ -1433,10 +1485,18 @@ impl App {
                         }
                     });
                 }
-                if ui
-                    .add_enabled(has_value, egui::Button::new(copy(lang)))
-                    .clicked()
-                {
+                ui.separator();
+                for (i, c) in [(5, Command::Range), (6, Command::All)] {
+                    if ui
+                        .add_enabled(navigable, menu_button(command_labels(lang)[i]))
+                        .clicked()
+                    {
+                        command = Some(c);
+                        ui.close()
+                    }
+                }
+                ui.separator();
+                if ui.add_enabled(has_value, menu_button(copy(lang))).clicked() {
                     command = Some(Command::Copy);
                     ui.close();
                 }
@@ -1444,7 +1504,7 @@ impl App {
                     .push_id(("context-export", origin), |ui| {
                         ui.add_enabled(
                             has_value && origin.is_some(),
-                            egui::Button::new(export::label(lang)),
+                            menu_button(export::label(lang)),
                         )
                     })
                     .inner
@@ -1455,10 +1515,7 @@ impl App {
                 }
                 let button = ui
                     .push_id(("array", origin), |ui| {
-                        ui.add_enabled(
-                            has_value && array.is_ok(),
-                            egui::Button::new(array_label(lang)),
-                        )
+                        ui.add_enabled(has_value && array.is_ok(), menu_button(array_label(lang)))
                     })
                     .inner;
                 if let Err(reason) = array {
@@ -1472,16 +1529,19 @@ impl App {
                     for (label, c) in [
                         (paste(lang), Command::Paste),
                         (
-                            lang.text("重複寫入", "Repeat write"),
+                            lang.text("重複寫入 (Ctrl+R)", "Repeat write (Ctrl+R)"),
                             Command::Repeat(EditKind::Overwrite),
                         ),
                         (
                             lang.text("填滿選區", "Fill selection"),
                             Command::Repeat(EditKind::Fill),
                         ),
-                        (lang.text("範圍刪除", "Delete range"), Command::Delete),
+                        (
+                            lang.text("範圍刪除 (Delete)", "Delete range (Delete)"),
+                            Command::Delete,
+                        ),
                     ] {
-                        if ui.button(label).clicked() {
+                        if ui.add(menu_button(label)).clicked() {
                             command = Some(c);
                             ui.close();
                         }
@@ -1639,7 +1699,14 @@ impl App {
                 (false, lang.text("工作進行中", "Work in progress").into())
             }
             Some(t) if !t.editable() => (false, t.state_label(lang).into()),
-            Some(_) if draft => (true, lang.text("取消半碼", "Cancel draft").into()),
+            Some(_) if draft => (
+                true,
+                lang.text(
+                    "取消尚未輸入完整的 HEX 位元組",
+                    "Cancel incomplete HEX byte",
+                )
+                .into(),
+            ),
             Some(_) => match next {
                 Some(r) => (
                     true,
@@ -1766,7 +1833,10 @@ impl App {
                 .min_scrolled_height(0.)
                 .max_height(max_height)
                 .auto_shrink([true, true])
-                .show(ui, contents);
+                .show(ui, |ui| {
+                    menu_rows(ui);
+                    contents(ui);
+                });
         })
     }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
@@ -1807,17 +1877,52 @@ impl App {
                     _ => None,
                 };
                 ui.push_id(("command-target", command_scope, semantic, label), |ui| {
-                    ui.add_enabled(available, egui::Button::new(label))
+                    ui.add_enabled(available, menu_button(label))
                 })
                 .inner
             } else {
-                ui.add_enabled(available, egui::Button::new(label))
+                ui.add_enabled(available, menu_button(label))
             }
         };
         ui.add_enabled_ui(enabled, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 let popup_was_open = egui::Popup::is_any_open(ui.ctx());
                 let file = Self::scrollable_menu_button(ui, lang.text("檔案", "File"), |ui| {
+                    if ui
+                        .add_enabled(
+                            settings,
+                            menu_button(lang.text("新增 (Ctrl+N)", "New (Ctrl+N)")),
+                        )
+                        .on_disabled_hover_text(settings_hint)
+                        .clicked()
+                    {
+                        command = Some(Command::New);
+                        ui.close();
+                    }
+                    for (i, c, available) in [
+                        (0, Command::Open(false), true),
+                        (1, Command::Open(true), true),
+                    ] {
+                        if target_item(
+                            ui,
+                            comparing && matches!(c, Command::Close(Close::Page(_))),
+                            available,
+                            command_labels(lang)[i],
+                            c,
+                        )
+                        .clicked()
+                        {
+                            command = Some(c);
+                            ui.close()
+                        }
+                        if i == 1 {
+                            ui.menu_button(lang.text("最近開啟", "Recent files"), |ui| {
+                                menu_rows(ui);
+                                self.recent_list(ui, true);
+                            });
+                        }
+                    }
+                    ui.separator();
                     let save = self.ws.active.and_then(|id| self.ws.save_key(id));
                     for (mode, label) in [
                         (
@@ -1839,8 +1944,7 @@ impl App {
                     ] {
                         if ui
                             .push_id((command_scope, save, mode, label), |ui| {
-                                let response =
-                                    ui.add_enabled(save.is_some(), egui::Button::new(label));
+                                let response = ui.add_enabled(save.is_some(), menu_button(label));
                                 if mode == SaveMode::Normal && save.is_some_and(|k| k.backup) {
                                     response.on_hover_text(lang.text(
                                         "覆寫原檔時保留一代 .bak",
@@ -1868,10 +1972,15 @@ impl App {
                                         && self.ws.active_tab().is_some_and(|t| k.matches(t)),
                                     egui::Button::new(format!(
                                         "{} · {}",
-                                        lang.text("只重試接納", "Retry adoption only"),
+                                        lang.text(
+                                            "重新核對並更新分頁",
+                                            "Recheck file and update tab"
+                                        ),
                                         source_text(&r.destination)
-                                    )),
+                                    ))
+                                    .wrap(),
                                 )
+                                .on_hover_text(source_text(&r.destination))
                             })
                             .inner
                             .clicked()
@@ -1879,57 +1988,7 @@ impl App {
                         command = Some(Command::RetrySave);
                         ui.close()
                     }
-                    let key = self.ws.export_key();
-                    if ui
-                        .push_id(("export", key), |ui| {
-                            ui.add_enabled(key.is_some(), egui::Button::new(export::label(lang)))
-                        })
-                        .inner
-                        .on_disabled_hover_text(lang.text(
-                            "請在目前分頁或比較作用側選取有效資料",
-                            "Select available data on this tab or the active comparison side",
-                        ))
-                        .clicked()
-                    {
-                        command = Some(Command::Export);
-                        ui.close()
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.ws.open_incumbent() && self.ws.queued.is_none(),
-                            egui::Button::new(
-                                lang.text("檢查中斷輸出…", "Inspect interrupted output…"),
-                            ),
-                        )
-                        .clicked()
-                    {
-                        self.inspect_destination();
-                        ui.close()
-                    }
-                    for path in self.ws.output.frozen.clone() {
-                        if ui
-                            .button(format!(
-                                "{} · {}",
-                                lang.text("僅重查", "Recheck only"),
-                                source_text(&path)
-                            ))
-                            .clicked()
-                        {
-                            self.ws.inspect_output(path, true, ui.ctx());
-                            ui.close()
-                        }
-                    }
-                    if ui
-                        .add_enabled(
-                            settings,
-                            egui::Button::new(lang.text("新增 (Ctrl+N)", "New (Ctrl+N)")),
-                        )
-                        .on_disabled_hover_text(settings_hint)
-                        .clicked()
-                    {
-                        command = Some(Command::New);
-                        ui.close();
-                    }
+                    ui.separator();
                     if target_item(
                         ui,
                         comparing,
@@ -1942,9 +2001,50 @@ impl App {
                         command = Some(Command::Import);
                         ui.close();
                     }
+                    let key = self.ws.export_key();
+                    if ui
+                        .push_id(("export", key), |ui| {
+                            ui.add_enabled(key.is_some(), menu_button(export::label(lang)))
+                        })
+                        .inner
+                        .on_disabled_hover_text(lang.text(
+                            "請在目前分頁或比較作用側選取有效資料",
+                            "Select available data on this tab or the active comparison side",
+                        ))
+                        .clicked()
+                    {
+                        command = Some(Command::Export);
+                        ui.close()
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.ws.open_incumbent() && self.ws.queued.is_none(),
+                            egui::Button::new(
+                                lang.text("檢查殘留暫存檔…", "Check for leftover temporary files…"),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.inspect_destination();
+                        ui.close()
+                    }
+                    for path in self.ws.output.frozen.clone() {
+                        if ui
+                            .button(format!(
+                                "{} · {}",
+                                lang.text("只重新檢查檔案", "Recheck file only"),
+                                source_text(&path)
+                            ))
+                            .on_hover_text(source_text(&path))
+                            .clicked()
+                        {
+                            self.ws.inspect_output(path, true, ui.ctx());
+                            ui.close()
+                        }
+                    }
+                    ui.separator();
                     for (i, c, available) in [
-                        (0, Command::Open(false), true),
-                        (1, Command::Open(true), true),
                         (
                             2,
                             if self.help.active {
@@ -1969,14 +2069,24 @@ impl App {
                             command = Some(c);
                             ui.close()
                         }
-                        if i == 1 {
-                            ui.menu_button(lang.text("最近開啟", "Recent files"), |ui| {
-                                self.recent_list(ui, true);
-                            });
+                        if i == 3 {
+                            ui.separator();
                         }
                     }
                 });
                 let edit = Self::scrollable_menu_button(ui, lang.text("編輯", "Edit"), |ui| {
+                    for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
+                        let (available, hint) = self.history_action(c == Command::Redo);
+                        if target_item(ui, comparing, available, edit_labels(lang)[i], c)
+                            .on_hover_text(&hint)
+                            .on_disabled_hover_text(&hint)
+                            .clicked()
+                        {
+                            command = Some(c);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     for (i, c) in [(5, Command::Range), (6, Command::All)] {
                         if target_item(ui, comparing, selection, command_labels(lang)[i], c)
                             .clicked()
@@ -1985,6 +2095,7 @@ impl App {
                             ui.close()
                         }
                     }
+                    ui.separator();
                     for (label, c, allowed) in [
                         (
                             copy(lang),
@@ -2050,24 +2161,15 @@ impl App {
                                     .is_some_and(|t| t.format == Format::Binary),
                         ),
                     ] {
+                        if matches!(c, Command::ToggleMode | Command::Delete) {
+                            ui.separator();
+                        }
                         if target_item(ui, comparing, allowed, label, c)
                             .on_disabled_hover_text(if !settings && c != Command::ToggleMode {
                                 settings_hint
                             } else {
                                 self.edit_menu_disabled_hint(c, insert_mode)
                             })
-                            .clicked()
-                        {
-                            command = Some(c);
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    for (i, c) in [(0, Command::Undo), (1, Command::Redo)] {
-                        let (available, hint) = self.history_action(c == Command::Redo);
-                        if target_item(ui, comparing, available, edit_labels(lang)[i], c)
-                            .on_hover_text(&hint)
-                            .on_disabled_hover_text(&hint)
                             .clicked()
                         {
                             command = Some(c);
@@ -2100,6 +2202,7 @@ impl App {
                                 ui.close()
                             }
                         }
+                        ui.separator();
                         if target_item(
                             ui,
                             comparing,
@@ -2114,13 +2217,14 @@ impl App {
                         }
                         ui.add_enabled_ui(!comparing && self.bookmark_target().is_some(), |ui| {
                             ui.menu_button(lang.text("書籤", "Bookmarks"), |ui| {
+                                menu_rows(ui);
                                 if let Some(target) = self.bookmark_target() {
                                     for (label, action) in bookmarks::commands(lang) {
                                         if ui
                                             .push_id((target, label), |ui| {
                                                 ui.add_enabled(
                                                     self.bookmark_enabled(target, action),
-                                                    egui::Button::new(label),
+                                                    menu_button(label),
                                                 )
                                             })
                                             .inner
@@ -2134,36 +2238,43 @@ impl App {
                             });
                         });
                     });
-                ui.menu_button(lang.text("比較", "Compare"), |ui| {
-                    for (label, c, enabled) in self.compare_commands(lang) {
-                        let response = if c == Command::CompareList {
-                            let open = self.ws.comparison().is_some_and(|c| c.list_open);
-                            let r = ui
-                                .push_id(("difference-list-menu", command_scope), |ui| {
-                                    ui.add_enabled(enabled, egui::Button::new(label).selected(open))
-                                })
-                                .inner;
-                            if open
-                                && self
-                                    .comparison_ui
-                                    .dock_plan
-                                    .is_some_and(|p| p.shared.is_some())
-                            {
-                                r.on_hover_text(
-                                    lang.text("可在右欄切換", "Switch in the right panel"),
-                                )
-                            } else {
-                                r
+                let compare_menu =
+                    Self::scrollable_menu_button(ui, lang.text("比較", "Compare"), |ui| {
+                        for (label, c, enabled) in self.compare_commands(lang) {
+                            if matches!(
+                                c,
+                                Command::CompareDifference(true) | Command::CompareLayout
+                            ) {
+                                ui.separator();
                             }
-                        } else {
-                            target_item(ui, true, enabled, label, c)
-                        };
-                        if response.clicked() {
-                            command = Some(c);
-                            ui.close();
+                            let response = if c == Command::CompareList {
+                                let open = self.ws.comparison().is_some_and(|c| c.list_open);
+                                let r = ui
+                                    .push_id(("difference-list-menu", command_scope), |ui| {
+                                        ui.add_enabled(enabled, menu_button(label).selected(open))
+                                    })
+                                    .inner;
+                                if open
+                                    && self
+                                        .comparison_ui
+                                        .dock_plan
+                                        .is_some_and(|p| p.shared.is_some())
+                                {
+                                    r.on_hover_text(
+                                        lang.text("可在右欄切換", "Switch in the right panel"),
+                                    )
+                                } else {
+                                    r
+                                }
+                            } else {
+                                target_item(ui, true, enabled, label, c)
+                            };
+                            if response.clicked() {
+                                command = Some(c);
+                                ui.close();
+                            }
                         }
-                    }
-                });
+                    });
                 let tools = Self::scrollable_menu_button(ui, lang.text("工具", "Tools"), |ui| {
                     let target = self
                         .ws
@@ -2173,7 +2284,7 @@ impl App {
                         .push_id((target, self.ws.tab_revision()), |ui| {
                             ui.add_enabled(
                                 target.is_some() && !self.ime,
-                                egui::Button::new(checksum::title(lang)),
+                                menu_button(checksum::title(lang)),
                             )
                         })
                         .inner
@@ -2222,11 +2333,10 @@ impl App {
                     }
                 });
                 let view = Self::scrollable_menu_button(ui, lang.text("檢視", "View"), |ui| {
-                    ui.label(self.layout.mode(lang));
-                    ui.separator();
                     ui.menu_button(lang.text("設定", "Settings"), |ui| {
+                        menu_rows(ui);
                         for (index, label) in settings::categories(lang).into_iter().enumerate() {
-                            if ui.button(label).clicked() {
+                            if ui.add(menu_button(label)).clicked() {
                                 self.open_preferences(ui.ctx());
                                 self.layout.state.settings_category = index as u8;
                                 egui::Popup::close_all(ui.ctx());
@@ -2241,6 +2351,7 @@ impl App {
                         self.layout.reset(ui.ctx());
                         ui.close();
                     }
+                    ui.separator();
                     let inspector = ui.add_enabled(
                         !self.help.active,
                         egui::Checkbox::new(&mut self.inspecting, inspection::title(lang)),
@@ -2277,8 +2388,10 @@ impl App {
                     {
                         ui.close();
                     }
+                    ui.separator();
                     if let Some(t) = self.ws.active_tab_mut() {
-                        ui.menu_button(lang.text("顯示單位", "Address unit"), |ui| {
+                        ui.menu_button(lang.text("位址單位", "Address unit"), |ui| {
+                            menu_rows(ui);
                             for (unit, label) in unit_options(lang) {
                                 if ui
                                     .selectable_label(t.position.unit == unit, label)
@@ -2337,7 +2450,7 @@ impl App {
                                 Command::About,
                             ),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.add(menu_button(label)).clicked() {
                                 command = Some(c);
                                 ui.close();
                             }
@@ -2346,9 +2459,17 @@ impl App {
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
-                let menu_visible = [file, edit, search_menu, tools, view, help_menu]
-                    .iter()
-                    .any(|menu| menu.inner.is_some());
+                let menu_visible = [
+                    file,
+                    edit,
+                    search_menu,
+                    compare_menu,
+                    tools,
+                    view,
+                    help_menu,
+                ]
+                .iter()
+                .any(|menu| menu.inner.is_some());
                 if !menu_visible
                     || !enabled
                     || self.ime
@@ -2538,7 +2659,7 @@ impl App {
                                 ui,
                                 editable && settings && selection,
                                 Icon::Repeat,
-                                lang.text("重複寫入", "Repeat"),
+                                lang.text("重複寫入", "Repeat write"),
                                 "Ctrl+R",
                                 if !settings {
                                     settings_hint
@@ -2594,7 +2715,7 @@ impl App {
                                 })
                                 .fold(0.0, f32::max)
                         }) + 2.0 * ui.spacing().button_padding.x;
-                        let button = egui::Button::new(label)
+                        let button = menu_button(label)
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .min_size(egui::vec2(width, 0.0));
                         if ui
@@ -2609,6 +2730,7 @@ impl App {
                             command = Some(Command::ToggleMode);
                         }
                     }
+                    ui.separator();
                     if let Some(t) = self.ws.active_tab_mut() {
                         egui::ComboBox::from_id_salt(("address-unit", command_scope))
                             .selected_text(
@@ -2695,6 +2817,7 @@ impl App {
                                     close = Some(t.id)
                                 }
                                 r.context_menu(|ui| {
+                                    menu_rows(ui);
                                     ui.set_max_width(420.);
                                     ui.label(t.source_label().get(lang));
                                     let key = self.ws.save_key(t.id);
@@ -2709,7 +2832,7 @@ impl App {
                                             .push_id((command_scope, key, mode), |ui| {
                                                 ui.add_enabled(
                                                     key.is_some() && !self.help.active,
-                                                    egui::Button::new(label),
+                                                    menu_button(label),
                                                 )
                                             })
                                             .inner
@@ -2720,6 +2843,7 @@ impl App {
                                         }
                                     }
 
+                                    ui.separator();
                                     if ui
                                         .push_id(("comparison-pair", command_scope), |ui| {
                                             ui.add_enabled(
@@ -2736,7 +2860,17 @@ impl App {
                                         choose_pair = Some(t.id);
                                         ui.close();
                                     }
-                                    if ui.button(command_labels(lang)[2]).clicked() {
+                                    ui.separator();
+                                    if ui
+                                        .add(menu_button(
+                                            if self.ws.active == Some(t.id) && !self.help.active {
+                                                command_labels(lang)[2]
+                                            } else {
+                                                lang.text("關閉頁籤", "Close tab")
+                                            },
+                                        ))
+                                        .clicked()
+                                    {
                                         close = Some(t.id);
                                         ui.close()
                                     }
@@ -2765,6 +2899,7 @@ impl App {
                                     close = Some(id)
                                 }
                                 r.context_menu(|ui| {
+                                    menu_rows(ui);
                                     if ui
                                         .push_id(("return", tab_action_scope), |ui| {
                                             ui.button(lang.text("返回編輯", "Return to editing"))
@@ -2806,6 +2941,7 @@ impl App {
                                 manual_select |= r.clicked();
                                 manual_close |= r.middle_clicked();
                                 r.context_menu(|ui| {
+                                    menu_rows(ui);
                                     if ui.button(lang.text("關閉", "Close")).clicked() {
                                         manual_close = true;
                                         ui.close();
@@ -2862,7 +2998,7 @@ impl App {
                         self.gesture_epoch,
                         self.ws.failure_revision,
                     ),
-                    |ui| ui.small_button(lang.text("清除", "Dismiss")),
+                    |ui| ui.small_button(lang.text("清除訊息", "Dismiss message")),
                 )
                 .inner
                 .clicked()
@@ -2884,7 +3020,7 @@ impl App {
                 .push_id(
                     ("status-withdraw", self.gesture_epoch, queued.serial),
                     |ui| {
-                        ui.small_button(lang.text("撤回", "Withdraw"))
+                        ui.small_button(lang.text("取消等候", "Cancel queued request"))
                             .on_hover_text(self.ws.waiting_label(queued, true))
                     },
                 )
@@ -3409,16 +3545,24 @@ impl App {
         }
         if let Some(mut d) = self.new_dialog.take() {
             let mut action = DialogAction::Keep;
+            let mut open = true;
             egui::Window::new(lang.text("新增 BIN", "New BIN"))
                 .id(Id::unique("new-bin"))
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width((ctx.content_rect().width() - 56.).clamp(240., 720.))
                 .show(ctx, |ui| {
                     ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 720.));
-                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                    action = d.draw(
+                        ui,
+                        &mut self.ws,
+                        self.ime,
+                        !escape_pressed
+                            && !ui.input(|i| i.pointer.any_released() && i.key_pressed(Key::Enter)),
+                    );
                 });
-            if escape && !matches!(action, DialogAction::Pending) {
+            if (escape || !open) && matches!(action, DialogAction::Keep) {
                 action = DialogAction::Close;
             }
             match action {
@@ -3435,6 +3579,7 @@ impl App {
         }
         if let Some(mut d) = self.transfer.take() {
             let mut action = DialogAction::Keep;
+            let mut open = true;
             let title = if d.path.is_some() {
                 import(lang)
             } else {
@@ -3443,14 +3588,21 @@ impl App {
             let width = (ctx.content_rect().width() - 56.).clamp(240., 1000.);
             egui::Window::new(title)
                 .id(Id::unique("transfer-dialog"))
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width(width)
                 .show(ctx, |ui| {
                     ui.set_width(width);
-                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                    action = d.draw(
+                        ui,
+                        &mut self.ws,
+                        self.ime,
+                        !escape_pressed
+                            && !ui.input(|i| i.pointer.any_released() && i.key_pressed(Key::Enter)),
+                    );
                 });
-            if escape && !matches!(action, DialogAction::Pending) {
+            if (escape || !open) && matches!(action, DialogAction::Keep) {
                 action = DialogAction::Close;
             }
             match action {
@@ -3470,6 +3622,7 @@ impl App {
         }
         if let Some(mut d) = self.size_dialog.take() {
             let mut action = DialogAction::Keep;
+            let mut open = true;
             let title = if d.is_delete() {
                 lang.text("範圍刪除", "Delete range")
             } else {
@@ -3477,14 +3630,21 @@ impl App {
             };
             egui::Window::new(title)
                 .id(Id::unique("size-dialog"))
+                .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
                 .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
                 .show(ctx, |ui| {
                     ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
-                    action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                    action = d.draw(
+                        ui,
+                        &mut self.ws,
+                        self.ime,
+                        !escape_pressed
+                            && !ui.input(|i| i.pointer.any_released() && i.key_pressed(Key::Enter)),
+                    );
                 });
-            if escape && !matches!(action, DialogAction::Pending) {
+            if (escape || !open) && matches!(action, DialogAction::Keep) {
                 d.cancel_work(&mut self.ws);
                 action = DialogAction::Close;
             }
@@ -3506,20 +3666,28 @@ impl App {
         if self.pattern_dialog.as_ref().is_some_and(|d| !d.inline) {
             let mut d = self.pattern_dialog.take().unwrap();
             let mut action = DialogAction::Keep;
+            let mut open = true;
             egui::Window::new(if d.sequence {
                 lang.text("序列寫入", "Sequence write")
             } else {
                 lang.text("重複寫入", "Repeat write")
             })
             .id(Id::unique("pattern-dialog"))
+            .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width((ctx.content_rect().width() - 56.).clamp(240., 1000.))
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 56.).clamp(240., 1000.));
-                action = d.draw(ui, &mut self.ws, self.ime, !escape_pressed);
+                action = d.draw(
+                    ui,
+                    &mut self.ws,
+                    self.ime,
+                    !escape_pressed
+                        && !ui.input(|i| i.pointer.any_released() && i.key_pressed(Key::Enter)),
+                );
             });
-            if escape && !matches!(action, DialogAction::Pending) {
+            if (escape || !open) && matches!(action, DialogAction::Keep) {
                 d.cancel(&mut self.ws);
                 action = DialogAction::Close;
             }
@@ -3545,14 +3713,17 @@ impl App {
         if let Some(mut opts) = self.open_options.take() {
             let mut action = None;
             egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
-                ui.heading(lang.text("開啟選項", "Open options"));
+                if dialog_heading(ui, lang.text("開啟選項", "Open options")) {
+                    action = Some(false);
+                    return;
+                }
                 ui.horizontal(|ui| {
                     for (format, label) in formats(lang) {
                         ui.radio_value(&mut opts.format, format, label);
                     }
                 });
                 ui.checkbox(&mut opts.read_only, lang.text("指定唯讀", "Read-only"));
-                ui.horizontal(|ui| {
+                dialog_actions(ui, |ui| {
                     if ui.button(lang.text("選擇檔案", "Choose file")).clicked() {
                         action = Some(true)
                     }
@@ -3575,7 +3746,10 @@ impl App {
                 } else {
                     lang.text("正在查驗來源", "Checking file source")
                 });
-                if ui.button(lang.text("撤回結果", "Discard result")).clicked() {
+                if ui
+                    .button(lang.text("忽略這次選檔結果", "Ignore this file selection"))
+                    .clicked()
+                {
                     picker.ignored = true;
                 }
                 if picker.native {
@@ -3660,7 +3834,10 @@ impl App {
                 request.serial,
             )))
             .show(ctx, |ui| {
-                ui.heading(lang.text("請選擇格式", "Choose source format"));
+                if dialog_heading(ui, lang.text("請選擇格式", "Choose source format")) {
+                    result = Some(None);
+                    return;
+                }
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 ui.add(work_label(self.ws.work_path(&request.path)))
                     .on_hover_text(source_text(&request.path));
@@ -3685,11 +3862,17 @@ impl App {
             let original = d.calculate().ok();
             let mut changed = false;
             egui::Modal::new(Id::unique("number-dialog")).show(ctx, |ui| {
-                ui.heading(if d.range {
-                    lang.text("選取範圍", "Select range")
-                } else {
-                    lang.text("跳至", "Go to")
-                });
+                if dialog_heading(
+                    ui,
+                    if d.range {
+                        lang.text("選取範圍", "Select range")
+                    } else {
+                        lang.text("跳至", "Go to")
+                    },
+                ) {
+                    action = Some(None);
+                    return;
+                }
                 let before = (d.radix, d.mode, d.span);
                 ui.horizontal(|ui| {
                     ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
@@ -3712,7 +3895,7 @@ impl App {
                         ui.radio_value(
                             &mut d.span,
                             SpanMode::End,
-                            lang.text("含尾終點", "Inclusive end"),
+                            lang.text("結束位址（含）", "End address (inclusive)"),
                         );
                         ui.radio_value(&mut d.span, SpanMode::Length, lang.text("長度", "Length"));
                     });
@@ -3764,7 +3947,7 @@ impl App {
                 } else if let Err(e) = &calculated {
                     ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
                 }
-                ui.horizontal(|ui| {
+                dialog_actions(ui, |ui| {
                     if ui
                         .add_enabled(
                             calculated.is_ok() && !self.ime && !self.ws.field_submit_blocked,
@@ -3940,7 +4123,10 @@ impl App {
                     if ui.button(label).clicked() {
                         retry = true;
                     }
-                    if ui.button(lang.text("清除", "Dismiss")).clicked() {
+                    if ui
+                        .button(lang.text("清除訊息", "Dismiss message"))
+                        .clicked()
+                    {
                         dismiss = true;
                     }
                 } else if let Some(r) = report {
@@ -4944,6 +5130,110 @@ mod tests {
         assert_eq!(h.app.layout.state.list, None);
         assert_eq!(h.app.ws.dirs[0].as_ref(), Some(&h.temp.0));
     }
+    #[test]
+    fn polished_menu_columns_and_safe_form_close() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1060., 640.);
+        h.open("practice.bin", b"123456789", false);
+        for (lang, theme, size) in [
+            (Lang::Zh, ThemePreference::Dark, egui::vec2(1060., 640.)),
+            (Lang::En, ThemePreference::Light, egui::vec2(680., 440.)),
+        ] {
+            h.app.preferences.applied.language = Preference::Fixed(lang);
+            h.app.preferences.applied.theme = theme;
+            h.screen = size;
+            h.frame(vec![]);
+            h.click(lang.text("檔案", "File"));
+            let out = h.frame(vec![]);
+            let rect = |text: &str| {
+                status_texts(&out)
+                    .into_iter()
+                    .rev()
+                    .find(|(s, r, clip)| {
+                        s == text
+                            && clip.contains_rect(*r)
+                            && h.ctx
+                                .layer_id_at(r.center())
+                                .is_some_and(|l| l.order == egui::Order::Foreground)
+                    })
+                    .unwrap_or_else(|| panic!("menu row missing {text}"))
+                    .1
+            };
+            let new = rect(lang.text("新增", "New"));
+            let open = rect(lang.text("開啟", "Open"));
+            let save = rect(lang.text("儲存", "Save"));
+            let k_new = rect("Ctrl+N");
+            let k_open = rect("Ctrl+O");
+            let k_save = rect("Ctrl+S");
+            assert!(
+                (new.left() - open.left()).abs() < 1. && (open.left() - save.left()).abs() < 1.
+            );
+            assert!(
+                (k_new.right() - k_open.right()).abs() < 1.
+                    && (k_open.right() - k_save.right()).abs() < 1.
+            );
+            assert!(save.right() < k_save.left());
+            assert!(new.top() < open.top() && open.top() < save.top());
+            h.key(Key::Escape, Modifiers::NONE, None);
+        }
+        h.screen = egui::vec2(1060., 640.);
+        h.frame(vec![]);
+        h.click("View");
+        assert!(
+            !status_texts(&h.frame(vec![]))
+                .iter()
+                .any(|(text, _, _)| text == "Personal mode" || text == "Portable mode")
+        );
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.key(Key::N, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        assert!(h.app.new_dialog.is_some());
+        let rect = h
+            .ctx
+            .memory(|m| m.area_rect(Id::unique("new-bin")))
+            .unwrap();
+        status_click(&mut h, egui::pos2(rect.right() - 16., rect.top() + 14.));
+        assert!(
+            h.app.new_dialog.is_none(),
+            "title-bar X must cancel New BIN"
+        );
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        h.key(Key::G, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        let before = h.tab().position.selection;
+        // Actual modal X, not the tab close glyph underneath.
+        let x = status_texts(&h.frame(vec![]))
+            .into_iter()
+            .rev()
+            .find(|(s, r, clip)| s == "×" && clip.contains_rect(*r) && r.top() > 100.)
+            .unwrap()
+            .1;
+        let title = status_texts(&h.frame(vec![]))
+            .into_iter()
+            .rev()
+            .find(|(s, r, clip)| s == "Go to" && clip.contains_rect(*r) && r.top() > 100.)
+            .unwrap()
+            .1;
+        assert!(x.left() > title.right() + 8.);
+        status_click(&mut h, x.center());
+        assert!(h.app.number.is_none());
+        assert_eq!(before, h.tab().position.selection);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("practice.bin")).unwrap(),
+            b"123456789"
+        );
+        h.click("Tools");
+        h.click("CRC / Checksum");
+        h.click("Calculate");
+        wait_for_source_data(&mut h, |h| h.tab().calculator.result.is_some());
+        assert!(find_text(&h.frame(vec![]), "0xCBF43926").is_some());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("practice.bin")).unwrap(),
+            b"123456789"
+        );
+    }
+
     #[test]
     fn checksum_tools_fixed_range_and_copy() {
         let mut h = EditUi::new();
@@ -6170,7 +6460,10 @@ mod tests {
         matches
     }
     fn find_text(out: &egui::FullOutput, label: &str) -> Option<Pos2> {
-        find_texts(out, label).first().copied()
+        find_texts(out, label).first().copied().or_else(|| {
+            let (name, keys) = menu_label_parts(label);
+            keys.and_then(|_| find_texts(out, name).first().copied())
+        })
     }
     struct EditUi {
         ctx: egui::Context,
@@ -6268,7 +6561,26 @@ mod tests {
         }
         fn click(&mut self, label: &str) {
             let out = self.frame(vec![]);
-            let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
+            let (name, shortcut) = menu_label_parts(label);
+            let pos = if egui::Popup::is_any_open(&self.ctx) {
+                status_texts(&out)
+                    .into_iter()
+                    .rev()
+                    .filter(|(text, rect, clip)| {
+                        (text == label || shortcut.is_some() && text == name)
+                            && clip.contains_rect(*rect)
+                    })
+                    .map(|(_, rect, _)| rect.center())
+                    .find(|p| {
+                        self.ctx
+                            .layer_id_at(*p)
+                            .is_some_and(|layer| layer.order == egui::Order::Foreground)
+                    })
+                    .or_else(|| find_text(&out, label))
+            } else {
+                find_text(&out, label)
+            }
+            .unwrap_or_else(|| panic!("label not found: {label}"));
             self.frame(vec![
                 egui::Event::PointerMoved(pos),
                 egui::Event::PointerButton {
@@ -6599,7 +6911,7 @@ mod tests {
             native: true,
         });
         h.frame(vec![]);
-        h.click("Discard result");
+        h.click("Ignore this file selection");
         assert!(h.app.picker.as_ref().unwrap().ignored);
         release.send(()).unwrap();
         let end = std::time::Instant::now() + Duration::from_secs(5);
@@ -6749,10 +7061,14 @@ mod tests {
         assert_eq!(h.app.ws.clipboard_writes_for_test(), count + 1);
         assert_eq!(text.lines().count(), 8);
         assert!(!text.contains("Build commit") && !text.contains("(modified)"));
-        assert!(
-            find_text(&h.frame(vec![]), &text).is_some(),
-            "About display and copied fields must match"
-        );
+        let screen = h.frame(vec![]);
+        assert!(find_text(&screen, "BinEditor Tool").is_some());
+        assert!(find_text(&screen, &format!("Version {}", env!("CARGO_PKG_VERSION"))).is_some());
+        for line in text.lines().skip(1) {
+            let (label, value) = line.split_once(": ").unwrap();
+            assert!(find_text(&screen, label).is_some(), "Missing label {label}");
+            assert!(find_text(&screen, value).is_some(), "Missing value {value}");
+        }
         for private in [
             "clipboard-secret",
             "gesture-a.bin",
@@ -7122,7 +7438,7 @@ mod tests {
                             .contains(&fragment.to_ascii_lowercase())
                         && (!highlight
                             || t.galley.job.sections.iter().any(|s| {
-                                s.format.background == egui::Color32::from_rgb(255, 194, 65)
+                                matches!(s.format.background, c if c == egui::Color32::from_rgb(255, 194, 65) || c == egui::Color32::from_rgb(126, 78, 4))
                             }))
                 }
                 egui::Shape::Vec(shapes) => {
@@ -8528,7 +8844,12 @@ mod tests {
         let summary = h.app.ws.history_summary();
         let version = h.tab().content_version();
         assert_eq!(summary.undo, 1);
-        assert!(h.app.history_action(false).1.contains("Cancel draft"));
+        assert!(
+            h.app
+                .history_action(false)
+                .1
+                .contains("Cancel incomplete HEX byte")
+        );
         let out = h.frame(vec![]);
         let pos = find_text(&out, "Undo").unwrap();
         let press = |pressed| egui::Event::PointerButton {
@@ -8734,7 +9055,7 @@ mod tests {
         }
         h.click("00");
         h.typing(Key::A, "a");
-        check(&h, false, true, "Cancel draft");
+        check(&h, false, true, "Cancel incomplete HEX byte");
         h.typing(Key::B, "b");
         check(&h, false, true, "Overwrite · 0x0–0x0 · 1 Byte");
         check(&h, true, false, "No history");
@@ -9599,16 +9920,16 @@ mod tests {
                 .chain([stage_label(lang,Stage::ValidateHexText), stage_label(lang,Stage::DecodeHexText)])
                 .chain(grid_labels(lang))
                 .chain(bookmarks::commands(lang).map(|(label, _)| label))
-                .chain(["書籤尚未保存 重新啟動可能恢復舊紀錄 確定移除 新增／改名目前位置 清空本檔 本次工作階段 循環跳轉 轉換或改址 本次書籤不移植 已從備份恢復書籤 可能是較早一代 無法確認或保存目的書籤 超界"])
+                .chain(["書籤尚未保存 重新啟動可能恢復舊紀錄 確定移除 新增或改名游標處的書籤 清空本檔 本次工作階段 循環跳轉 轉換或改址 本次書籤不移植 已從備份恢復書籤 可能是較早一代 無法確認或保存目的書籤 超界"])
                 .chain([checksum::title(lang),"校驗 計算中 複製結果 無可計算資料 逐 Byte 加總取低 位 實算 略過 來源未就緒 重新取得選區"])
                 .chain([array_label(lang),inspection::title(lang),"工具 大端 小端 資料不足 含空缺 空文件 來源失效 讀取中 總量 省略 請重新選取 選區已變更 工作中 正在確認有效資料量 請改用匯出"])
                 .chain(edit_labels(lang))
-                .chain([memory_notice(lang),"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
-                .chain(["比較 選擇比較檔案 選擇文件 開始比較 交換 返回編輯 上一差異 下一差異 差異清單 切換排列 比較僅供唯讀 來源失效，請關閉再開 重新比較 可見資料與比較結果矛盾 關閉來源也會關閉比較 開啟其他檔案 等待後比較 取消目前，再比較 比較搜尋 未定位差異 絕對位址 基址 有效資料 跨度 讀取比較側"])
+                .chain([memory_notice(lang),"未儲存 捨棄 取消 已移除較早的操作紀錄 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])
+                .chain(["比較 選擇比較檔案 選擇文件 開始比較 交換 返回編輯 上一段差異 下一段差異 差異清單 切換排列 比較僅供唯讀 來源失效，請關閉再開 重新比較 可見資料與比較結果矛盾 關閉來源也會關閉比較 開啟其他檔案 等待後比較 取消目前，再比較 比較搜尋 未定位差異 絕對位址 基址 有效資料 跨度 讀取比較側"])
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
-                .chain(["取代 HEX 收起取代 搜尋格式 取代格式 長度不同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
+                .chain(["取代 HEX 收起取代 搜尋格式 取代格式 搜尋與取代的位元組數必須相同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
             }
@@ -11560,7 +11881,7 @@ let mono=FontId::monospace(14.0);
                 rows(&out, screen, &error, true) > 0,
                 "error line clipped: {width} {height} {lang:?} {stacked} {unit:?}"
             );
-            let dismiss = lang.text("清除", "Dismiss");
+            let dismiss = lang.text("清除訊息", "Dismiss message");
             assert!(rows(&out, screen, dismiss, true) > 0);
             let visible = h.app.ws.comparison().unwrap().view.visible_rows;
             h.click(dismiss);
@@ -11604,7 +11925,7 @@ let mono=FontId::monospace(14.0);
             }
         }
         assert!(last, "long diagnostics cannot be fully scrolled");
-        h.click("Dismiss");
+        h.click("Dismiss message");
         assert!(h.app.ws.failure.is_none());
 
         // A real held comparison worker with elapsed progress and a second
@@ -11617,7 +11938,7 @@ let mono=FontId::monospace(14.0);
             h.frame(vec![]);
             let out = h.frame(vec![]);
             let cancel = lang.text("取消", "Cancel");
-            let dismiss = lang.text("清除", "Dismiss");
+            let dismiss = lang.text("清除訊息", "Dismiss message");
             assert!(rows(&out, screen, cancel, true) > 0);
             assert!(rows(&out, screen, dismiss, true) > 0);
             assert!(rows(&out, screen, &error, true) > 0);
@@ -11840,7 +12161,7 @@ let mono=FontId::monospace(14.0);
         for label in [
             "A · 0x0–0x0 · 1 B · Addresses 1 · Defined 1",
             "A · Read-only · 0x0+0 · Byte 0x0 (0) · A: 41 · B: 42 · No difference located",
-            "Dismiss",
+            "Dismiss message",
             &error,
         ] {
             assert!(
@@ -11848,7 +12169,7 @@ let mono=FontId::monospace(14.0);
                 "status clipped: {label}"
             );
         }
-        h.click("Dismiss");
+        h.click("Dismiss message");
         assert!(h.app.ws.failure.is_none());
         eprintln!("R04 narrow stacked Find activation and status/error dismissal PASS");
     }
@@ -12072,7 +12393,7 @@ let mono=FontId::monospace(14.0);
         let out = h.frame(vec![]);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.screen);
         assert!(
-            !re_r2_ui_full_labels(&out, "Dismiss", screen).is_empty(),
+            !re_r2_ui_full_labels(&out, "Dismiss message", screen).is_empty(),
             "dismiss clipped"
         );
         // Diagnostic: status rows can legitimately wrap and scroll. Measure actual
@@ -12125,7 +12446,7 @@ let mono=FontId::monospace(14.0);
             max_visible >= 10.,
             "even scrolling cannot expose readable error row"
         );
-        h.click("Dismiss");
+        h.click("Dismiss message");
         assert!(h.app.ws.failure.is_none());
     }
     #[test]

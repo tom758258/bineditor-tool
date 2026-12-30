@@ -243,11 +243,14 @@ fn summary(r: &disk::Report) -> Message {
                 "Original displaced. Inspect recovery",
             ),
             PublishedWithIssue => l.text(
-                "已發布但有問題，請檢查檔案",
-                "Published with issues. Check file",
+                "已建立或替換檔案，但發生問題，請檢查",
+                "File created or replaced with issues. Check the file",
             ),
-            _ if r.cancelled => l.text("已取消，未發布", "Cancelled before publication"),
-            _ => l.text("未發布", "Not published"),
+            _ if r.cancelled => l.text(
+                "已取消，未建立或替換目標檔",
+                "Cancelled before creating or replacing the destination",
+            ),
+            _ => l.text("未建立或替換目標檔", "Destination not created or replaced"),
         };
         let mut s = format!("{label} · {}", source_text(&r.destination));
         if let Some(b) = &r.backup {

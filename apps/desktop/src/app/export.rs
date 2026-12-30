@@ -140,7 +140,7 @@ fn step(l: Lang, s: Step) -> &'static str {
         Verify => l.text("驗證", "Verify"),
         Integrity | BackupVerified => l.text("核對完整性", "Integrity check"),
         Ready => l.text("提交前檢查", "Final checks"),
-        Publish | Published | BackupPublished => l.text("發布", "Publish"),
+        Publish | Published | BackupPublished => l.text("建立或替換檔案", "Create or replace file"),
         Reconcile => l.text("核實結果", "Reconcile"),
     }
 }
@@ -296,7 +296,7 @@ impl App {
                         if !confirm
                             && ui
                                 .button(if q.reason == Reason::External {
-                                    l.text("仍要覆蓋…", "Overwrite anyway…")
+                                    l.text("仍要覆寫…", "Overwrite anyway…")
                                 } else {
                                     l.text("重新建立…", "Recreate…")
                                 })
@@ -313,7 +313,10 @@ impl App {
                     if confirm
                         && ui
                             .button(if q.reason == Reason::KeepStartRecords {
-                                l.text("保留原執行值", "Keep execution addresses")
+                                l.text(
+                                    "保留原執行起始位址",
+                                    "Keep original execution start addresses",
+                                )
                             } else {
                                 l.text("確認此版本", "Confirm this version")
                             })
@@ -453,13 +456,19 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| {
-                    ui.heading(if inspect {
-                        l.text("檢查中斷輸出", "Inspect interrupted output")
-                    } else if rescue {
-                        l.text("原樣另存新檔", "Copy raw bytes to a new file")
-                    } else {
-                        label(l)
-                    });
+                    if dialog_heading(
+                        ui,
+                        if inspect {
+                            l.text("檢查殘留暫存檔", "Check for leftover temporary files")
+                        } else if rescue {
+                            l.text("原樣另存新檔", "Copy raw bytes to a new file")
+                        } else {
+                            label(l)
+                        },
+                    ) {
+                        back = true;
+                        return;
+                    }
                     if comparing {
                         ui.horizontal_wrapped(|ui| {
                             for (side, label) in
@@ -541,7 +550,7 @@ impl App {
                             ));
                             ui.text_edit_singleline(&mut d.offset)
                         } else {
-                            ui.label(l.text("內洞填值 00–FF", "Gap fill 00–FF"));
+                            ui.label(l.text("中間空缺填值（00–FF）", "Fill internal gaps (00–FF)"));
                             ui.text_edit_singleline(&mut d.fill)
                         };
                         changed |= field.changed();
@@ -587,9 +596,6 @@ impl App {
                             "Check options or wait for current job",
                         ));
                     }
-                    if ui.button(l.text("返回", "Back")).clicked() {
-                        back = true
-                    }
                     let action = if inspect {
                         l.text("只檢查", "Inspect only")
                     } else if rescue {
@@ -601,28 +607,34 @@ impl App {
                     } else {
                         l.text("預覽", "Preview")
                     };
-                    ui.push_id((d.serial, ready.is_some(), incumbent), |ui| {
-                        let b = ui.add_enabled(valid, egui::Button::new(action));
-                        if let Some(id) = focus {
-                            if enter && valid && !changed {
-                                b.request_focus()
+                    dialog_actions(ui, |ui| {
+                        ui.push_id((d.serial, ready.is_some(), incumbent), |ui| {
+                            let b = ui.add_enabled(valid, egui::Button::new(action));
+                            if let Some(id) = focus {
+                                if enter && valid && !changed {
+                                    b.request_focus()
+                                } else {
+                                    ui.memory_mut(|m| m.request_focus(id));
+                                }
                             } else {
-                                ui.memory_mut(|m| m.request_focus(id));
+                                submit = b.clicked();
                             }
-                        } else {
-                            submit = b.clicked();
-                        }
-                        if !rescue
-                            && valid
-                            && self.ws.can_replace()
-                            && ui
-                                .button(
-                                    l.text("保留位置並取消前件", "Queue and cancel current job"),
-                                )
-                                .clicked()
-                        {
-                            replace = incumbent;
-                            submit = true
+                            if !rescue
+                                && valid
+                                && self.ws.can_replace()
+                                && ui
+                                    .button(l.text(
+                                        "排入等候並取消目前工作",
+                                        "Queue this request and cancel the current job",
+                                    ))
+                                    .clicked()
+                            {
+                                replace = incumbent;
+                                submit = true
+                            }
+                        });
+                        if ui.button(l.text("返回", "Back")).clicked() {
+                            back = true;
                         }
                     });
                 });
@@ -703,12 +715,28 @@ impl App {
         let deleting = self.export.delete;
         egui::Modal::new(Id::unique(("recovery", &found.0))).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 520.));
-            ui.heading(l.text("中斷恢復", "Interrupted output"));
+            if dialog_heading(
+                ui,
+                l.text("處理殘留暫存檔", "Review leftover temporary files"),
+            ) {
+                if deleting.is_some() {
+                    self.export.delete = None;
+                } else {
+                    later = true;
+                }
+                return;
+            }
             ui.label(source_text(&found.0));
             ui.label(if v.published() {
-                l.text("有主件發布證據", "Publication confirmed")
+                l.text(
+                    "已確認目標檔與本次輸出相符",
+                    "Destination matches this output",
+                )
             } else {
-                l.text("尚無相符的發布證據", "No matching publication evidence")
+                l.text(
+                    "尚無法確認目標檔與本次輸出相符",
+                    "Could not confirm a match",
+                )
             });
             if let Some(main) = v.target() {
                 ui.label(format!("{} B · {:?}", main.length, main.modified));

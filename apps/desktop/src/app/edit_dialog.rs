@@ -427,7 +427,7 @@ impl NewDialog {
                         ui.radio_value(
                             &mut d.inclusive_end,
                             true,
-                            lang.text("含尾最終位址", "Inclusive final address"),
+                            lang.text("最後一個位址", "Last address"),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -513,7 +513,7 @@ impl NewDialog {
         }
         let valid = self.calculate().is_ok();
         let mut action = DialogAction::Keep;
-        ui.horizontal_wrapped(|ui| {
+        super::dialog_actions(ui, |ui| {
             let able = valid && !ime && !ws.editing() && allow_submit && !ws.field_submit_blocked;
             let submit = ui.add_enabled(able, egui::Button::new(lang.text("建立", "Create")));
             if move_focus && able {
@@ -1197,7 +1197,7 @@ impl PatternDialog {
                 });
         }
         let mut action = DialogAction::Keep;
-        ui.horizontal_wrapped(|ui| {
+        super::dialog_actions(ui, |ui| {
             let enabled = !ws.field_submit_blocked
                 && matches!(self.state, State::Ready(_))
                 && self.rounding.is_none()

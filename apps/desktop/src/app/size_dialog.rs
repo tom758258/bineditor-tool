@@ -297,7 +297,11 @@ impl SizeDialog {
                 }
                 let old = *by_length;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(by_length, false, lang.text("含尾終點", "Inclusive end"));
+                    ui.radio_value(
+                        by_length,
+                        false,
+                        lang.text("結束位址（含）", "End address (inclusive)"),
+                    );
                     ui.radio_value(by_length, true, lang.text("起點＋長度", "Start + length"));
                 });
                 if old != *by_length {
@@ -318,7 +322,7 @@ impl SizeDialog {
                 ui.label(if *by_length {
                     lang.text("長度（位元組）", "Length (Bytes)")
                 } else {
-                    lang.text("含尾終點（位元組）", "Inclusive end (Byte)")
+                    lang.text("結束位址（含）（位元組）", "End address (inclusive) (Byte)")
                 });
                 field(ui, second, false);
             }
@@ -346,11 +350,7 @@ impl SizeDialog {
                         false,
                         lang.text("目標大小（位元組）", "Target size (Bytes)"),
                     );
-                    ui.radio_value(
-                        end_address,
-                        true,
-                        lang.text("含尾最終位址", "Inclusive final address"),
-                    );
+                    ui.radio_value(end_address, true, lang.text("最後一個位址", "Last address"));
                 });
                 if old != *end_address {
                     mode_changed = true;
@@ -706,7 +706,7 @@ impl SizeDialog {
                 });
         }
         let mut action = DialogAction::Keep;
-        ui.horizontal_wrapped(|ui| {
+        super::dialog_actions(ui, |ui| {
             let enabled = allow_submit
                 && !ws.field_submit_blocked
                 && !ime

@@ -18,7 +18,7 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
             ),
         );
     }
-    ui.checkbox(&mut k.verify, l.text("寫後驗證", "Verify after writing"));
+    ui.checkbox(&mut k.verify, l.text("寫入後驗證", "Verify after writing"));
 }
 fn preview_text(l: Lang, p: &Preview) -> String {
     use bineditor_tool_core::output::Effect;
@@ -64,7 +64,10 @@ fn preview_text(l: Lang, p: &Preview) -> String {
         p.filled,
         l.text("成品", "Output"),
         p.length,
-        l.text("保留原執行值", "Keep original execution addresses"),
+        l.text(
+            "保留原執行起始位址",
+            "Keep original execution start addresses"
+        ),
         p.preserved_starts,
         l.text("省略", "Omit"),
         p.omitted_starts
@@ -198,11 +201,17 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.8)
                 .show(ui, |ui| {
-                    ui.heading(if mode == Mode::Copy {
-                        l.text("另存新檔", "Save As")
-                    } else {
-                        l.text("儲存", "Save")
-                    });
+                    if dialog_heading(
+                        ui,
+                        if mode == Mode::Copy {
+                            l.text("另存新檔", "Save As")
+                        } else {
+                            l.text("儲存", "Save")
+                        },
+                    ) {
+                        back = true;
+                        return;
+                    }
                     ui.label(t.source_label().get(l));
                     if let Some(p) = ready {
                         ui.label(source_text(p.to.as_ref().or(t.path.as_ref()).unwrap()));
@@ -222,7 +231,7 @@ impl App {
                         }
                         ui.label(format!(
                             "{} {} · {} {}",
-                            l.text("寫後驗證", "Verify"),
+                            l.text("寫入後驗證", "Verify after writing"),
                             if k.verify {
                                 l.text("開", "On")
                             } else {
@@ -235,7 +244,10 @@ impl App {
                                 l.text("關", "Off")
                             }
                         ));
-                        submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
+                        dialog_actions(ui, |ui| {
+                            submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
+                            back |= ui.button(l.text("返回", "Back")).clicked();
+                        });
                     } else {
                         if mode == Mode::Original {
                             ui.label(l.text(
@@ -274,7 +286,9 @@ impl App {
                                 ));
                                 changed |= field(ui, &mut d.offset);
                             } else if !d.hex && t.format == Format::IntelHex && span != 0 {
-                                ui.label(l.text("內洞填值 00–FF", "Gap fill 00–FF"));
+                                ui.label(
+                                    l.text("中間空缺填值（00–FF）", "Fill internal gaps (00–FF)"),
+                                );
                                 changed |= field(ui, &mut d.fill);
                             }
                             target = d.save_target(span);
@@ -302,29 +316,31 @@ impl App {
                             }
                         }
                         options(ui, l, &mut k, named && mode != Mode::Copy);
-                        let action = ui
-                            .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
-                                ui.add_enabled(
-                                    mode != Mode::Copy || to.is_some() && target.is_some(),
-                                    egui::Button::new(if mode == Mode::Copy {
-                                        l.text("預覽儲存", "Preview save")
-                                    } else {
-                                        l.text("開始儲存", "Start save")
-                                    }),
-                                )
-                            })
-                            .inner;
-                        if let Some(id) = field_enter {
-                            if enter && action.enabled() && !changed {
-                                action.request_focus();
+                        dialog_actions(ui, |ui| {
+                            let action = ui
+                                .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
+                                    ui.add_enabled(
+                                        mode != Mode::Copy || to.is_some() && target.is_some(),
+                                        egui::Button::new(if mode == Mode::Copy {
+                                            l.text("預覽儲存", "Preview save")
+                                        } else {
+                                            l.text("開始儲存", "Start save")
+                                        }),
+                                    )
+                                })
+                                .inner;
+                            if let Some(id) = field_enter {
+                                if enter && action.enabled() && !changed {
+                                    action.request_focus();
+                                } else {
+                                    ui.memory_mut(|m| m.request_focus(id));
+                                }
                             } else {
-                                ui.memory_mut(|m| m.request_focus(id));
+                                submit = action.clicked();
                             }
-                        } else {
-                            submit = action.clicked();
-                        }
+                            back |= ui.button(l.text("返回", "Back")).clicked();
+                        });
                     }
-                    back |= ui.button(l.text("返回", "Back")).clicked();
                 });
         });
         if back {

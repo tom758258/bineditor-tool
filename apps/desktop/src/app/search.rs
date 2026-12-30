@@ -516,7 +516,10 @@ impl App {
                                     lang.error(&e)
                                 ),
                                 (Ok(a), Ok(b)) if a != b => {
-                                    msg!("長度不同", "Patterns must be equal length")
+                                    msg!(
+                                        "搜尋與取代的位元組數必須相同",
+                                        "Find and replace patterns must have the same byte count"
+                                    )
                                 }
                                 _ => Message::default(),
                             };
@@ -566,7 +569,7 @@ impl App {
                                     .add_enabled(
                                         enabled && s.replacement_hit().is_some(),
                                         egui::Button::new(
-                                            l.text("取代目前命中", "Replace current match"),
+                                            l.text("取代這一筆", "Replace current match"),
                                         ),
                                     )
                                     .on_disabled_hover_text(
@@ -651,7 +654,10 @@ impl App {
                                         "{}: {} Bytes · {}: {}",
                                         l.text("歷史", "History"),
                                         p.history_bytes,
-                                        l.text("淘汰", "Removed"),
+                                        l.text(
+                                            "將移除舊操作紀錄（筆）",
+                                            "History entries to remove"
+                                        ),
                                         n
                                     ));
                                     ui.monospace(format!(

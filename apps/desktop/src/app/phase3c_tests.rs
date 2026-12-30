@@ -211,7 +211,7 @@ fn phase3c_display_units_reverse_selection_and_exact_size() {
     phase3b_data(&h, &[0, 1, 2, 3]);
     c_undo(&mut h);
     c_resize(&mut h);
-    h.click("Inclusive final address");
+    h.click("Last address");
     let out = h.frame(vec![]);
     assert!(
         c_texts(&out)
@@ -220,10 +220,10 @@ fn phase3c_display_units_reverse_selection_and_exact_size() {
     );
     h.click("Target size (Bytes)");
     c_field(&mut h, "10", "12");
-    h.click("Inclusive final address");
+    h.click("Last address");
     h.click("Target size (Bytes)");
     c_field(&mut h, "12", "5");
-    h.click("Inclusive final address");
+    h.click("Last address");
     assert!(
         c_texts(&h.frame(vec![]))
             .iter()
@@ -239,7 +239,7 @@ fn phase3c_display_units_reverse_selection_and_exact_size() {
     h.key(Key::A, EditUi::ctrl(), None);
     h.frame(vec![egui::Event::Text("12".into())]);
     h.frame(vec![]);
-    h.click("Inclusive final address");
+    h.click("Last address");
     h.click("Expand 2 Bytes");
     c_settle(&mut h);
     phase3b_data(&h, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0xff, 0xff]);
@@ -247,7 +247,7 @@ fn phase3c_display_units_reverse_selection_and_exact_size() {
     c_resize(&mut h);
     h.click("Crop");
     c_field(&mut h, "10", "4");
-    h.click("Inclusive final address");
+    h.click("Last address");
     h.click("Crop 6 Bytes");
     c_settle(&mut h);
     phase3b_data(&h, &[0, 1, 2, 3]);
@@ -731,7 +731,7 @@ fn phase3c_review_resize_cleared_target_never_resurrects() {
     c_resize(&mut h);
     h.click("Crop");
     c_field(&mut h, "10", "4");
-    h.click("Inclusive final address");
+    h.click("Last address");
     // Focus is already in target numeric field, avoid selecting grid labels.
     h.key(Key::A, EditUi::ctrl(), None);
     h.frame(vec![egui::Event::Text("1".into())]);

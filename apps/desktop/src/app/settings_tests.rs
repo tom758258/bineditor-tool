@@ -316,7 +316,7 @@ fn preferences_overlay_distinct_error_survives_until_uncovered() {
     h.app.ws.unseen_transfer_failure(error.clone());
     h.frame(vec![]);
     // First diagnostic was actually visible, then clear it from status.
-    h.click("Dismiss");
+    h.click("Dismiss message");
     h.frame(vec![]);
     h.key(Key::Comma, EditUi::ctrl(), None);
     h.frame(vec![]);
@@ -356,7 +356,7 @@ fn preferences_overlay_distinct_error_survives_until_uncovered() {
             .count(),
         1
     );
-    h.click("Dismiss");
+    h.click("Dismiss message");
     assert!(h.app.ws.failure.is_none());
     h.app.ws.request_close(Close::Exit);
     h.frame(vec![]);
@@ -454,7 +454,7 @@ fn toolbar_document_actions_reject_stale_press_scope() {
     h.typing(Key::B, "b");
     // Both have Undo history and a selection; an action accidentally
     // delivered to B would be effective, not merely disabled.
-    for label in ["Undo", "Find HEX", "Go to", "Repeat", "Overwrite", "1 Byte"] {
+    for label in ["Undo", "Find HEX", "Go to", "Repeat write", "Overwrite", "1 Byte"] {
         h.app.ws.switch(a);
         let pos = toolbar_point(&mut h, label);
         toolbar_pointer(&mut h, pos, true);
@@ -520,7 +520,7 @@ fn toolbar_history_hints_keep_enabled_details_and_draft_intent() {
     h.click("11");
     h.typing(Key::B, "b");
     // Hover alone keeps the half-byte draft active.
-    toolbar_hover_hint(&mut h, "Undo", &["Ctrl+Z", "Cancel draft", "Undo 1 · Redo 0"]);
+    toolbar_hover_hint(&mut h, "Undo", &["Ctrl+Z", "Cancel incomplete HEX byte", "Undo 1 · Redo 0"]);
     h.click("Undo");
     assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
     h.click("Undo");
@@ -892,7 +892,7 @@ fn tall_view_menu_is_scrollable_at_large_interface_size() {
 
 fn click_visible_in_popup(h: &mut EditUi, label: &str) {
     let out = h.frame(vec![]);
-    let p = status_texts(&out).into_iter().filter(|(name, rect, clip)| {
+    let p = status_texts(&out).into_iter().rev().filter(|(name, rect, clip)| {
         name == label && clip.contains_rect(*rect)
     }).map(|(_, r, _)| r.center()).find(|p|
         h.ctx.layer_id_at(*p).is_some_and(|layer| layer.order > egui::Order::Background))
@@ -1619,7 +1619,7 @@ fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
             } else {
                 assert!(status_readable(&out,"Length: 0x60 (96) Bytes").is_some());
             }
-            let dismiss=status_readable(&out,"Dismiss").expect("clear control must remain visible");
+            let dismiss=status_readable(&out,"Dismiss message").expect("clear control must remain visible");
             status_click(&mut h,dismiss);
             assert!(h.app.ws.failure.is_none());
             assert_eq!(h.tab().visible_rows,rows,"error visibility must not resize the grid");
