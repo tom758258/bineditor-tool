@@ -69,6 +69,7 @@ struct Block {
     runs: Vec<Run>,
     kind: Kind,
     image: Option<&'static str>,
+    anchor: Option<String>,
 }
 impl Block {
     fn push(&mut self, text: &str, style: Style) {
@@ -93,9 +94,25 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
     static Z: OnceLock<Vec<Chapter>> = OnceLock::new();
     let (slot, text) = if lang == Lang::En { (&E, EN) } else { (&Z, ZH) };
     slot.get_or_init(|| {
-        text.split("<a id=\"")
-            .skip(1)
-            .filter_map(|part| {
+        // Only anchors followed by an H2 start a chapter. Operation
+        // anchors remain in that chapter's Markdown and attach to the
+        // first following visible block.
+        let starts: Vec<_> = text
+            .match_indices("<a id=\"")
+            .filter_map(|(at, _)| {
+                let rest = &text[at + 7..];
+                if at != 0 && text.as_bytes()[at - 1] != b'\n' {
+                    return None;
+                }
+                let (_, body) = rest.split_once("\"></a>\n")?;
+                body.starts_with("## ").then_some(at)
+            })
+            .collect();
+        starts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &start)| {
+                let part = &text[start + 7..starts.get(i + 1).copied().unwrap_or(text.len())];
                 let (id, body) = part.split_once("\"></a>\n")?;
                 let (heading, body) = body.split_once('\n')?;
                 let title = heading.strip_prefix("## ")?;
@@ -119,6 +136,16 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
                 flush(&mut blocks, &mut block);
                 for event in Parser::new_ext(body, Options::ENABLE_TABLES) {
                     match event {
+                        Event::Html(html) | Event::InlineHtml(html) => {
+                            if let Some(anchor) =
+                                html.trim().strip_prefix("<a id=\"op-").and_then(|v| {
+                                    v.strip_suffix("\"></a>").or_else(|| v.strip_suffix("\">"))
+                                })
+                            {
+                                flush(&mut blocks, &mut block);
+                                block.anchor = Some(format!("op-{anchor}"));
+                            }
+                        }
                         Event::Start(Tag::Paragraph) => flush(&mut blocks, &mut block),
                         Event::Start(Tag::Heading { .. }) => {
                             flush(&mut blocks, &mut block);
@@ -190,31 +217,39 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
             .collect()
     })
 }
-fn topic_block(lang: Lang, topic: &str) -> usize {
-    if topic != "compare-search" {
-        return 0;
-    }
-    chapters(lang)
-        .iter()
-        .find(|c| c.id == "compare")
-        .and_then(|c| {
-            c.blocks.iter().position(|b| {
-                b.text.contains("Ctrl+F")
-                    && b.text.contains(if lang == Lang::En {
-                        "comparison search"
-                    } else {
-                        "搜尋"
-                    })
-            })
-        })
-        .unwrap_or(0)
-}
-fn chapter_id(context: &str) -> &'static str {
+fn topic_location(lang: Lang, context: &str) -> Location {
     static MAP: OnceLock<serde_json::Value> = OnceLock::new();
-    MAP.get_or_init(|| serde_json::from_str(TARGETS).expect("validated help targets"))
+    let target = MAP
+        .get_or_init(|| serde_json::from_str(TARGETS).expect("validated help targets"))
         .get(context)
-        .and_then(|x| x.as_str())
-        .unwrap_or("busy")
+        .and_then(|v| v.as_str())
+        .unwrap_or("busy");
+    let (chapter, anchor) = target
+        .split_once('#')
+        .map_or((target, None), |(chapter, anchor)| (chapter, Some(anchor)));
+    let block = anchor
+        .and_then(|anchor| {
+            chapters(lang)
+                .iter()
+                .find(|c| c.id == chapter)
+                .and_then(|c| {
+                    c.blocks
+                        .iter()
+                        .position(|b| b.anchor.as_deref() == Some(anchor))
+                })
+        })
+        .unwrap_or(0);
+    Location { chapter, block }
+}
+fn topic_summary(lang: Lang, topic: &str) -> Option<(&'static Chapter, &'static Block)> {
+    let loc = topic_location(lang, topic);
+    let chapter = chapters(lang).iter().find(|c| c.id == loc.chapter)?;
+    let block = chapter
+        .blocks
+        .iter()
+        .skip(loc.block.max(1))
+        .find(|b| matches!(b.kind, Kind::Text))?;
+    Some((chapter, block))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Location {
@@ -266,6 +301,14 @@ impl Reader {
         }
         self.location = loc;
         self.jump = Some(loc);
+        self.toc = false;
+    }
+    fn choose_chapter(&mut self, id: &'static str) {
+        // Re-selecting the current chapter is not a navigation request.
+        if self.location.chapter != id {
+            self.show_at(id);
+        }
+        self.toc = false;
     }
     fn find(&mut self, lang: Lang, jump: bool) {
         self.matches.clear();
@@ -364,6 +407,7 @@ impl Reader {
             {
                 self.location = loc;
                 self.jump = Some(loc);
+                self.toc = false;
             }
             if ui.button(lang.text("首頁", "Home")).clicked() {
                 self.show_at("quick-start");
@@ -436,20 +480,22 @@ impl Reader {
                     .max_width(if wide { 220. } else { ui.available_width() })
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if wide {
-                            ui.set_width(210.);
-                        }
-                        for chapter in chapters(lang) {
-                            if ui
-                                .selectable_label(
-                                    self.location.chapter == chapter.id,
-                                    &chapter.title,
-                                )
-                                .clicked()
-                            {
-                                go = Some(chapter.id);
+                        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            if wide {
+                                ui.set_width(210.);
                             }
-                        }
+                            for chapter in chapters(lang) {
+                                if ui
+                                    .selectable_label(
+                                        self.location.chapter == chapter.id,
+                                        &chapter.title,
+                                    )
+                                    .clicked()
+                                {
+                                    go = Some(chapter.id);
+                                }
+                            }
+                        });
                     });
                 if wide {
                     ui.separator();
@@ -464,95 +510,99 @@ impl Reader {
                 .id_salt("manual-body")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    for c in chapters(lang) {
-                        if chapter_only && c.id != self.location.chapter {
-                            continue;
-                        }
-                        for (index, b) in c.blocks.iter().enumerate() {
-                            let loc = Location {
-                                chapter: c.id,
-                                block: index,
-                            };
-                            let mut job = egui::text::LayoutJob::default();
-                            let font = if matches!(b.kind, Kind::Heading) {
-                                egui::TextStyle::Heading.resolve(ui.style())
-                            } else if matches!(b.kind, Kind::Code | Kind::Table) {
-                                egui::TextStyle::Monospace.resolve(ui.style())
-                            } else {
-                                egui::TextStyle::Body.resolve(ui.style())
-                            };
-                            for run in &b.runs {
-                                let mut at = run.range.start;
-                                while at < run.range.end {
-                                    let hit = self.matches.iter().enumerate().find(|(_, h)| {
-                                        h.location == loc && h.range.start <= at && at < h.range.end
-                                    });
-                                    let next = hit
-                                        .map_or_else(
-                                            || {
-                                                self.matches
-                                                    .iter()
-                                                    .filter(|h| {
-                                                        h.location == loc && h.range.start > at
-                                                    })
-                                                    .map(|h| h.range.start)
-                                                    .min()
-                                                    .unwrap_or(run.range.end)
-                                            },
-                                            |(_, h)| h.range.end,
-                                        )
-                                        .min(run.range.end);
-                                    let mut format = egui::TextFormat::simple(
-                                        font.clone(),
-                                        ui.visuals().text_color(),
-                                    );
-                                    if run.style.code {
-                                        format.font_id =
-                                            egui::TextStyle::Monospace.resolve(ui.style());
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_width(ui.available_width());
+                        for c in chapters(lang) {
+                            if chapter_only && c.id != self.location.chapter {
+                                continue;
+                            }
+                            for (index, b) in c.blocks.iter().enumerate() {
+                                let loc = Location {
+                                    chapter: c.id,
+                                    block: index,
+                                };
+                                let mut job = egui::text::LayoutJob::default();
+                                let font = if matches!(b.kind, Kind::Heading) {
+                                    egui::TextStyle::Heading.resolve(ui.style())
+                                } else if matches!(b.kind, Kind::Code | Kind::Table) {
+                                    egui::TextStyle::Monospace.resolve(ui.style())
+                                } else {
+                                    egui::TextStyle::Body.resolve(ui.style())
+                                };
+                                for run in &b.runs {
+                                    let mut at = run.range.start;
+                                    while at < run.range.end {
+                                        let hit = self.matches.iter().enumerate().find(|(_, h)| {
+                                            h.location == loc
+                                                && h.range.start <= at
+                                                && at < h.range.end
+                                        });
+                                        let next = hit
+                                            .map_or_else(
+                                                || {
+                                                    self.matches
+                                                        .iter()
+                                                        .filter(|h| {
+                                                            h.location == loc && h.range.start > at
+                                                        })
+                                                        .map(|h| h.range.start)
+                                                        .min()
+                                                        .unwrap_or(run.range.end)
+                                                },
+                                                |(_, h)| h.range.end,
+                                            )
+                                            .min(run.range.end);
+                                        let mut format = egui::TextFormat::simple(
+                                            font.clone(),
+                                            ui.visuals().text_color(),
+                                        );
+                                        if run.style.code {
+                                            format.font_id =
+                                                egui::TextStyle::Monospace.resolve(ui.style());
+                                        }
+                                        if run.style.strong {
+                                            format.font_id.size += 1.;
+                                        }
+                                        format.italics = run.style.emph;
+                                        if let Some((n, _)) = hit {
+                                            format.background = if n == self.selected {
+                                                egui::Color32::from_rgb(255, 194, 65)
+                                            } else {
+                                                egui::Color32::from_rgb(220, 211, 134)
+                                            };
+                                            format.color = egui::Color32::BLACK;
+                                        }
+                                        job.append(&b.text[at..next], 0., format);
+                                        at = next;
                                     }
-                                    if run.style.strong {
-                                        format.font_id.size += 1.;
-                                    }
-                                    format.italics = run.style.emph;
-                                    if let Some((n, _)) = hit {
-                                        format.background = if n == self.selected {
-                                            egui::Color32::from_rgb(255, 194, 65)
-                                        } else {
-                                            egui::Color32::from_rgb(220, 211, 134)
-                                        };
-                                        format.color = egui::Color32::BLACK;
-                                    }
-                                    job.append(&b.text[at..next], 0., format);
-                                    at = next;
                                 }
+                                let row = |ui: &mut egui::Ui| {
+                                    ui.add(egui::Label::new(job).selectable(true).wrap())
+                                };
+                                let r = if matches!(b.kind, Kind::Code | Kind::Table) {
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt((loc.chapter, loc.block))
+                                        .show(ui, row)
+                                        .inner
+                                } else {
+                                    row(ui)
+                                };
+                                if visible.is_none()
+                                    && r.rect.bottom() >= ui.clip_rect().top()
+                                    && r.rect.top() <= ui.clip_rect().bottom()
+                                {
+                                    visible = Some(loc);
+                                }
+                                if requested == Some(loc) {
+                                    r.scroll_to_me(Some(egui::Align::Min));
+                                }
+                                if let Some(image) = b.image {
+                                    textures.draw(ui, image, ui.available_width());
+                                }
+                                ui.add_space(5.);
                             }
-                            let row = |ui: &mut egui::Ui| {
-                                ui.add(egui::Label::new(job).selectable(true).wrap())
-                            };
-                            let r = if matches!(b.kind, Kind::Code | Kind::Table) {
-                                egui::ScrollArea::horizontal()
-                                    .id_salt((loc.chapter, loc.block))
-                                    .show(ui, row)
-                                    .inner
-                            } else {
-                                row(ui)
-                            };
-                            if visible.is_none()
-                                && r.rect.bottom() >= ui.clip_rect().top()
-                                && r.rect.top() <= ui.clip_rect().bottom()
-                            {
-                                visible = Some(loc);
-                            }
-                            if requested == Some(loc) {
-                                r.scroll_to_me(Some(egui::Align::Min));
-                            }
-                            if let Some(image) = b.image {
-                                textures.draw(ui, image, ui.available_width());
-                            }
-                            ui.add_space(5.);
                         }
-                    }
+                    });
                 });
             if requested.is_none()
                 && let Some(loc) = visible
@@ -561,8 +611,7 @@ impl Reader {
             }
         });
         if let Some(id) = go {
-            self.show_at(id);
-            self.toc = false;
+            self.choose_chapter(id);
         }
     }
 }
@@ -729,6 +778,15 @@ impl Help {
             })
             .map(|o| o.surface)
     }
+    #[cfg(test)]
+    pub(super) fn reading_for_test(&self) -> (&'static str, usize, usize, bool) {
+        (
+            self.reader.location.chapter,
+            self.reader.location.block,
+            self.reader.history.len(),
+            self.reader.toc,
+        )
+    }
     pub fn dismiss_for_exit(&mut self, ctx: &egui::Context) {
         self.front = None;
         ctx.request_repaint();
@@ -752,7 +810,7 @@ impl App {
         }
         self.help.open = true;
         if let Some(context) = target {
-            self.help.reader.show_at(chapter_id(context));
+            self.help.reader.go(topic_location(self.ws.lang, context));
         }
         ctx.request_repaint();
     }
@@ -881,7 +939,7 @@ impl App {
         } else if self.recent_ui.managing || self.ws.recent_retry.is_some() {
             Some("recent")
         } else if self.ws.array_modal() {
-            Some("inspector")
+            Some("array")
         } else if self.output_modal() {
             Some(if self.export.save.is_some() {
                 "save"
@@ -899,8 +957,8 @@ impl App {
             || self.ws.format_prompt.is_some()
         {
             Some("open")
-        } else if self.number.is_some() {
-            Some("range")
+        } else if let Some(number) = &self.number {
+            Some(if number.range { "range" } else { "jump" })
         } else if self.new_dialog.is_some() {
             Some("new")
         } else if self.pattern_dialog.is_some() {
@@ -911,11 +969,10 @@ impl App {
             Some("transfer")
         } else if self.ws.reload_prompt.is_some() {
             Some("reload")
-        } else if self.ws.close_prompt.is_some()
-            || self.ws.discard_prompt.is_some()
-            || self.ws.closing()
-        {
-            Some("history")
+        } else if self.ws.discard_prompt.is_some() {
+            Some("unsaved-close")
+        } else if self.ws.close_prompt.is_some() || self.ws.closing() {
+            Some("busy-close")
         } else if self.modal() {
             Some("busy")
         } else if self.help.active {
@@ -984,6 +1041,9 @@ impl App {
                 self.restore_search_help_field(id);
                 self.restore_comparison_help_field(id);
             }
+            if let Some(dialog) = &mut self.pattern_dialog {
+                dialog.restore_field_after_help(id);
+            }
         }
     }
     // Handle F1 before any owner-specific key routing. IME and native pickers
@@ -1007,10 +1067,7 @@ impl App {
             }
             if let Some(topic) = self.context_topic(ctx) {
                 let mut front = self.front_snapshot(FrontKind::Context(topic), ctx);
-                front.reader.location = Location {
-                    chapter: chapter_id(topic),
-                    block: topic_block(self.ws.lang, topic),
-                };
+                front.reader.location = topic_location(self.ws.lang, topic);
                 self.help.front = Some(front);
                 self.drain_help_input(ctx);
                 self.gesture_epoch = self.gesture_epoch.wrapping_add(1);
@@ -1172,26 +1229,16 @@ impl App {
                             front.expanded = false;
                         }
                     } else {
-                        if let Some(c) = chapters(lang).iter().find(|c| c.id == chapter_id(topic)) {
-                            ui.heading(&c.title);
-                            if let Some(b) = c
-                                .blocks
-                                .iter()
-                                .skip(topic_block(lang, topic).max(1))
-                                .find(|b| matches!(b.kind, Kind::Text))
-                            {
-                                ui.add(egui::Label::new(&b.text).wrap().selectable(true));
-                            }
+                        if let Some((chapter, block)) = topic_summary(lang, topic) {
+                            ui.heading(&chapter.title);
+                            ui.add(egui::Label::new(&block.text).wrap().selectable(true));
                         }
                         if ui
                             .button(lang.text("閱讀完整章節", "Read full chapter"))
                             .clicked()
                         {
                             front.expanded = true;
-                            front.reader.go(Location {
-                                chapter: chapter_id(topic),
-                                block: topic_block(lang, topic),
-                            });
+                            front.reader.go(topic_location(lang, topic));
                         }
                     }
                 }
@@ -1300,10 +1347,8 @@ fn version_info(app: &App) -> String {
     let missing = lang.text("無法取得", "Unavailable");
     let value = |v: &'static str| if v.is_empty() { missing } else { v };
     format!(
-        "BinEditor Tool {}\n{}: {}\n{}: {} / {}\nRust: {}\negui: {}\neframe: {}\n{}: {}\n{}: {}\n{}: {}",
+        "BinEditor Tool {}\n{}: {} / {}\nRust: {}\negui: {}\neframe: {}\n{}: {}\n{}: {}\n{}: {}",
         env!("CARGO_PKG_VERSION"),
-        lang.text("提交短碼", "Build commit"),
-        value(env!("BINEDITOR_BUILD_REV")),
         lang.text("系統環境", "Platform"),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -1313,10 +1358,16 @@ fn version_info(app: &App) -> String {
         lang.text("設定模式", "Settings mode"),
         app.layout.mode(lang),
         lang.text("語言", "Language"),
-        if lang == Lang::En {
-            "English"
-        } else {
-            "繁體中文"
+        {
+            let language = if lang == Lang::En {
+                "English"
+            } else {
+                "繁體中文"
+            };
+            match app.preference {
+                Preference::System => format!("{} ({language})", lang.text("跟隨系統", "System")),
+                Preference::Fixed(_) => language.to_owned(),
+            }
         },
         lang.text("主題", "Theme"),
         match app.theme {
@@ -1368,6 +1419,106 @@ mod tests {
     }
 
     #[test]
+    fn help_operation_anchors_and_summaries_match_both_guides() {
+        for (topic, chapter, anchor, en, zh) in [
+            (
+                "jump",
+                "navigate",
+                "op-jump",
+                &["Ctrl+G", "HEX/DEC", "Byte address"][..],
+                &["Ctrl+G", "HEX／DEC", "Byte 位址"][..],
+            ),
+            (
+                "range",
+                "navigate",
+                "op-range",
+                &["Ctrl+Shift+G", "inclusive end", "nonzero length"],
+                &["Ctrl+Shift+G", "含尾終點", "非零長度"],
+            ),
+            (
+                "sequence",
+                "editing",
+                "op-sequence",
+                &["complete HEX Bytes", "half-Byte", "preview", "confirm"],
+                &["完整 HEX", "半碼", "預覽", "確認"],
+            ),
+            (
+                "array",
+                "inspector",
+                "op-copy-array",
+                &["Copy as C array", "1 MiB", "Gaps"],
+                &["複製為 C 陣列", "1 MiB", "空缺"],
+            ),
+            (
+                "unsaved-close",
+                "save",
+                "op-unsaved-close",
+                &["Save, discard or cancel", "earlier saves"],
+                &["儲存、捨棄或取消", "成功的儲存"],
+            ),
+            (
+                "busy-close",
+                "busy",
+                "op-busy-close",
+                &["Wait then close", "Cancel work then close"],
+                &["等待後關閉", "取消工作並關閉"],
+            ),
+            (
+                "compare-search",
+                "compare",
+                "op-compare-search",
+                &["Ctrl+F", "comparison search", "active side"],
+                &["Ctrl+F", "比較搜尋", "作用側"],
+            ),
+        ] {
+            for (lang, expected) in [(Lang::En, en), (Lang::Zh, zh)] {
+                let loc = topic_location(lang, topic);
+                assert_eq!(loc.chapter, chapter);
+                assert!(loc.block > 0, "{topic}/{lang:?} anchor missing");
+                let (c, b) = topic_summary(lang, topic).unwrap();
+                assert_eq!(b.anchor.as_deref(), Some(anchor));
+                assert!(std::ptr::eq(b, &c.blocks[loc.block]));
+                for word in expected {
+                    assert!(
+                        b.text.contains(word),
+                        "{topic}/{lang:?} missing {word}: {}",
+                        b.text
+                    );
+                }
+                let mut reader = Reader {
+                    query: anchor.into(),
+                    ..Default::default()
+                };
+                reader.find(lang, true);
+                assert!(
+                    reader.matches.is_empty(),
+                    "hidden anchor searchable: {anchor}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn help_language_preference_and_effective_language_are_distinct() {
+        let ctx = egui::Context::default();
+        let mut app = App::empty(&ctx);
+        for (lang, system, fixed) in [
+            (Lang::En, "Language: System (English)", "Language: English"),
+            (Lang::Zh, "語言: 跟隨系統 (繁體中文)", "語言: 繁體中文"),
+        ] {
+            app.ws.lang = lang;
+            app.preference = Preference::System;
+            let followed = version_info(&app);
+            app.preference = Preference::Fixed(lang);
+            let selected = version_info(&app);
+            assert!(followed.lines().any(|l| l == system));
+            assert!(selected.lines().any(|l| l == fixed));
+            assert_eq!(followed.lines().count(), 8);
+            assert_eq!(selected.lines().count(), 8);
+            assert!(!followed.contains("Build commit") && !selected.contains("提交短碼"));
+            assert_ne!(selected, followed);
+        }
+    }
+    #[test]
     fn help_resources_decode_without_runtime_files_and_version_is_allowlisted() {
         for image in [HEX_IMAGE, COMPARE_IMAGE] {
             assert!(
@@ -1386,9 +1537,9 @@ mod tests {
         let app = App::empty(&ctx);
         let value = version_info(&app);
         assert!(value.starts_with(concat!("BinEditor Tool ", env!("CARGO_PKG_VERSION"), "\n")));
-        assert_eq!(value.lines().count(), 9);
+        assert_eq!(value.lines().count(), 8);
+        assert!(!value.contains("Build commit") && !value.contains("(modified)"));
         for label in [
-            "Build commit:",
             "Platform:",
             "Rust:",
             "egui:",

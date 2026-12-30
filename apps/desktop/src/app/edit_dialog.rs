@@ -622,6 +622,15 @@ impl PatternDialog {
             error: None,
         }
     }
+    pub(super) fn restore_field_after_help(&mut self, id: egui::Id) {
+        if id == pattern_input_id() || id == quantity_input_id() {
+            self.restore_focus = Some(id);
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn pattern_for_test(&self) -> &str {
+        &self.params.pattern
+    }
     pub(super) fn float(&mut self, ctx: &egui::Context) {
         self.inline = false;
         self.restore_focus = ctx

@@ -15,6 +15,17 @@ REQUIRED_TARGETS = {
     "find", "replace", "compare", "compare-search", "save", "export", "reload",
     "history", "settings", "configuration", "inspector", "checksum", "bookmarks",
     "busy", "manual", "shortcuts", "file-defaults", "navigate",
+    "jump", "array", "unsaved-close", "busy-close",
+}
+# These operations have a specific paragraph, not just a related chapter.
+OPERATION_TARGETS = {
+    "jump": "navigate#op-jump",
+    "range": "navigate#op-range",
+    "sequence": "editing#op-sequence",
+    "compare-search": "compare#op-compare-search",
+    "array": "inspector#op-copy-array",
+    "unsaved-close": "save#op-unsaved-close",
+    "busy-close": "busy#op-busy-close",
 }
 
 def fail(file, line, why):
@@ -23,13 +34,25 @@ def fail(file, line, why):
 def read_guide(file):
     text = file.read_text(encoding="utf-8")
     anchors = {}
+    chapters = []
+    operations = {}
+    chapter = None
     for match in ANCHOR.finditer(text):
         key = match[1]
         line = text.count("\n", 0, match.start()) + 1
         if key in anchors:
-            fail(file, line, f"duplicate chapter {key}")
+            fail(file, line, f"duplicate anchor {key}")
         anchors[key] = line
-        if not re.match(r'\n## [^\n]+', text[match.end():]):
+        after = text[match.end():]
+        if re.match(r'\n## [^\n]+', after):
+            chapter = key
+            chapters.append(key)
+        elif key.startswith("op-"):
+            following = after.lstrip()
+            if chapter is None or not following or following.startswith(("<a ", "#", "```", "|", "![")):
+                fail(file, line, f"operation anchor {key} must precede visible paragraph or list item")
+            operations[key] = chapter
+        else:
             fail(file, line, "chapter heading missing")
     for match in re.finditer(r'^## ', text, re.M):
         if not re.search(r'<a id="[a-z0-9-]+"></a>\n$', text[:match.start()]):
@@ -62,25 +85,33 @@ def read_guide(file):
             keys.append(fields[0])
     if len(keys) != len(set(keys)) or not keys:
         fail(file, 1, "duplicate or empty shortcuts")
-    return list(anchors), keys
+    return chapters, keys, operations
 
 def main():
-    en, enkeys = read_guide(GUIDE / "USER_GUIDE.md")
-    zh, zhkeys = read_guide(GUIDE / "USER_GUIDE.zh-TW.md")
+    en, enkeys, enops = read_guide(GUIDE / "USER_GUIDE.md")
+    zh, zhkeys, zhops = read_guide(GUIDE / "USER_GUIDE.zh-TW.md")
     if en != zh:
         fail(GUIDE, 1, "language chapter IDs or order differ")
     if enkeys != zhkeys:
         fail(GUIDE, 1, "language shortcut lists differ")
+    if enops != zhops:
+        fail(GUIDE, 1, "language operation anchor locations differ")
     targets = json.loads((GUIDE / "help/targets.json").read_text())
     for context in sorted(REQUIRED_TARGETS - targets.keys()):
         fail(GUIDE / "help/targets.json", 1, f"missing context {context}")
     for context, target in targets.items():
-        if target not in en or target not in zh:
-            fail(GUIDE / "help/targets.json", 1, f"context {context} has no chapter {target}")
+        chapter, sep, anchor = target.partition("#")
+        if chapter not in en or chapter not in zh:
+            fail(GUIDE / "help/targets.json", 1, f"context {context} has no chapter {chapter}")
+        if sep and (enops.get(anchor) != chapter or zhops.get(anchor) != chapter):
+            fail(GUIDE / "help/targets.json", 1, f"context {context} has no operation anchor {target}")
+    for context, required in OPERATION_TARGETS.items():
+        if targets.get(context) != required:
+            fail(GUIDE / "help/targets.json", 1, f"context {context} must target {required}")
     if ERRORS:
         print("\n".join(ERRORS), file=sys.stderr)
         return 1
-    print(f"Help: {len(en)} aligned chapters, {len(enkeys)} shortcuts, {len(targets)} contextual targets; OK")
+    print(f"Help: {len(en)} aligned chapters, {len(enops)} operation anchors, {len(enkeys)} shortcuts, {len(targets)} contextual targets; OK")
     return 0
 
 if __name__ == "__main__":

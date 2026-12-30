@@ -5,7 +5,7 @@
 <a id="quick-start"></a>
 ## Quick start
 
-Open or create a document from File, then select Bytes in the grid. Edits stay in memory until a confirmed save. F1 opens Help for the active context; a foreground operation gets a summary and can expand or return without losing valid input. The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches.
+Open or create a document from File, then select Bytes in the grid. Edits stay in memory until a confirmed save. F1 opens Help for the active context; a foreground operation gets a summary and can expand or return without losing valid input. The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches. About displays the Cargo product version, language preference and environment information without inspecting Git status.
 
 <a id="open"></a>
 ## Open and switch files
@@ -47,9 +47,14 @@ Settings controls grid intervals (follow address unit or every byte). View switc
 subcolumns. Theme is in View → Settings → Appearance. Narrow windows place ASCII
 below each HEX row. If height is still insufficient, ASCII remains alongside HEX and is reached by horizontal scrolling, keeping the left address visible.
 
+<a id="op-jump"></a>
+
 - Ctrl+G: jump. Choose HEX/DEC and display address or exact Byte address.
   Display addresses locate the first byte of the group; if it is outside the
   document, use Byte mode. A gap inside the document may be selected.
+
+<a id="op-range"></a>
+
 - Ctrl+Shift+G: select range. Choose inclusive end or nonzero length in the
   selected unit. Display group ranges clip only existing edge groups.
   Switching a precise Byte selection to whole groups shows both ranges and
@@ -128,13 +133,15 @@ After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
 HEX expansion/cropping remain unavailable; BIN size operations are unchanged.
 
+<a id="op-sequence"></a>
+
 With multiple Bytes selected, typing an initial HEX digit opens the sequence
 entry without changing the data or selection. Enter in the data grid opens
 the sequence entry. Enter complete HEX Bytes (for example `3546f7` or
 `35 46 F7`, with whitespace/newlines between complete Bytes). A blank,
 half-Byte, invalid character or invalid length is not writable.
 Use the sequence controls, Edit menu, toolbar repeat entry, Ctrl+R or the
-editable grid context menu to prepare a confirmed operation:
+editable grid context menu to prepare the operation. Review the preview before confirming; Cancel writes nothing:
 
 - **Overwrite** writes the pattern's requested length, starting at the
   lower selection endpoint or cursor. A write extending beyond EOF is
@@ -371,6 +378,8 @@ without wrapping. The first forward command selects the first difference.
 The independent **F3/Shift+F3** search continuation is not changed by difference
 navigation.
 
+<a id="op-compare-search"></a>
+
 **Ctrl+F** opens the comparison search window on the active side. Search all
 Bytes or fix the scope to the actual selection before searching. Results are
 displayed in aligned coordinates; list-all shows at most 128 matches per page.
@@ -416,6 +425,8 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 ## Data inspector and C arrays
 
 Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
+
+<a id="op-copy-array"></a>
 
 Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
 
@@ -489,6 +500,8 @@ If the result is uncertain, recheck it before trying again. For a completed writ
 with adoption pending, **File → Retry adoption only** checks the saved file
 without writing again.
 
+<a id="op-unsaved-close"></a>
+
 Closing or exiting lists modified and unnamed files. Save, discard or cancel for
 each file in order. Discards take effect together at the end. Cancelling or a
 failure keeps all tabs and leaves earlier saves in effect. After a cleanup
@@ -555,7 +568,11 @@ Choosing **Return** at the close prompt lets a pending copy finish if its source
 handoff. It cannot interrupt an OS call, recall a delivered clipboard write
 or undo a committed edit.
 
-After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it. To close a busy tab or window choose Return,
+After an edit is cancelled or fails, Return to original settings explicitly returns to the unchanged original document and recomputes the preview; if the target has changed, the old settings cannot write to it.
+
+<a id="op-busy-close"></a>
+
+To close a busy tab or window choose Return,
 Wait then close, or Cancel work then close when available. Closing all tabs or exiting withdraws the waiting request once you confirm. Wait for any pending Cut to reach the clipboard before leaving. A genuine error during shutdown
 is displayed for acknowledgement before exit. If a paged source is changed or
 cannot be verified, check again and reload. An ordinary read failure allows

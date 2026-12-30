@@ -92,7 +92,7 @@ cannot be saved, the window reports the error; where safe, **Use for this
 session** applies values without claiming a persistent save. Native picker
 controls and OS details may still use the operating system language.
 
-Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded.
+Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded. About reports the Cargo product version and effective language preference, without Git revision or working-tree status.
 
 ## Development
 

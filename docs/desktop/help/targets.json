@@ -2,8 +2,8 @@
   "open": "open",
   "recent": "recent",
   "new": "editing",
-  "range": "navigate",
-  "sequence": "editing",
+  "range": "navigate#op-range",
+  "sequence": "editing#op-sequence",
   "size": "resize",
   "transfer": "transfer",
   "find": "find",
@@ -23,5 +23,9 @@
   "shortcuts": "shortcuts",
   "file-defaults": "file-defaults",
   "navigate": "navigate",
-  "compare-search": "compare"
+  "compare-search": "compare#op-compare-search",
+  "jump": "navigate#op-jump",
+  "array": "inspector#op-copy-array",
+  "unsaved-close": "save#op-unsaved-close",
+  "busy-close": "busy#op-busy-close"
 }

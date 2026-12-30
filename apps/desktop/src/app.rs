@@ -6747,6 +6747,12 @@ mod tests {
             "actual clipboard: {text:?}"
         );
         assert_eq!(h.app.ws.clipboard_writes_for_test(), count + 1);
+        assert_eq!(text.lines().count(), 8);
+        assert!(!text.contains("Build commit") && !text.contains("(modified)"));
+        assert!(
+            find_text(&h.frame(vec![]), &text).is_some(),
+            "About display and copied fields must match"
+        );
         for private in [
             "clipboard-secret",
             "gesture-a.bin",
@@ -7104,6 +7110,189 @@ mod tests {
         assert_eq!(h.app.layout.state.settings_category, 3);
         assert_eq!(h.app.preferences.draft, prior);
         assert!(!h.tab().modified());
+    }
+    fn help_visible_text(out: &egui::FullOutput, fragment: &str, highlight: bool) -> bool {
+        fn matches(shape: &egui::Shape, clip: egui::Rect, fragment: &str, highlight: bool) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    clip.intersects(t.galley.rect.translate(t.pos.to_vec2()))
+                        && t.galley
+                            .text()
+                            .to_ascii_lowercase()
+                            .contains(&fragment.to_ascii_lowercase())
+                        && (!highlight
+                            || t.galley.job.sections.iter().any(|s| {
+                                s.format.background == egui::Color32::from_rgb(255, 194, 65)
+                            }))
+                }
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().any(|s| matches(s, clip, fragment, highlight))
+                }
+                _ => false,
+            }
+        }
+        out.shapes
+            .iter()
+            .any(|s| matches(&s.shape, s.clip_rect, fragment, highlight))
+    }
+    #[test]
+    fn help_unsaved_close_summary_and_expand_return_to_confirmation() {
+        let mut h = EditUi::new();
+        let a = h.open("unsaved-context.bin", &[0x12, 0x34], false);
+        h.click("12");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().modified());
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert!(h.app.ws.discard_prompt.is_some());
+        h.key(Key::F1, Modifiers::NONE, None);
+        let out = h.frame(vec![]);
+        assert!(h.app.help.front_open() && h.app.ws.discard_prompt.is_some());
+        assert!(help_visible_text(&out, "Save, discard or cancel", false));
+        h.click("Read full chapter");
+        let mut visible = false;
+        for _ in 0..8 {
+            visible |= help_visible_text(&h.frame(vec![]), "Save, discard or cancel", false);
+        }
+        assert!(visible, "expanded operation anchor is visible");
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open() && h.app.ws.discard_prompt.is_some());
+        h.click("Cancel");
+        assert_eq!(h.app.ws.active, Some(a));
+        assert_eq!(h.tab().cell(0), Cell::Data(0xAB));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("unsaved-context.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+    }
+    #[test]
+    fn help_sequence_half_byte_context_preserves_draft_caret_and_no_commit() {
+        let mut h = EditUi::new();
+        let a = h.open("sequence-context.bin", &[0x12, 0x34], false);
+        let before = h.tab().content_version();
+        h.key(Key::Enter, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("A".into())]);
+        assert_eq!(
+            h.app.pattern_dialog.as_ref().unwrap().pattern_for_test(),
+            "A"
+        );
+        h.key(Key::Home, Modifiers::NONE, None);
+        let id = Id::unique("sequence-pattern-input");
+        let cursor = egui::TextEdit::load_state(&h.ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        h.key(Key::F1, Modifiers::NONE, None);
+        let out = h.frame(vec![]);
+        assert!(h.app.help.front_open());
+        assert!(help_visible_text(&out, "complete HEX Bytes", false));
+        assert!(help_visible_text(&out, "preview", false));
+        h.click("Read full chapter");
+        let mut visible = false;
+        for _ in 0..8 {
+            visible |= help_visible_text(&h.frame(vec![]), "complete HEX Bytes", false);
+        }
+        assert!(visible);
+        h.frame(vec![egui::Event::Text("F".into())]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open());
+        assert_eq!(
+            h.app.pattern_dialog.as_ref().unwrap().pattern_for_test(),
+            "A"
+        );
+        assert!(h.ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(
+            egui::TextEdit::load_state(&h.ctx, id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap(),
+            cursor
+        );
+        h.frame(vec![egui::Event::Text("B".into())]);
+        assert_eq!(
+            h.app.pattern_dialog.as_ref().unwrap().pattern_for_test(),
+            "BA"
+        );
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert_eq!(h.app.ws.active, Some(a));
+        assert_eq!(h.tab().content_version(), before);
+        assert!(!h.tab().modified());
+        assert_eq!(
+            std::fs::read(h.temp.0.join("sequence-context.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+    }
+    #[test]
+    fn help_manual_narrow_search_shows_highlight_and_same_chapter_preserves_position() {
+        for width in [620., 1100.] {
+            let mut h = EditUi::new();
+            h.screen = egui::vec2(width, 640.);
+            h.frame(vec![]);
+            h.key(Key::F1, Modifiers::NONE, None);
+            h.frame(vec![]);
+            if width < 680. {
+                h.click("Contents");
+                assert!(h.app.help.reading_for_test().3);
+            }
+            h.key(Key::F, EditUi::ctrl(), None);
+            h.frame(vec![egui::Event::Text("CRC-16/MODBUS".into())]);
+            let mut highlighted = false;
+            for _ in 0..15 {
+                highlighted |= help_visible_text(&h.frame(vec![]), "CRC-16/MODBUS", true);
+            }
+            assert!(
+                highlighted,
+                "search should display selected highlight at width {width}"
+            );
+            assert!(!h.app.help.reading_for_test().3);
+            if width < 680. {
+                h.click("Contents");
+                assert!(h.app.help.reading_for_test().3);
+            }
+            h.key(Key::F3, Modifiers::NONE, None);
+            let mut next = false;
+            for _ in 0..15 {
+                next |= help_visible_text(&h.frame(vec![]), "CRC-16/MODBUS", true);
+            }
+            assert!(next);
+            h.key(Key::F3, Modifiers::SHIFT, None);
+            let mut previous = false;
+            for _ in 0..15 {
+                previous |= help_visible_text(&h.frame(vec![]), "CRC-16/MODBUS", true);
+            }
+            assert!(previous);
+            h.key(Key::Escape, Modifiers::NONE, None);
+            for _ in 0..8 {
+                h.frame(vec![]);
+            }
+            let before = h.app.help.reading_for_test();
+            assert_eq!(before.0, "checksum");
+            assert!(before.1 > 0);
+            for _ in 0..2 {
+                if width < 680. {
+                    h.click("Contents");
+                }
+                h.click("Whole-file and selection checksums");
+                for _ in 0..8 {
+                    h.frame(vec![]);
+                }
+                assert_eq!(
+                    h.app.help.reading_for_test(),
+                    before,
+                    "same chapter must retain reading location/history"
+                );
+            }
+            h.click("Home");
+            for _ in 0..12 {
+                h.frame(vec![]);
+            }
+            assert_eq!(h.app.help.reading_for_test().0, "quick-start");
+        }
     }
     #[test]
     fn actual_comparison_side_copy_and_search_priority() {
