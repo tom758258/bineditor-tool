@@ -154,16 +154,58 @@ pub(super) fn input(ui: &mut egui::Ui, value: &mut String, enter: bool) -> (bool
     let r = singleline(ui, value);
     (enter && (r.has_focus() || r.lost_focus()), r.changed())
 }
-fn pattern_field(ui: &mut egui::Ui, text: &mut String, fresh: bool, stable: bool) -> bool {
+fn pattern_input_id() -> egui::Id {
+    egui::Id::unique("sequence-pattern-input")
+}
+fn quantity_input_id() -> egui::Id {
+    egui::Id::unique("sequence-quantity-input")
+}
+
+fn restore_field_focus(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    restore: &mut Option<egui::Id>,
+    response: Option<&egui::Response>,
+) {
+    if *restore != Some(id) {
+        return;
+    }
+    // A new in-window press supersedes automatic focus restoration.
+    if ui.input(|i| i.pointer.any_pressed()) {
+        *restore = None;
+        return;
+    }
+    ui.memory_mut(|m| m.request_focus(id));
+    if let Some(r) = response {
+        r.scroll_to_me(Some(egui::Align::Center));
+        if ui.is_visible() {
+            *restore = None;
+        }
+    }
+}
+
+fn pattern_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    fresh: bool,
+    stable: bool,
+    restore: &mut Option<egui::Id>,
+) -> bool {
     let edit = egui::TextEdit::multiline(text)
         .desired_rows(2)
         .desired_width(f32::INFINITY);
     let edit = if stable {
-        edit.id(egui::Id::unique("sequence-pattern-input"))
+        edit.id(pattern_input_id())
     } else {
         edit
     };
+    if stable {
+        restore_field_focus(ui, pattern_input_id(), restore, None);
+    }
     let mut output = super::transfer_dialog::show_field(ui, edit);
+    if stable {
+        restore_field_focus(ui, pattern_input_id(), restore, Some(&output.response));
+    }
     if fresh {
         output.response.request_focus();
         // The first grid nibble is already in the field, not a replayed
@@ -420,7 +462,8 @@ impl NewDialog {
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
                     ui.label(lang.text("初始填值 (HEX)", "Initial pattern (HEX)"));
-                    let pattern_changed = pattern_field(ui, &mut d.pattern, false, false);
+                    let pattern_changed =
+                        pattern_field(ui, &mut d.pattern, false, false, &mut None);
                     if pattern_changed {
                         d.parsed.invalidate();
                     }
@@ -544,7 +587,7 @@ pub(super) struct PatternDialog {
     state: State,
     confirmed: bool,
     fresh: bool,
-    restore_pattern_focus: bool,
+    restore_focus: Option<egui::Id>,
     rounding: Option<(u64, u64, u64)>,
     error: Option<Message>,
 }
@@ -574,17 +617,16 @@ impl PatternDialog {
             state: State::Idle,
             confirmed: false,
             fresh: true,
-            restore_pattern_focus: false,
+            restore_focus: None,
             rounding: None,
             error: None,
         }
     }
     pub(super) fn float(&mut self, ctx: &egui::Context) {
         self.inline = false;
-        self.restore_pattern_focus = ctx.memory(|m| {
-            m.focused()
-                .is_none_or(|id| id == egui::Id::unique("sequence-pattern-input"))
-        });
+        self.restore_focus = ctx
+            .memory(|m| m.focused())
+            .filter(|id| *id == pattern_input_id() || *id == quantity_input_id());
     }
 
     pub(super) fn first_frame_digit(&mut self, n: u8) {
@@ -737,20 +779,15 @@ impl PatternDialog {
             self.params.append = false;
         }
         ui.label(lang.text("HEX 序列", "HEX pattern"));
-        if self.restore_pattern_focus {
-            ui.memory_mut(|m| m.request_focus(egui::Id::unique("sequence-pattern-input")));
-        }
         let pattern_changed = pattern_field(
             ui,
             &mut self.params.pattern,
             std::mem::take(&mut self.fresh),
             true,
+            &mut self.restore_focus,
         );
-        if self.restore_pattern_focus {
-            ui.memory_mut(|m| m.request_focus(egui::Id::unique("sequence-pattern-input")));
-            if ui.is_visible() {
-                self.restore_pattern_focus = false;
-            }
+        if self.params.kind == EditKind::Fill && self.restore_focus == Some(quantity_input_id()) {
+            self.restore_focus = None;
         }
         if pattern_changed {
             self.rounding = None;
@@ -803,6 +840,10 @@ impl PatternDialog {
                     }
                 }
             }
+            if self.params.amount == Amount::Once && self.restore_focus == Some(quantity_input_id())
+            {
+                self.restore_focus = None;
+            }
             if self.params.amount != Amount::Once {
                 let before_radix_value =
                     model::parse(&self.params.quantity, self.params.radix).ok();
@@ -819,7 +860,16 @@ impl PatternDialog {
                         v.to_string()
                     };
                 }
-                (move_focus, quantity_changed) = input(ui, &mut self.params.quantity, enter);
+                let id = quantity_input_id();
+                restore_field_focus(ui, id, &mut self.restore_focus, None);
+                let response = super::transfer_dialog::show_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.params.quantity).id(id),
+                )
+                .response;
+                restore_field_focus(ui, id, &mut self.restore_focus, Some(&response));
+                move_focus = enter && (response.has_focus() || response.lost_focus());
+                quantity_changed = response.changed();
                 if quantity_changed {
                     self.rounding = None;
                 }
@@ -1016,6 +1066,22 @@ impl PatternDialog {
             }
         }
     }
+    // Keep one stable docked height for all ordinary modes. The largest
+    // normal form contains the mode, append, pattern label, two-line editor,
+    // amount, radix and quantity rows. Long preview/error/rounding text scrolls.
+    pub(super) fn minimum_docked_height(ui: &egui::Ui) -> f32 {
+        let body = ui.text_style_height(&egui::TextStyle::Body);
+        let row = body.max(ui.spacing().interact_size.y) + ui.spacing().item_spacing.y;
+        let editor = body * 2. + ui.spacing().button_padding.y * 2. + ui.spacing().item_spacing.y;
+        let heading = ui.text_style_height(&egui::TextStyle::Heading) + ui.spacing().item_spacing.y;
+        let preview = if ui.available_width() < 800. {
+            row * 2.
+        } else {
+            0.
+        };
+        heading + row * 8. + editor + preview + 24.
+    }
+
     pub(super) fn draw(
         &mut self,
         ui: &mut egui::Ui,
@@ -1036,13 +1102,20 @@ impl PatternDialog {
         // Keep the bottom confirmation and actions visible even when the
         // two excerpts fill the scroll area, a retry adds an error, or the
         // original multi-Byte selection needs an outside-range confirmation.
-        let footer = 46.
-            + if self.error.is_some() { 52. } else { 0. }
-            + if self.target.selection.is_some_and(|s| s.range().len() > 1) {
-                30.
+        let row = ui
+            .text_style_height(&egui::TextStyle::Body)
+            .max(ui.spacing().interact_size.y)
+            + ui.spacing().item_spacing.y;
+        let footer =
+            row + if self.error.is_some() {
+                42. + ui.spacing().item_spacing.y
             } else {
                 0.
-            };
+            } + if self.target.selection.is_some_and(|s| s.range().len() > 1) {
+                row
+            } else {
+                0.
+            } + ui.spacing().item_spacing.y;
         let height = if self.inline {
             (ui.available_height() - footer).max(36.)
         } else {
@@ -1054,6 +1127,7 @@ impl PatternDialog {
             ui.columns(2, |cols| {
                 egui::ScrollArea::vertical()
                     .id_salt("sequence-controls")
+                    .auto_shrink([false, false])
                     .max_height(height)
                     .show(&mut cols[0], |ui| {
                         let changed;
@@ -1065,6 +1139,7 @@ impl PatternDialog {
                     });
                 egui::ScrollArea::vertical()
                     .id_salt("sequence-preview")
+                    .auto_shrink([false, false])
                     .max_height(height)
                     .show(&mut cols[1], |ui| self.preview_ui(lang, ui, ws));
             });

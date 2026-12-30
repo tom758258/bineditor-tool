@@ -4182,8 +4182,7 @@ impl App {
                 status
             })
             .inner;
-        let control_height = egui::TextStyle::Body.resolve(ui.style()).size;
-        let minimum_sequence = (control_height * 12.).max(190.);
+        let minimum_sequence = PatternDialog::minimum_docked_height(ui);
         let minimum_grid = f32::from(self.view.data_size) * 3. + 55.;
         let sequence_max = (ui.available_height() - minimum_grid).max(0.);
         if sequence_max < minimum_sequence
@@ -4201,8 +4200,8 @@ impl App {
             egui::Panel::bottom("sequence-panel")
                 .resizable(true)
                 .default_size(
-                    (ctx.content_rect().height() * 0.43)
-                        .clamp(minimum_sequence, 320.)
+                    (ctx.content_rect().height() * 0.40)
+                        .max(minimum_sequence)
                         .min(sequence_max),
                 )
                 .min_size(minimum_sequence)

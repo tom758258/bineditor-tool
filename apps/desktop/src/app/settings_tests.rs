@@ -1481,3 +1481,92 @@ fn save_as_original_recovers_backup_choice_and_never_backs_up_other_destination(
         }
     }
 }
+
+#[test]
+fn sequence_quantity_controls_fit_and_editing_caret_survives_float() {
+    for width in [1920., 1280.] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(width, if width > 1500. {1080.} else {800.});
+        h.open("quantity.bin", &[0;256],false);
+        let chosen = model::Selection {anchor:1,cursor:2};
+        h.app.ws.active_tab_mut().unwrap().position.choose_selection(chosen,1);
+        h.app.focus_grid=true;
+        h.frame(vec![]);
+        h.typing(Key::A,"a");
+        h.frame(vec![]);
+        assert!(h.app.pattern_dialog.as_ref().unwrap().inline, "{width}: normal window must dock");
+        h.frame(vec![egui::Event::Text("A BB CC".into())]);
+        let out=h.frame(vec![]);
+        for label in ["HEX pattern","Groups","Total Bytes"] {
+            assert!(status_readable(&out,label).is_some(),"{width}: {label} must be visible without scrolling");
+        }
+        h.click("Total Bytes");
+        let out=h.frame(vec![]);
+        let amount=status_readable(&out,"Total Bytes").unwrap();
+        let position=status_texts(&out).into_iter().find_map(|(t,r,c)|{
+            (t=="1" && r.top()>amount.y && c.contains_rect(r)).then_some(r.center())
+        }).expect("quantity input must be visible without scrolling");
+        status_click(&mut h, position);
+        h.key(Key::A, EditUi::ctrl(),None);
+        h.frame(vec![egui::Event::Text("14".into())]);
+        h.frame(vec![]);
+        h.click("Confirm outside selection: 12 Bytes");
+        h.click("14");
+        h.key(Key::Home, Modifiers::NONE,None);
+        h.key(Key::ArrowRight, Modifiers::NONE,None);
+        let before=h.ctx.memory(|m|m.focused());
+        assert!(before.is_some());
+        h.screen=egui::vec2(680.,440.);
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(!h.app.pattern_dialog.as_ref().unwrap().inline);
+        assert_eq!(h.ctx.memory(|m|m.focused()), before);
+        h.key(Key::Num2, Modifiers::NONE,Some("2"));
+        h.frame(vec![]);
+        assert_eq!(h.app.pattern_dialog.as_ref().unwrap().ready_preview().unwrap().range.len(),124);
+        assert_eq!(h.tab().position.selection,Some(chosen));
+        assert_eq!(h.tab().content_version(),0);
+        h.screen=egui::vec2(width,800.);
+        h.frame(vec![]);
+        assert!(!h.app.pattern_dialog.as_ref().unwrap().inline);
+        h.click("Overwrite 124 Bytes");
+        assert_eq!(h.tab().content_version(),0, "quantity change must revoke prior consent");
+        h.key(Key::Escape, Modifiers::NONE,None);
+        assert!(h.app.pattern_dialog.is_none());
+        assert_eq!(h.tab().content_version(),0);
+        assert_eq!(h.app.ws.history_summary().steps,0);
+    }
+}
+
+#[test]
+fn narrow_large_font_thirty_two_columns_preserve_horizontal_slider() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(680.,440.);
+    h.open("slider.bin",&(0..96).collect::<Vec<u8>>(),false);
+    let d=h.app.preferences.open();
+    d.interface_size=18; d.data_size=20; d.spacing=2; d.grid.row_bytes=32;
+    h.app.preferences.apply(true,&h.ctx);
+    settings_wait(&mut h);
+    h.app.ws.active_tab_mut().unwrap().position.unit=AddressUnit::TwoBytes;
+    h.frame(vec![]);
+    let out=h.frame(vec![]);
+    let label=status_texts(&out).into_iter().find_map(|(t,r,c)|{
+        (t=="Horizontal" && c.contains_rect(r)).then_some(r)
+    }).expect("entire horizontal slider label must remain above status area");
+    let status_top=status_texts(&out).into_iter().filter_map(|(t,r,_)| {
+        (t.starts_with("Selection ") || t.contains(" · BIN · ")).then_some(r.top())
+    }).fold(f32::INFINITY, f32::min);
+    assert!(status_top.is_finite() && label.bottom() < status_top, "slider must not overlap status summary");
+    let previous=h.tab().position.selection;
+    let pos=egui::pos2(label.left()-10., label.center().y);
+    status_click(&mut h,pos);
+    let right = h.tab().position.horizontal;
+    assert!(right>0.);
+    let left = egui::pos2(label.left()-90., label.center().y);
+    toolbar_pointer(&mut h,pos,true);
+    h.frame(vec![egui::Event::PointerMoved(left)]);
+    toolbar_pointer(&mut h,left,false);
+    assert!(h.tab().position.horizontal<right, "visible slider drag must update the view");
+    assert_eq!(h.tab().position.selection,previous);
+    assert_eq!(h.tab().content_version(),0);
+}

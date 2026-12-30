@@ -261,7 +261,6 @@ pub(crate) fn draw(
     };
     let available = ui.available_size();
     let width = (available.x - 34.0).max(100.0);
-    let height = (available.y - 28.0).max(48.0);
     let below = options.ascii
         && left
             + cols as f32 * cell
@@ -280,6 +279,27 @@ pub(crate) fn draw(
         cell *= factor;
         ascii_cell *= factor;
     }
+    let data_width = cols as f32 * cell
+        + (cols / unit - 1) as f32 * group_gap
+        + if options.ascii && !below {
+            12. + cols as f32 * ascii_cell
+        } else {
+            0.
+        };
+    let horizontal = data_width > width - left;
+    // Reserve the real control height before allocating the grid. A large
+    // font and double header can otherwise force one row through the slider.
+    let slider_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().button_padding.y * 2.)
+        + ui.spacing().item_spacing.y * 2.;
+    let height = if horizontal {
+        (available.y - slider_height.max(28.)).max(1.)
+    } else {
+        (available.y - 28.).max(48.)
+    };
     let row = line * if below { 2.0 } else { 1.0 };
     let rows = ((height - header) / row).floor().max(1.0) as u64;
     // Normal size can be zero rows for empty input; no virtual cell is selectable.
@@ -299,8 +319,13 @@ pub(crate) fn draw(
         tab.position.reveal(selection.cursor, rows);
     }
     tab.visible_rows = rows;
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(width, header + rows as f32 * row), Sense::hover());
+    let grid_height = header + rows as f32 * row;
+    let grid_height = if horizontal {
+        grid_height.min(height)
+    } else {
+        grid_height
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, grid_height), Sense::hover());
     let mut layout = Layout {
         rect,
         left,
@@ -602,7 +627,7 @@ pub(crate) fn draw(
     let top_min = tab.position.first_row();
     let top_max = tab.position.max_top(rows);
     let bar = Rect::from_min_max(
-        Pos2::new(rect.right() + 4.0, rect.top() + header),
+        Pos2::new(rect.right() + 4.0, (rect.top() + header).min(rect.bottom())),
         Pos2::new(rect.right() + 18.0, rect.bottom()),
     );
     let scrub = ui.interact(bar, grid_id().with("scroll"), Sense::click_and_drag());

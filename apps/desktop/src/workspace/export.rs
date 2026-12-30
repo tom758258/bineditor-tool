@@ -110,7 +110,7 @@ pub(crate) enum ActionRequest {
 enum Done {
     Planned(Box<Prepared>, bool),
     Saved(Box<Saved>),
-    Preview(Spec, Box<out::Plan>),
+    Preview(Box<Spec>, Box<out::Plan>),
     Report(Box<disk::Report>, bool),
     Inspect(PathBuf, Option<Box<disk::Recovery>>, Option<bool>),
     Error(Message, bool),
@@ -528,7 +528,7 @@ impl Workspace {
                     });
                     signal.cancelled()
                 }) {
-                    Ok(plan) => Ok(Done::Preview(s, Box::new(plan))),
+                    Ok(plan) => Ok(Done::Preview(Box::new(s), Box::new(plan))),
                     Err(e) => Ok(Done::Error(
                         msg!(
                             "無法預覽，請檢查選區及位址 {e:?}",
@@ -781,7 +781,7 @@ impl Workspace {
             Ok(Ok(Done::Error(e, _))) => self.unseen_transfer_failure(e),
             Ok(Ok(Done::Preview(s, p))) => {
                 if !cancelled && self.current_export(s.key) {
-                    self.output.ready = Some((s, *p));
+                    self.output.ready = Some((*s, *p));
                     failed = false
                 } else if !cancelled {
                     self.stale_export()
