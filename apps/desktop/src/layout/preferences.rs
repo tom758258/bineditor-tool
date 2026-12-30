@@ -29,6 +29,7 @@ pub(crate) struct Preferences {
     pub gap_fill: String,
     pub backup: bool,
     pub verify: bool,
+    pub record_recent: bool,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -46,6 +47,7 @@ impl Default for Preferences {
             gap_fill: "FF".into(),
             backup: false,
             verify: false,
+            record_recent: true,
         }
     }
 }
@@ -74,7 +76,7 @@ impl Preferences {
             && fill_byte(&self.gap_fill).is_some()
     }
 }
-const FIELDS: [&str; 20] = [
+const FIELDS: [&str; 21] = [
     "language",
     "theme",
     "interface_size",
@@ -95,6 +97,7 @@ const FIELDS: [&str; 20] = [
     "gap_fill",
     "backup",
     "verify",
+    "record_recent",
 ];
 impl Stored for Preferences {
     const MAIN: &'static str = "settings.json";
@@ -195,6 +198,7 @@ impl Stored for Preferences {
         });
         field!("backup", p.backup, serde_json::Value::as_bool);
         field!("verify", p.verify, serde_json::Value::as_bool);
+        field!("record_recent", p.record_recent, serde_json::Value::as_bool);
         (p, bad)
     }
     fn encode(&self) -> Result<Vec<u8>, Problem> {
@@ -217,7 +221,7 @@ impl Stored for Preferences {
             "spacing":(["compact","standard","loose"][usize::from(self.spacing)]),
             "lines":self.grid.lines,"grid_per_byte":self.grid.grid_per_byte,"bytes_per_row":self.grid.row_bytes,"ascii":self.grid.ascii,"hover":self.grid.hover,
             "current_row":self.grid.current_row,"columns":self.grid.columns,"sub_columns":self.grid.sub_columns,
-            "unit":self.unit.bytes(),"stacked":self.stacked,"difference_list":self.list,"new_fill":fill_byte(&self.new_fill),"gap_fill":fill_byte(&self.gap_fill),"backup":self.backup,"verify":self.verify
+            "unit":self.unit.bytes(),"stacked":self.stacked,"difference_list":self.list,"new_fill":fill_byte(&self.new_fill),"gap_fill":fill_byte(&self.gap_fill),"backup":self.backup,"verify":self.verify,"record_recent":self.record_recent
         })).map_err(|_| Problem::Write)
     }
 }

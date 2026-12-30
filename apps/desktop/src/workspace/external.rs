@@ -302,6 +302,7 @@ impl Workspace {
             },
             serial: operation_id(),
             epoch: None,
+            recent: false,
         };
         let dirty = t.modified();
         self.break_group();

@@ -358,10 +358,12 @@ enum PendingDialog {
 struct Picker {
     join: JoinHandle<Option<Result<OpenRequest, Message>>>,
     ignored: bool,
+    native: bool,
 }
 
 mod compare;
 mod compare_layout;
+mod recent;
 mod settings;
 mod toolbar;
 use toolbar::Icon;
@@ -381,7 +383,7 @@ pub(crate) struct App {
     comparison_ui: compare::Panel,
     system_language: Lang,
     preference: Preference,
-    next_preference: Option<Preference>,
+    recent_ui: recent::Panel,
     menu_grid_owner: Option<DocumentId>,
     retry_error: Option<Message>,
     ws: Workspace,
@@ -506,7 +508,7 @@ impl App {
             ws: Workspace::default(),
             system_language: Lang::En,
             preference: Preference::System,
-            next_preference: None,
+            recent_ui: Default::default(),
             menu_grid_owner: None,
             retry_error: None,
             grid: GridState::default(),
@@ -541,6 +543,8 @@ impl App {
     }
     fn modal(&self) -> bool {
         self.preferences.draft.is_some()
+            || self.recent_ui.managing
+            || self.ws.recent_retry.is_some()
             || self.ws.array_modal()
             || self.output_modal()
             || self
@@ -1453,6 +1457,7 @@ impl App {
                 self.picker = Some(Picker {
                     join,
                     ignored: false,
+                    native: true,
                 })
             }
             Err(e) => {
@@ -1468,12 +1473,19 @@ impl App {
         if self.picker.as_ref().is_some_and(|p| p.join.is_finished()) {
             let picker = self.picker.take().unwrap();
             let result = picker.join.join();
+            let worker_failure = || {
+                if picker.native {
+                    msg!("選檔工作異常結束", "File picker failed")
+                } else {
+                    msg!("來源查驗工作異常結束", "File source check failed")
+                }
+            };
             let import = self.import_target.take();
             self.focus_grid = true;
             if self.ws.picker_exit_pending() {
                 let failure = match result {
                     Ok(Some(Err(e))) => Some(e),
-                    Err(_) => Some(msg!("選檔工作異常結束", "File picker failed")),
+                    Err(_) => Some(worker_failure()),
                     _ => None,
                 };
                 if let Some(error) = failure {
@@ -1512,9 +1524,7 @@ impl App {
                         "未選取檔案，可再試",
                         "No file selected. Retry available."
                     )),
-                    Err(_) => self
-                        .ws
-                        .unseen_transfer_failure(msg!("選檔工作異常結束", "File picker failed")),
+                    Err(_) => self.ws.unseen_transfer_failure(worker_failure()),
                 }
             }
             if self.ws.picker_exit_pending() {
@@ -1876,6 +1886,11 @@ impl App {
                             command = Some(c);
                             ui.close()
                         }
+                        if i == 1 {
+                            ui.menu_button(lang.text("最近開啟", "Recent files"), |ui| {
+                                self.recent_list(ui, true);
+                            });
+                        }
                     }
                 });
                 let edit = Self::scrollable_menu_button(ui, lang.text("編輯", "Edit"), |ui| {
@@ -2046,13 +2061,6 @@ impl App {
                     }
                 });
                 let tools = Self::scrollable_menu_button(ui, lang.text("工具", "Tools"), |ui| {
-                    if ui
-                        .button(lang.text("設定 (Ctrl+,)", "Settings (Ctrl+,)"))
-                        .clicked()
-                    {
-                        self.open_preferences(ui.ctx());
-                        ui.close();
-                    }
                     let target = self
                         .ws
                         .active_tab()
@@ -2106,6 +2114,16 @@ impl App {
                 });
                 let view = Self::scrollable_menu_button(ui, lang.text("檢視", "View"), |ui| {
                     ui.label(self.layout.mode(lang));
+                    ui.separator();
+                    ui.menu_button(lang.text("設定", "Settings"), |ui| {
+                        for (index, label) in settings::categories(lang).into_iter().enumerate() {
+                            if ui.button(label).clicked() {
+                                self.open_preferences(ui.ctx());
+                                self.layout.state.settings_category = index as u8;
+                                egui::Popup::close_all(ui.ctx());
+                            }
+                        }
+                    });
                     if ui
                         .button(lang.text("重設視窗配置", "Reset window layout"))
                         .clicked()
@@ -2183,38 +2201,6 @@ impl App {
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    ui.menu_button(lang.text("語言", "Language"), |ui| {
-                        for (choice, label) in [
-                            (Preference::System, lang.text("跟隨系統", "System")),
-                            (Preference::Fixed(Lang::Zh), "繁體中文"),
-                            (Preference::Fixed(Lang::En), "English"),
-                        ] {
-                            if ui.radio(self.preference == choice, label).clicked() {
-                                if self.preference != choice {
-                                    self.open_preferences(ui.ctx()).language = choice;
-                                    self.layout.state.settings_category = 0;
-                                } else {
-                                    self.next_preference = Some(choice);
-                                }
-                                ui.close_kind(egui::UiKind::Menu);
-                            }
-                        }
-                    });
-                    ui.separator();
-                    ui.menu_button(lang.text("主題", "Theme"), |ui| {
-                        for (theme, label) in theme_options(lang) {
-                            if ui.radio(self.theme == theme, label).clicked() {
-                                if theme != self.theme {
-                                    self.open_preferences(ui.ctx()).theme = theme;
-                                    self.layout.state.settings_category = 0;
-                                } else {
-                                    self.next_preference = Some(self.preference);
-                                }
-                                ui.close_kind(egui::UiKind::Menu);
-                            }
-                        }
-                    });
                 });
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
@@ -2823,7 +2809,7 @@ impl App {
         rows
     }
     fn acknowledge_status(&mut self, ctx: &egui::Context, mut rows: Vec<StatusRow>) {
-        if rows.is_empty() || ctx.will_discard() || self.next_preference.is_some() {
+        if rows.is_empty() || ctx.will_discard() {
             return;
         }
         // Use the current layout and paint list. Area memory also contains
@@ -3418,13 +3404,19 @@ impl App {
             }
             return;
         }
-        if self.picker.is_some() {
+        if let Some(picker) = &mut self.picker {
             egui::Modal::new(Id::unique("file-picker-pending")).show(ctx, |ui| {
-                ui.label(lang.text("等待原生選檔", "Waiting for native file dialog"));
+                ui.label(if picker.native {
+                    lang.text("等待原生選檔", "Waiting for native file dialog")
+                } else {
+                    lang.text("正在查驗來源", "Checking file source")
+                });
                 if ui.button(lang.text("撤回結果", "Discard result")).clicked() {
-                    self.picker.as_mut().unwrap().ignored = true;
+                    picker.ignored = true;
                 }
-                ui.label(lang.text("請關閉原生視窗", "Close the native dialog to continue"));
+                if picker.native {
+                    ui.label(lang.text("請關閉原生視窗", "Close the native dialog to continue"));
+                }
             });
             return;
         }
@@ -3488,6 +3480,12 @@ impl App {
                 Some(_) => self.focus_grid = true,
                 None => self.pending_open = Some(r),
             }
+            return;
+        }
+        if self.preferences.draft.is_none()
+            && (self.recent_ui.managing || self.ws.recent_retry.is_some())
+        {
+            self.recent_dialogs(ctx, escape);
             return;
         }
         if let Some(request) = &self.ws.format_prompt {
@@ -3913,6 +3911,12 @@ impl App {
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // A drop received while an earlier interaction owns this frame is
+        // rejected even if polling or keys close that interaction in this pass.
+        let drop_blocked = self.modal()
+            || self.ws.queued.is_some()
+            || self.ws.exit_ready
+            || ctx.input(|i| i.viewport().close_requested());
         let settings_was_busy = self.preferences.busy();
         self.preferences.poll(&ctx);
         self.restore_settings_focus(&ctx);
@@ -4029,6 +4033,9 @@ impl App {
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
                 self.ws.reload_prompt = None;
+                self.recent_ui.managing = false;
+                self.recent_ui.confirm = None;
+                self.ws.recent_retry = None;
                 self.open_options = None;
                 self.comparison_ui.pair = None;
                 self.ws.answer_compare(None, &ctx);
@@ -4051,6 +4058,7 @@ impl App {
         }
         self.poll_folder(&ctx);
         if self.ws.exit_ready {
+            self.dropped_files(&ctx, true);
             if self.ws.exit_failure.is_some() {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
                     let screen = ctx.content_rect();
@@ -4132,6 +4140,7 @@ impl App {
         self.sync_replace_tab();
         self.check_field_focus(&ctx);
         self.keys(&ctx);
+        self.dropped_files(&ctx, drop_blocked);
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
             self.menu(ui, draft_at_press);
@@ -4380,6 +4389,7 @@ impl App {
                     {
                         command = Some(Command::Open(false));
                     }
+                    ui.add_enabled_ui(interactive, |ui| self.recent_list(ui, false));
                 });
             }
         });
@@ -4493,14 +4503,7 @@ impl App {
         self.settings_window(&ctx);
         self.restore_settings_focus(&ctx);
         self.acknowledge_status(&ctx, status_rows);
-        // Finish acknowledging the old layout before changing its byte offsets.
-        let view_selected = self.next_preference.is_some() || self.theme != previous;
-        if let Some(pref) = self.next_preference.take() {
-            self.preference = pref;
-            self.ws.set_language(pref.resolve(self.system_language));
-            egui::Popup::close_all(&ctx);
-            ctx.request_repaint();
-        }
+        let view_selected = self.theme != previous;
         if ctx.output(|o| {
             o.commands
                 .iter()
@@ -4514,6 +4517,7 @@ impl App {
         }
         let correct_search = self.ws.poll(&ctx);
         self.poll_picker(&ctx);
+        self.collect_recent(&ctx);
         self.sync_replace_tab();
         if correct_search.is_some_and(|id| self.ws.active == Some(id))
             && !self.modal()
@@ -4591,6 +4595,14 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if !input.dropped_files.is_empty() {
+            // A native drop gesture must not also click a control beneath it.
+            input
+                .events
+                .retain(|event| !matches!(event, egui::Event::PointerButton { .. }));
+        }
+    }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.layout.window(frame, ui.ctx());
         self.frame(ui);
@@ -4629,7 +4641,7 @@ mod tests {
                 }
                 assert!(crate::layout::Layout::isolated(root).state.inspector);
             } else {
-                h.click("Exit without saving window state");
+                h.click("Exit without saving window state and recent files");
                 assert!(h.app.layout.closing);
                 assert_eq!(std::fs::read(&root).unwrap(), b"KEEP");
             }
@@ -6245,6 +6257,7 @@ mod tests {
                     Some(OpenRequest::selected(path, opts).map_err(|e| Message::error(&e)))
                 }),
                 ignored: false,
+                native: true,
             });
             let end = std::time::Instant::now() + Duration::from_secs(5);
             while h.app.picker.is_some() || h.app.ws.opening() {
@@ -6303,6 +6316,7 @@ mod tests {
                 Some(OpenRequest::selected(late, opts).map_err(|e| Message::error(&e)))
             }),
             ignored: false,
+            native: true,
         });
         h.frame(vec![]);
         h.click("Discard result");
@@ -8712,6 +8726,7 @@ let mono=FontId::monospace(14.0);
                 )
             }),
             ignored: false,
+            native: true,
         });
         let end = std::time::Instant::now() + Duration::from_secs(5);
         while app.ws.opening() {
@@ -9133,6 +9148,7 @@ let mono=FontId::monospace(14.0);
                 )
             }),
             ignored: false,
+            native: true,
         });
         while !app.picker.as_ref().unwrap().join.is_finished() {
             assert!(std::time::Instant::now() < deadline);
@@ -9595,6 +9611,7 @@ let mono=FontId::monospace(14.0);
                     _ => Some(Err("picker failure".into())),
                 }),
                 ignored: false,
+                native: true,
             });
             while !app.picker.as_ref().unwrap().join.is_finished() {
                 assert!(std::time::Instant::now() < deadline);

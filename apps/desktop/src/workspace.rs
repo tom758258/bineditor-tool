@@ -570,6 +570,7 @@ pub(crate) struct OpenRequest {
     pub options: OpenOptions,
     pub expected: Option<SourceInfo>,
     epoch: Option<u64>,
+    pub recent: bool,
 }
 impl OpenRequest {
     #[cfg(test)]
@@ -582,18 +583,20 @@ impl OpenRequest {
             reload: None,
             epoch: None,
             serial: operation_id(),
+            recent: false,
         }
     }
     /// Called on the native picker worker before publishing its selection.
     pub fn selected(path: PathBuf, options: OpenOptions) -> Result<Self, Error> {
         let expected = SourceInfo::probe(&path)?;
         Ok(Self {
-            path,
+            path: expected.path().to_owned(),
             options,
             expected: Some(expected),
             reload: None,
             epoch: None,
             serial: operation_id(),
+            recent: false,
         })
     }
 }
@@ -660,7 +663,20 @@ fn open_request(
         ) {
             return Ok(OpenOutcome::Format(probe));
         }
-        let doc = Document::open_with_control(&request.path, request.options, control)?;
+        let doc = match Document::open_with_control(&request.path, request.options, control) {
+            Err(e @ (Error::Hex { .. } | Error::Conflict { .. })) if request.recent => {
+                // A format error can precede Core's final successful-open check.
+                // Offer a new format only against the same source snapshot.
+                let current = SourceInfo::probe(&request.path)?;
+                if !probe.same_snapshot(&current)
+                    || probe.canonical_path() != current.canonical_path()
+                {
+                    return Err(Error::SourceChanged);
+                }
+                return Err(e);
+            }
+            result => result?,
+        };
         let source = doc.source_opt().ok_or(Error::SourceChanged)?;
         if !probe.same_snapshot(source) || probe.canonical_path() != source.canonical_path() {
             return Err(Error::SourceChanged);
@@ -952,6 +968,8 @@ pub(crate) struct Workspace {
     calculation: Option<checksum::Running>,
     searching: Option<search::Running>,
     pub format_prompt: Option<OpenRequest>,
+    pub recent_retry: Option<(OpenRequest, Message)>,
+    pub opened_recent: Option<(u64, crate::layout::Recent)>,
     pub notice: Option<Message>,
     pub failure: Option<Message>,
     pub failure_revision: u64,
@@ -1103,6 +1121,7 @@ impl Workspace {
             .or_else(|| self.compare_job_id())
             .or_else(|| self.opening.as_ref().map(|o| o.job.signal.id))
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
+            .or_else(|| self.recent_retry.as_ref().map(|(r, _)| r.serial))
             .or_else(|| self.edit_work.as_ref().map(|w| w.job.signal.id))
             .or_else(|| self.calculation.as_ref().map(|w| w.job.signal.id))
             .or_else(|| self.searching.as_ref().map(|w| w.job.signal.id))
@@ -1263,6 +1282,7 @@ impl Workspace {
             o.job.cancel()
         }
         self.format_prompt = None;
+        self.recent_retry = None;
     }
     pub fn cancel_read(&mut self) {
         if let Some(r) = &self.reading {
@@ -1281,6 +1301,18 @@ impl Workspace {
                 self.dirs[slot] = None;
                 self.bad_dir = true;
             }
+        }
+    }
+    fn accepted_recent(&mut self, request: &OpenRequest, id: DocumentId) {
+        if let Some(tab) = self.tabs.iter().find(|t| t.id == id) {
+            self.opened_recent = Some((
+                request.serial,
+                crate::layout::Recent {
+                    path: request.path.clone(),
+                    format: tab.format,
+                    read_only: tab.requested_read_only,
+                },
+            ));
         }
     }
     fn accept_open(
@@ -1308,6 +1340,18 @@ impl Workspace {
                 "{} · Open failed: source changed. Select again, check any existing tab again.",
                 source_text(&request.path)
             )),
+            OpenOutcome::Failed(e @ (Error::Hex { .. } | Error::Conflict { .. }))
+                if request.recent && !self.exit_pending() && !self.closing() =>
+            {
+                let message = msg!(
+                    lang,
+                    "{} · 開啟失敗：{}",
+                    "{} · Open failed: {}",
+                    source_text(&request.path),
+                    lang.error(&e)
+                );
+                self.recent_retry = Some((request, message));
+            }
             OpenOutcome::Failed(e) => self.record_failure(msg!(
                 lang,
                 "{} · 開啟失敗：{}",
@@ -1323,6 +1367,7 @@ impl Workspace {
             OpenOutcome::Repeat(probe) => match matching(&probe, &self.existing()) {
                 Ok(Some(id)) => {
                     self.remember(0, &request.path);
+                    self.accepted_recent(&request, id);
                     if focus {
                         self.activate_result(id);
                     }
@@ -1350,6 +1395,7 @@ impl Workspace {
             {
                 Ok(Some(id)) => {
                     self.remember(0, &request.path);
+                    self.accepted_recent(&request, id);
                     if focus {
                         self.activate_result(id);
                     }
@@ -1367,6 +1413,7 @@ impl Workspace {
                     tab.requested_read_only = request.options.read_only;
                     self.tabs.push(tab);
                     self.remember(0, &request.path);
+                    self.accepted_recent(&request, id);
                     if focus || self.active.is_none() {
                         self.activate_result(id);
                     }
@@ -2962,6 +3009,7 @@ impl Workspace {
                 self.withdraw_search_waiter(waiting);
             }
             self.format_prompt = None;
+            self.recent_retry = None;
             if cancel {
                 self.cancel_field_work();
                 self.cancel_open()
@@ -3033,6 +3081,7 @@ impl Workspace {
                 self.epoch = self.epoch.wrapping_add(1);
                 self.queued = None;
                 self.format_prompt = None;
+                self.recent_retry = None;
                 if which == Close::Exit {
                     self.exit_ready = true
                 }
@@ -3079,9 +3128,12 @@ impl Workspace {
             let signal = opening.job.signal.clone();
             let cancelled = signal.cancelled();
             match opening.job.join.join() {
-                Ok((r, outcome)) => {
+                Ok((mut r, outcome)) => {
+                    if cancelled {
+                        r.recent = false;
+                    }
                     // A real failure remains a failure even if cancel raced it.
-                    if matches!(outcome, OpenOutcome::Failed(_)) {
+                    if matches!(outcome, OpenOutcome::Failed(_) | OpenOutcome::WindowState) {
                         self.accept_open(opening.epoch, r, outcome, ctx)
                     } else if !cancelled && !matches!(self.closing, Some(Close::Exit | Close::All))
                     {

@@ -44,3 +44,6 @@ Appearance and editor preference labels add 介偏右各否好密寬左所操是
 
 File defaults and grid preference labels add 兩只止證間隔業洞白 from the same Noto Sans CJK TC Regular 2.004 source with the existing quadratic outline conversion and OFL terms.
 檔案預設及格線標籤沿用同一字型來源、轉換與 OFL 授權。
+
+Recent-file and drag-and-drop labels add 多從恢拖接放斷書管紀納能近 from the same Noto Sans CJK TC Regular 2.004 source and conversion under OFL terms.
+最近清單及拖放新增字元沿用同一字型來源、轉換與 OFL 授權。

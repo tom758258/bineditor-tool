@@ -8,24 +8,29 @@ fn open_language(h: &mut EditUi) -> Pos2 {
 fn hover_language(h: &mut EditUi) -> Pos2 {
     let en = h.app.ws.lang == Lang::En;
     h.frame(vec![]);
-    let pos = find_text(&h.frame(vec![]), if en { "Language" } else { "語言" }).unwrap();
+    let out = h.frame(vec![]);
+    let pos = find_text(&out, if en { "Settings" } else { "設定" }).unwrap_or_else(|| panic!("settings submenu not visible: {:?}", status_texts(&out).iter().map(|(text,_,_)|text).collect::<Vec<_>>()));
     h.frame(vec![egui::Event::PointerMoved(pos)]);
     for _ in 0..6 {
         h.frame(vec![]);
     }
     pos
 }
+fn click_appearance(h: &mut EditUi) {
+    let label = if h.app.ws.lang == Lang::En { "Appearance" } else { "介面外觀" };
+    h.click(label);
+    for _ in 0..4 { h.frame(vec![]); }
+    assert_eq!(h.app.layout.state.settings_category, 0);
+    assert!(h.app.preferences.draft.is_some());
+}
 fn choose_language(h: &mut EditUi, label: &str) {
-    let pos = open_language(h);
+    open_language(h);
+    click_appearance(h);
+    let label = if label == "System" && h.app.ws.lang == Lang::Zh { "跟隨系統" } else { label };
     let out = h.frame(vec![]);
-    let items: Vec<_> = find_texts(&out, label)
-        .into_iter()
-        .filter(|p| p.x > pos.x + 50.)
-        .collect();
-    assert_eq!(items.len(), 1, "{label}");
-    status_click(h, items[0]);
+    let pos = find_text(&out, label).unwrap();
+    status_click(h, pos);
     h.frame(vec![]);
-    assert!(!egui::Popup::is_any_open(&h.ctx));
     confirm_preferences(h);
 }
 fn confirm_preferences(h: &mut EditUi) {
@@ -491,6 +496,7 @@ fn language_view_preserves_grid_keyboard_owner() {
     // A shortcut delivered with the release still belongs to the menu.
     // The very next frame must accept a fresh shortcut without an idle frame.
     open_language(&mut h);
+    click_appearance(&mut h);
     let pos = find_text(&h.frame(vec![]), "繁體中文").unwrap();
     let pointer = |pressed| egui::Event::PointerButton {
         pos,
@@ -527,8 +533,8 @@ fn language_view_preserves_grid_keyboard_owner() {
     }
     assert_eq!(h.tab().cell(9), Cell::Data(0xbb));
     h.click("View");
-    h.click("Theme");
-    h.frame(vec![]);
+    hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("Light");
     confirm_preferences(&mut h);
     undo(&mut h);
@@ -562,6 +568,7 @@ fn language_view_does_not_claim_unowned_input() {
     h.click("01");
     open_language(&mut h);
     h.app.ws.switch(other);
+    click_appearance(&mut h);
     h.click("English");
     confirm_preferences(&mut h);
     h.frame(vec![]);
@@ -610,6 +617,7 @@ fn language_view_cross_menu_keyboard_owner() {
     h.click("File");
     hover(&mut h, "View");
     hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("繁體中文");
     confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
@@ -622,6 +630,7 @@ fn language_view_cross_menu_keyboard_owner() {
         hover(&mut h, label);
     }
     hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("English");
     confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::En);
@@ -631,8 +640,8 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(h.tab().cell(4), Cell::Data(0xbb));
     h.click("Edit");
     hover(&mut h, "View");
-    h.click("Theme");
-    h.frame(vec![]);
+    hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("Light");
     confirm_preferences(&mut h);
     h.key(Key::Z, EditUi::ctrl(), None);
@@ -648,6 +657,7 @@ fn language_view_cross_menu_keyboard_owner() {
     h.click("File");
     hover(&mut h, "View");
     hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("繁體中文");
     confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);
@@ -688,6 +698,7 @@ fn search_field_clipboard_language_and_first_key() {
     let view = find_text(&h.frame(vec![]), "View").unwrap();
     h.frame(vec![egui::Event::PointerMoved(view)]);
     hover_language(&mut h);
+    click_appearance(&mut h);
     h.click("繁體中文");
     confirm_preferences(&mut h);
     assert_eq!(h.app.ws.lang, Lang::Zh);

@@ -16,6 +16,12 @@ enum Mode {
     Personal,
     Portable,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recent {
+    pub path: PathBuf,
+    pub format: bineditor_tool_core::Format,
+    pub read_only: bool,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub width: f32,
@@ -28,6 +34,7 @@ pub struct State {
     pub inspector_width: f32,
     pub list: Option<f32>,
     pub dirs: [Option<PathBuf>; 4],
+    pub recent: Vec<Recent>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -42,6 +49,7 @@ impl Default for State {
             inspector_width: 230.,
             list: None,
             dirs: Default::default(),
+            recent: Vec::new(),
         }
     }
 }
@@ -255,6 +263,7 @@ impl Layout {
     pub fn reset(&mut self, ctx: &egui::Context) {
         self.state = State {
             dirs: self.state.dirs.clone(),
+            recent: self.state.recent.clone(),
             settings_category: self.state.settings_category,
             ..Default::default()
         };
@@ -355,8 +364,16 @@ impl Layout {
         let now = Instant::now();
         // Compare snapshots, including a return to the prior saved value while a write is in flight.
         if self.state != self.seen {
+            let recent_changed = self.state.recent != self.seen.recent;
+            if recent_changed && (self.locked() && self.notice.is_some() || self.failed) {
+                self.visible = true;
+            }
             self.seen = self.state.clone();
-            self.due = Some(now + Duration::from_secs(1));
+            self.due = Some(if recent_changed {
+                now
+            } else {
+                now + Duration::from_secs(1)
+            });
         }
         if let Some(job) = self.writer.take() {
             if !job.is_finished() {
@@ -390,6 +407,7 @@ impl Layout {
             return;
         }
         if !exit
+            && self.state.recent == self.saved.recent
             && let Some(due) = self.due
             && due > now
         {
@@ -427,6 +445,12 @@ impl Layout {
         ui.label(self.mode(l));
         if let Some(m) = &self.notice {
             ui.label(m.get(l));
+        }
+        if self.state.recent != self.saved.recent {
+            ui.label(l.text(
+                "最近清單尚未保存，重新啟動可能顯示舊紀錄。",
+                "Recent files not saved. Restarting may show the previous list.",
+            ));
         }
         if self.locked() {
             ui.label(l.text(
@@ -470,7 +494,10 @@ impl Layout {
                 ui.heading(l.text("視窗狀態", "Window state"));
                 self.warning(ui, l);
                 if ui
-                    .button(l.text("不保存視窗狀態並結束", "Exit without saving window state"))
+                    .button(l.text(
+                        "不保存視窗狀態及最近清單並結束",
+                        "Exit without saving window state and recent files",
+                    ))
                     .clicked()
                 {
                     self.closing = true;
@@ -693,6 +720,38 @@ mod tests {
         let b: serde_json::Value =
             serde_json::from_slice(&fs::read(t.0.join("state.json.bak")).unwrap()).unwrap();
         assert_eq!(b["width"], 960.);
+    }
+    #[test]
+    fn recent_clear_to_initial_empty_wins_over_older_inflight_write() {
+        let t = Temp::new();
+        let ctx = egui::Context::default();
+        let mut layout = Layout::isolated(t.0.clone());
+        let initial = layout.state.clone();
+        layout.state.recent.push(Recent {
+            path: t.0.join("fixture.bin"),
+            format: bineditor_tool_core::Format::Binary,
+            read_only: false,
+        });
+        let snapshot = layout.state.clone();
+        let mut stored = layout.store.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        layout.writer = Some(std::thread::spawn(move || {
+            receive.recv().unwrap();
+            let result = stored.save(&snapshot);
+            (stored, result, snapshot)
+        }));
+        layout.seen = layout.state.clone();
+        layout.state.recent.clear();
+        layout.tick(&ctx, false);
+        send.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while !layout.closing {
+            layout.finish(&ctx, Lang::En);
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        let (_, restored, _) = Store::<State>::load(t.0.clone());
+        assert_eq!(restored.recent, initial.recent);
     }
     #[test]
     fn state_targets_are_reserved_only_in_the_selected_root() {

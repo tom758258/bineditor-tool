@@ -53,7 +53,7 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 
 Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
 
-Changes are combined after about one second and flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state. Neither choice repeats a document save.
+Window changes are combined after about one second; deliberate recent-list changes are saved promptly. All pending state is flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state and recent files. Neither choice repeats a document save.
 
 ## Data inspector and C arrays
 
@@ -72,9 +72,9 @@ UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
 order. Chinese locales use Traditional Chinese. Other or unavailable locales
 use English. A missing translation falls back to the complete English message.
 
-Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor, comparison and
-file defaults. **View → Language**, **View → Theme** and display options
-open the same settings window. System uses the language detected at launch;
+Choose **View → Settings** and select Appearance, Editor, Comparison or File defaults.
+`Ctrl+,` opens the last category. Language and theme are in Appearance; display options
+continue to use the same settings window. System uses the language detected at launch;
 explicit language/theme choices remain after restart when saved. Interface
 font size and data font size are independent. **Apply** saves the complete
 set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
@@ -293,4 +293,13 @@ Editable BIN and Intel HEX support equal-length HEX replacement with Ctrl+H. Pre
 
 ### File and grid defaults
 
-Tools → Settings includes four categories. File defaults set new BIN fill (20), gap fill (FF), backup and verification (both initially off). Enter exactly two HEX digits for fill values. Save options apply to this operation only. Save As never backs up the original; accepting the switch back to normal Save restores the original backup choice for that operation. Editor preferences select 16 or 32 bytes per ordinary row, grid line interval (address unit or one byte), data size and spacing. Comparison keeps 16 bytes per side. Dark data values use white text. The sequence panel floats when space is insufficient.
+View → Settings includes four categories. File defaults set new BIN fill (20), gap fill (FF), backup and verification (both initially off). Enter exactly two HEX digits for fill values. Save options apply to this operation only. Save As never backs up the original; accepting the switch back to normal Save restores the original backup choice for that operation. Editor preferences select 16 or 32 bytes per ordinary row, grid line interval (address unit or one byte), data size and spacing. Comparison keeps 16 bytes per side. Dark data values use white text. The sequence panel floats when space is insufficient.
+
+
+## Recent files and drag-and-drop
+
+**File → Recent files** and the empty workspace show the same ten most recent successfully opened paths, newest first. Restarting does not reopen documents. Reopening an entry uses its last successful explicit format and requested read-only choice. Capacity is evaluated again. If a remembered format cannot parse the file, choose whether to select another format or return. Other errors retain the list and the current document.
+
+**View → Settings → File defaults → Record recent files** is enabled initially. Turning it off retains and pauses updates to the list; re-enabling does not backfill. Manage recent files removes individual items immediately or clears the whole list after confirmation. Full paths live in the active `state.json`; clear is not secure erasure of backups or previous picker directories. Recovering from a backup restores window state with an empty recent list. Failed state saves affect the current session only and exiting without saving can show the earlier list on restart.
+
+Drop one file onto the main window to open it without changing the current edits or comparison. `.bin` and `.hex` (case-insensitive) open automatically; other extensions or no extension ask for the format. Use the existing Open or Open read-only menu when an explicit format or access mode is needed. Directories and identifiable multiple-file drops are rejected. Windows and Linux X11 provide file drop events; native Wayland support is not established. If dropping is unavailable, use Open or Recent files. The original-file backup, when selected, is one `.bak` beside the original.
