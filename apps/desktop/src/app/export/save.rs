@@ -320,7 +320,16 @@ impl App {
             self.ws.output.saves.ready = None;
             self.ws.stop_batch()
         } else if let Some(serial) = pick {
-            self.pick_folder(serial, ctx)
+            let draft = self.export.draft.as_ref();
+            self.pick_folder(
+                serial,
+                ctx,
+                [
+                    draft.filter(|d| d.picked).and_then(|d| d.dir.clone()),
+                    self.ws.dirs[1].clone(),
+                    draft.and_then(|d| d.dir.clone()),
+                ],
+            )
         } else if submit && !changed && can_confirm {
             self.export.save = None;
             self.export.draft = None;

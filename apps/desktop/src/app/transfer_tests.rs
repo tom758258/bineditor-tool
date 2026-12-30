@@ -301,10 +301,12 @@ fn transfer_format_choice_imports_once_without_clearing_other_errors() {
         transfer_ready(&mut h);
         h.app.ws.set_language(Lang::Zh);
         h.frame(vec![]);
+        assert!(h.app.ws.dirs[2].is_none());
         h.click("覆寫 2 位元組");
         phase3b_wait(&mut h, |h| !h.app.ws.busy());
         phase3b_data(&h, &[0xaa, 0xbb, 0, 0]);
         assert_eq!(h.app.ws.history_summary().undo, 1);
+        assert_eq!(h.app.ws.dirs[2].as_ref(), Some(&h.temp.0));
         assert_eq!(h.app.ws.failure, previous, "{name}");
         h.frame(vec![]);
         h.key(Key::Z, EditUi::ctrl(), None);

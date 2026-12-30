@@ -15,7 +15,7 @@ impl Save {
         (t.id, t.core_id, t.version) == (self.id, self.core, self.version)
     }
 }
-pub(crate) type Pending = (Save, Box<disk::Report>, Box<disk::PendingSave>);
+pub(crate) type Pending = (Save, Box<disk::Report>, Box<disk::PendingSave>, bool);
 pub(crate) struct Prepared {
     pub key: Save,
     pub to: Option<PathBuf>,
@@ -23,6 +23,7 @@ pub(crate) struct Prepared {
     pub serial: u64,
 }
 pub(super) struct Saved {
+    save_as: bool,
     pub(super) report: Box<disk::Report>,
     handoff: Option<disk::Handoff>,
     frozen: bool,
@@ -172,6 +173,7 @@ impl Workspace {
             return;
         };
         let path = to.clone().or_else(|| t.path.clone()).unwrap();
+        let save_as = to.is_some();
         let req = disk::Request::new(
             plan,
             to.map_or(disk::Intent::Save, disk::Intent::SaveAs),
@@ -195,6 +197,7 @@ impl Workspace {
                 let (report, handoff) = work.run(session, &res(), w);
                 let frozen = session.frozen_target(&report.destination);
                 Ok(Done::Saved(Box::new(Saved {
+                    save_as,
                     external: if matches!(
                         report.problem,
                         Some(disk::Problem::Declined(disk::Reason::External))
@@ -219,6 +222,7 @@ impl Workspace {
     }
     pub(super) fn collect_save(&mut self, k: Save, s: Saved, ctx: &egui::Context) -> bool {
         let Saved {
+            save_as,
             report: r,
             handoff,
             frozen,
@@ -309,7 +313,7 @@ impl Workspace {
         let d = t.doc.as_mut().unwrap();
         match h.install(d, &mut self.history) {
             disk::Adoption::Pending { reason, retry } => {
-                t.pending_save = Some((k, r, retry));
+                t.pending_save = Some((k, r, retry, save_as));
                 self.unseen_transfer_failure(msg!(
                     "已寫入，待接納 · {path} · {reason:?}",
                     "Written, adoption pending · {path} · {reason:?}"
@@ -340,6 +344,9 @@ impl Workspace {
             t.external_epoch = operation_id();
             t.search.edited();
             t.refresh();
+        }
+        if save_as {
+            self.remember(1, &r.destination);
         }
         if self.active == Some(k.id) {
             self.retire_replace();
@@ -485,7 +492,8 @@ impl Workspace {
         if !self.large_available() {
             return;
         }
-        let Some((k, report, retry)) = self.active_tab_mut().and_then(|t| t.pending_save.take())
+        let Some((k, report, retry, save_as)) =
+            self.active_tab_mut().and_then(|t| t.pending_save.take())
         else {
             return;
         };
@@ -501,6 +509,7 @@ impl Workspace {
             None,
             move |_, _, _| {
                 Ok(Done::Saved(Box::new(Saved {
+                    save_as,
                     report,
                     handoff: Some(retry.recheck()),
                     frozen: false,

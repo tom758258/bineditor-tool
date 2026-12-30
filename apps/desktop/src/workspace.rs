@@ -626,6 +626,7 @@ fn matching(probe: &SourceInfo, existing: &[Existing]) -> Result<Option<Document
     Ok(None)
 }
 enum OpenOutcome {
+    WindowState,
     Loaded(Box<Document>),
     Repeat(SourceInfo),
     Format(SourceInfo),
@@ -896,6 +897,9 @@ impl UnseenTransferError {
 
 #[derive(Default)]
 pub(crate) struct Workspace {
+    pub dirs: [Option<PathBuf>; 4],
+    pub bad_dir: bool,
+    pub state_root: Option<PathBuf>,
     pub output: export::Output,
     checks: external::Checks,
     #[cfg(test)]
@@ -1221,7 +1225,11 @@ impl Workspace {
         let path = request.path.clone();
         let probe = self.output.open_probe(path.clone());
         let inspect = request.reload.is_none();
+        let root = self.state_root.clone();
         match task(ctx, "open-document", move |control| {
+            if crate::layout::reserved(root.as_deref(), &request.path) {
+                return (request, OpenOutcome::WindowState);
+            }
             if inspect {
                 probe()
             }
@@ -1259,6 +1267,16 @@ impl Workspace {
         self.notice = Some(text.into());
         self.success_at = Some(Instant::now());
     }
+    fn remember(&mut self, slot: usize, path: &Path) {
+        if let Some(dir) = path.parent().filter(|p| p.is_absolute()) {
+            if dir.to_str().is_some() {
+                self.dirs[slot] = Some(dir.to_owned());
+            } else {
+                self.dirs[slot] = None;
+                self.bad_dir = true;
+            }
+        }
+    }
     fn accept_open(
         &mut self,
         request_id_epoch: u64,
@@ -1272,6 +1290,9 @@ impl Workspace {
         }
         let focus = request_id_epoch == self.epoch;
         match outcome {
+            OpenOutcome::WindowState => {
+                self.record_failure(msg!("視窗狀態檔受保護", "Window state file is protected"))
+            }
             OpenOutcome::Checked(outcome) => {
                 self.accept_open(request_id_epoch, request, *outcome, ctx)
             }
@@ -1295,6 +1316,7 @@ impl Workspace {
             }
             OpenOutcome::Repeat(probe) => match matching(&probe, &self.existing()) {
                 Ok(Some(id)) => {
+                    self.remember(0, &request.path);
                     if focus {
                         self.activate_result(id);
                     }
@@ -1321,6 +1343,7 @@ impl Workspace {
                 .and_then(|source| matching(source, &self.existing()))
             {
                 Ok(Some(id)) => {
+                    self.remember(0, &request.path);
                     if focus {
                         self.activate_result(id);
                     }
@@ -1334,6 +1357,7 @@ impl Workspace {
                     let mut tab = Tab::new(id, *doc);
                     tab.requested_read_only = request.options.read_only;
                     self.tabs.push(tab);
+                    self.remember(0, &request.path);
                     if focus || self.active.is_none() {
                         self.activate_result(id);
                     }
@@ -1885,7 +1909,10 @@ impl Workspace {
                 ));
                 return;
             }
-            if let Placement::Transfer(_, written, _) = placement {
+            if let Placement::Transfer(_, written, kind) = placement {
+                if let TransferKind::Import(path) = kind {
+                    self.remember(2, path);
+                }
                 let status = if result.changed {
                     msg!("完成", "Complete")
                 } else {
@@ -5544,7 +5571,7 @@ pub(crate) mod tests {
         assert!(w.submit(target, &p, vec![0xbb, 3], &c).is_err());
         assert_eq!(w.history_summary(), state);
         assert_eq!(data(w.active_tab().unwrap()), [0xff, 3, 0xff, 3, 0xff]);
-        assert_eq!(fs::read(&path).unwrap(), []);
+        assert_eq!(fs::read(&path).unwrap(), [0u8; 0]);
         let id = w.active.unwrap();
         w.request_close(Close::Page(id));
         w.answer_discard(true);
@@ -5552,7 +5579,7 @@ pub(crate) mod tests {
         assert_ne!(w.active, Some(id));
         assert!(w.submit(target, &p, vec![0xaa, 3], &c).is_err());
         assert!(w.active_tab().unwrap().position.bounds.is_empty());
-        assert_eq!(fs::read(path).unwrap(), []);
+        assert_eq!(fs::read(path).unwrap(), [0u8; 0]);
     }
 
     // Gate a genuine preparation worker to make the picker/commit race exact.

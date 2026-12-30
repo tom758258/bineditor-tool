@@ -29,3 +29,12 @@ The inspector, array and checksum labels add 具, 端, 陣, 低, 就, 緒, 載 a
 outlines with FontTools in the renamed UI subset.
 檢視器、陣列和校驗標籤所需的「具、端、陣、低、就、緒、載、逐」取自同授權的 Noto Sans CJK TC Regular 2.004，
 經 FontTools 轉為二次曲線，加入已重新命名的介面字型。
+
+Window state labels add 主人但判受壞安態損攜旗暫替步狀被護 from the same Noto Sans CJK TC Regular 2.004 source and conversion.
+視窗狀態標籤沿用上列字型來源、授權及轉換方式。
+
+## Desktop JSON
+
+The desktop uses serde_json 1.0.157 with itoa 1.0.19 and zmij 1.0.23 under the
+[MIT terms](JSON-MIT.txt) distributed with all three crates.
+桌面程式的 JSON 讀寫使用上述三個套件，均採 MIT 授權。

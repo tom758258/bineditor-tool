@@ -363,6 +363,7 @@ struct Picker {
 mod compare;
 mod search;
 pub(crate) struct App {
+    layout: crate::layout::Layout,
     show_checksum: bool,
     pending_checksum: Option<crate::workspace::checksum::Request>,
     inspecting: bool,
@@ -414,7 +415,7 @@ struct StatusRow {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, layout: crate::layout::Layout) -> Self {
         let ctx = &cc.egui_ctx;
         configure_fonts(ctx);
         for (theme, bg, panel, accent, selected) in [
@@ -451,12 +452,17 @@ impl App {
             )
         }
         let mut app = Self::empty(ctx);
+        app.inspecting = layout.state.inspector;
+        app.ws.dirs = layout.state.dirs.clone();
+        app.ws.state_root = layout.root.clone();
+        app.layout = layout;
         app.system_language = Lang::detect(sys_locale::get_locale().as_deref());
         app.ws.set_language(app.system_language);
         app
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            layout: Default::default(),
             show_checksum: false,
             pending_checksum: None,
             inspecting: false,
@@ -1340,6 +1346,7 @@ impl App {
     fn open_picker(&mut self, options: OpenOptions, ctx: &egui::Context) {
         let lang = self.ws.lang;
         let import = self.import_target.is_some();
+        let dir = self.ws.dirs[if import { 2 } else { 0 }].clone();
         let title = if import {
             lang.text("匯入 BIN 或 Intel HEX", "Import BIN or Intel HEX")
         } else {
@@ -1349,7 +1356,7 @@ impl App {
         match thread::Builder::new()
             .name("native-file-picker".into())
             .spawn(move || {
-                let selected = rfd::FileDialog::new()
+                let selected = crate::layout::picker([dir])
                     .set_title(title)
                     .pick_file()
                     .map(|path| {
@@ -1662,7 +1669,7 @@ impl App {
                             ui.close()
                         }
                     }
-                    if let Some((k, r, _)) =
+                    if let Some((k, r, ..)) =
                         self.ws.active_tab().and_then(|t| t.pending_save.as_ref())
                         && ui
                             .push_id(("retry-save", command_scope, k), |ui| {
@@ -1968,6 +1975,15 @@ impl App {
                     }
                 });
                 let view = ui.menu_button(lang.text("檢視", "View"), |ui| {
+                    ui.label(self.layout.mode(lang));
+                    if ui
+                        .button(lang.text("重設視窗配置", "Reset window layout"))
+                        .clicked()
+                    {
+                        self.inspecting = false;
+                        self.layout.reset(ui.ctx());
+                        ui.close();
+                    }
                     if ui
                         .checkbox(&mut self.inspecting, inspection::title(lang))
                         .clicked()
@@ -3618,6 +3634,14 @@ impl App {
         let lang = self.ws.lang;
         let ctx = ui.ctx().clone();
         self.begin_comparison_frame();
+        self.layout.state.dirs.clone_from(&self.ws.dirs);
+        self.layout.state.inspector = self.inspecting;
+        if self.ws.exit_ready
+            && !self.layout.closing
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         if ctx.input(|i| i.viewport().close_requested())
             && (!self.ws.exit_ready || self.ws.exit_failure.is_some())
         {
@@ -3678,14 +3702,16 @@ impl App {
                         });
                     if ui.button(lang.text("結束", "Exit")).clicked() {
                         self.ws.exit_failure = None;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.layout.finish(&ctx, lang);
                     }
                 });
                 return;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.layout.finish(&ctx, lang);
             return;
         }
+        self.layout
+            .update(&ctx, lang, std::mem::take(&mut self.ws.bad_dir));
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
             self.ws.refresh_active();
@@ -3822,8 +3848,10 @@ impl App {
         let mut rows = 1;
         // Reserve the panel first, then paint from the selection accepted by this frame.
         let panel = self.inspecting.then(|| {
-            egui::Panel::right("inspector")
-                .default_size(230.)
+            let max = (ui.available_width() - 180.).max(160.);
+            let panel = egui::Panel::right(("inspector", self.layout.epoch))
+                .default_size(self.layout.state.inspector_width.min(max))
+                .max_size(max)
                 .min_size(160.)
                 .resizable(true)
                 .show(ui, |ui| {
@@ -3832,8 +3860,12 @@ impl App {
                     let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                     panel.set_clip_rect(rect);
                     panel
-                })
-                .inner
+                });
+            let width = panel.response.rect.width();
+            if width < max || self.layout.state.inspector_width <= max {
+                self.layout.state.inspector_width = width.max(160.);
+            }
+            panel.inner
         });
         egui::CentralPanel::default_margins().show(ui, |ui| {
             if self.ws.comparison_active() {
@@ -4111,7 +4143,8 @@ impl App {
     }
 }
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.layout.window(frame, ui.ctx());
         self.frame(ui);
         self.send_text_output(ui.ctx());
     }
@@ -4119,6 +4152,55 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn window_state_exit_retry_or_leave() {
+        for retry in [true, false] {
+            let mut h = EditUi::new();
+            let root = h.temp.0.join("state");
+            h.app.layout = crate::layout::Layout::isolated(root.clone());
+            std::fs::write(&root, b"KEEP").unwrap();
+            h.app.inspecting = true;
+            h.app.ws.exit_ready = true;
+            h.app.ws.exit_failure = Some("Earlier error".into());
+            h.frame(vec![]);
+            h.click("Exit");
+            wait_reload_button(&mut h, "Retry");
+            assert!(!h.app.layout.closing);
+            assert_eq!(std::fs::read(&root).unwrap(), b"KEEP");
+            if retry {
+                std::fs::remove_file(&root).unwrap();
+                h.click("Retry");
+                let until = std::time::Instant::now() + Duration::from_secs(10);
+                while !h.app.layout.closing {
+                    h.frame(vec![]);
+                    assert!(std::time::Instant::now() < until);
+                }
+                assert!(crate::layout::Layout::isolated(root).state.inspector);
+            } else {
+                h.click("Exit without saving window state");
+                assert!(h.app.layout.closing);
+                assert_eq!(std::fs::read(&root).unwrap(), b"KEEP");
+            }
+        }
+    }
+    #[test]
+    fn reset_window_layout_keeps_document_and_directories() {
+        let mut h = EditUi::new();
+        h.open("example.bin", &[1, 2], false);
+        assert_eq!(h.app.ws.dirs[0].as_ref(), Some(&h.temp.0));
+        assert!(h.app.ws.overwrite(0, 3, 0));
+        h.app.big_endian = true;
+        h.app.inspecting = true;
+        h.app.layout.state.inspector_width = 280.;
+        h.app.layout.state.list = Some(100.);
+        h.frame(vec![]);
+        h.click("View");
+        h.click("Reset window layout");
+        assert!(!h.app.inspecting && h.app.big_endian && h.tab().modified());
+        assert_eq!(h.app.layout.state.inspector_width, 230.);
+        assert_eq!(h.app.layout.state.list, None);
+        assert_eq!(h.app.ws.dirs[0].as_ref(), Some(&h.temp.0));
+    }
     #[test]
     fn checksum_tools_fixed_range_and_copy() {
         let mut h = EditUi::new();
@@ -4474,6 +4556,7 @@ mod tests {
             );
             h.click("Confirm export");
             comparison_gesture_idle(&mut h);
+            assert_eq!(h.app.ws.dirs[3].as_ref(), Some(&h.temp.0));
             let text = std::fs::read_to_string(dest).unwrap();
             let lines: Vec<_> = text.lines().collect();
             assert!(lines.contains(&record), "{text}");

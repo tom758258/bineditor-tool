@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "1"
 sys-locale = "0.3.2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 bineditor-tool-core = { path = "../../crates/bineditor-tool-core" }

@@ -5,6 +5,7 @@ mod i18n;
 mod app;
 mod compare_grid;
 mod grid;
+mod layout;
 #[cfg(target_os = "linux")]
 mod linux_theme;
 mod model;
@@ -14,10 +15,11 @@ const TITLE: &str = "BinEditor Tool";
 const APP_ID: &str = "io.github.tom758258.bineditor-tool";
 
 fn main() -> ExitCode {
+    let layout = layout::Layout::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id(APP_ID)
-            .with_inner_size([1060.0, 640.0]),
+            .with_inner_size([layout.state.width.min(1060.), layout.state.height.min(640.)]),
         renderer: eframe::Renderer::Wgpu,
         // Keep repeat and read errors observable for grid shortcuts.
         clipboard_shortcuts: false,
@@ -26,7 +28,11 @@ fn main() -> ExitCode {
         ..Default::default()
     };
 
-    match eframe::run_native(TITLE, options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    match eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| Ok(Box::new(App::new(cc, layout)))),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             let stage = match &error {

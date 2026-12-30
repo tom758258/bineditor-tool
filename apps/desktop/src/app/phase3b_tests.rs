@@ -225,7 +225,7 @@ fn phase3b_empty_bin_append_can_undo_to_no_cursor() {
     phase3b_data(&h, &[0xff]);
     assert_eq!(
         std::fs::read(h.temp.0.join("empty-append.bin")).unwrap(),
-        []
+        [0u8;0]
     );
 }
 
