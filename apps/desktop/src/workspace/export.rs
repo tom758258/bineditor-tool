@@ -422,7 +422,12 @@ impl Workspace {
         }));
         let mut watch = Watch(monitor.clone(), ctx.clone());
         let probe = self.output.open_probe(path.clone());
+        let root = self.state_root.clone();
+        let destination = path.clone();
         match task(ctx, "selection-output", move |control| {
+            if crate::layout::reserved(root.as_deref(), &destination) {
+                return Err(disk::Problem::Protected);
+            }
             let result = run(&mut session.lock().unwrap(), &mut watch, &control.signal);
             // Inspect before releasing this worker slot. A waiting request
             // must not displace recovery or cause a write to be replayed.
@@ -545,8 +550,14 @@ impl Workspace {
             .filter(|t| Some(t.id) != except)
             .filter_map(|t| t.source.clone())
             .collect();
+        let root = self.state_root.clone();
         move || {
             let mut res = disk::Reservations::default();
+            if let Some(root) = root {
+                for name in ["state.json", "state.json.bak"] {
+                    let _ = res.reserve(&root.join(name));
+                }
+            }
             for s in sources {
                 res.protect(&s)
             }
@@ -774,6 +785,16 @@ impl Workspace {
                 }
             }
             Ok(Ok(Done::Report(r, _))) => {
+                if w.key.is_some()
+                    && matches!(
+                        r.state,
+                        disk::State::Success
+                            | disk::State::SuccessWithWarning
+                            | disk::State::PublishedWithIssue
+                    )
+                {
+                    self.remember(3, &r.destination);
+                }
                 let message = summary(&r);
                 self.output.completed = None;
                 if r.state == disk::State::Success {

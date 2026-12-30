@@ -1,0 +1,787 @@
+//! Desktop-only session layout. No document or egui memory is serialized.
+mod store;
+use crate::i18n::{Lang, Message};
+use eframe::egui::{self, ViewportCommand as Cmd};
+use std::{
+    path::PathBuf,
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use store::{Problem, Store};
+
+const KEYS: [&str; 4] = ["open_dir", "save_dir", "import_dir", "export_dir"];
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Mode {
+    Personal,
+    Portable,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct State {
+    pub width: f32,
+    pub height: f32,
+    maximized: bool,
+    pos: Option<[i32; 2]>,
+    pub inspector: bool,
+    pub inspector_width: f32,
+    pub list: Option<f32>,
+    pub dirs: [Option<PathBuf>; 4],
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            width: 1060.,
+            height: 640.,
+            maximized: false,
+            pos: None,
+            inspector: false,
+            inspector_width: 230.,
+            list: None,
+            dirs: Default::default(),
+        }
+    }
+}
+fn reason(e: Problem) -> Message {
+    use Problem::*;
+    match e {
+        Location => msg!("無法判定設定位置", "Cannot locate configuration"),
+        Flag => msg!("無法確認可攜旗標", "Cannot check portable flag"),
+        Access => msg!(
+            "無法安全存取狀態檔或目錄",
+            "Cannot safely access state file or directory"
+        ),
+        Changed => msg!("狀態檔已被更換或修改", "State file replaced or changed"),
+        Newer => msg!("狀態檔或備份版本過新", "Newer state file or backup"),
+        Preserve => msg!("無法保留損壞的原件", "Cannot preserve damaged original"),
+        Write => msg!(
+            "無法建立或寫入暫存檔",
+            "Cannot create or write temporary file"
+        ),
+        Backup => msg!("無法更新備份", "Cannot update backup"),
+        Replace => msg!("無法替換狀態檔", "Cannot replace state file"),
+        Unknown => msg!("無法確認寫入結果", "Write outcome unknown"),
+        Cleanup => msg!(
+            "已寫入，但目錄同步失敗",
+            "Written, but directory sync failed"
+        ),
+        Sync => msg!("暫存檔同步失敗", "Temporary file sync failed"),
+    }
+}
+
+// Resolve only on the picker worker so stale removable drives cannot block startup.
+pub fn picker(dirs: impl IntoIterator<Item = Option<PathBuf>>) -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    if let Some(p) = dirs.into_iter().flatten().find(|p| p.read_dir().is_ok()) {
+        let dialog = dialog.set_directory(&p);
+        // rfd forwards starting_directory to the portal. Its Zenity fallback
+        // uses only --filename, where a trailing slash denotes a folder.
+        #[cfg(target_os = "linux")]
+        if p.is_absolute()
+            && let Some(folder) = p.join("").to_str()
+        {
+            return dialog.set_file_name(folder);
+        }
+        dialog
+    } else {
+        dialog
+    }
+}
+
+// Called on the existing I/O workers. Account for parent directory aliases too.
+pub fn reserved(root: Option<&std::path::Path>, path: &std::path::Path) -> bool {
+    let Some(root) = root else { return false };
+    let canonical = |p: &std::path::Path| p.canonicalize().unwrap_or_else(|_| p.to_owned());
+    let path = path
+        .canonicalize()
+        .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(p), Some(n)) => canonical(p).join(n),
+            _ => path.to_owned(),
+        });
+    let root = canonical(root);
+    ["state.json", "state.json.bak"].iter().any(|n| {
+        let target = root.join(n);
+        path == target || cfg!(windows) && path.as_os_str().eq_ignore_ascii_case(target.as_os_str())
+    })
+}
+
+#[derive(Default, Debug, PartialEq)]
+enum Restore {
+    #[default]
+    Idle,
+    Start,
+    Mapped(Instant),
+    Normal(Instant),
+    Placement(Instant),
+    Maximizing(Instant),
+}
+impl Restore {
+    fn advance(&mut self, now: Instant, maximized: bool, want_max: bool) -> Option<RestoreAction> {
+        use Restore::*;
+        let settle = Duration::from_millis(200);
+        match *self {
+            Idle => None,
+            Start => {
+                // Give the compositor a chance to map and place the first frame.
+                *self = Mapped(now);
+                Some(RestoreAction::Wait)
+            }
+            Mapped(start) if now.duration_since(start) >= settle => {
+                *self = Normal(now);
+                Some(RestoreAction::Normalize)
+            }
+            Normal(start)
+                if now.duration_since(start) >= settle
+                    && (!maximized || now.duration_since(start) >= Duration::from_secs(1)) =>
+            {
+                *self = Placement(now);
+                Some(RestoreAction::Place)
+            }
+            Placement(start) if now.duration_since(start) >= settle => {
+                if want_max {
+                    *self = Maximizing(now);
+                    Some(RestoreAction::Maximize)
+                } else {
+                    *self = Idle;
+                    None
+                }
+            }
+            Maximizing(start)
+                if maximized || now.duration_since(start) >= Duration::from_secs(1) =>
+            {
+                *self = Idle;
+                None
+            }
+            _ => Some(RestoreAction::Wait),
+        }
+    }
+}
+#[derive(Debug, PartialEq)]
+enum RestoreAction {
+    Normalize,
+    Place,
+    Maximize,
+    Wait,
+}
+
+type Writer = JoinHandle<(Store, Result<(), Problem>, State)>;
+#[derive(Default)]
+pub struct Layout {
+    pub state: State,
+    seen: State,
+    saved: State,
+    mode: Option<Mode>,
+    store: Option<Store>,
+    writer: Option<Writer>,
+    due: Option<Instant>,
+    notice: Option<Message>,
+    failed: bool,
+    sync_pending: bool,
+    visible: bool,
+    pub epoch: u64,
+    restore: Restore,
+    pub closing: bool,
+    initial: bool,
+    pub root: Option<PathBuf>,
+}
+
+type Screen = ([i32; 2], [u32; 2], f32);
+fn on_screen(p: [i32; 2], o: [i32; 2], b: [u32; 2]) -> bool {
+    (0..2).all(|i| (0..i64::from(b[i])).contains(&(i64::from(p[i]) - i64::from(o[i]))))
+}
+fn fit(s: &mut State, screens: &[Screen]) {
+    let Some(&(origin, size, scale)) = screens
+        .iter()
+        .find(|(o, b, _)| s.pos.is_some_and(|p| on_screen(p, *o, *b)))
+        .or(screens.first())
+    else {
+        return;
+    };
+    let bounds = [size[0] as f32 / scale, size[1] as f32 / scale];
+    s.width = s.width.min((bounds[0] - 32.).max(320.));
+    s.height = s.height.min((bounds[1] - 96.).max(240.));
+    if let Some(p) = &mut s.pos {
+        for i in 0..2 {
+            let extra = (bounds[i] - [s.width + 16., s.height + 64.][i]).max(0.);
+            p[i] = p[i].clamp(origin[i], origin[i].saturating_add((extra * scale) as i32));
+        }
+    }
+}
+
+impl Layout {
+    #[cfg(test)]
+    pub fn isolated(root: PathBuf) -> Self {
+        let (store, state, notice) = Store::load(root.clone());
+        Self {
+            store,
+            saved: state.clone(),
+            seen: state.clone(),
+            state,
+            notice,
+            root: Some(root),
+            mode: Some(Mode::Personal),
+            ..Default::default()
+        }
+    }
+    pub fn load() -> Self {
+        let mut l = Self::default();
+        match store::location(std::env::current_exe().ok(), |k| {
+            std::env::var_os(k).map(PathBuf::from)
+        }) {
+            Ok((mode, root)) => {
+                l.mode = Some(mode);
+                l.root = Some(root.clone());
+                (l.store, l.state, l.notice) = Store::load(root);
+            }
+            Err(e) => l.notice = Some(reason(e)),
+        }
+        l.visible = l.notice.is_some();
+        l.saved = l.state.clone();
+        l.seen = l.state.clone();
+        l.restore = Restore::Start;
+        l.initial = true;
+        l
+    }
+    pub fn reset(&mut self, ctx: &egui::Context) {
+        self.state = State {
+            dirs: self.state.dirs.clone(),
+            ..Default::default()
+        };
+        self.epoch += 1;
+        self.initial = false;
+
+        self.restore = Restore::Start;
+        ctx.request_repaint();
+    }
+    pub fn window(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        let Some(w) = frame.winit_window() else {
+            return;
+        };
+        let scale = w.scale_factor() as f32;
+        if let Some(action) =
+            self.restore
+                .advance(Instant::now(), w.is_maximized(), self.state.maximized)
+        {
+            match action {
+                RestoreAction::Normalize => w.set_maximized(false),
+                RestoreAction::Place => {
+                    let mut s = self.state.clone();
+                    let screens: Vec<Screen> = w
+                        .current_monitor()
+                        .into_iter()
+                        .chain(w.primary_monitor())
+                        .chain(w.available_monitors())
+                        .map(|m| {
+                            (
+                                m.position().into(),
+                                m.size().into(),
+                                m.scale_factor() as f32,
+                            )
+                        })
+                        .collect();
+                    let positioned = w.outer_position().is_ok();
+                    if !positioned {
+                        s.pos = None;
+                    }
+                    if self.epoch > 0 && positioned {
+                        s.pos = screens
+                            .first()
+                            .map(|(o, _, _)| [o[0].saturating_add(24), o[1].saturating_add(24)]);
+                    }
+                    fit(&mut s, &screens);
+                    let scale = s
+                        .pos
+                        .and_then(|p| screens.iter().find(|(o, b, _)| on_screen(p, *o, *b)))
+                        .map_or(scale, |m| m.2);
+                    let mut size = w.inner_size();
+                    size.width = (s.width * scale).round() as u32;
+                    size.height = (s.height * scale).round() as u32;
+                    let _ = w.request_inner_size(size);
+                    if let Some([x, y]) = s.pos {
+                        let mut p = w.outer_position().unwrap_or_default();
+                        p.x = x;
+                        p.y = y;
+                        w.set_outer_position(p);
+                    }
+                }
+                RestoreAction::Maximize => ctx.send_viewport_cmd(Cmd::Maximized(true)),
+                RestoreAction::Wait => {}
+            }
+            ctx.request_repaint_after(Duration::from_millis(32));
+            return;
+        }
+        let size = w.inner_size();
+        if w.is_minimized() == Some(true)
+            || w.fullscreen().is_some()
+            || size.width == 0
+            || size.height == 0
+        {
+            return;
+        }
+        self.state.maximized = w.is_maximized();
+        if !self.state.maximized {
+            let (x, y) = (size.width as f32 / scale, size.height as f32 / scale);
+            if x >= 320. && y >= 240. {
+                self.state.width = x;
+                self.state.height = y;
+                if let Ok(p) = w.outer_position() {
+                    self.state.pos = Some([p.x, p.y]);
+                }
+            }
+        }
+        // The initial placement (including the WM-selected origin) is not a user edit.
+        if self.initial {
+            self.initial = false;
+            self.saved.width = self.state.width;
+            self.saved.height = self.state.height;
+            self.saved.pos = self.state.pos;
+        }
+    }
+    fn locked(&self) -> bool {
+        self.store.is_none() && self.writer.is_none()
+    }
+    fn tick(&mut self, ctx: &egui::Context, exit: bool) {
+        let now = Instant::now();
+        // Compare snapshots, including a return to the prior saved value while a write is in flight.
+        if self.state != self.seen {
+            self.seen = self.state.clone();
+            self.due = Some(now + Duration::from_secs(1));
+        }
+        if let Some(job) = self.writer.take() {
+            if !job.is_finished() {
+                self.writer = Some(job);
+                ctx.request_repaint_after(Duration::from_millis(40));
+                return;
+            }
+            let result = match job.join() {
+                Ok((store, status, snapshot)) => {
+                    if !matches!(
+                        status,
+                        Err(Problem::Changed | Problem::Newer | Problem::Unknown)
+                    ) {
+                        self.store = Some(store);
+                    }
+                    self.sync_pending = status == Err(Problem::Cleanup);
+                    if status.is_ok() || self.sync_pending {
+                        self.saved = snapshot;
+                    }
+                    status
+                }
+                Err(_) => Err(Problem::Unknown),
+            };
+            if let Err(e) = result {
+                self.failed = true;
+                self.visible = true;
+                self.notice = Some(reason(e));
+            }
+        }
+        if self.state == self.saved && !self.sync_pending || self.failed {
+            return;
+        }
+        if !exit
+            && let Some(due) = self.due
+            && due > now
+        {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        if let Some(mut store) = self.store.take() {
+            let snapshot = self.state.clone();
+            match std::thread::Builder::new()
+                .name("window-state".into())
+                .spawn(move || {
+                    let result = store.save(&snapshot);
+                    (store, result, snapshot)
+                }) {
+                Ok(job) => {
+                    self.writer = Some(job);
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+                Err(_) => {
+                    self.notice = Some(reason(Problem::Write));
+                    self.visible = true;
+                    self.failed = true;
+                }
+            }
+        }
+    }
+    pub fn mode(&self, l: Lang) -> &'static str {
+        match self.mode {
+            Some(Mode::Personal) => l.text("個人模式", "Personal mode"),
+            Some(Mode::Portable) => l.text("可攜模式", "Portable mode"),
+            None => l.text("僅本次有效", "Session only"),
+        }
+    }
+    fn warning(&mut self, ui: &mut egui::Ui, l: Lang) {
+        ui.label(self.mode(l));
+        if let Some(m) = &self.notice {
+            ui.label(m.get(l));
+        }
+        if self.locked() {
+            ui.label(l.text(
+                "無法保存，變更僅本次有效",
+                "Cannot save. Changes apply to this session only.",
+            ));
+        } else if self.failed && ui.button(l.text("重試", "Retry")).clicked() {
+            self.failed = false;
+            self.visible = false;
+            self.notice = None;
+            ui.ctx().request_repaint();
+        }
+    }
+    pub fn update(&mut self, ctx: &egui::Context, l: Lang, bad_dir: bool) {
+        if bad_dir && !self.failed && !self.locked() {
+            self.notice = Some(msg!("無法記錄此目錄", "Cannot record this directory"));
+            self.visible = true;
+        }
+        self.tick(ctx, false);
+        if self.visible {
+            egui::Window::new(l.text("視窗狀態", "Window state"))
+                .id(egui::Id::unique("layout-warning"))
+                .show(ctx, |ui| {
+                    self.warning(ui, l);
+                    if ui.button(l.text("確定", "OK")).clicked() {
+                        self.visible = false;
+                    }
+                });
+        }
+    }
+    pub fn finish(&mut self, ctx: &egui::Context, l: Lang) {
+        if self.closing {
+            return;
+        }
+        self.tick(ctx, true);
+        if self.writer.is_some() {
+            return;
+        }
+        if self.failed || self.locked() && self.notice.is_some() {
+            egui::Modal::new(egui::Id::unique("layout-exit")).show(ctx, |ui| {
+                ui.heading(l.text("視窗狀態", "Window state"));
+                self.warning(ui, l);
+                if ui
+                    .button(l.text("不保存視窗狀態並結束", "Exit without saving window state"))
+                    .clicked()
+                {
+                    self.closing = true;
+                }
+            });
+        } else {
+            self.closing = true;
+        }
+        if self.closing {
+            ctx.send_viewport_cmd(Cmd::Close);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::tests::Temp;
+    use std::fs;
+    #[test]
+    fn independent_roots_and_flag_errors() {
+        let t = Temp::new();
+        let exe = t.0.join("editor");
+        let flag = t.0.join("portable.flag");
+        let locate = || {
+            store::location(Some(exe.clone()), |k| {
+                matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| t.0.join("user"))
+            })
+        };
+        let personal = locate().unwrap();
+        assert_eq!(personal, (Mode::Personal, t.0.join("user/bineditor-tool")));
+        fs::write(&flag, []).unwrap();
+        let portable = locate().unwrap();
+        assert_eq!(portable, (Mode::Portable, t.0.join("config")));
+        for (path, width) in [(&personal.1, 960.), (&portable.1, 1120.)] {
+            Store::load(path.clone())
+                .0
+                .unwrap()
+                .save(&State {
+                    width,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        for on in [true, false, true] {
+            if on {
+                fs::write(&flag, []).unwrap();
+            } else {
+                fs::remove_file(&flag).unwrap();
+            }
+            assert_eq!(
+                Store::load(locate().unwrap().1).1.width,
+                if on { 1120. } else { 960. }
+            );
+        }
+        fs::remove_file(&flag).unwrap();
+        fs::create_dir(&flag).unwrap();
+        assert_eq!(locate(), Err(Problem::Flag));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn external_image_and_home_fallback() {
+        let t = Temp::new();
+        let image = t.0.join("outer/editor.AppImage");
+        fs::create_dir(t.0.join("outer")).unwrap();
+        fs::write(&image, []).unwrap();
+        fs::write(t.0.join("portable.flag"), []).unwrap();
+        let find = |xdg: Option<PathBuf>| {
+            store::location(Some(t.0.join("editor")), |k| match k {
+                "APPIMAGE" => Some(image.clone()),
+                "HOME" | "APPDIR" => Some(t.0.clone()),
+                "XDG_CONFIG_HOME" => xdg.clone(),
+                _ => None,
+            })
+        };
+        for x in [None, Some("".into()), Some("relative".into())] {
+            assert_eq!(find(x).unwrap().1, t.0.join(".config/bineditor-tool"));
+        }
+        fs::write(t.0.join("outer/portable.flag"), []).unwrap();
+        assert_eq!(find(None).unwrap().1, t.0.join("outer/config"));
+        fs::remove_file(&image).unwrap();
+        assert_eq!(find(None), Err(Problem::Location));
+    }
+    #[test]
+    fn backup_recovery_and_field_validation() {
+        let t = Temp::new();
+        let main = t.0.join("state.json");
+        let bak = t.0.join("state.json.bak");
+        let load = || Store::load(t.0.clone());
+        let mut a = State {
+            width: 960.,
+            height: 580.,
+            pos: Some([-1100, 32]),
+            ..Default::default()
+        };
+        let mut store = load().0.unwrap();
+        store.save(&a).unwrap();
+        let bytes = fs::read(&main).unwrap();
+        a.width = 1120.;
+        store.save(&a).unwrap();
+        assert_eq!(load().1, a);
+        assert_eq!(fs::read(&bak).unwrap(), bytes);
+        for key in ["width", "inspector_width", "open_dir", "maximized"] {
+            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            v[key] = serde_json::json!([]);
+            fs::write(&main, v.to_string()).unwrap();
+            let (s, state, msg) = load();
+            assert!(msg.is_some());
+            assert_eq!(state.width, if key == "width" { 1060. } else { 960. });
+            assert_eq!(
+                (state.height, state.pos, state.maximized),
+                (580., a.pos, false)
+            );
+            s.unwrap().save(&a).unwrap();
+            assert_eq!(fs::read(&bak).unwrap(), bytes);
+        }
+        fs::remove_file(&main).unwrap();
+        assert_eq!(load().1.width, 960.);
+        for expected in [960., 1060., 1060.] {
+            fs::write(&main, b"broken").unwrap();
+            let (s, state, msg) = load();
+            assert_eq!(state.width, expected);
+            assert!(msg.is_some());
+            let mut s = s.unwrap();
+            s.fault = Some(Problem::Preserve);
+            assert_eq!(s.save(&a), Err(Problem::Preserve));
+            assert_eq!(fs::read(&main).unwrap(), b"broken");
+            s.fault = None;
+            s.save(&a).unwrap();
+            assert!(t.0.read_dir().unwrap().flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.damaged-")
+                    && fs::read(e.path()).unwrap() == b"broken"
+            }));
+            if bak.exists() {
+                fs::remove_file(&bak).unwrap();
+            } else {
+                fs::write(&bak, b"bad").unwrap();
+            }
+        }
+    }
+    #[test]
+    fn preserve_newer_external_and_linked_files() {
+        let t = Temp::new();
+        let main = t.0.join("state.json");
+        let bak = t.0.join("state.json.bak");
+        let load = || Store::load(t.0.clone()).0;
+        let a = State::default();
+        let mut s = load().unwrap();
+        fs::write(&main, b"external").unwrap();
+        assert_eq!(s.save(&a), Err(Problem::Changed));
+        let newer = br#"{"schema_version":2,"unknown":true}"#;
+        for p in [&main, &bak] {
+            fs::write(p, newer).unwrap();
+            assert_eq!(s.save(&a), Err(Problem::Newer));
+            assert!(load().is_none());
+            assert_eq!(fs::read(p).unwrap(), newer);
+            fs::remove_file(p).unwrap();
+        }
+        fs::create_dir(&main).unwrap();
+        assert!(load().is_none());
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&main).unwrap();
+            fs::write(&bak, b"KEEP").unwrap();
+            std::os::unix::fs::symlink(&bak, &main).unwrap();
+            assert!(load().is_none());
+            assert_eq!(fs::read(&bak).unwrap(), b"KEEP");
+        }
+    }
+    #[test]
+    fn failed_publication_keeps_valid_files_and_retries() {
+        use Problem::*;
+        for fault in [Write, Access, Sync, Backup, Replace] {
+            let t = Temp::new();
+            let mut s = Store::load(t.0.clone()).0.unwrap();
+            let mut a = State::default();
+            s.save(&a).unwrap();
+            a.width = 940.;
+            s.save(&a).unwrap();
+            let path = t.0.join("state.json");
+            let old = fs::read(&path).unwrap();
+            s.fault = Some(fault);
+            a.width = 1120.;
+            assert_eq!(s.save(&a), Err(fault));
+            assert_eq!(fs::read(&path).unwrap(), old);
+            assert_eq!(t.0.read_dir().unwrap().count(), 2);
+            assert!(Store::load(t.0.clone()).0.is_some());
+            s.fault = None;
+            s.save(&a).unwrap();
+            assert_eq!(fs::read(t.0.join("state.json.bak")).unwrap(), old);
+            assert_eq!(Store::load(t.0.clone()).1, a);
+        }
+    }
+    #[test]
+    fn latest_layout_survives_older_reply_and_exit() {
+        let t = Temp::new();
+        let mut l = Layout {
+            store: Store::load(t.0.clone()).0,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for x in [920., 940., 960.] {
+            l.state.width = x;
+            l.tick(&ctx, false);
+            assert!(l.writer.is_none());
+        }
+        l.due = Some(Instant::now());
+        l.tick(&ctx, false);
+        assert!(l.writer.is_some());
+        l.state.width = 1120.;
+        let until = Instant::now() + Duration::from_secs(10);
+        while !l.closing {
+            l.finish(&ctx, Lang::En);
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(Store::load(t.0.clone()).1.width, 1120.);
+        let b: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.0.join("state.json.bak")).unwrap()).unwrap();
+        assert_eq!(b["width"], 960.);
+    }
+    #[test]
+    fn state_targets_are_reserved_only_in_the_selected_root() {
+        let t = Temp::new();
+        for name in ["state.json", "state.json.bak"] {
+            assert!(reserved(Some(&t.0), &t.0.join(name)));
+            assert!(!reserved(Some(&t.0), &t.0.join("other").join(name)));
+        }
+    }
+    #[test]
+    fn removed_monitor_and_scaled_screen() {
+        let mut s = State {
+            pos: Some([-1200, 80]),
+            width: 920.,
+            height: 580.,
+            ..Default::default()
+        };
+        fit(
+            &mut s,
+            &[([0, 0], [1920, 1080], 1.), ([-1600, 0], [1600, 900], 1.)],
+        );
+        assert_eq!(s.pos, Some([-1200, 80]));
+        for scale in [1.25, 1.5, 2.] {
+            fit(&mut s, &[([0, 0], [1280, 900], scale)]);
+            assert_eq!(s.pos.unwrap()[0], 0);
+            assert!(s.width * scale <= 1280. && s.height * scale <= 900.);
+        }
+    }
+}
+
+#[cfg(test)]
+mod restoration_tests {
+    use super::*;
+    use crate::workspace::tests::Temp;
+    use std::fs;
+
+    #[test]
+    fn restore_normal_geometry_before_requested_maximization() {
+        use RestoreAction::*;
+        for want in [false, true] {
+            let mut r = Restore::Start;
+            let start = Instant::now();
+            let mut step = |ms, max| r.advance(start + Duration::from_millis(ms), max, want);
+            assert_eq!(step(0, false), Some(Wait));
+            assert_eq!(step(200, true), Some(Normalize));
+            assert_eq!(step(401, true), Some(Wait));
+            assert_eq!(step(450, false), Some(Place));
+            assert_eq!(step(500, false), Some(Wait));
+            assert_eq!(step(660, false), want.then_some(Maximize));
+            assert_eq!(step(680, want), None);
+            assert_eq!(step(1800, false), None);
+        }
+    }
+
+    #[test]
+    fn version_precedes_payload_and_bad_fields_stay_local() {
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        for value in ["1e400", &deep] {
+            let future = format!(r#"{{"next":{value},"schema_version":2}}"#);
+            for name in ["state.json", "state.json.bak"] {
+                let t = Temp::new();
+                let target = t.0.join(name);
+                let mut waiting = Layout::isolated(t.0.clone());
+                let ctx = egui::Context::default();
+                waiting.state.width = 920.;
+                waiting.tick(&ctx, false);
+                fs::write(&target, &future).unwrap();
+                let mut loaded = Layout::isolated(t.0.clone());
+                assert!(loaded.locked());
+                for l in [&mut loaded, &mut waiting] {
+                    l.reset(&ctx);
+                    l.state.inspector = true;
+                    l.tick(&ctx, true);
+                    let limit = Instant::now() + Duration::from_secs(5);
+                    while l.writer.is_some() {
+                        assert!(Instant::now() < limit);
+                        l.tick(&ctx, true);
+                        std::thread::yield_now();
+                    }
+                    assert!(l.locked());
+                    assert_eq!(fs::read_to_string(&target).unwrap(), future);
+                    assert_eq!(fs::read_dir(&t.0).unwrap().count(), 1);
+                }
+            }
+            let t = Temp::new();
+            let backup = t.0.join("state.json.bak");
+            let good = br#"{"schema_version":1,"width":920,"height":580,"inspector":false}"#;
+            fs::write(&backup, good).unwrap();
+            fs::write(
+                t.0.join("state.json"),
+                format!(r#"{{"schema_version":1,"width":{value},"height":680,"inspector":true}}"#),
+            )
+            .unwrap();
+            let (store, mut state, warning) = Store::load(t.0.clone());
+            assert!(warning.is_some());
+            assert_eq!(
+                (state.width, state.height, state.inspector),
+                (1060., 680., true)
+            );
+            state.width = 930.;
+            store.unwrap().save(&state).unwrap();
+            assert_eq!(fs::read(backup).unwrap(), good);
+        }
+    }
+}

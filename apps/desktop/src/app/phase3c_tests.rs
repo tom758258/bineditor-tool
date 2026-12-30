@@ -381,7 +381,7 @@ fn phase3c_empty_readonly_invalid_and_noop_keep_history() {
     h.app.focus_grid = true;
     h.frame(vec![]);
     phase3b_data(&h, &[0, 0, 0]);
-    assert_eq!(std::fs::read(h.temp.0.join("empty.bin")).unwrap(), []);
+    assert_eq!(std::fs::read(h.temp.0.join("empty.bin")).unwrap(), [0u8;0]);
 }
 
 #[test]

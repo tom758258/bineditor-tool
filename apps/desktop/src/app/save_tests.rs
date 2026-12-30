@@ -60,11 +60,14 @@ fn save_frames_copy_protected_and_original() {
     h.click("Confirm this version");
     settle_save(&mut h);
     assert_eq!(h.tab().path.as_ref(), Some(&dst));
+    assert_eq!(h.app.ws.dirs[1].as_ref(), Some(&h.temp.0));
+    h.app.ws.dirs[1] = None;
     assert_eq!(std::fs::read(&dst).unwrap(), [3, 2]);
     assert!(h.app.ws.overwrite(1, 5, 1));
     h.key(Key::S, EditUi::ctrl(), None);
     settle_save(&mut h);
     assert_eq!(std::fs::read(&dst).unwrap(), [3, 5]);
+    assert!(h.app.ws.dirs[1].is_none());
     assert_eq!(std::fs::read(&src).unwrap(), [1, 2]);
 }
 #[test]

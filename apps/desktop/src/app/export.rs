@@ -28,6 +28,7 @@ struct Draft {
     key: Option<Origin>,
     serial: u64,
     dir: Option<PathBuf>,
+    picked: bool,
     name: String,
     hex: bool,
     offset: String,
@@ -40,6 +41,7 @@ impl Draft {
             key,
             serial: operation_id(),
             dir: None,
+            picked: false,
             name: if key.is_none() {
                 "recovered.bin"
             } else if hex {
@@ -209,6 +211,7 @@ impl App {
                         && serial == d.serial
                     {
                         d.dir = Some(dir);
+                        d.picked = true;
                         d.serial = operation_id();
                         self.ws.output.ready = None;
                     }
@@ -628,7 +631,11 @@ impl App {
         }
         if pick {
             self.ws.output.ready = None;
-            self.pick_folder(d.serial, ctx)
+            self.pick_folder(
+                d.serial,
+                ctx,
+                [d.dir.clone(), d.key.and(self.ws.dirs[3].clone()), None],
+            )
         } else if submit
             && !changed
             && !self.ime
@@ -663,13 +670,13 @@ impl App {
         }
         self.export.draft = Some(d)
     }
-    fn pick_folder(&mut self, serial: u64, ctx: &egui::Context) {
+    fn pick_folder(&mut self, serial: u64, ctx: &egui::Context, dir: [Option<PathBuf>; 3]) {
         let l = self.ws.lang;
         let repaint = ctx.clone();
         match thread::Builder::new()
             .name("output-folder".into())
             .spawn(move || {
-                let result = rfd::FileDialog::new()
+                let result = crate::layout::picker(dir)
                     .set_title(l.text("選擇資料夾", "Choose folder"))
                     .pick_folder();
                 repaint.request_repaint();

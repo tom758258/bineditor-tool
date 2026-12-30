@@ -1259,16 +1259,19 @@ impl App {
             let panel_max = ((ui.available_height() - min_grid - 8.)
                 .min(ui.available_height() * 0.55))
             .max(60.);
-            egui::Panel::bottom("difference-list")
+            let panel = egui::Panel::bottom(("difference-list", self.layout.epoch))
                 .resizable(true)
                 .min_size(60.)
                 .default_size(
-                    (if ui.available_height() < 350. {
-                        60_f32
-                    } else {
-                        125_f32
-                    })
-                    .min(panel_max),
+                    self.layout
+                        .state
+                        .list
+                        .unwrap_or(if ui.available_height() < 350. {
+                            60_f32
+                        } else {
+                            125_f32
+                        })
+                        .min(panel_max),
                 )
                 .max_size(panel_max)
                 .show(ui, |ui| {
@@ -1363,6 +1366,10 @@ impl App {
                             });
                     }
                 });
+            let height = panel.response.rect.height();
+            if height < panel_max || self.layout.state.list.is_none_or(|h| h <= panel_max) {
+                self.layout.state.list = Some(height.max(60.));
+            }
         }
         // Controls above the grid may have selected a different side in
         // this frame. Their transition also retires an older grid press.

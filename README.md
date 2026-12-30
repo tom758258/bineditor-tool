@@ -39,9 +39,25 @@ The example uses nine bytes without a newline. MODBUS displays the numeric value
 
 Esc or closing the window hides it. Use the status bar to withdraw a waiting calculation or cancel a running one. Wait for it to stop before changing parameters. Return to the source tab to review its result. A memory document uses the current tab contents even if the disk file changed. If a paged source fails verification, check it again or reload it.
 
+## Personal and portable modes
+
+**View** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
+
+| Mode | State file |
+| --- | --- |
+| Windows personal | `%APPDATA%\bineditor-tool\state.json` |
+| Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
+| Portable | `config/state.json` beside the executable or external image |
+
+**View → Reset window layout** restores the normal window (1060 × 640 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
+
+Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
+
+Changes are combined after about one second and flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state. Neither choice repeats a document save.
+
 ## Data inspector and C arrays
 
-Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed and defaults to little endian. Byte order affects interpretation only. Tabs share these settings for the session.
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
 
 Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
 
@@ -247,8 +263,8 @@ Use **File → Export selection** (Ctrl+E) on regular, read-only or comparison t
 
 ## Limitations
 
-Grid cut, persistent settings,
-help and packaging are unavailable. Tabs and settings do not persist between sessions. Native dialog behavior depends on the
+Grid cut, persistent preferences,
+help and packaging are unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
 platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 
