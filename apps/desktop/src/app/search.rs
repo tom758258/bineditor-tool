@@ -64,6 +64,22 @@ impl App {
             && self.search.replace_open
             && ctx.memory(|m| m.has_focus(self.replacement_id()))
     }
+    pub(super) fn current_search_help_field(&self, id: Id) -> bool {
+        self.search.open
+            && self.ws.active_tab().is_some_and(|t| !t.invalid)
+            && (id == self.search_id() || (self.search.replace_open && id == self.replacement_id()))
+    }
+    pub(super) fn restore_search_help_field(&mut self, id: Id) {
+        if !self.current_search_help_field(id) {
+            return;
+        }
+        self.focus_grid = false;
+        if id == self.search_id() {
+            self.search.focus = true;
+        } else {
+            self.search.replace_focus = true;
+        }
+    }
     pub(super) fn open_replace(&mut self) {
         self.sync_replace_tab();
         if self.ws.edit_target().is_none() {
@@ -104,6 +120,7 @@ impl App {
         }
     }
     pub(super) fn open_search(&mut self) {
+        self.help.clear_surface();
         self.sync_replace_tab();
         if self.ws.active_tab().is_some_and(|t| !t.invalid) {
             if !self.search.open {

@@ -35,6 +35,14 @@ impl App {
     }
 
     pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
+        self.help.see_surface(
+            help::Surface::Inspector,
+            self.ws.active,
+            self.ws.tab_revision(),
+            ui.ctx(),
+            (ui.max_rect().intersect(ui.clip_rect()), ui.layer_id()),
+            ui.is_enabled(),
+        );
         let l = self.ws.lang;
         ui.horizontal_wrapped(|ui| {
             ui.heading(title(l));

@@ -698,8 +698,16 @@ impl App {
             Command::CompareList => {
                 let c = self.ws.comparison.as_mut().unwrap();
                 c.list_open = !c.list_open;
+                if c.list_open {
+                    self.help.claim_surface(
+                        help::Surface::Differences,
+                        self.ws.active,
+                        self.ws.tab_revision(),
+                    );
+                }
             }
             Command::Find => {
+                self.help.clear_surface();
                 self.comparison_ui.search_open = true;
                 self.comparison_ui.search_focus = true;
             }
@@ -791,12 +799,17 @@ impl App {
         let _ = lang;
         true
     }
-    pub(super) fn restore_comparison_help_field(&mut self, id: Id) {
-        if self.comparison_ui.search_open
+    pub(super) fn current_comparison_help_field(&self, id: Id) -> bool {
+        self.comparison_ui.search_open
+            && self.ws.comparison_active()
+            && self.ws.compare_valid()
             && self.ws.comparison().is_some_and(|c| {
                 id == Id::unique(("compare-pattern", c.page_id, c.view.side, c.revision()))
             })
-        {
+    }
+    pub(super) fn restore_comparison_help_field(&mut self, id: Id) {
+        if self.current_comparison_help_field(id) {
+            self.focus_grid = false;
             self.comparison_ui.search_focus = true;
         }
     }
@@ -1436,6 +1449,14 @@ impl App {
                         .clicked()
                     {
                         self.comparison_ui.dock_choice = choice;
+                        self.help.claim_surface(
+                            match choice {
+                                Aux::Inspector => help::Surface::Inspector,
+                                Aux::Differences => help::Surface::Differences,
+                            },
+                            self.ws.active,
+                            epoch,
+                        );
                     }
                 }
             });
@@ -1457,6 +1478,14 @@ impl App {
         let row_height = measure.row;
         if let Some(mut body) = list_ui {
             let ui = &mut body;
+            self.help.see_surface(
+                help::Surface::Differences,
+                self.ws.active,
+                epoch,
+                &ctx,
+                (ui.max_rect().intersect(ui.clip_rect()), ui.layer_id()),
+                layout_interactive,
+            );
             let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
             let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
             let list_title = |ui: &mut egui::Ui| {

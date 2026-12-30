@@ -2180,6 +2180,11 @@ impl App {
                         .clicked()
                     {
                         self.show_checksum = true;
+                        self.help.claim_surface(
+                            help::Surface::Checksum,
+                            self.ws.active,
+                            self.ws.tab_revision(),
+                        );
                         ui.close();
                     }
                     if self.ws.comparison_active() {
@@ -2240,6 +2245,13 @@ impl App {
                         !self.help.active,
                         egui::Checkbox::new(&mut self.inspecting, inspection::title(lang)),
                     );
+                    if inspector.changed() && self.inspecting {
+                        self.help.claim_surface(
+                            help::Surface::Inspector,
+                            self.ws.active,
+                            self.ws.tab_revision(),
+                        );
+                    }
                     let inspector = if self.inspecting
                         && comparing
                         && self
@@ -4061,14 +4073,58 @@ impl App {
                 }
             });
     }
+    fn reconcile_polled_page(
+        &mut self,
+        active_before: Option<DocumentId>,
+        version_before: Option<(u64, u64)>,
+        ctx: &egui::Context,
+    ) {
+        self.collect_edit_completion();
+        if self.help.close_all
+            && !self.ws.closing()
+            && self.ws.close_prompt.is_none()
+            && self.ws.discard_prompt.is_none()
+        {
+            if self.ws.tabs.is_empty() && self.ws.comparison().is_none() {
+                self.close_manual(ctx);
+            }
+            self.help.close_all = false;
+        }
+        if active_before != self.ws.active {
+            self.help.clear_surface();
+            if self.ws.active.is_some() {
+                self.help.active = false;
+            }
+            if self.preferences.draft.is_some() {
+                self.settings_focus = None;
+            }
+            self.focus_grid = self.preferences.draft.is_none();
+            self.grid.reset();
+        } else if version_before
+            != self
+                .ws
+                .active_tab()
+                .map(|t| (t.identity(), t.content_version()))
+        {
+            // Retire stale hit/drag state without breaking a legitimate
+            // typing group that Workspace just committed asynchronously.
+            self.grid.reset();
+            self.grid.broke_edit = false;
+        }
+    }
     fn foreground_help_frame(&mut self, ctx: &egui::Context) {
         self.dropped_files(ctx, true);
         self.draw_help_front(ctx);
+        let active_before = self.ws.active;
+        let version_before = self
+            .ws
+            .active_tab()
+            .map(|t| (t.identity(), t.content_version()));
         self.ws.poll(ctx);
         self.poll_picker(ctx);
         self.collect_recent(ctx);
         self.sync_replace_tab();
-        self.collect_edit_completion();
+        self.reconcile_polled_page(active_before, version_before, ctx);
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
@@ -4297,6 +4353,23 @@ impl App {
                 return;
             }
         }
+        // Actual input elsewhere retires the previous auxiliary owner.
+        // Idle frames preserve the visible owner, even across work completion.
+        let document_key = (ctx.memory(|m| {
+            m.focused().is_some_and(|id| {
+                id == grid::grid_id()
+                    || id == crate::compare_grid::grid_id(0)
+                    || id == crate::compare_grid::grid_id(1)
+            })
+        }) || self.owns_search(&ctx)
+            || self.compare_search_has_focus(&ctx))
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e,egui::Event::Key{key,pressed:true,..} if *key!=Key::F1))
+            });
+        self.help
+            .start_surface_frame(ctx.input(|i| i.pointer.any_pressed()) || document_key);
         // The context popup is rendered beside an already-painted grid.
         // Commit its selection command before drawing the following frame,
         // keeping the selection highlights and status on the same snapshot.
@@ -4752,37 +4825,8 @@ impl App {
             }
             ctx.request_repaint();
         }
-        self.collect_edit_completion();
-        if self.help.close_all
-            && !self.ws.closing()
-            && self.ws.close_prompt.is_none()
-            && self.ws.discard_prompt.is_none()
-        {
-            if self.ws.tabs.is_empty() && self.ws.comparison().is_none() {
-                self.close_manual(&ctx);
-            }
-            self.help.close_all = false;
-        }
-        if active_before != self.ws.active {
-            if self.ws.active.is_some() {
-                self.help.active = false;
-            }
-            if self.preferences.draft.is_some() {
-                self.settings_focus = None;
-            }
-            self.focus_grid = self.preferences.draft.is_none();
-            self.grid.reset();
-        } else if version_before
-            != self
-                .ws
-                .active_tab()
-                .map(|t| (t.identity(), t.content_version()))
-        {
-            // Retire stale hit/drag state without breaking a legitimate
-            // typing group that Workspace just committed asynchronously.
-            self.grid.reset();
-            self.grid.broke_edit = false;
-        }
+        self.reconcile_polled_page(active_before, version_before, &ctx);
+        self.help.finish_surface_frame();
         // Keys run before the next grid draw. Return focus now, after routing
         // menu input and adopting any worker result, without displacing a widget.
         if view_selected
@@ -6748,6 +6792,318 @@ mod tests {
         assert_eq!(h.app.ws.active, Some(a));
         assert_eq!(h.app.ws.active_tab().unwrap().content_version(), before);
         assert!(!h.app.ws.active_tab().unwrap().modified());
+    }
+    #[test]
+    fn help_new_dialog_same_frame_enter_escape_and_return() {
+        let mut h = EditUi::new();
+        let a = h.open("new-dialog-source.bin", &[0x12, 0x34], false);
+        let before = h.tab().content_version();
+        h.key(Key::N, EditUi::ctrl(), None);
+        assert!(h.app.new_dialog.is_some());
+        h.frame(vec![
+            comparison_gesture_key(Key::F1, Modifiers::NONE, true),
+            comparison_gesture_key(Key::Enter, Modifiers::NONE, true),
+            comparison_gesture_key(Key::F1, Modifiers::NONE, false),
+            comparison_gesture_key(Key::Enter, Modifiers::NONE, false),
+        ]);
+        assert!(h.app.help.front_open());
+        assert!(h.app.new_dialog.is_some());
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.frame(vec![
+            comparison_gesture_key(Key::Escape, Modifiers::NONE, true),
+            comparison_gesture_key(Key::Enter, Modifiers::NONE, true),
+            comparison_gesture_key(Key::Escape, Modifiers::NONE, false),
+            comparison_gesture_key(Key::Enter, Modifiers::NONE, false),
+        ]);
+        assert!(!h.app.help.front_open());
+        assert!(h.app.new_dialog.is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.new_dialog.is_none());
+        assert_eq!(h.app.ws.active, Some(a));
+        assert_eq!(h.tab().content_version(), before);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("new-dialog-source.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+    }
+    #[test]
+    fn help_checksum_fixed_range_and_result_round_trip() {
+        let mut h = EditUi::new();
+        h.open("crc-source.bin", b"123456789", false);
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose_selection(
+                Selection {
+                    anchor: 0,
+                    cursor: 8,
+                },
+                1,
+            );
+        h.frame(vec![]);
+        h.click("Tools");
+        h.click("CRC / Checksum");
+        h.click("Fixed selection");
+        h.click("CRC-16/MODBUS");
+        h.click("Calculate");
+        wait_for_source_data(&mut h, |h| h.tab().calculator.result.is_some());
+        assert_eq!(h.tab().calculator.text().as_deref(), Some("0x4B37"));
+        let before = h.tab().checksum_range();
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open(), "calculator owns F1");
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(h.app.show_checksum);
+        assert_eq!(h.tab().checksum_range(), before);
+        assert_eq!(h.tab().calculator.text().as_deref(), Some("0x4B37"));
+        h.click("Copy result");
+        wait_for_source_data(&mut h, |h| !h.app.ws.field_clipboard_busy());
+        assert_eq!(h.app.ws.clipboard_text().as_deref(), Some("0x4B37"));
+        assert_eq!(
+            std::fs::read(h.temp.0.join("crc-source.bin")).unwrap(),
+            b"123456789"
+        );
+    }
+    #[test]
+    fn help_error_collected_while_open_and_original_owner_changed() {
+        let (mut h, _, _) = comparison_gesture_pair(3);
+        h.click("B");
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("35 4".into())]);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.app.ws.record_failure("synthetic late failure".into());
+        let out = h.frame(vec![]);
+        assert!(find_text(&out, "synthetic late failure").is_some());
+        assert!(h.app.ws.failure.is_some());
+        let a = h.app.ws.tabs[0].id;
+        h.app.ws.switch(a);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert_eq!(h.app.ws.active, Some(a));
+        assert!(h.app.ws.failure.is_some());
+        assert!(!h.app.ws.comparison_active());
+        assert!(!h.app.help.front_open());
+    }
+    #[test]
+    fn help_manual_f1_ignores_prior_checksum_tool() {
+        let mut h = EditUi::new();
+        h.open("crc.bin", b"123456789", false);
+        h.click("Tools");
+        h.click("CRC / Checksum");
+        h.frame(vec![]);
+        assert!(h.app.show_checksum);
+        h.click("Help");
+        h.click("User manual (F1)");
+        assert!(h.app.help.active && !h.app.help.front_open());
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("crc".into())]);
+        assert!(h.ctx.memory(|m| m.has_focus(Id::unique("manual-query"))));
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(
+            h.app.help.active && !h.app.help.front_open(),
+            "F1 in manual must stay at its position, not open hidden checksum context"
+        );
+    }
+
+    #[test]
+    fn help_open_finishes_behind_about_without_mixed_active_page() {
+        let mut h = EditUi::new();
+        h.open("original.bin", &[1, 2], false);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.active && h.app.ws.active.is_none());
+        let p = h.temp.0.join("incoming.bin");
+        std::fs::write(&p, [3, 4]).unwrap();
+        h.app
+            .ws
+            .launch_open(OpenRequest::new(p, OpenOptions::default()), &h.ctx);
+        h.app.open_about(&h.ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.app.ws.opening() {
+            h.frame(vec![]);
+            assert!(std::time::Instant::now() < deadline);
+        }
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open());
+        assert!(!h.app.help.active && h.app.help.open);
+        assert_eq!(h.tab().name().get(Lang::En), "incoming.bin");
+        assert_eq!(h.tab().cell(0), Cell::Data(3));
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert!(h.app.help.active && h.app.ws.active.is_none());
+    }
+
+    #[test]
+    fn help_manual_close_after_prior_source_closed_and_dirty_cancel() {
+        let mut h = EditUi::new();
+        let a = h.open("dirty.bin", &[0, 1], false);
+        h.click("00");
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert!(h.tab().modified());
+        let b = h.open("clean.bin", &[2, 3], false);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.active && h.app.ws.active.is_none());
+        h.app.execute(Command::Close(Close::Page(b)), &h.ctx);
+        h.frame(vec![]);
+        assert!(h.app.help.open && h.app.help.active);
+        assert!(h.app.ws.tabs.iter().all(|t| t.id != b));
+        h.app.execute(Command::Close(Close::All), &h.ctx);
+        h.frame(vec![]);
+        h.click("Cancel");
+        assert!(h.app.help.active && h.app.help.open);
+        assert!(h.app.ws.tabs.iter().any(|t| t.id == a && t.modified()));
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert_eq!(h.app.ws.active, Some(a));
+        assert!(!h.app.help.open);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+        assert_eq!(std::fs::read(h.temp.0.join("dirty.bin")).unwrap(), [0, 1]);
+    }
+
+    #[test]
+    fn help_ordinary_search_caret_and_foreground_write_guard() {
+        let mut h = EditUi::new();
+        let a = h.open("search.bin", &[0x12, 0x34, 0x56], false);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("12 3".into())]);
+        assert_eq!(h.tab().search.text, "12 3");
+        h.key(Key::Home, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.click("Read full chapter");
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("FF".into())]);
+        h.key(Key::S, EditUi::ctrl(), None);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("A".into())]);
+        assert_eq!(h.tab().search.text, "1A2 3");
+        h.key(Key::Home, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::ArrowLeft, Modifiers::SHIFT, None);
+        let id = h.app.search_id();
+        let old = egui::TextEdit::load_state(&h.ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_ne!(old.primary.index, old.secondary.index);
+        h.key(Key::F1, Modifiers::NONE, None);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        let resumed = egui::TextEdit::load_state(&h.ctx, id)
+            .unwrap()
+            .cursor
+            .char_range()
+            .unwrap();
+        assert_eq!(resumed, old);
+        h.frame(vec![egui::Event::Text("B".into())]);
+        assert_eq!(h.tab().search.text, "1B2 3");
+        assert_eq!(h.app.ws.active, Some(a));
+        assert!(!h.tab().modified());
+        assert_eq!(
+            std::fs::read(h.temp.0.join("search.bin")).unwrap(),
+            [0x12, 0x34, 0x56]
+        );
+    }
+
+    #[test]
+    fn help_readonly_inspector_context() {
+        let mut h = EditUi::new();
+        h.open("read-only.bin", &[0x12, 0x34, 0x56, 0x78], true);
+        h.click("View");
+        h.click("Data inspector");
+        h.click("Big endian");
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(
+            h.app.help.front_open(),
+            "read-only inspector should be contextual"
+        );
+        assert!(find_text(&h.frame(vec![]), "Data inspector and C arrays").is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.click("12");
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(
+            h.app.help.active && !h.app.help.front_open(),
+            "grid selection supersedes auxiliary owner"
+        );
+    }
+    #[test]
+    fn help_difference_list_context_and_return() {
+        let (mut h, _, _) = comparison_gesture_pair(3);
+        if !h.app.ws.comparison().unwrap().list_open {
+            h.click("Difference list");
+        }
+        h.frame(vec![]);
+        h.click("1   0x0 – 0x0   1 B");
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(
+            h.app.help.front_open(),
+            "difference list interaction should retain contextual comparison owner"
+        );
+        assert!(h.app.ws.comparison_active());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.ws.comparison_active());
+    }
+    #[test]
+    fn help_replacement_caret_and_return() {
+        let mut h = EditUi::new();
+        h.open("replace.bin", &[0x12, 0x34], false);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("12".into())]);
+        h.key(Key::H, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("A0".into())]);
+        assert!(h.app.owns_replacement(&h.ctx));
+        h.key(Key::Home, Modifiers::NONE, None);
+        h.key(Key::ArrowRight, Modifiers::NONE, None);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.click("Read full chapter");
+        h.frame(vec![]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(
+            h.app.owns_replacement(&h.ctx),
+            "replacement actual focus wasn't restored"
+        );
+        h.frame(vec![egui::Event::Text("B".into())]);
+        assert_eq!(h.app.search.replacement, "AB0");
+        assert!(!h.tab().modified());
+    }
+    #[test]
+    fn help_settings_draft_survives_context() {
+        let mut h = EditUi::new();
+        h.open("settings.bin", &[1, 2], false);
+        h.key(Key::Comma, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        h.click("File defaults");
+        let prior = h.app.preferences.draft.clone();
+        assert!(prior.is_some());
+        assert_eq!(h.app.layout.state.settings_category, 3);
+        h.key(Key::F1, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(h.app.help.front_open());
+        assert!(find_text(&h.frame(vec![]), "File defaults").is_some());
+        h.click("Read full chapter");
+        h.frame(vec![]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open());
+        assert_eq!(h.app.layout.state.settings_category, 3);
+        assert_eq!(h.app.preferences.draft, prior);
+        assert!(!h.tab().modified());
     }
     #[test]
     fn actual_comparison_side_copy_and_search_priority() {

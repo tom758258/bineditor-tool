@@ -608,12 +608,37 @@ struct Front {
     kind: FrontKind,
     focus: Option<Id>,
     cursor: Option<egui::text::CCursorRange>,
+    field: Option<Id>,
     owner: Option<DocumentId>,
     revision: u64,
     content: Option<(u64, u64)>,
     compare: Option<(usize, u64)>,
     reader: Reader,
     expanded: bool,
+}
+/// Non-modal auxiliary surfaces whose controls may leave focus on the
+/// grid. A surface owns contextual Help only after actual interaction and
+/// while painted on the current page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Surface {
+    Checksum,
+    Inspector,
+    Differences,
+}
+impl Surface {
+    fn topic(self) -> &'static str {
+        match self {
+            Self::Checksum => "checksum",
+            Self::Inspector => "inspector",
+            Self::Differences => "compare",
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceOwner {
+    surface: Surface,
+    page: Option<DocumentId>,
+    revision: u64,
 }
 #[derive(Default)]
 pub(super) struct Help {
@@ -622,6 +647,8 @@ pub(super) struct Help {
     previous: Option<DocumentId>,
     pub close_all: bool,
     settings_location: Option<(Lang, Location)>,
+    surface: Option<SurfaceOwner>,
+    surface_seen: bool,
     reader: Reader,
     front: Option<Front>,
     restore: Option<Front>,
@@ -630,6 +657,77 @@ pub(super) struct Help {
 impl Help {
     pub fn front_open(&self) -> bool {
         self.front.is_some()
+    }
+    pub(super) fn clear_surface(&mut self) {
+        self.surface = None;
+        self.surface_seen = false;
+    }
+    pub(super) fn start_surface_frame(&mut self, clear: bool) {
+        if clear {
+            self.clear_surface();
+        }
+        self.surface_seen = false;
+    }
+    pub(super) fn finish_surface_frame(&mut self) {
+        if !self.surface_seen {
+            self.clear_surface();
+        }
+    }
+    pub(super) fn claim_surface(
+        &mut self,
+        surface: Surface,
+        page: Option<DocumentId>,
+        revision: u64,
+    ) {
+        if self.active || page.is_none() {
+            return;
+        }
+        self.surface = Some(SurfaceOwner {
+            surface,
+            page,
+            revision,
+        });
+        // A command requests a surface; its actual paint confirms visibility.
+        self.surface_seen = false;
+    }
+    pub(super) fn see_surface(
+        &mut self,
+        surface: Surface,
+        page: Option<DocumentId>,
+        revision: u64,
+        ctx: &egui::Context,
+        region: (egui::Rect, egui::LayerId),
+        interactive: bool,
+    ) {
+        if self.active || page.is_none() || !interactive {
+            return;
+        }
+        let owner = SurfaceOwner {
+            surface,
+            page,
+            revision,
+        };
+        if self.surface == Some(owner) {
+            self.surface_seen = true;
+        }
+        let (rect, layer) = region;
+        let clicked = ctx.input(|i| {
+            i.pointer
+                .any_pressed()
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        if clicked.is_some_and(|pos| rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer)) {
+            self.surface = Some(owner);
+            self.surface_seen = true;
+        }
+    }
+    fn current_surface(&self, page: Option<DocumentId>, revision: u64) -> Option<Surface> {
+        self.surface
+            .filter(|o| {
+                o.page == page && o.revision == revision && self.surface_seen && !self.active
+            })
+            .map(|o| o.surface)
     }
     pub fn dismiss_for_exit(&mut self, ctx: &egui::Context) {
         self.front = None;
@@ -643,6 +741,7 @@ impl App {
     pub(super) fn open_manual(&mut self, ctx: &egui::Context, target: Option<&str>) {
         if !self.help.active {
             self.help.previous = self.ws.active;
+            self.help.clear_surface();
             self.ws.supersede_copy();
             self.ws.depart_to_manual();
             self.cancel_edit();
@@ -679,6 +778,7 @@ impl App {
     }
     pub(super) fn select_help_page(&mut self, id: DocumentId) {
         let was_help = std::mem::take(&mut self.help.active);
+        self.help.clear_surface();
         if self.ws.comparison().is_some_and(|c| c.page_id == id) {
             if was_help {
                 self.ws.resume_comparison_from_manual();
@@ -721,14 +821,35 @@ impl App {
             self.open_manual(ctx, None);
         }
     }
+    fn active_help_surface(&self) -> Option<Surface> {
+        self.help
+            .current_surface(self.ws.active, self.ws.tab_revision())
+            .filter(|surface| match surface {
+                Surface::Checksum => self.show_checksum && self.ws.active_tab().is_some(),
+                Surface::Inspector => self.inspecting,
+                Surface::Differences => {
+                    self.ws.comparison_active() && self.ws.comparison().is_some_and(|c| c.list_open)
+                }
+            })
+    }
     fn front_snapshot(&self, kind: FrontKind, ctx: &egui::Context) -> Front {
+        let surface = self.active_help_surface();
+        let focus = ctx.memory(|m| m.focused()).filter(|id| {
+            surface.is_none()
+                || (!self.current_search_help_field(*id)
+                    && !self.current_comparison_help_field(*id))
+        });
+        let field = focus.filter(|id| {
+            !self.modal()
+                && (self.current_search_help_field(*id) || self.current_comparison_help_field(*id))
+        });
         Front {
             kind,
-            focus: ctx.memory(|m| m.focused()),
-            cursor: ctx
-                .memory(|m| m.focused())
+            focus,
+            field,
+            cursor: focus
                 .and_then(|id| egui::TextEdit::load_state(ctx, id))
-                .and_then(|s| s.cursor.char_range()),
+                .and_then(|state| state.cursor.char_range()),
             owner: self.ws.active,
             revision: self.ws.tab_revision(),
             content: self
@@ -745,6 +866,9 @@ impl App {
         }
     }
     fn context_topic(&self, ctx: &egui::Context) -> Option<&'static str> {
+        if self.help.active && !self.modal() {
+            return None;
+        }
         if self.preferences.draft.is_some() {
             Some(match self.layout.state.settings_category {
                 1 => "navigate",
@@ -768,12 +892,8 @@ impl App {
             Some("compare")
         } else if self.pending_checksum.is_some() {
             Some("checksum")
-        } else if self.search.pending.is_some() || self.owns_search(ctx) {
-            Some(if self.owns_replacement(ctx) {
-                "replace"
-            } else {
-                "find"
-            })
+        } else if self.search.pending.is_some() {
+            Some("find")
         } else if self.open_options.is_some()
             || self.pending_open.is_some()
             || self.ws.format_prompt.is_some()
@@ -796,18 +916,25 @@ impl App {
             || self.ws.closing()
         {
             Some("history")
-        } else if self.ws.comparison_active() && self.compare_search_has_focus(ctx) {
-            Some("compare-search")
-        } else if self.show_checksum
-            && ctx.memory(|m| m.focused().is_some_and(|id| id != grid::grid_id()))
-        {
-            Some("checksum")
         } else if self.modal() {
             Some("busy")
+        } else if self.help.active {
+            None
+        } else if let Some(surface) = self.active_help_surface() {
+            Some(surface.topic())
+        } else if self.owns_search(ctx) {
+            Some(if self.owns_replacement(ctx) {
+                "replace"
+            } else {
+                "find"
+            })
+        } else if self.ws.comparison_active() && self.compare_search_has_focus(ctx) {
+            Some("compare-search")
         } else {
             None
         }
     }
+
     pub(super) fn open_about(&mut self, ctx: &egui::Context) {
         self.help.front = Some(self.front_snapshot(FrontKind::About, ctx));
         self.ws.supersede_copy();
@@ -828,18 +955,15 @@ impl App {
             && front.revision == now.revision
             && front.content == now.content
             && front.compare == now.compare
-            && match front.kind {
-                FrontKind::Context(topic) => {
-                    self.context_topic(ctx) == Some(topic)
-                        || (matches!(topic, "compare" | "compare-search")
-                            && self.ws.comparison_active()
-                            && self.comparison_ui.search_open
-                            && self.ws.compare_valid())
-                        || (matches!(topic, "find" | "replace")
-                            && self.search.open
-                            && self.ws.active_tab().is_some_and(|t| !t.invalid))
+            && if let Some(id) = front.field {
+                !self.modal()
+                    && (self.current_search_help_field(id)
+                        || self.current_comparison_help_field(id))
+            } else {
+                match front.kind {
+                    FrontKind::Context(topic) => self.context_topic(ctx) == Some(topic),
+                    FrontKind::About => true,
                 }
-                FrontKind::About => true,
             };
         if !valid {
             self.ws.success(msg!(
@@ -856,7 +980,10 @@ impl App {
                 state.store(ctx, id);
             }
             ctx.memory_mut(|m| m.request_focus(id));
-            self.restore_comparison_help_field(id);
+            if front.field == Some(id) {
+                self.restore_search_help_field(id);
+                self.restore_comparison_help_field(id);
+            }
         }
     }
     // Handle F1 before any owner-specific key routing. IME and native pickers
