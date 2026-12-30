@@ -187,6 +187,9 @@ pub(crate) struct Settings {
     pub close_on_success: bool,
     pub reset_confirm: bool,
     pub write_failed: bool,
+    // Unlike a startup warning, a rejected submission must be resolved
+    // explicitly before a main-window close can discard its draft.
+    pub apply_failed: bool,
 }
 impl Settings {
     pub fn load(root: Option<PathBuf>) -> Self {
@@ -205,6 +208,9 @@ impl Settings {
         }
     }
     pub fn open(&mut self) -> &mut Preferences {
+        if self.draft.is_none() {
+            self.apply_failed = false;
+        }
         self.draft.get_or_insert_with(|| self.applied.clone())
     }
     pub fn preview(&self) -> &Preferences {
@@ -212,6 +218,35 @@ impl Settings {
     }
     pub fn busy(&self) -> bool {
         self.worker.is_some()
+    }
+    #[cfg(test)]
+    pub fn result_ready(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+    #[cfg(test)]
+    pub fn hold_result(&mut self, unknown: bool) -> std::sync::mpsc::Sender<()> {
+        let worker = self.worker.take().expect("settings worker");
+        let (release, received) = std::sync::mpsc::channel();
+        self.worker = Some(thread::spawn(move || {
+            let (store, snapshot, result) = worker.join().unwrap();
+            // Preserve the real filesystem operation; hold its result until
+            // after an independently supplied viewport-close frame.
+            let _ = received.recv();
+            (
+                store,
+                snapshot,
+                if unknown {
+                    Err(Problem::Unknown)
+                } else {
+                    result
+                },
+            )
+        }));
+        release
+    }
+    #[cfg(test)]
+    pub fn fail_directory_sync(&mut self, fail: bool) {
+        self.store.as_mut().unwrap().fault = fail.then_some(Problem::Cleanup);
     }
     pub fn cancel(&mut self) {
         if !self.busy() && !self.sync_pending && !self.uncertain {
@@ -229,6 +264,11 @@ impl Settings {
         self.close_on_success = close;
         if self.store.is_some() && !self.sync_pending && !self.once && draft == self.persisted {
             self.applied = draft;
+            if self.apply_failed {
+                self.apply_failed = false;
+                self.error = None;
+                self.write_failed = false;
+            }
             if close {
                 self.draft = None;
             }
@@ -236,6 +276,7 @@ impl Settings {
         }
         let Some(mut store) = self.store.take() else {
             self.write_failed = true;
+            self.apply_failed = true;
             if self.error.is_none() {
                 self.error = Some(msg!("設定無法保存", "Settings cannot be saved"));
             }
@@ -271,6 +312,7 @@ impl Settings {
                         self.persisted = snapshot;
                         self.error = None;
                         self.write_failed = false;
+                        self.apply_failed = false;
                         self.once = false;
                         self.sync_pending = false;
                         if self.close_on_success {
@@ -293,6 +335,7 @@ impl Settings {
                         self.error =
                             Some(msg!(lang, "設定：{}", "Settings: {}", reason(e).get(lang)));
                         self.write_failed = true;
+                        self.apply_failed = true;
                         self.uncertain = e == Problem::Unknown;
                         if matches!(e, Problem::Changed | Problem::Newer | Problem::Unknown) {
                             self.store = None;
@@ -325,6 +368,7 @@ impl Settings {
         if let Some(draft) = self.draft.clone().filter(Preferences::valid) {
             self.applied = draft;
             self.once = true;
+            self.apply_failed = false;
         }
     }
 }

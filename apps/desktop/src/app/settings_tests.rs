@@ -425,3 +425,267 @@ fn data_grid_reflow_keeps_actual_byte_identity() {
         (0..18).collect::<Vec<u8>>()
     );
 }
+
+fn toolbar_point(h: &mut EditUi, label: &str) -> Pos2 {
+    let out = h.frame(vec![]);
+    find_text(&out, label).unwrap_or_else(|| panic!("missing {label}"))
+}
+fn toolbar_pointer(h: &mut EditUi, p: Pos2, pressed: bool) {
+    h.frame(vec![
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+}
+
+#[test]
+fn toolbar_document_actions_reject_stale_press_scope() {
+    let mut h = EditUi::new();
+    let a = h.open("gesture-a.bin", &[0x10, 0x11], false);
+    h.click("10");
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    let b = h.open("gesture-b.bin", &[0x20, 0x21], false);
+    h.click("20");
+    h.typing(Key::B, "b");
+    h.typing(Key::B, "b");
+    // Both have Undo history and a selection; an action accidentally
+    // delivered to B would be effective, not merely disabled.
+    for label in ["Undo", "Find HEX", "Go to", "Repeat", "Overwrite", "1 Byte"] {
+        h.app.ws.switch(a);
+        let pos = toolbar_point(&mut h, label);
+        toolbar_pointer(&mut h, pos, true);
+        h.key(Key::Tab, EditUi::ctrl(), None);
+        assert_eq!(h.tab().id, b, "{label}: actual keyboard tab switch");
+        toolbar_pointer(&mut h, pos, false);
+        h.frame(vec![]);
+        assert_eq!(h.tab().cell(0), Cell::Data(0xbb), "{label}");
+        assert!(!h.app.search.open, "{label}");
+        assert!(h.app.number.is_none(), "{label}");
+        assert!(h.app.pattern_dialog.is_none(), "{label}");
+        assert_eq!(h.tab().mode, EditMode::Overwrite, "{label}");
+        assert_eq!(h.tab().position.unit, AddressUnit::Byte, "{label}");
+        assert!(!egui::Popup::is_any_open(&h.ctx), "{label}");
+    }
+    // A → B → A still invalidates the initial press.
+    h.app.ws.switch(a);
+    let pos = toolbar_point(&mut h, "Undo");
+    toolbar_pointer(&mut h, pos, true);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    assert_eq!(h.tab().id, a);
+    toolbar_pointer(&mut h, pos, false);
+    assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
+    h.click("Undo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0x10));
+    h.app.ws.switch(b);
+    h.frame(vec![]);
+    h.click("Undo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0x20));
+    h.app.ws.switch(a);
+    let pos = toolbar_point(&mut h, "Redo");
+    toolbar_pointer(&mut h, pos, true);
+    h.key(Key::Tab, EditUi::ctrl(), None);
+    toolbar_pointer(&mut h, pos, false);
+    assert_eq!(h.tab().cell(0), Cell::Data(0x20));
+    h.click("Redo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0xbb));
+    h.click("Find HEX");
+    assert!(h.app.search.open);
+}
+
+fn toolbar_hover_hint(h: &mut EditUi, label: &str, expected: &[&str]) {
+    let p = toolbar_point(h, label);
+    h.frame(vec![egui::Event::PointerMoved(p)]);
+    let mut seen = false;
+    for _ in 0..40 {
+        let output = h.frame(vec![]);
+        seen |= status_texts(&output).iter().any(|(text, rect, clip)| {
+            expected.iter().all(|part| text.contains(part)) && clip.expand(0.5).contains_rect(*rect)
+        });
+    }
+    assert!(seen, "{label}: {expected:?}");
+}
+#[test]
+fn toolbar_history_hints_keep_enabled_details_and_draft_intent() {
+    let mut h = EditUi::new();
+    h.open("history-hints.bin", &[0x10, 0x11], false);
+    h.click("10");
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    toolbar_hover_hint(&mut h, "Undo", &["Ctrl+Z", "0x0–0x0", "Undo 1 · Redo 0"]);
+    h.click("11");
+    h.typing(Key::B, "b");
+    // Hover alone keeps the half-byte draft active.
+    toolbar_hover_hint(&mut h, "Undo", &["Ctrl+Z", "Cancel draft", "Undo 1 · Redo 0"]);
+    h.click("Undo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
+    h.click("Undo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0x10));
+    toolbar_hover_hint(&mut h, "Redo", &["Ctrl+Y", "0x0–0x0", "Undo 0 · Redo 1"]);
+    h.click("Redo");
+    assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
+}
+
+fn settings_close_frame(h: &mut EditUi) {
+    h.time += 0.04;
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+        time: Some(h.time),
+        ..Default::default()
+    };
+    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+    let mut out = h.ctx.run_ui(raw, |ui| h.app.frame(ui));
+    out.textures_delta.clear();
+}
+fn settings_wait_uncollected(h: &EditUi) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !h.app.preferences.result_ready() {
+        assert!(h.app.preferences.busy());
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn settings_failed_save_collection_and_close_keep_draft_until_explicit_resolution() {
+    let mut h = EditUi::new();
+    h.open("close-dirty.bin", &[0x10, 0x11], false);
+    h.click("10");
+    h.typing(Key::A, "a");
+    h.typing(Key::A, "a");
+    let root = h.temp.0.join("preferences");
+    std::fs::write(&root, b"block settings directory").unwrap();
+    h.key(Key::Comma, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    settings_click(&mut h, "18");
+    h.click("Apply");
+    settings_wait_uncollected(&h);
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.draft.is_some());
+    assert!(h.app.preferences.error.is_some());
+    assert_eq!(h.app.preferences.preview().interface_size, 18);
+    assert_eq!(h.app.preferences.applied.interface_size, 14);
+    assert!(!h.app.settings_close_requested && !h.app.ws.exit_ready);
+    assert!(h.app.ws.discard_prompt.is_none());
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.draft.is_some() && !h.app.preferences.busy());
+    assert_eq!(std::fs::read(&root).unwrap(), b"block settings directory");
+    // Explicit retry, then same-frame close after successful publication:
+    // the unsaved document still needs its own ordinary confirmation.
+    std::fs::remove_file(&root).unwrap();
+    h.click("Apply");
+    settings_wait_uncollected(&h);
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.draft.is_none());
+    assert_eq!(h.app.preferences.applied.interface_size, 18);
+    assert!(h.app.preferences.error.is_none());
+    assert!(h.app.ws.discard_prompt.is_some());
+    assert!(!h.app.ws.exit_ready);
+    assert_eq!(h.tab().cell(0), Cell::Data(0xaa));
+    assert_eq!(std::fs::read(h.temp.0.join("close-dirty.bin")).unwrap(), [0x10, 0x11]);
+}
+
+#[test]
+fn settings_close_waits_for_pending_success_and_stops_on_uncertain_result() {
+    for unknown in [false, true] {
+        let mut h = EditUi::new();
+        h.key(Key::Comma, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        settings_click(&mut h, "18");
+        h.click("OK");
+        let release = h.app.preferences.hold_result(unknown);
+        settings_close_frame(&mut h);
+        assert!(h.app.settings_close_requested);
+        assert!(h.app.preferences.busy() && h.app.preferences.draft.is_some());
+        settings_close_frame(&mut h);
+        assert!(h.app.settings_close_requested);
+        release.send(()).unwrap();
+        settings_wait(&mut h);
+        if unknown {
+            assert!(h.app.preferences.uncertain && h.app.preferences.error.is_some());
+            assert!(h.app.preferences.draft.is_some() && !h.app.settings_close_requested);
+            settings_close_frame(&mut h);
+            assert!(!h.app.ws.exit_ready && !h.app.preferences.busy());
+            assert_eq!(h.app.preferences.applied.interface_size, 14);
+        } else {
+            assert!(h.app.preferences.draft.is_none());
+            assert_eq!(h.app.preferences.applied.interface_size, 18);
+            assert!(h.app.ws.exit_ready);
+        }
+    }
+}
+
+#[test]
+fn settings_close_after_published_sync_failure_requires_explicit_retry() {
+    let mut h = EditUi::new();
+    h.key(Key::Comma, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    settings_click(&mut h, "16");
+    h.click("Apply");
+    settings_wait(&mut h);
+    let main = h.temp.0.join("preferences/settings.json");
+    let backup = h.temp.0.join("preferences/settings.json.bak");
+    let a = std::fs::read(&main).unwrap();
+    settings_click(&mut h, "18");
+    h.app.preferences.fail_directory_sync(true);
+    h.click("Apply");
+    settings_wait_uncollected(&h);
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.sync_pending);
+    assert_eq!(h.app.preferences.applied.interface_size, 18);
+    assert!(h.app.preferences.draft.is_some() && !h.app.settings_close_requested);
+    let b = std::fs::read(&main).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(std::fs::read(&backup).unwrap(), a);
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.draft.is_some() && !h.app.preferences.busy());
+    h.app.preferences.fail_directory_sync(false);
+    h.click("Apply");
+    settings_wait_uncollected(&h);
+    settings_close_frame(&mut h);
+    assert!(h.app.preferences.draft.is_none() && !h.app.preferences.sync_pending);
+    assert_eq!(std::fs::read(&main).unwrap(), b);
+    assert_eq!(std::fs::read(&backup).unwrap(), a);
+    assert!(h.app.ws.exit_ready);
+}
+
+#[test]
+fn settings_close_unsent_and_explicit_failure_resolution_do_not_retry() {
+    for choice in [None, Some("Cancel"), Some("Use for this session")] {
+        let mut h = EditUi::new();
+        h.key(Key::Comma, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        settings_click(&mut h, "18");
+        let root = h.temp.0.join("preferences");
+        if let Some(choice) = choice {
+            std::fs::write(&root, b"block settings directory").unwrap();
+            h.click("Apply");
+            let release = h.app.preferences.hold_result(false);
+            settings_close_frame(&mut h);
+            assert!(h.app.settings_close_requested && h.app.preferences.busy());
+            release.send(()).unwrap();
+            settings_wait(&mut h);
+            assert!(h.app.preferences.apply_failed);
+            assert!(!h.app.settings_close_requested && h.app.preferences.draft.is_some());
+            h.click(choice);
+            h.frame(vec![]);
+            assert_eq!(std::fs::read(&root).unwrap(), b"block settings directory");
+        }
+        settings_close_frame(&mut h);
+        assert!(h.app.preferences.draft.is_none());
+        assert!(h.app.ws.exit_ready);
+        assert!(!h.app.preferences.busy());
+        assert_eq!(
+            h.app.preferences.applied.interface_size,
+            if choice == Some("Use for this session") { 18 } else { 14 }
+        );
+        if choice.is_none() {
+            assert!(!root.exists());
+        }
+    }
+}

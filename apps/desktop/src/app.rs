@@ -2260,19 +2260,23 @@ impl App {
                             && self
                                 .undo_draft_press
                                 .is_some_and(|id| Some(id) == self.ws.active);
-                        let response = toolbar::button(
-                            ui,
-                            available || draft_press || draft_gesture,
-                            if undo { Icon::Undo } else { Icon::Redo },
-                            label,
-                            if undo {
-                                "Ctrl+Z"
-                            } else {
-                                "Ctrl+Y / Ctrl+Shift+Z"
-                            },
-                            &hint,
-                            false,
-                        );
+                        let response = ui
+                            .push_id((command_scope, label), |ui| {
+                                toolbar::button(
+                                    ui,
+                                    available || draft_press || draft_gesture,
+                                    if undo { Icon::Undo } else { Icon::Redo },
+                                    label,
+                                    if undo {
+                                        "Ctrl+Z"
+                                    } else {
+                                        "Ctrl+Y / Ctrl+Shift+Z"
+                                    },
+                                    toolbar::Hint::Always(&hint),
+                                    false,
+                                )
+                            })
+                            .inner;
                         let pointer_click = response.clicked_by(egui::PointerButton::Primary);
                         if draft_press && (response.is_pointer_button_down_on() || pointer_click) {
                             self.undo_draft_press = draft_at_press;
@@ -2290,47 +2294,59 @@ impl App {
                         }
                     }
                     ui.separator();
-                    if toolbar::button(
-                        ui,
-                        searchable,
-                        Icon::Find,
-                        lang.text("搜尋 HEX", "Find HEX"),
-                        "Ctrl+F",
-                        no_source,
-                        false,
-                    )
-                    .clicked()
+                    if ui
+                        .push_id((command_scope, "find"), |ui| {
+                            toolbar::button(
+                                ui,
+                                searchable,
+                                Icon::Find,
+                                lang.text("搜尋 HEX", "Find HEX"),
+                                "Ctrl+F",
+                                no_source,
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
                     {
                         command = Some(Command::Find);
                     }
-                    if toolbar::button(
-                        ui,
-                        selection,
-                        Icon::Go,
-                        lang.text("跳至", "Go to"),
-                        "Ctrl+G",
-                        no_source,
-                        false,
-                    )
-                    .clicked()
+                    if ui
+                        .push_id((command_scope, "go"), |ui| {
+                            toolbar::button(
+                                ui,
+                                selection,
+                                Icon::Go,
+                                lang.text("跳至", "Go to"),
+                                "Ctrl+G",
+                                no_source,
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
                     {
                         command = Some(Command::Jump);
                     }
                     ui.separator();
-                    if toolbar::button(
-                        ui,
-                        editable && settings && selection,
-                        Icon::Repeat,
-                        lang.text("重複寫入", "Repeat"),
-                        "Ctrl+R",
-                        if !settings {
-                            settings_hint
-                        } else {
-                            self.edit_disabled_hint(true)
-                        },
-                        false,
-                    )
-                    .clicked()
+                    if ui
+                        .push_id((command_scope, "repeat"), |ui| {
+                            toolbar::button(
+                                ui,
+                                editable && settings && selection,
+                                Icon::Repeat,
+                                lang.text("重複寫入", "Repeat"),
+                                "Ctrl+R",
+                                if !settings {
+                                    settings_hint
+                                } else {
+                                    self.edit_disabled_hint(true)
+                                },
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
                     {
                         command = Some(Command::Repeat(EditKind::Overwrite));
                     }
@@ -2379,7 +2395,10 @@ impl App {
                             .wrap_mode(egui::TextWrapMode::Extend)
                             .min_size(egui::vec2(width, 0.0));
                         if ui
-                            .add_enabled(editable, button)
+                            .push_id((command_scope, "mode"), |ui| {
+                                ui.add_enabled(editable, button)
+                            })
+                            .inner
                             .on_hover_text("Insert")
                             .on_disabled_hover_text(self.edit_disabled_hint(false))
                             .clicked()
@@ -2388,7 +2407,7 @@ impl App {
                         }
                     }
                     if let Some(t) = self.ws.active_tab_mut() {
-                        egui::ComboBox::from_id_salt("address-unit")
+                        egui::ComboBox::from_id_salt(("address-unit", command_scope))
                             .selected_text(
                                 unit_options(lang)
                                     .iter()
@@ -3814,6 +3833,7 @@ impl App {
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let settings_was_busy = self.preferences.busy();
         self.preferences.poll(&ctx);
         self.restore_settings_focus(&ctx);
         let mut effective = self.preferences.preview().clone();
@@ -3868,9 +3888,14 @@ impl App {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested && self.preferences.draft.is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self.preferences.busy() {
+            if settings_was_busy {
+                // A completed worker is still the owner of this close request.
+                // Decide from its collected result, not from the post-poll busy flag.
                 self.settings_close_requested = true;
-            } else if !self.preferences.sync_pending && !self.preferences.uncertain {
+            } else if !self.preferences.apply_failed
+                && !self.preferences.sync_pending
+                && !self.preferences.uncertain
+            {
                 self.preferences.cancel();
                 self.settings_close_requested = true;
             }
@@ -3879,7 +3904,10 @@ impl App {
             && !self.preferences.busy()
             && self.preferences.draft.is_some()
         {
-            if self.preferences.error.is_some() {
+            if self.preferences.apply_failed
+                || self.preferences.sync_pending
+                || self.preferences.uncertain
+            {
                 self.settings_close_requested = false;
             } else {
                 self.preferences.cancel();

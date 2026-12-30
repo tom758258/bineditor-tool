@@ -16,13 +16,22 @@ pub(super) enum Icon {
     Layout,
     List,
 }
-pub(super) fn button(
+pub(super) enum Hint<'a> {
+    Disabled(&'a str),
+    Always(&'a str),
+}
+impl<'a> From<&'a str> for Hint<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Disabled(value)
+    }
+}
+pub(super) fn button<'a>(
     ui: &mut egui::Ui,
     enabled: bool,
     icon: Icon,
     label: &str,
     key: &str,
-    disabled: &str,
+    details: impl Into<Hint<'a>>,
     selected: bool,
 ) -> egui::Response {
     let width = (egui::TextStyle::Button.resolve(ui.style()).size + 16.).max(30.);
@@ -146,7 +155,13 @@ pub(super) fn button(
     } else {
         format!("{label}   {key}")
     };
-    response
-        .on_hover_text(&hint)
-        .on_disabled_hover_text(format!("{hint}\n{disabled}"))
+    match details.into() {
+        Hint::Disabled(reason) => response
+            .on_hover_text(&hint)
+            .on_disabled_hover_text(format!("{hint}\n{reason}")),
+        Hint::Always(details) => {
+            let hint = format!("{hint}\n{details}");
+            response.on_hover_text(&hint).on_disabled_hover_text(hint)
+        }
+    }
 }
