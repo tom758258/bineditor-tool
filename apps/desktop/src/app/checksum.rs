@@ -72,7 +72,7 @@ impl App {
         let mut open = true;
         let mut close = false;
         let screen = ctx.content_rect();
-        egui::Window::new(title(l))
+        let window = egui::Window::new(title(l))
             .id(Id::unique("checksum-window"))
             .open(&mut open)
             .collapsible(false)
@@ -231,6 +231,18 @@ impl App {
             }
         } else if copy {
             self.ws.copy_checksum(ctx);
+        }
+        if self.show_checksum
+            && let Some(window) = window
+        {
+            self.help.see_surface(
+                help::Surface::Checksum,
+                self.ws.active,
+                self.ws.tab_revision(),
+                ctx,
+                (window.response.rect, window.response.layer_id),
+                true,
+            );
         }
     }
 

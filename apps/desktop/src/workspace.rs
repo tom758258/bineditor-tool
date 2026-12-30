@@ -1022,6 +1022,11 @@ impl Workspace {
         self.tab_revision = self.tab_revision.wrapping_add(1);
         self.refresh_active();
     }
+    pub fn depart_to_manual(&mut self) {
+        self.depart_page();
+        self.active = None;
+        self.tab_revision = self.tab_revision.wrapping_add(1);
+    }
     fn depart_page(&mut self) {
         if self.reload_active() {
             self.cancel_open();

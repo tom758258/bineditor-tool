@@ -847,6 +847,13 @@ impl Workspace {
         self.active = Some(id);
         self.tab_revision = self.tab_revision.wrapping_add(1);
     }
+    pub fn resume_comparison_from_manual(&mut self) {
+        let returning = self.comparison.as_ref().and_then(|c| c.return_to);
+        self.enter_comparison();
+        if let Some(c) = &mut self.comparison {
+            c.return_to = returning;
+        }
+    }
     pub fn leave_comparison(&mut self) {
         let Some(c) = self.comparison.as_ref() else {
             return;

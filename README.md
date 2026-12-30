@@ -92,7 +92,7 @@ cannot be saved, the window reports the error; where safe, **Use for this
 session** applies values without claiming a persistent save. Native picker
 controls and OS details may still use the operating system language.
 
-Built-in help is unavailable.
+Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded. About reports the Cargo product version and effective language preference, without Git revision or working-tree status.
 
 ## Development
 
@@ -277,7 +277,7 @@ Use **File → Export selection** (Ctrl+E) on regular, read-only or comparison t
 ## Limitations
 
 Grid cut, persistent preferences,
-help and packaging are unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
+packaging is unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
 platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 
@@ -305,3 +305,5 @@ View → Settings includes four categories. File defaults set new BIN fill (20),
 Drop one file onto the main window to open it without changing the current edits or comparison. `.bin` and `.hex` (case-insensitive) open automatically; other extensions or no extension ask for the format. Use the existing Open or Open read-only menu when an explicit format or access mode is needed. Directories and identifiable multiple-file drops are rejected. Windows and Linux X11 provide file drop events; native Wayland support is not established. If dropping is unavailable, use Open or Recent files. The original-file backup, when selected, is one `.bak` beside the original.
 
 Fixed Byte bookmarks are available under Search → Bookmarks. Ctrl+F2 toggles the current mark; F2/Shift+F2 cycle across valid marks. Bookmarks are stored separately from firmware by the accepted file path.
+
+Validate the bilingual embedded guides with `python3 scripts/check_help.py`.
