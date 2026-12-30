@@ -123,7 +123,7 @@ fn unit_options(lang: Lang) -> [(AddressUnit, &'static str); 3] {
 }
 fn theme_options(lang: Lang) -> [(ThemePreference, &'static str); 3] {
     [
-        (ThemePreference::System, lang.text("系統", "System")),
+        (ThemePreference::System, lang.text("跟隨系統", "System")),
         (ThemePreference::Light, lang.text("淺色", "Light")),
         (ThemePreference::Dark, lang.text("深色", "Dark")),
     ]
@@ -2190,17 +2190,19 @@ impl App {
                         }
                     });
                     ui.separator();
-                    for (theme, label) in theme_options(lang) {
-                        if ui.selectable_label(self.theme == theme, label).clicked() {
-                            if theme != self.theme {
-                                self.open_preferences(ui.ctx()).theme = theme;
-                                self.layout.state.settings_category = 0;
-                            } else {
-                                self.next_preference = Some(self.preference);
+                    ui.menu_button(lang.text("主題", "Theme"), |ui| {
+                        for (theme, label) in theme_options(lang) {
+                            if ui.radio(self.theme == theme, label).clicked() {
+                                if theme != self.theme {
+                                    self.open_preferences(ui.ctx()).theme = theme;
+                                    self.layout.state.settings_category = 0;
+                                } else {
+                                    self.next_preference = Some(self.preference);
+                                }
+                                ui.close_kind(egui::UiKind::Menu);
                             }
-                            ui.close();
                         }
-                    }
+                    });
                 });
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the

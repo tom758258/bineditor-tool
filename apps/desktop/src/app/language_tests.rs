@@ -527,6 +527,8 @@ fn language_view_preserves_grid_keyboard_owner() {
     }
     assert_eq!(h.tab().cell(9), Cell::Data(0xbb));
     h.click("View");
+    h.click("Theme");
+    h.frame(vec![]);
     h.click("Light");
     confirm_preferences(&mut h);
     undo(&mut h);
@@ -629,6 +631,8 @@ fn language_view_cross_menu_keyboard_owner() {
     assert_eq!(h.tab().cell(4), Cell::Data(0xbb));
     h.click("Edit");
     hover(&mut h, "View");
+    h.click("Theme");
+    h.frame(vec![]);
     h.click("Light");
     confirm_preferences(&mut h);
     h.key(Key::Z, EditUi::ctrl(), None);
