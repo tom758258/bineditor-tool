@@ -4165,7 +4165,50 @@ impl App {
         } else {
             128.
         };
-        let height = height + f32::from(effective.interface_size.saturating_sub(14)) * 3.;
+        let mut height = height + f32::from(effective.interface_size.saturating_sub(14)) * 3.;
+        // Share the ordinary grid's actual width and minimum height with the
+        // surrounding layout, including the inspector and central margins.
+        // Only reclaim unused status capacity if a complete data row and
+        // horizontal control otherwise cannot fit. The result depends on
+        // geometry/appearance, never on progress or error visibility.
+        let inspector_width = (self.inspecting && !self.ws.comparison_active()).then(|| {
+            self.layout
+                .state
+                .inspector_width
+                .clamp(160., (ui.available_width() - 180.).max(160.))
+        });
+        let ordinary_grid_min = if !self.ws.comparison_active() {
+            self.ws.active_tab().map(|tab| {
+                let margins = egui::Frame::central_panel(ui.style()).total_margin().sum();
+                grid::minimum_view_height(
+                    ui,
+                    tab,
+                    &self.view,
+                    (ui.available_width() - inspector_width.unwrap_or(0.) - margins.x).max(0.),
+                ) + margins.y
+                    + ui.spacing().item_spacing.y
+            })
+        } else {
+            None
+        };
+        if let Some(grid_min) = ordinary_grid_min {
+            let summary_font =
+                egui::FontId::proportional(f32::from(effective.interface_size.saturating_sub(2)));
+            let summary_line = ui.fonts_mut(|f| f.row_height(&summary_font));
+            // Fixed action row, primary summary with room to wrap, and a
+            // scrollable message row. HEX has an additional defined-count
+            // and fixed shift warning (Insert), so retain their necessary rows.
+            let summary_rows = self.ws.active_tab().map_or(4., |t| {
+                if t.format == Format::IntelHex {
+                    if t.mode == EditMode::Insert { 6. } else { 5. }
+                } else {
+                    4.
+                }
+            });
+            let status_min =
+                24. + summary_line * summary_rows + ui.spacing().item_spacing.y * 3. + 8.;
+            height = height.min((ui.available_height() - grid_min).max(status_min).floor());
+        }
         let mut status_ui = egui::Panel::bottom("status")
             .exact_size(height)
             .resizable(false)
@@ -4183,7 +4226,7 @@ impl App {
             })
             .inner;
         let minimum_sequence = PatternDialog::minimum_docked_height(ui);
-        let minimum_grid = f32::from(self.view.data_size) * 3. + 55.;
+        let minimum_grid = ordinary_grid_min.unwrap_or(f32::from(self.view.data_size) * 3. + 55.);
         let sequence_max = (ui.available_height() - minimum_grid).max(0.);
         if sequence_max < minimum_sequence
             && let Some(d) = &mut self.pattern_dialog
@@ -4232,9 +4275,8 @@ impl App {
         let mut command = None;
         let mut rows = 1;
         // Reserve the panel first, then paint from the selection accepted by this frame.
-        let panel = (self.inspecting && !self.ws.comparison_active()).then(|| {
+        let panel = inspector_width.map(|actual| {
             let max = (ui.available_width() - 180.).max(160.);
-            let actual = self.layout.state.inspector_width.clamp(160., max);
             let panel = egui::Panel::right(("inspector", self.layout.epoch))
                 .exact_size(actual)
                 .resizable(false)

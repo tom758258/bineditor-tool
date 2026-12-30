@@ -1570,3 +1570,116 @@ fn narrow_large_font_thirty_two_columns_preserve_horizontal_slider() {
     assert_eq!(h.tab().position.selection,previous);
     assert_eq!(h.tab().content_version(),0);
 }
+
+// A clipped selection top edge alone does not establish usable ASCII.
+// Actual fully painted glyph rectangles must support both pointer routes.
+#[test]
+fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
+    for (width,height,cols,unit,ascii,inspector,sparse) in [
+        (680.,440.,32,AddressUnit::TwoBytes,true,false,false),
+        (680.,440.,32,AddressUnit::FourBytes,true,true,false),
+        (680.,440.,16,AddressUnit::Byte,true,false,false),
+        (680.,440.,32,AddressUnit::TwoBytes,false,true,false),
+        (1920.,1080.,32,AddressUnit::FourBytes,true,false,false),
+        (680.,440.,32,AddressUnit::TwoBytes,true,false,true),
+    ] {
+        let mut h=EditUi::new();
+        h.screen=egui::vec2(width,height);
+        let mut bytes=vec![0;96]; bytes[1]=0x41;
+        let (name,bytes,target_byte)=if sparse {
+            ("both-data-lines.hex",b":0110010041AD\n:01101F0000D0\n:00000001FF\n".to_vec(),0x1001)
+        } else { ("both-data-lines.bin",bytes,1) };
+        h.open(name,&bytes,false);
+        let d=h.app.preferences.open();
+        d.interface_size=18; d.data_size=20; d.spacing=2;
+        d.grid.row_bytes=cols; d.grid.ascii=ascii;
+        d.theme=ThemePreference::Dark;
+        h.app.preferences.apply(true,&h.ctx); settings_wait(&mut h);
+        h.app.inspecting=inspector;
+        h.app.ws.active_tab_mut().unwrap().set_address_unit(unit);
+        h.app.focus_grid=true; h.frame(vec![]);
+        if sparse { h.key(Key::Insert,Modifiers::NONE,None); }
+        let out=h.frame(vec![]);
+        assert_eq!((h.app.preferences.applied.interface_size,h.app.view.data_size,h.app.view.spacing,h.app.view.row_bytes,h.app.view.ascii),(18,20,2,cols,ascii));
+        let texts=status_texts(&out);
+        let (hex,hex_clip)=texts.iter().find_map(|(t,r,c)| (t=="41").then_some((*r,*c)))
+            .expect("first row HEX data glyph");
+        let ascii_data=texts.iter().find_map(|(t,r,c)| {
+            (t=="A" && (r.center().y>hex.center().y+1. || ((r.center().y-hex.center().y).abs()<=1. && r.center().x>hex.center().x))).then_some((*r,*c))
+        });
+        let slider=texts.iter().find_map(|(t,r,c)| (t=="Horizontal").then_some((*r,*c)));
+        let status_top=texts.iter().filter_map(|(t,_,c)| t.starts_with("Selection ").then_some(c.top())).fold(f32::INFINITY,f32::min);
+        assert!(status_top.is_finite(),"status summary must be present");
+        eprintln!("{width}x{height} {cols} cols {unit:?} ascii={ascii} inspector={inspector} sparse={sparse}; HEX={hex:?} clip={hex_clip:?}; ASCII={ascii_data:?}; slider={slider:?}; status_top={status_top}");
+        assert!(hex_clip.contains_rect(hex),"HEX glyph clipped");
+        assert!(hex.bottom()<status_top);
+        status_click(&mut h,hex.center());
+        assert_eq!(h.tab().position.selection.unwrap().cursor,target_byte);
+        assert!(h.tab().hex_input);
+        if ascii {
+            let (a,ac)=if sparse {
+                // The HEX insertion warning and required status in this
+                // exact viewport cannot accommodate a stacked row.
+                assert!(ascii_data.is_none_or(|(r,c)| !c.contains_rect(r)),"narrow fallback initially shows HEX, with ASCII outside the horizontal clip");
+                let (r,c)=slider.expect("fallback requires horizontal scrolling");
+                assert!(c.contains_rect(r));
+                status_click(&mut h,egui::pos2(r.left()-10.,r.center().y));
+                let out=h.frame(vec![]);
+                status_texts(&out).into_iter().find_map(|(t,r,c)| (t=="A" && r.top()>100. && r.bottom()<status_top && c.contains_rect(r)).then_some((r,c))).expect("side-by-side ASCII must be reachable by the scrollbar")
+            } else { ascii_data.expect("ASCII data glyph must exist") };
+            assert!(ac.contains_rect(a) && a.bottom()<status_top,"ASCII data glyph clipped");
+            let before=h.tab().position.horizontal;
+            status_click(&mut h,a.center());
+            assert_eq!(h.tab().position.selection.unwrap().cursor,target_byte);
+            assert!(!h.tab().hex_input);
+            assert_eq!(h.tab().position.horizontal,before);
+        } else {
+            assert!(!texts.iter().any(|(t,r,c)| t=="A" && *c==hex_clip && r.center().y>=hex.center().y-0.5),"hidden ASCII must not paint a data glyph");
+        }
+        if let Some((r,c))=slider {
+            assert!(c.contains_rect(r) && r.bottom()<status_top,"slider label clipped");
+            if width==680. && cols==32 && unit==AddressUnit::TwoBytes && ascii {
+                let chosen=h.tab().position.selection;
+                let right=egui::pos2(r.left()-10.,r.center().y);
+                let left=egui::pos2(r.left()-90.,r.center().y);
+                status_click(&mut h,right);
+                let shifted=h.tab().position.horizontal;
+                assert!(shifted>0.);
+                toolbar_pointer(&mut h,right,true);
+                h.frame(vec![egui::Event::PointerMoved(left)]);
+                toolbar_pointer(&mut h,left,false);
+                assert!(h.tab().position.horizontal<shifted);
+                assert_eq!(h.tab().position.selection,chosen);
+            }
+        }
+        if width==680. && cols==32 && unit==AddressUnit::TwoBytes && ascii {
+            let rows=h.tab().visible_rows;
+            h.app.ws.record_failure("Synthetic layout diagnostic".into());
+            let out=h.frame(vec![]);
+            assert!(status_readable(&out,"Synthetic layout diagnostic").is_some());
+            if sparse {
+                assert!(status_readable(&out,"Shift does not update pointers").is_some());
+                assert!(status_readable(&out,"File defined").is_some());
+            } else {
+                assert!(status_readable(&out,"Length: 0x60 (96) Bytes").is_some());
+            }
+            let dismiss=status_readable(&out,"Dismiss").expect("clear control must remain visible");
+            status_click(&mut h,dismiss);
+            assert!(h.app.ws.failure.is_none());
+            assert_eq!(h.tab().visible_rows,rows,"error visibility must not resize the grid");
+        }
+        if sparse {
+            let chosen=h.tab().position.selection;
+            h.screen=egui::vec2(1920.,1080.);
+            h.frame(vec![]);
+            let out=h.frame(vec![]);
+            let texts=status_texts(&out);
+            assert!(texts.iter().any(|(t,r,c)| t=="41" && c.contains_rect(*r)));
+            assert!(texts.iter().any(|(t,r,c)| t=="A" && c.contains_rect(*r) && r.top()>100.));
+            assert_eq!(h.tab().position.selection,chosen);
+        }
+        assert_eq!(h.tab().content_version(),0);
+        assert_eq!(h.app.ws.history_summary().steps,0);
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(),bytes);
+    }
+}

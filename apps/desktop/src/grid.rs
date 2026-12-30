@@ -132,6 +132,25 @@ impl Layout {
             self.hex_width()
         }
     }
+    fn needs_horizontal_scroll(self) -> bool {
+        self.data_width() > self.rect.width() - self.left
+    }
+    fn footer_height(self, ui: &egui::Ui) -> f32 {
+        if self.needs_horizontal_scroll() {
+            // The slider hides its value field. Its actual thickness is
+            // max(Body row height, interact_size.y), followed by the layout's
+            // vertical item spacing; unlike a button, it has no padding.
+            (ui.spacing()
+                .interact_size
+                .y
+                .max(ui.text_style_height(&egui::TextStyle::Body))
+                + ui.spacing().item_spacing.y)
+                .ceil()
+                .max(28.)
+        } else {
+            28.
+        }
+    }
     fn row_y(self, row: u64) -> f32 {
         self.rect.top() + self.header + row as f32 * self.row
     }
@@ -220,22 +239,14 @@ fn glyph(cell: Cell, ascii: bool) -> String {
     }
 }
 
-pub(crate) fn draw(
-    lang: Lang,
-    ui: &mut egui::Ui,
-    tab: &mut Tab,
-    state: &mut GridState,
+fn measure(
+    ui: &egui::Ui,
+    tab: &Tab,
     options: &GridOptions,
-    interactive: bool,
-    focus: bool,
-) -> (Response, u64) {
+    available_width: f32,
+    allow_stacked_ascii: bool,
+) -> (Layout, FontId, usize) {
     let cols = options.row_bytes;
-    if tab.position.row_bytes != cols {
-        tab.position.change_row_bytes(cols, tab.visible_rows);
-        tab.layout_adjusted();
-        state.reset();
-    }
-    let previous = (tab.position.selection, tab.position.top, state.hover);
     let (font, char_width, font_height) = options.font_metrics(ui);
     let unit = tab.position.unit.bytes();
     let digits = format!("{:X}", tab.position.bounds.end().saturating_sub(1) / unit)
@@ -259,9 +270,9 @@ pub(crate) fn draw(
     } else {
         0.0
     };
-    let available = ui.available_size();
-    let width = (available.x - 34.0).max(100.0);
+    let width = (available_width - 34.0).max(100.0);
     let below = options.ascii
+        && allow_stacked_ascii
         && left
             + cols as f32 * cell
             + (cols / unit - 1) as f32 * group_gap
@@ -279,28 +290,86 @@ pub(crate) fn draw(
         cell *= factor;
         ascii_cell *= factor;
     }
-    let data_width = cols as f32 * cell
-        + (cols / unit - 1) as f32 * group_gap
-        + if options.ascii && !below {
-            12. + cols as f32 * ascii_cell
-        } else {
-            0.
-        };
-    let horizontal = data_width > width - left;
-    // Reserve the real control height before allocating the grid. A large
-    // font and double header can otherwise force one row through the slider.
-    let slider_height = ui
-        .spacing()
-        .interact_size
-        .y
-        .max(ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().button_padding.y * 2.)
-        + ui.spacing().item_spacing.y * 2.;
-    let height = if horizontal {
-        (available.y - slider_height.max(28.)).max(1.)
-    } else {
-        (available.y - 28.).max(48.)
-    };
     let row = line * if below { 2.0 } else { 1.0 };
+    (
+        Layout {
+            rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 0.0)),
+            left,
+            cell,
+            ascii_cell,
+            group_gap,
+            unit,
+            cols,
+            header,
+            line,
+            row,
+            ascii: options.ascii,
+            below,
+            offset: tab.position.horizontal,
+        },
+        font,
+        digits,
+    )
+}
+
+// The surrounding panel must reserve enough for a complete ordinary row,
+// including both HEX/ASCII bands and the actual horizontal control. Use the
+// same measure as rendering and hit testing; no progress-dependent sizing.
+pub(crate) fn minimum_view_height(
+    ui: &egui::Ui,
+    tab: &Tab,
+    options: &GridOptions,
+    available_width: f32,
+) -> f32 {
+    let (layout, _, _) = measure(ui, tab, options, available_width, true);
+    layout.header + layout.row + layout.footer_height(ui)
+}
+
+pub(crate) fn draw(
+    lang: Lang,
+    ui: &mut egui::Ui,
+    tab: &mut Tab,
+    state: &mut GridState,
+    options: &GridOptions,
+    interactive: bool,
+    focus: bool,
+) -> (Response, u64) {
+    let cols = options.row_bytes;
+    if tab.position.row_bytes != cols {
+        tab.position.change_row_bytes(cols, tab.visible_rows);
+        tab.layout_adjusted();
+        state.reset();
+    }
+    let previous = (tab.position.selection, tab.position.top, state.hover);
+    let (mut layout, font, digits) = measure(ui, tab, options, ui.available_width(), true);
+    // Prefer ASCII below on narrow windows. If the fixed necessary status
+    // region and the actual available height cannot fit both bands plus the
+    // scrollbar, keep ASCII alongside HEX and let the same scrollbar reach
+    // either region. Never sacrifice the ASCII glyphs or a control's height.
+    if layout.below && ui.available_height() < layout.header + layout.row + layout.footer_height(ui)
+    {
+        layout = measure(ui, tab, options, ui.available_width(), false).0;
+    }
+    let Layout {
+        left,
+        cell,
+        ascii_cell,
+        group_gap,
+        unit,
+        header,
+        line,
+        row,
+        below,
+        ..
+    } = layout;
+    let width = layout.rect.width();
+    let horizontal = layout.needs_horizontal_scroll();
+    let height = if horizontal {
+        (ui.available_height() - layout.footer_height(ui)).max(1.)
+    } else {
+        (ui.available_height() - layout.footer_height(ui)).max(48.)
+    };
+
     let rows = ((height - header) / row).floor().max(1.0) as u64;
     // Normal size can be zero rows for empty input; no virtual cell is selectable.
     tab.observe_position();
@@ -326,21 +395,7 @@ pub(crate) fn draw(
         grid_height
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, grid_height), Sense::hover());
-    let mut layout = Layout {
-        rect,
-        left,
-        cell,
-        ascii_cell,
-        group_gap,
-        unit,
-        cols,
-        header,
-        line,
-        row,
-        ascii: options.ascii,
-        below,
-        offset: tab.position.horizontal,
-    };
+    layout.rect = rect;
     let max_x = (layout.data_width() - (width - left)).max(0.0);
     tab.position.horizontal = tab.position.horizontal.clamp(0.0, max_x);
     if std::mem::take(&mut tab.position.reveal_column)
@@ -349,12 +404,19 @@ pub(crate) fn draw(
         // On very narrow windows an explicit navigation must reveal the
         // cursor's HEX column, while manual horizontal browsing stays intact.
         let col = selection.cursor % cols;
-        let x = col as f32 * cell + (col / unit) as f32 * group_gap;
+        let (x, cell_width) = if options.ascii && !below && !tab.hex_input && max_x > 0. {
+            (
+                layout.hex_width() + 12. + col as f32 * ascii_cell,
+                ascii_cell,
+            )
+        } else {
+            (col as f32 * cell + (col / unit) as f32 * group_gap, cell)
+        };
         let available = width - left;
         if x < tab.position.horizontal {
             tab.position.horizontal = x;
-        } else if x + cell > tab.position.horizontal + available {
-            tab.position.horizontal = (x + cell - available).clamp(0.0, max_x);
+        } else if x + cell_width > tab.position.horizontal + available {
+            tab.position.horizontal = (x + cell_width - available).clamp(0.0, max_x);
         }
     }
     tab.layout_adjusted();
