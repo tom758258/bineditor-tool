@@ -265,7 +265,18 @@ pub(super) const WRITE_FAILED: (&str, &str) = (
     "Clipboard write failed or outcome unknown",
 );
 
+const CHECK_CHANGED: (&str, &str) = (
+    "來源查驗失敗，請重新檢查並重載",
+    "Source check failed. Check again and reload.",
+);
+const CHECK_STALE: (&str, &str) = ("校驗結果已失效", "Checksum result expired");
 pub(super) enum FieldRequest {
+    Checksum {
+        key: (DocumentId, u64),
+        text: String,
+        valid: std::sync::Weak<bineditor_tool_core::ChecksumResult>,
+        source: Option<Box<SourceInfo>>,
+    },
     Read(egui::Id),
     Write(String),
     Cut(String),
@@ -273,6 +284,7 @@ pub(super) enum FieldRequest {
 type FieldResult = Result<Option<(egui::Id, String)>, (&'static str, &'static str)>;
 pub(super) struct FieldWork {
     pub(super) job: Task<FieldResult>,
+    checksum: Option<(DocumentId, u64)>,
     reading: bool,
     cut: bool,
 }
@@ -309,7 +321,7 @@ impl Workspace {
             || self.field_work.as_ref().is_some_and(|w| !w.reading)
             || matches!(
                 self.field_pending,
-                Some(FieldRequest::Write(_) | FieldRequest::Cut(_))
+                Some(FieldRequest::Write(_) | FieldRequest::Cut(_) | FieldRequest::Checksum { .. })
             )
     }
 
@@ -344,12 +356,43 @@ impl Workspace {
         self.field_work.is_some()
     }
 
+    pub fn copy_checksum(&mut self, ctx: &egui::Context) {
+        if self.field_clipboard_busy() || self.grid_copy_pending() || self.field_pending.is_some() {
+            self.report_field_busy();
+            return;
+        }
+        let Some(t) = self
+            .active_tab()
+            .filter(|t| t.search_ready() && !self.edit_blocked())
+        else {
+            return;
+        };
+        let Some(text) = t.calculator.text() else {
+            return;
+        };
+        self.field_pending = Some(FieldRequest::Checksum {
+            key: (t.id, t.core_id),
+            text,
+            valid: Arc::downgrade(t.calculator.result.as_ref().unwrap()),
+            source: if t.storage == StorageKind::Paged {
+                t.source.clone().map(Box::new)
+            } else {
+                None
+            },
+        });
+        self.poll_field(ctx);
+    }
     pub fn write_field(&mut self, text: String, ctx: &egui::Context) {
         if self.cut_queued() {
             self.report_queued_cut();
             return;
         }
         self.supersede_copy();
+        if let Some(w) = &self.field_work
+            && w.checksum.is_some()
+        {
+            w.job.cancel();
+        }
         let cut = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Cut)));
         self.field_pending = Some(if cut {
             FieldRequest::Cut(text)
@@ -483,8 +526,21 @@ impl Workspace {
                     self.field_paste = Some(paste);
                     ctx.request_repaint();
                 }
+                Ok(Ok(_)) if w.checksum.is_some() && !w.job.signal.cancelled() => {
+                    self.success(msg!("已複製校驗結果", "Checksum copied"))
+                }
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => self.unseen_transfer_failure(e.into()),
+                Ok(Err(e)) => {
+                    if e == CHECK_CHANGED
+                        && let Some((id, core)) = w.checksum
+                        && self.tabs.iter().any(|t| t.id == id && t.core_id == core)
+                    {
+                        self.invalidate_search_source(id);
+                    }
+                    if e != CHECK_STALE || !w.job.signal.cancelled() {
+                        self.unseen_transfer_failure(e.into());
+                    }
+                }
                 Err(_) => {
                     self.unseen_transfer_failure(msg!("剪貼簿工作失敗", "Clipboard worker failed"))
                 }
@@ -494,6 +550,10 @@ impl Workspace {
             return;
         };
         let clipboard = self.clipboard.clone();
+        let checksum = match &request {
+            FieldRequest::Checksum { key, .. } => Some(*key),
+            _ => None,
+        };
         let reading = matches!(request, FieldRequest::Read(_));
         let cut = matches!(request, FieldRequest::Cut(_));
         if !reading {
@@ -503,6 +563,22 @@ impl Workspace {
             let mut clipboard = clipboard.lock().unwrap_or_else(|e| e.into_inner());
             match request {
                 FieldRequest::Read(_) | FieldRequest::Write(_) if c.cancelled() => Ok(None),
+                FieldRequest::Checksum {
+                    text,
+                    valid,
+                    source,
+                    ..
+                } => {
+                    if let Some(info) = source {
+                        info.verify_snapshot().map_err(|_| CHECK_CHANGED)?;
+                    }
+                    // Only the live tab owns the result. Changing settings, editing
+                    // or closing drops it even while this task waits for the lock.
+                    if c.cancelled() || valid.upgrade().is_none() {
+                        return Err(CHECK_STALE);
+                    }
+                    clipboard.set(text).map(|_| None).map_err(|_| WRITE_FAILED)
+                }
                 FieldRequest::Read(id) => {
                     let text = clipboard.get().map_err(|_| READ_FAILED)?;
                     drop(clipboard);
@@ -513,7 +589,14 @@ impl Workspace {
                 }
             }
         }) {
-            Ok(job) => self.field_work = Some(FieldWork { job, reading, cut }),
+            Ok(job) => {
+                self.field_work = Some(FieldWork {
+                    job,
+                    reading,
+                    cut,
+                    checksum,
+                })
+            }
             Err(e) => {
                 self.clipboard_write_failed = !reading;
                 self.unseen_transfer_failure(msg!(

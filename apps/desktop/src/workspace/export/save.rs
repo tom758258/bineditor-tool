@@ -332,6 +332,7 @@ impl Workspace {
         } else {
             t.pending_save = None;
             t.version = d.version();
+            t.calculator.invalidate();
             t.source = d.source_opt().cloned();
             t.path = Some(r.destination.clone());
             t.check = 0;

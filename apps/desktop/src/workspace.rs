@@ -122,6 +122,7 @@ impl ReadFailure {
         }
     }
 }
+pub(crate) mod checksum;
 mod compare;
 mod search;
 pub(crate) use compare::{CompareAcceptance, CompareState, Pair};
@@ -137,6 +138,7 @@ pub(crate) struct Tab {
     requested_read_only: bool,
     check: u64,
     paused: bool,
+    pub calculator: checksum::Calculator,
     pub search: search::Search,
     search_busy: bool,
     read_source: Option<bineditor_tool_core::SearchSource>,
@@ -175,6 +177,7 @@ impl Tab {
             requested_read_only: doc.permission() == Permission::RequestedReadOnly,
             check: 0,
             paused: false,
+            calculator: Default::default(),
             search: Default::default(),
             search_busy: false,
             read_source: (!doc.can_edit()).then(|| doc.search_source()),
@@ -300,6 +303,7 @@ impl Tab {
         if result.changed {
             self.pending_save = None;
             let doc = self.doc.as_ref().expect("editable document");
+            self.calculator.invalidate();
             self.search.edited();
             self.version = doc.version();
             self.defined = doc.defined_bytes();
@@ -428,6 +432,7 @@ impl Tab {
     fn invalidate(&mut self) {
         self.paused = false;
         self.invalid = true;
+        self.calculator.invalidate();
         self.search.changed();
         self.read_source = None;
         self.refresh();
@@ -934,6 +939,7 @@ pub(crate) struct Workspace {
     preview_result: Option<(u64, EditTarget, Result<EditPreview, Error>)>,
     edit_completion: Option<Result<(), Message>>,
     pub queued: Option<Waiting>,
+    calculation: Option<checksum::Running>,
     searching: Option<search::Running>,
     pub format_prompt: Option<OpenRequest>,
     pub notice: Option<Message>,
@@ -1088,11 +1094,16 @@ impl Workspace {
             .or_else(|| self.opening.as_ref().map(|o| o.job.signal.id))
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
             .or_else(|| self.edit_work.as_ref().map(|w| w.job.signal.id))
+            .or_else(|| self.calculation.as_ref().map(|w| w.job.signal.id))
             .or_else(|| self.searching.as_ref().map(|w| w.job.signal.id))
             .or(self.pending_copy.map(|(id, _)| id))
     }
     pub fn can_replace(&self) -> bool {
         self.output.running.as_ref().is_none_or(|r| r.can_cancel())
+            && !self
+                .calculation
+                .as_ref()
+                .is_some_and(|w| w.job.signal.cancelled())
             && !self.compare_cancelled()
             && self.queued.is_none()
             && !self.edit_blocked()
@@ -1140,6 +1151,14 @@ impl Workspace {
             ));
             return true;
         }
+        if let Some(id) = r.checksum_id() {
+            let label = self.tab_label(id);
+            self.record_failure(msg!(
+                "已有一件等候校驗 · {label}，請先撤回",
+                "A checksum is waiting · {label}. Withdraw it first."
+            ));
+            return true;
+        }
         if let Some(id) = r.search_id() {
             let label = self.tab_label(id);
             self.record_failure(msg!(
@@ -1164,6 +1183,7 @@ impl Workspace {
         self.output.running.is_some()
             || self.comparing.is_some()
             || self.comparison_reading.is_some()
+            || self.calculation.is_some()
             || self.searching()
             || self.opening()
             || self.reading.is_some()
@@ -2836,8 +2856,9 @@ impl Workspace {
             .is_some_and(|w| w.related(which))
             || match which {
                 Close::Page(id) => {
-                    self.searching.as_ref().is_some_and(|w| w.query.id == id)
-                        || self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
+                    self.calculating(id)
+                        || self.searching.as_ref().is_some_and(|w| w.query.id == id)
+                        || self.queued.as_ref().and_then(Waiting::scan_id) == Some(id)
                         || self.reading.as_ref().is_some_and(|r| r.key.id == id)
                         || self
                             .edit_work
@@ -2873,7 +2894,7 @@ impl Workspace {
             self.paste_after_grid_copy = None;
         }
         if let Close::Page(id) = which
-            && self.queued.as_ref().and_then(Waiting::search_id) == Some(id)
+            && self.queued.as_ref().and_then(Waiting::scan_id) == Some(id)
         {
             let waiting = self.queued.take().unwrap();
             self.withdraw_search_waiter(waiting);
@@ -2883,6 +2904,12 @@ impl Workspace {
             && !matches!(which,Close::Page(id) if id!=w.query.id)
         {
             w.job.cancel()
+        }
+        if cancel
+            && let Some(w) = &self.calculation
+            && !matches!(which,Close::Page(id) if id!=w.request.id)
+        {
+            w.job.cancel();
         }
         self.close_compare_work(which, cancel);
         if cancel
@@ -2993,7 +3020,9 @@ impl Workspace {
             if self.cancel_compare_progress(id) {
                 return;
             }
-            if let Some(w) = &self.searching {
+            if let Some(w) = &self.calculation {
+                w.job.cancel()
+            } else if let Some(w) = &self.searching {
                 w.job.cancel()
             } else if r.editing {
                 self.cancel_edit_work()
@@ -3175,6 +3204,7 @@ impl Workspace {
         if !self.grid_copy_pending() && self.paste_after_grid_copy.take().is_some() {
             self.field_read_failed = true;
         }
+        self.collect_checksum();
         let correct_search = self.collect_search();
         self.poll_compare(ctx);
         self.poll_output(ctx);
@@ -3183,7 +3213,8 @@ impl Workspace {
         if let Some(which) = self.closing {
             let ready = match which {
                 Close::Page(id) => {
-                    !self.searching.as_ref().is_some_and(|w| w.query.id == id)
+                    !self.calculating(id)
+                        && !self.searching.as_ref().is_some_and(|w| w.query.id == id)
                         && !self.reading.as_ref().is_some_and(|r| r.key.id == id)
                         && !self
                             .edit_work
@@ -3212,6 +3243,7 @@ impl Workspace {
             && !self.picker_exit_pending
             && self.close_prompt.is_none()
             && !matches!(&self.queued,Some(Waiting{action:Action::Export(s),..}) if self.export_borrowed(s.key))
+            && !self.checksum_waits_for_check()
             && self.compare_can_start_waiter()
             && let Some(r) = self.queued.take()
         {
@@ -3219,6 +3251,7 @@ impl Workspace {
                 Action::Export(s) => self.start_export_preview(s, ctx),
                 Action::Save(k, to) => self.start_save(k, to, true, ctx),
                 Action::Open(r) => self.start_open(r, self.epoch, ctx),
+                Action::Checksum(q) => self.start_checksum(q, ctx),
                 Action::Search(q) => self.start_search(q, ctx),
                 Action::Compare(q) => self.start_compare(q, ctx),
             }
@@ -3571,6 +3604,15 @@ impl Workspace {
             cancel = w.can_cancel();
         }
         let related = |id| !matches!(which,Some(Close::Page(page)) if id!=Some(page));
+        if let Some(w) = &self.calculation
+            && related(Some(w.request.id))
+        {
+            labels.push((
+                w.job.signal.id,
+                format!("CRC / Checksum · {}", self.tab_label(w.request.id)),
+            ));
+            cancel = !w.job.signal.cancelled();
+        }
         if let Some(w) = &self.searching
             && related(Some(w.query.id))
         {
@@ -3586,14 +3628,18 @@ impl Workspace {
         }
         if which.is_some()
             && let Some(w) = &self.queued
-            && let Some(id) = w.search_id()
+            && let Some(id) = w.scan_id()
             && related(Some(id))
         {
             labels.push((
                 w.serial,
                 format!(
                     "{} · {}",
-                    l.text("等候搜尋", "Waiting to search"),
+                    if w.checksum_id().is_some() {
+                        l.text("等候校驗", "Waiting for checksum")
+                    } else {
+                        l.text("等候搜尋", "Waiting to search")
+                    },
                     self.tab_label(id)
                 ),
             ));
@@ -3686,6 +3732,8 @@ impl Workspace {
         // Never flash a completed short task on a delayed first frame.
         let (signal, finished) = if let Some(pair) = self.compare_progress_signal() {
             pair
+        } else if let Some(w) = &self.calculation {
+            (&w.job.signal, w.job.finished())
         } else if let Some(w) = &self.searching {
             (&w.job.signal, w.job.finished())
         } else if let Some(w) = &self.edit_work {
@@ -3708,7 +3756,18 @@ impl Workspace {
             return self.compare_progress(now);
         }
         let lang = self.lang;
-        let (opening, editing, tab, signal) = if let Some(w) = &self.searching {
+        let (opening, editing, tab, signal) = if let Some(w) = &self.calculation {
+            (
+                false,
+                false,
+                Some(
+                    self.tabs
+                        .iter()
+                        .find(|t| t.checksum_request() == Some(w.request))?,
+                ),
+                &w.job.signal,
+            )
+        } else if let Some(w) = &self.searching {
             (
                 false,
                 false,
@@ -3742,7 +3801,9 @@ impl Workspace {
             serial: self.edit_work_serial(),
             operation: self.edit_work.as_ref().map_or_else(
                 || {
-                    if self.searching() {
+                    if self.calculation.is_some() {
+                        "CRC / Checksum"
+                    } else if self.searching() {
                         lang.text("搜尋", "Search")
                     } else if opening {
                         lang.text("開啟中", "Opening")
@@ -3790,6 +3851,10 @@ impl Drop for Workspace {
         self.drop_compare();
         // Normal window closure is deferred in UI. Defensive fallback for a
         // platform teardown: cancel and reap the owned tasks, not detach them.
+        if let Some(w) = self.calculation.take() {
+            w.job.cancel();
+            let _ = w.job.join.join();
+        }
         if let Some(w) = self.searching.take() {
             w.job.cancel();
             let _ = w.job.join.join();
@@ -8086,6 +8151,135 @@ pub(crate) mod tests {
         assert_eq!(fs::read(bpath).unwrap(), [1, 2]);
     }
 
+    fn calculate(w: &mut Workspace, ctx: &egui::Context, method: bineditor_tool_core::Checksum) {
+        let t = w.active_tab_mut().unwrap();
+        t.calculator.method = method;
+        let q = t.checksum_request().unwrap();
+        w.submit_checksum(q, None, ctx);
+        pump(w, ctx, |w| w.calculation.is_none());
+    }
+    #[test]
+    fn checksum_edits_and_clipboard_order() {
+        use bineditor_tool_core::Checksum::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        let path = tmp.file("data.bin", &[255, 0]);
+        open(&mut w, path.clone(), OpenOptions::default(), &c);
+        w.active_tab_mut().unwrap().position.choose(1, false, 1);
+        assert!(w.type_byte(1, 2, 1, &c));
+        let pos = w.active_tab().unwrap().position.selection;
+        let history = w.history_summary().steps;
+        for (m, value) in [
+            (Sum8, "0x01"),
+            (Sum16, "0x0101"),
+            (IsoHdlc, "0x3CF38EA1"),
+            (Sum32, "0x00000101"),
+        ] {
+            w.test_clipboard(Some("KEEP"), false);
+            calculate(&mut w, &c, m);
+            assert_eq!(w.clipboard_text().as_deref(), Some("KEEP"));
+            assert_eq!(
+                w.active_tab().unwrap().calculator.text().as_deref(),
+                Some(value)
+            );
+            w.copy_checksum(&c);
+            pump(&mut w, &c, |w| !w.busy());
+            assert_eq!(w.clipboard_text().as_deref(), Some(value));
+        }
+        w.test_clipboard(Some("KEEP"), true);
+        w.copy_checksum(&c);
+        w.read_field(egui::Id::unique("field"), &c);
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.failure.take().is_some() && w.field_paste.is_none());
+        w.test_clipboard(Some("KEEP"), false);
+        w.copy_checksum(&c);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("0x00000101"));
+        let clipboard = w.clipboard_for_test();
+        let guard = clipboard.lock().unwrap();
+        w.copy_checksum(&c);
+        w.write_field("NEW".into(), &c);
+        drop(guard);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("NEW"));
+        assert_eq!(w.active_tab().unwrap().position.selection, pos);
+        assert_eq!(history, w.history_summary().steps);
+        assert!(w.active_tab().unwrap().modified());
+        let guard = clipboard.lock().unwrap();
+        w.copy_checksum(&c);
+        w.history_move_with_context(false, &c);
+        drop(guard);
+        pump(&mut w, &c, |w| !w.busy());
+        assert_eq!(w.clipboard_text().as_deref(), Some("NEW"));
+        assert!(w.active_tab().unwrap().calculator.result.is_none());
+        calculate(&mut w, &c, Sum16);
+        assert_eq!(
+            w.active_tab().unwrap().calculator.text().as_deref(),
+            Some("0x00FF")
+        );
+        w.history_move_with_context(true, &c);
+        assert!(w.active_tab().unwrap().calculator.result.is_none());
+        assert_eq!(std::fs::read(path).unwrap(), [255, 0]);
+    }
+    #[test]
+    fn checksum_waiting_and_close() {
+        use bineditor_tool_core::Checksum::*;
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        w.new_bin(4, vec![170, 18, 52, 187], AddressUnit::Byte, &c)
+            .unwrap();
+        let id = w.active.unwrap();
+        let release = hold_checked_open(&mut w, &c, tmp.file("B.bin", &[4]), false);
+        let incumbent = w.incumbent().unwrap();
+        let t = w.active_tab_mut().unwrap();
+        t.calculator.method = Sum8;
+        t.calculator.select(Some(ByteRange::new(1, 3).unwrap()));
+        let q = t.checksum_request().unwrap();
+        w.submit_checksum(q, None, &c);
+        let serial = w.queued.as_ref().unwrap().serial;
+        w.submit_checksum(q, None, &c);
+        assert_eq!(w.queued.as_ref().unwrap().serial, serial);
+        w.withdraw(serial);
+        let q = w.active_tab().unwrap().checksum_request().unwrap();
+        w.submit_checksum(q, Some(incumbent), &c);
+        w.active_tab_mut().unwrap().position.choose(3, false, 1);
+        w.poll(&c);
+        assert_eq!(w.incumbent(), Some(incumbent));
+        assert!(w.opening.as_ref().unwrap().job.signal.cancelled());
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy() && w.queued.is_none());
+        w.switch(id);
+        assert_eq!(
+            w.active_tab().unwrap().calculator.text().as_deref(),
+            Some("0x46")
+        );
+        let q = w.active_tab().unwrap().checksum_request().unwrap();
+        w.submit_checksum(q, None, &c);
+        assert!(!w.active_tab().unwrap().editable());
+        w.request_close(Close::Page(id));
+        assert!(w.close_prompt.is_some());
+        w.answer_close(None);
+        assert!(!w.calculation.as_ref().unwrap().job.signal.cancelled());
+        w.cancel_incumbent();
+        pump(&mut w, &c, |w| !w.busy());
+        assert!(w.active_tab().unwrap().calculator.result.is_none());
+        calculate(&mut w, &c, Sum8);
+        assert_eq!(
+            w.active_tab().unwrap().calculator.text().as_deref(),
+            Some("0x46")
+        );
+        let release = hold_checked_open(&mut w, &c, tmp.file("C.bin", &[7]), false);
+        let q = w.active_tab().unwrap().checksum_request().unwrap();
+        w.submit_checksum(q, None, &c);
+        w.active_tab_mut().unwrap().position.choose(1, false, 1);
+        assert!(w.type_byte(1, 0, 3, &c));
+        w.poll(&c);
+        assert!(w.queued.is_none() && w.active_tab().unwrap().checksum_request().is_none());
+        release.send(()).unwrap();
+        pump(&mut w, &c, |w| !w.busy());
+    }
     #[test]
     fn array_limit_and_delivery() {
         let temp = Temp::new();

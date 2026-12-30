@@ -399,6 +399,7 @@ pub(super) enum Action {
     Export(super::export::Spec),
     Open(OpenRequest),
     Search(Query),
+    Checksum(checksum::Request),
     Compare(super::compare::CompareRequest),
 }
 impl Waiting {
@@ -418,6 +419,13 @@ impl Waiting {
 }
 impl Workspace {
     pub fn waiting_label(&self, r: &Waiting, full: bool) -> String {
+        if let Some(id) = r.checksum_id() {
+            return format!(
+                "{} · {}",
+                self.lang.text("等候校驗", "Waiting for checksum"),
+                self.tab_label(id)
+            );
+        }
         if matches!(r.action, Action::Save(..)) {
             return format!(
                 "{} · {}",
@@ -597,7 +605,7 @@ impl Workspace {
                 self.withdraw_comparison(q);
                 return;
             }
-            Action::Save(..) | Action::Export(_) | Action::Open(_) => return,
+            Action::Checksum(_) | Action::Save(..) | Action::Export(_) | Action::Open(_) => return,
         };
         let Some(authority) = q.replacement_authority else {
             return;
@@ -625,6 +633,8 @@ impl Workspace {
         }
         if self.comparing.is_some() {
             self.cancel_compare_job();
+        } else if let Some(w) = &self.calculation {
+            w.job.cancel()
         } else if let Some(w) = &self.searching {
             w.job.cancel()
         } else if self.pending_copy.is_some() {
@@ -695,7 +705,7 @@ impl Workspace {
             w.job.cancel()
         }
     }
-    fn invalidate_search_source(&mut self, id: DocumentId) {
+    pub(super) fn invalidate_search_source(&mut self, id: DocumentId) {
         let t = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
         let pending = t.read_event();
         t.invalidate();

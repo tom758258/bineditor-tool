@@ -9,6 +9,7 @@ use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
+mod checksum;
 mod edit_dialog;
 mod inspection;
 use inspection::array_label;
@@ -51,6 +52,7 @@ pub(crate) fn stage_label(lang: Lang, stage: Stage) -> &'static str {
         Stage::DecodeHexText => lang.text("讀取 HEX 文字", "Decode text bytes"),
         Stage::PrepareSearch => lang.text("準備搜尋", "Prepare search"),
         Stage::Search => lang.text("搜尋", "Search"),
+        Stage::Checksum => lang.text("校驗", "Checksum"),
     }
 }
 
@@ -361,6 +363,8 @@ struct Picker {
 mod compare;
 mod search;
 pub(crate) struct App {
+    show_checksum: bool,
+    pending_checksum: Option<crate::workspace::checksum::Request>,
     inspecting: bool,
     big_endian: bool,
     export: export::Panel,
@@ -453,6 +457,8 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            show_checksum: false,
+            pending_checksum: None,
             inspecting: false,
             big_endian: false,
             export: Default::default(),
@@ -503,6 +509,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| !p.suspended)
             || self.ws.comparison_pending().is_some()
+            || self.pending_checksum.is_some()
             || self.search.pending.is_some()
             || self.open_options.is_some()
             || self.picker.is_some()
@@ -889,6 +896,19 @@ impl App {
         }
         if self.modal() || self.ime || egui::Popup::is_any_open(ctx) || !ctx.input(|i| i.focused) {
             self.cancel_edit();
+            return;
+        }
+        if self.show_checksum
+            && self.ws.active_tab().is_some()
+            && !(self.search.open
+                && (self.owns_search(ctx)
+                    || ctx.memory(|m| {
+                        m.had_focus_last_frame(self.search_id())
+                            || m.had_focus_last_frame(self.replacement_id())
+                    })))
+            && self.fresh_escape(ctx)
+        {
+            self.show_checksum = false;
             return;
         }
         let (grid, grid_escape) = ctx.memory(|m| {
@@ -1896,6 +1916,28 @@ impl App {
                     }
                 });
                 let tools = ui.menu_button(lang.text("工具", "Tools"), |ui| {
+                    let target = self
+                        .ws
+                        .active_tab()
+                        .map(|t| (t.id, t.identity(), t.content_version()));
+                    if ui
+                        .push_id((target, self.ws.tab_revision()), |ui| {
+                            ui.add_enabled(
+                                target.is_some() && !self.ime,
+                                egui::Button::new(checksum::title(lang)),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        self.show_checksum = true;
+                        ui.close();
+                    }
+                    if self.ws.comparison_active() {
+                        ui.label(
+                            lang.text("請回來源分頁校驗", "Return to a source tab to calculate"),
+                        );
+                    }
                     let permission = self.ws.array_permission();
                     let button = ui
                         .push_id(
@@ -3093,6 +3135,10 @@ impl App {
             });
             return;
         }
+        if let Some(q) = self.pending_checksum {
+            self.checksum_conflict(ctx, q, escape);
+            return;
+        }
         if let Some(q) = self.search.pending {
             self.busy_search(ctx, q, escape);
             return;
@@ -3107,6 +3153,8 @@ impl App {
                 }
                 ui.heading(if self.ws.searching() {
                     lang.text("搜尋進行中", "Search in progress")
+                } else if self.ws.tabs.iter().any(|t| self.ws.calculating(t.id)) {
+                    "CRC / Checksum"
                 } else if self.ws.editing() || self.ws.grid_copy_pending() {
                     lang.text("目前工作進行中", "Current edit in progress")
                 } else if self.ws.open_incumbent() {
@@ -3886,6 +3934,7 @@ impl App {
             }
         } else {
             self.search_window(&ctx);
+            self.checksum_window(&ctx);
             self.ws.demand_view(rows, &ctx);
         }
         self.compare_dispatch_key(&ctx);
@@ -4070,6 +4119,79 @@ impl eframe::App for App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checksum_tools_fixed_range_and_copy() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1120., 820.);
+        h.open("sample.bin", &[0xaa, 0x12, 0x34, 0xbb], true);
+        h.app.ws.test_clipboard(Some("KEEP"), false);
+        wait_for_source_data(&mut h, |h| h.app.ws.array_permission().is_ok());
+        h.click("View");
+        h.click("Data inspector");
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose_selection(
+                crate::model::Selection {
+                    anchor: 2,
+                    cursor: 1,
+                },
+                1,
+            );
+        h.frame(vec![]);
+        assert!(find_text(&h.frame(vec![]), "13330   0x3412").is_some());
+        h.click("Big endian");
+        assert!(find_text(&h.frame(vec![]), "4660   0x1234").is_some());
+        h.click("Tools");
+        h.click("Copy as C array");
+        wait_for_source_data(&mut h, |h| h.app.ws.array_preview().is_some());
+        h.frame(vec![]);
+        h.click("Copy");
+        wait_for_source_data(&mut h, |h| !h.app.ws.grid_copy_pending());
+        assert_eq!(
+            h.app.ws.clipboard_text().as_deref(),
+            Some("const unsigned char data[] = {0x12, 0x34};")
+        );
+        h.click("Tools");
+        h.click("CRC / Checksum");
+        h.frame(vec![]);
+        assert_eq!(
+            h.tab().calculator.method,
+            bineditor_tool_core::Checksum::IsoHdlc
+        );
+        assert!(h.tab().calculator.result.is_none());
+        h.click("Fixed selection");
+        h.click("Checksum8");
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .choose_selection(crate::model::Selection::single(3), 1);
+        for (action, text) in [
+            ("Calculate", "0x46"),
+            ("Capture again", "0xBB"),
+            ("Whole file", "0xAB"),
+        ] {
+            if action != "Calculate" {
+                h.click(action);
+            }
+            assert!(h.tab().calculator.result.is_none());
+            h.click("Calculate");
+            wait_for_source_data(&mut h, |h| h.tab().calculator.result.is_some());
+            assert!(find_text(&h.frame(vec![]), text).is_some());
+            let n = h.app.ws.clipboard_writes_for_test();
+            h.click("Copy result");
+            wait_for_source_data(&mut h, |h| !h.app.ws.field_clipboard_busy());
+            assert_eq!(h.app.ws.clipboard_text().as_deref(), Some(text));
+            assert_eq!(h.app.ws.clipboard_writes_for_test(), n + 1);
+        }
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.show_checksum);
+    }
+
     #[test]
     fn inspector_and_array_use_cursor_and_ordered_selection() {
         let mut h = EditUi::new();
@@ -7716,6 +7838,7 @@ mod tests {
             for lang in [Lang::En,Lang::Zh]{ for label in command_labels(lang).into_iter()
                 .chain([stage_label(lang,Stage::ValidateHexText), stage_label(lang,Stage::DecodeHexText)])
                 .chain(grid_labels(lang))
+                .chain([checksum::title(lang),"校驗 計算中 複製結果 無可計算資料 逐 Byte 加總取低 位 實算 略過 來源未就緒 重新取得選區"])
                 .chain([array_label(lang),inspection::title(lang),"工具 大端 小端 資料不足 含空缺 空文件 來源失效 讀取中 總量 省略 請重新選取 選區已變更 工作中 正在確認有效資料量 請改用匯出"])
                 .chain(edit_labels(lang))
                 .chain([memory_notice(lang),"未儲存 捨棄 取消 歷史已淘汰 覆寫失敗 ● 記憶體修改 請先擴大檔案，再覆寫 目前工作進行中 目前工作已完成 要求 還差 空檔 修改前 修改後 無原值 檔尾起點 游標起點 無法配置記憶體 無法返回設定 範圍刪除 調整檔案大小 裁切 擴充 請先處理原設定"])

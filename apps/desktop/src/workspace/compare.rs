@@ -2329,7 +2329,11 @@ impl Workspace {
     pub(super) fn compare_progress_signal(&self) -> Option<(&Arc<Signal>, bool)> {
         if let Some(w) = &self.comparing {
             Some((&w.job.signal, w.job.finished()))
-        } else if self.opening.is_none() && self.searching.is_none() && self.edit_work.is_none() {
+        } else if self.opening.is_none()
+            && self.calculation.is_none()
+            && self.searching.is_none()
+            && self.edit_work.is_none()
+        {
             self.comparison_reading
                 .as_ref()
                 .map(|r| (&r.job.signal, r.job.finished()))

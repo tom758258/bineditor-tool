@@ -6,9 +6,12 @@ pub use compare::{
     COMPARISON_PAGE, CompareDirection, CompareFailure, CompareFailureKind, CompareIssue,
     ComparePage, CompareSide, CompareSource, CompareSourceInfo, Comparison, cells_differ, compare,
 };
+#[path = "checksum.rs"]
+mod checksum;
 #[path = "search.rs"]
 mod search;
 use crate::{AddressUnit, SourceInfo, StartAddresses, binary, intel_hex};
+pub use checksum::{Checksum, ChecksumResult};
 pub use search::{SEARCH_PAGE, SearchFailure, SearchRequest, SearchResult, SearchSource};
 use std::{
     fmt, io,
@@ -335,6 +338,7 @@ pub enum Stage {
     DecodeHexText,
     PrepareSearch,
     Search,
+    Checksum,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
