@@ -45,7 +45,14 @@ impl Workspace {
                 .running
                 .as_ref()
                 .is_none_or(|w| w.target() != Some(id)))
-        .then(|| Save::new(t, self.tab_revision))
+        .then(|| {
+            Save::new(
+                t,
+                self.tab_revision,
+                self.default_backup,
+                self.default_verify,
+            )
+        })
     }
     pub fn valid_save(&self, k: Save) -> bool {
         self.tab_revision == k.activation && self.tabs.iter().any(|t| k.matches(t) && t.can_edit())
@@ -174,13 +181,18 @@ impl Workspace {
         };
         let path = to.clone().or_else(|| t.path.clone()).unwrap();
         let save_as = to.is_some();
+        let options = disk::Options {
+            verify: k.verify,
+            backup: k.backup && !save_as,
+        };
+        #[cfg(test)]
+        {
+            self.output.last_core_options = Some((options.verify, options.backup));
+        }
         let req = disk::Request::new(
             plan,
             to.map_or(disk::Intent::Save, disk::Intent::SaveAs),
-            disk::Options {
-                verify: k.verify,
-                backup: k.backup,
-            },
+            options,
         );
         let Ok(work) = t.doc.as_ref().unwrap().save_work(req) else {
             self.save_stopped();
@@ -435,7 +447,14 @@ impl Workspace {
             .tabs
             .iter()
             .filter(|t| t.modified() && !matches!(which,Close::Page(id) if id!=t.id))
-            .map(|t| Save::new(t, self.tab_revision))
+            .map(|t| {
+                Save::new(
+                    t,
+                    self.tab_revision,
+                    self.default_backup,
+                    self.default_verify,
+                )
+            })
             .collect();
         let current = remaining.pop_front();
         self.output.saves.batch = Batch {
@@ -525,7 +544,7 @@ impl Workspace {
     }
 }
 impl Save {
-    fn new(t: &Tab, activation: u64) -> Self {
+    fn new(t: &Tab, activation: u64, backup: bool, verify: bool) -> Self {
         Self {
             id: t.id,
             core: t.core_id,
@@ -535,8 +554,8 @@ impl Save {
                 Format::Binary => out::Target::Binary(None),
                 Format::IntelHex => out::Target::IntelHex(None),
             },
-            verify: false,
-            backup: false,
+            verify,
+            backup: backup && t.path.is_some(),
         }
     }
 }

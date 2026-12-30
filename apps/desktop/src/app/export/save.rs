@@ -95,7 +95,7 @@ impl Draft {
     }
 }
 impl App {
-    pub(in crate::app) fn begin_save(&mut self, mut k: Save, mut mode: Mode, ctx: &egui::Context) {
+    pub(in crate::app) fn begin_save(&mut self, k: Save, mut mode: Mode, ctx: &egui::Context) {
         let Some(t) = self.ws.tabs.iter().find(|t| k.matches(t)) else {
             self.ws.stop_batch();
             return;
@@ -109,8 +109,8 @@ impl App {
             mode = Mode::Copy;
         }
         if mode == Mode::Copy {
-            k.backup = false;
             let mut d = Draft::new(None, t.format == Format::IntelHex);
+            d.fill.clone_from(&self.preferences.applied.gap_fill);
             d.name.clear();
             if let Some(p) = &t.path {
                 d.dir = p.parent().map(Path::to_owned);
@@ -216,7 +216,7 @@ impl App {
                                 l.text("關", "Off")
                             },
                             l.text("覆寫原件備份", "Backup on replacement"),
-                            if k.backup {
+                            if k.backup && p.to.is_none() {
                                 l.text("開", "On")
                             } else {
                                 l.text("關", "Off")

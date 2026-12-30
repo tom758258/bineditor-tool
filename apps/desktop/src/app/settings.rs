@@ -7,7 +7,14 @@ fn setting_label(ui: &mut egui::Ui, label: &str) {
         0.
     };
     if width > 0. {
-        ui.add_sized([width, 0.], egui::Label::new(label).wrap());
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 0.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(width);
+                ui.add(egui::Label::new(label).wrap());
+            },
+        );
     } else {
         ui.label(label);
     }
@@ -235,14 +242,17 @@ impl App {
                                             ui.add(egui::TextEdit::singleline(&mut draft.new_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
+                                        ui.label(lang.text("新增 BIN 的起始值（20 為空白字元）", "Initial value for new BIN files (20 is a space)."));
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("空缺填值", "Gap fill"));
                                             ui.add(egui::TextEdit::singleline(&mut draft.gap_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
+                                        ui.label(lang.text("匯入或輸出 BIN 需要補洞時使用", "Used when import or BIN output fills gaps."));
                                         ui.checkbox(&mut draft.backup, lang.text("覆寫原檔時保留一代 .bak", "Keep one .bak when replacing the original"));
                                         ui.checkbox(&mut draft.verify, lang.text("寫入後驗證", "Verify after writing"));
-                                        ui.label(lang.text("寫後驗證需要額外讀取時間；只改本次可用本次儲存選項。", "Verification requires extra read time; use Save options for this operation only."));
+                                        ui.label(lang.text("必要備份失敗會停止覆寫。", "If a required backup fails, replacement stops."));
+                                        ui.label(lang.text("寫入後驗證於替換前再次讀取，需額外時間。只改本次可用本次儲存選項。", "Verification rereads the candidate before replacement and takes extra time. Use Save options for this operation only."));
                                     }
                                 });
                             });
@@ -261,8 +271,10 @@ impl App {
                 if !draft.valid() {
                     let (target, label) = if !matches!(draft.interface_size, 12 | 14 | 16 | 18) {
                         (0, lang.text("介面字級無效", "Invalid interface font size"))
-                    } else if crate::layout::preferences::fill_byte(&draft.new_fill).is_none() || crate::layout::preferences::fill_byte(&draft.gap_fill).is_none() {
-                        (3, lang.text("填值必須為兩位十六進位數", "Fill values require two hex digits"))
+                    } else if crate::layout::preferences::fill_byte(&draft.new_fill).is_none() {
+                        (3, lang.text("檔案預設：新增填值必須為兩位十六進位數", "File defaults: New file fill requires two hex digits"))
+                    } else if crate::layout::preferences::fill_byte(&draft.gap_fill).is_none() {
+                        (3, lang.text("檔案預設：空缺填值必須為兩位十六進位數", "File defaults: Gap fill requires two hex digits"))
                     } else {
                         (
                             1,
@@ -289,7 +301,9 @@ impl App {
                         "Applied for this session only, not saved",
                     ));
                 }
-                ui.horizontal_wrapped(|ui| {
+                let valid_draft = draft.valid();
+                let mut reset_all = false;
+                let mut reset_buttons = |ui: &mut egui::Ui| {
                     if ui
                         .add_enabled(
                             !locked,
@@ -329,36 +343,49 @@ impl App {
                         )
                         .clicked()
                     {
-                        self.preferences.reset_confirm = true;
+                        reset_all = true;
                     }
-                    ui.separator();
-                    cancel = ui
-                        .add_enabled(!locked, egui::Button::new(lang.text("取消", "Cancel")))
-                        .clicked();
+                };
+                let mut accept_buttons = |ui: &mut egui::Ui| {
                     if ui
                         .add_enabled(
                             !self.preferences.busy()
                                 && !self.preferences.uncertain
                                 && !self.preferences.reset_confirm
-                                && draft.valid(),
-                            egui::Button::new(lang.text("套用", "Apply")),
-                        )
-                        .clicked()
-                    {
-                        apply = Some(false);
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.preferences.busy()
-                                && !self.preferences.uncertain
-                                && !self.preferences.reset_confirm
-                                && draft.valid(),
+                                && valid_draft,
                             egui::Button::new(lang.text("確定", "OK")),
                         )
                         .clicked()
                     {
                         apply = Some(true);
                     }
+                    if ui
+                        .add_enabled(
+                            !self.preferences.busy()
+                                && !self.preferences.uncertain
+                                && !self.preferences.reset_confirm
+                                && valid_draft,
+                            egui::Button::new(lang.text("套用", "Apply")),
+                        )
+                        .clicked()
+                    {
+                        apply = Some(false);
+                    }
+                    cancel = ui
+                        .add_enabled(!locked, egui::Button::new(lang.text("取消", "Cancel")))
+                        .clicked();
+                };
+                if ui.available_width() >= 450. {
+                    ui.horizontal(|ui| {
+                        reset_buttons(ui);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| accept_buttons(ui));
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| reset_buttons(ui));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| accept_buttons(ui));
+                }
+                if reset_all { self.preferences.reset_confirm = true; apply = None; cancel = false; }
+                ui.horizontal_wrapped(|ui| {
                     if self.preferences.write_failed && !locked && draft.valid() {
                         once = ui
                             .button(lang.text("僅本次套用", "Use for this session"))

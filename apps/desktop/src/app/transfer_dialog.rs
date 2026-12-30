@@ -401,6 +401,9 @@ impl TransferDialog {
             unseen_preview_error: false,
         }
     }
+    pub fn set_default_fill(&mut self, value: &str) {
+        self.fill = value.to_owned();
+    }
     pub fn file(target: EditTarget, r: OpenRequest) -> Self {
         Self {
             path: Some(r.path),

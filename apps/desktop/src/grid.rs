@@ -1233,3 +1233,58 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod grouped_paint_tests {
+    use super::*;
+    #[test]
+    fn grouped_borders_and_data_colors_use_real_painter_output() {
+        for (unit, per_byte, expected) in [
+            (1, false, 32),
+            (2, false, 16),
+            (4, false, 8),
+            (2, true, 32),
+            (4, true, 32),
+        ] {
+            let ctx = egui::Context::default();
+            let stroke = Stroke::new(1., Color32::from_rgb(11, 12, 13));
+            let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                for column in 0..16 {
+                    let r = Rect::from_min_size(
+                        Pos2::new(column as f32 * 10., 20.),
+                        Vec2::new(10., 10.),
+                    );
+                    group_border(ui.painter(), r, stroke, column, unit, per_byte);
+                }
+            });
+            frame.textures_delta.clear();
+            let mut vertical = Vec::new();
+            for shape in frame.shapes {
+                if let egui::Shape::LineSegment {
+                    points,
+                    stroke: painted,
+                } = shape.shape
+                    && painted == stroke
+                    && points[0].x == points[1].x
+                {
+                    vertical.push(points[0].x);
+                }
+            }
+            assert_eq!(vertical.len(), expected);
+            if unit == 2 && !per_byte {
+                assert!(!vertical.contains(&10.));
+                assert!(vertical.contains(&20.));
+            }
+            if unit == 4 && !per_byte {
+                assert!(!vertical.contains(&10.));
+                assert!(!vertical.contains(&20.));
+                assert!(!vertical.contains(&30.));
+                assert!(vertical.contains(&40.));
+            }
+        }
+        let dark = egui::Visuals::dark();
+        let light = egui::Visuals::light();
+        assert_eq!(data_text(&dark), Color32::WHITE);
+        assert_eq!(data_text(&light), light.text_color());
+    }
+}

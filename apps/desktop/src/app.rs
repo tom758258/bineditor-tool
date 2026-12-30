@@ -738,6 +738,7 @@ impl App {
                 }
                 let mut dialog = NewDialog::default();
                 dialog.unit = self.preferences.applied.unit;
+                dialog.set_pattern(&self.preferences.applied.new_fill);
                 self.new_dialog = Some(dialog);
                 self.grid.reset();
             }
@@ -1483,7 +1484,9 @@ impl App {
                     Ok(Some(Ok(r))) if import.is_some() => {
                         let target = import.unwrap();
                         if self.ws.target_valid(target) {
-                            self.transfer = Some(TransferDialog::file(target, r));
+                            let mut dialog = TransferDialog::file(target, r);
+                            dialog.set_default_fill(&self.preferences.applied.gap_fill);
+                            self.transfer = Some(dialog);
                             ctx.request_repaint();
                         } else {
                             self.ws
@@ -1747,7 +1750,16 @@ impl App {
                     ] {
                         if ui
                             .push_id((command_scope, save, mode, label), |ui| {
-                                ui.add_enabled(save.is_some(), egui::Button::new(label))
+                                let response =
+                                    ui.add_enabled(save.is_some(), egui::Button::new(label));
+                                if mode == SaveMode::Normal && save.is_some_and(|k| k.backup) {
+                                    response.on_hover_text(lang.text(
+                                        "覆寫原檔時保留一代 .bak",
+                                        "Keep one .bak when replacing the original",
+                                    ))
+                                } else {
+                                    response
+                                }
                             })
                             .inner
                             .clicked()
@@ -2287,7 +2299,19 @@ impl App {
                                 Icon::Save,
                                 lang.text("儲存", "Save"),
                                 "Ctrl+S",
-                                lang.text("目前沒有可儲存的文件", "No document can be saved"),
+                                if save.is_some_and(|k| k.backup) {
+                                    toolbar::Hint::Always(lang.text(
+                                        "覆寫原檔時保留一代 .bak",
+                                        "Keep one .bak when replacing the original",
+                                    ))
+                                } else {
+                                    toolbar::Hint::Disabled(
+                                        lang.text(
+                                            "目前沒有可儲存的文件",
+                                            "No document can be saved",
+                                        ),
+                                    )
+                                },
                                 false,
                             )
                         })

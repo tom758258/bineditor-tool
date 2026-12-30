@@ -72,8 +72,8 @@ UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
 order. Chinese locales use Traditional Chinese. Other or unavailable locales
 use English. A missing translation falls back to the complete English message.
 
-Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor and
-comparison preferences. **View → Language**, theme and display options
+Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor, comparison and
+file defaults. **View → Language**, **View → Theme** and display options
 open the same settings window. System uses the language detected at launch;
 explicit language/theme choices remain after restart when saved. Interface
 font size and data font size are independent. **Apply** saves the complete
@@ -290,3 +290,7 @@ edits. Review and resubmit any blocked edit after the job finishes.
 [MIT](LICENSE). Embedded fonts have separate [licenses and source details](licenses/README.md).
 
 Editable BIN and Intel HEX support equal-length HEX replacement with Ctrl+H. Preview all replacements in the selected search scope and confirm once; each completed batch is one Undo/Redo operation.
+
+### File and grid defaults
+
+Tools → Settings includes four categories. File defaults set new BIN fill (20), gap fill (FF), backup and verification (both initially off). Enter exactly two HEX digits for fill values. Save options apply to this operation only. Save As never backs up the original; accepting the switch back to normal Save restores the original backup choice for that operation. Editor preferences select 16 or 32 bytes per ordinary row, grid line interval (address unit or one byte), data size and spacing. Comparison keeps 16 bytes per side. Dark data values use white text. The sequence panel floats when space is insufficient.

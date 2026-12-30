@@ -895,11 +895,13 @@ fn tall_view_menu_is_scrollable_at_large_interface_size() {
                 modifiers: Modifiers::NONE,
             },
         ]);
-        dark = status_texts(&output).into_iter().find_map(|(text, rect, clip)| (text == "深色" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
+        dark = status_texts(&output).into_iter().find_map(|(text, rect, clip)| (text == "主題" && clip.intersect(screen).contains_rect(rect)).then_some(rect.center()));
         if dark.is_some() { break; }
     }
     assert_eq!(h.tab().position.top, data_top, "menu wheel must not scroll the underlying document");
-    status_click(&mut h, dark.expect("complete deep theme menu option must be scrollable into view"));
+    status_click(&mut h, dark.expect("theme submenu must be scrollable into view"));
+    h.frame(vec![]);
+    h.click("深色");
     h.frame(vec![]);
     assert_eq!(h.app.preferences.preview().theme, ThemePreference::Dark);
     assert!(h.app.preferences.draft.is_some());
@@ -1187,5 +1189,295 @@ fn panel_memory_changes_only_on_actual_separator_drag_and_survives_restart() {
         let reopened = crate::layout::Layout::isolated(root);
         assert_eq!((reopened.state.list, reopened.state.inspector_width),(actual,width));
         eprintln!("remembered before={remembered:?}, after={actual:?}, inspector={width}; read from real state.json after close/reopen");
+    }
+}
+
+#[test]
+fn file_defaults_roundtrip_invalid_draft_and_save_options() {
+    let mut h = EditUi::new();
+    h.open("file-defaults.bin", &[1,2,3], false);
+    {
+        let draft = h.app.preferences.open();
+        draft.new_fill = "0".into();
+        draft.gap_fill = "a5".into();
+        draft.backup = true;
+        draft.verify = true;
+        assert!(!draft.valid());
+    }
+    h.app.preferences.apply(false, &h.ctx);
+    assert!(!h.app.preferences.busy());
+    assert!(!h.app.preferences.applied.backup);
+    h.app.preferences.open().new_fill = " 00 ".into();
+    h.app.preferences.apply(true, &h.ctx);
+    settings_wait(&mut h);
+    assert_eq!(h.app.preferences.applied.new_fill, "00");
+    assert_eq!(h.app.preferences.applied.gap_fill, "A5");
+    let stored = std::fs::read(h.temp.0.join("preferences/settings.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(parsed["new_fill"], 0);
+    assert_eq!(parsed["gap_fill"], 165);
+    assert!(h.app.ws.overwrite(0, 9, 0));
+    let key = h.app.ws.save_key(h.tab().id).unwrap();
+    assert!(key.backup && key.verify);
+    h.key(Key::S, EditUi::ctrl(), None);
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(h.temp.0.join("file-defaults.bin")).unwrap(), [9,2,3]);
+    assert_eq!(std::fs::read(h.temp.0.join("file-defaults.bin.bak")).unwrap(), [1,2,3]);
+    assert_eq!(std::fs::read(h.temp.0.join("preferences/settings.json")).unwrap(), stored);
+}
+
+#[test]
+fn row_width_preview_preserves_absolute_selection_and_keyboard_stride() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1920.,1080.);
+    h.open("rows.bin", &(0..96).collect::<Vec<u8>>(), false);
+    h.app.preferences.open().grid.row_bytes = 32;
+    h.frame(vec![]);
+    assert_eq!(h.tab().position.row_bytes, 32);
+    h.app.preferences.apply(true, &h.ctx);
+    settings_wait(&mut h);
+    h.app.focus_grid = true;
+    h.frame(vec![]);
+    h.click("1F");
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 0x1f);
+    h.key(Key::ArrowDown, Modifiers::NONE, None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 0x3f);
+    h.key(Key::Home, Modifiers::NONE, None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 0x20);
+    let selection = h.tab().position.selection;
+    h.app.preferences.open().grid.row_bytes = 16;
+    h.frame(vec![]);
+    assert_eq!(h.tab().position.row_bytes, 16);
+    assert_eq!(h.tab().position.selection, selection);
+    h.app.preferences.cancel();
+    h.frame(vec![]);
+    assert_eq!(h.tab().position.row_bytes, 32);
+    assert_eq!(h.tab().position.selection, selection);
+}
+
+
+#[test]
+fn export_uses_applied_verification_and_keeps_source_unchanged() {
+    let mut h = EditUi::new();
+    h.open("export-defaults.bin", &[0x11, 0x22, 0x33], false);
+    h.app.preferences.open().verify = true;
+    h.app.preferences.apply(true, &h.ctx);
+    settings_wait(&mut h);
+    for verify in [true, false] {
+        h.app.ws.active_tab_mut().unwrap().position.all(1);
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::E, EditUi::ctrl(), None);
+        h.app.export.choose(h.temp.0.clone());
+        let name = format!("selected-{verify}.bin");
+        h.app.export.filename(&name);
+        h.frame(vec![]);
+        if !verify { h.click("Verify after writing"); h.frame(vec![]); }
+        h.click("Preview");
+        wait_reload_button(&mut h, "Confirm export");
+        h.click("Confirm export");
+        wait_for_source_data(&mut h, |h| !h.app.ws.busy());
+        assert_eq!(h.app.ws.output.last_core_options, Some((verify, false)));
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), [0x11, 0x22, 0x33]);
+        assert_eq!(std::fs::read(h.temp.0.join("export-defaults.bin")).unwrap(), [0x11, 0x22, 0x33]);
+    }
+    assert!(h.app.preferences.applied.verify);
+}
+
+#[test]
+fn comparison_export_switch_side_and_hex_preview_preserves_applied_gap_fill() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1120.,820.);
+    let a = h.open("left.bin", &[1,2,3], false);
+    let b = h.open("right.hex", b":0110000012DD\n:0110020034B9\n:00000001FF\n", false);
+    h.app.preferences.open().gap_fill = "A5".into();
+    h.app.preferences.apply(true, &h.ctx);
+    settings_wait(&mut h);
+    h.app.ws.accept_pair(crate::workspace::Pair { ids:[a,b], bases:[0x1000,0] }, &h.ctx).unwrap();
+    comparison_gesture_idle(&mut h);
+    let v = &mut h.app.ws.comparison.as_mut().unwrap().view;
+    for side in [1,0] {
+        v.set_side(side);
+        v.choose_range(ByteRange::new(0x1000,0x1003).unwrap());
+    }
+    h.app.focus_grid = true;
+    h.frame(vec![]);
+    wait_for_source_data(&mut h, |h| h.app.ws.export_side(1).is_some());
+    h.key(Key::E, EditUi::ctrl(), None);
+    h.app.export.choose(h.temp.0.clone());
+    h.app.export.mapping("", "3C");
+    h.frame(vec![]);
+    h.click("Verify after writing");
+    h.click("Export B");
+    h.frame(vec![]);
+    h.click("Preview");
+    wait_reload_button(&mut h, "Confirm export");
+    assert_eq!(h.app.ws.output.ready.as_ref().unwrap().0.gap_fill_draft, "A5");
+    h.click("BIN");
+    h.frame(vec![]);
+    h.app.export.filename("gaps.bin");
+    h.click("Preview");
+    wait_reload_button(&mut h, "Confirm export");
+    let spec = &h.app.ws.output.ready.as_ref().unwrap().0;
+    assert!(spec.verify);
+    assert_eq!(spec.target, bineditor_tool_core::output::Target::Binary(Some(0xA5)));
+    h.click("Confirm export");
+    comparison_gesture_idle(&mut h);
+    assert_eq!(std::fs::read(h.temp.0.join("gaps.bin")).unwrap(), [0x12,0xA5,0x34]);
+    assert_eq!(h.app.ws.output.last_core_options, Some((true,false)));
+}
+
+#[test]
+fn sequence_keeps_first_nibble_and_selection_when_docking_cannot_fit() {
+    let mut h = EditUi::new();
+    h.open("sequence-layout.bin", &[0,1,2,3,4,5,6,7], false);
+    h.screen = egui::vec2(1280., 800.);
+    let selection = model::Selection { anchor: 1, cursor: 2 };
+    h.app.ws.active_tab_mut().unwrap().position.choose_selection(selection, 1);
+    h.app.focus_grid = true;
+    h.frame(vec![]);
+    h.typing(Key::A, "a");
+    assert!(h.app.pattern_dialog.as_ref().unwrap().inline);
+    eprintln!("focus before resize: {:?}", h.ctx.memory(|m| m.focused()));
+    let version = h.tab().content_version();
+    h.screen = egui::vec2(680., 440.);
+    h.frame(vec![]);
+    h.frame(vec![]);
+    let dialog = h.app.pattern_dialog.as_ref().unwrap();
+    assert!(dialog.sequence && !dialog.inline);
+    eprintln!("focus before continuation: {:?}", h.ctx.memory(|m| m.focused()));
+    h.frame(vec![egui::Event::Text("A BB CC".into())]);
+    eprintln!("focus after continuation: {:?}", h.ctx.memory(|m| m.focused()));
+    h.screen = egui::vec2(1280., 800.);
+    h.frame(vec![]);
+    assert!(!h.app.pattern_dialog.as_ref().unwrap().inline);
+    wait_for_source_data(&mut h, |h| h.app.pattern_dialog.as_ref().and_then(|d| d.ready_preview()).is_some());
+    let p = h.app.pattern_dialog.as_ref().unwrap().ready_preview().unwrap();
+    assert_eq!(p.range.len(), 3);
+    assert_eq!(h.tab().position.selection, Some(selection));
+    assert_eq!(h.tab().content_version(), version);
+    h.click("Overwrite 3 Bytes");
+    assert_eq!(h.tab().content_version(), version);
+    h.click("Confirm outside selection: 1 Byte");
+    h.click("AA BB CC");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("DD EE FF".into())]);
+    h.frame(vec![]);
+    h.click("Overwrite 3 Bytes");
+    assert_eq!(h.tab().content_version(), version);
+    h.click("Confirm outside selection: 1 Byte");
+    h.click("Overwrite 3 Bytes");
+    wait_for_source_data(&mut h, |h| h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    assert_eq!(h.tab().content_version(), version+1);
+    for (i, expected) in [0,0xdd,0xee,0xff,4,5,6,7].into_iter().enumerate() {
+        assert_eq!(h.tab().cell(i as u64), crate::workspace::Cell::Data(expected));
+    }
+    h.frame(vec![]);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    wait_for_source_data(&mut h, |h| !h.app.ws.busy());
+    for i in 0..8 { assert_eq!(h.tab().cell(i), crate::workspace::Cell::Data(i as u8)); }
+}
+
+#[test]
+fn new_and_import_use_applied_fill_without_changing_other_operations() {
+    let mut h = EditUi::new();
+    h.frame(vec![]);
+    h.app.preferences.open().new_fill = "00".into();
+    h.app.preferences.open().gap_fill = "A5".into();
+    h.app.preferences.apply(true, &h.ctx);
+    settings_wait(&mut h);
+    for (pattern, expected) in [(None, [0;5]), (Some("FF 03"), [255,3,255,3,255]), (None,[0;5])] {
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        h.key(Key::N, EditUi::ctrl(), None);
+        let d = h.app.new_dialog.as_mut().unwrap();
+        d.size = "5".into();
+        if let Some(p) = pattern { d.set_pattern(p); }
+        h.click("Create");
+        wait_for_source_data(&mut h, |h| h.app.new_dialog.is_none() && !h.app.ws.busy());
+        phase3b_data(&h, &expected);
+    }
+    let target = h.open("import-target.bin", &[0x11,0x22,0x33,0x44], false);
+    std::fs::write(h.temp.0.join("source.hex"), HEX_A).unwrap();
+    for (fill, expected) in [(false,[0xaa,0x22,0x33,0xbb]),(true,[0xaa,0xa5,0xa5,0xbb])] {
+        hex_select(&mut h, 3, 0);
+        transfer_picker(&mut h,"source.hex");
+        phase3b_wait(&mut h, |h| h.app.transfer.as_ref().is_some_and(TransferDialog::failed));
+        phase3b_replace_text(&mut h,"1000","0");
+        transfer_ready(&mut h);
+        if fill { h.click("Fill source gaps"); transfer_ready(&mut h); }
+        h.click(if fill {"Overwrite 4 Bytes"} else {"Overwrite 2 Bytes"});
+        phase3b_wait(&mut h,|h| !h.app.ws.busy());
+        assert_eq!(h.tab().id, target);
+        phase3b_data(&h, &expected);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        phase3b_data(&h, &[0x11,0x22,0x33,0x44]);
+    }
+}
+
+#[test]
+fn save_uses_independent_applied_backup_and_verification_options() {
+    for (backup,verify) in [(false,false),(true,false),(false,true),(true,true)] {
+        let mut h = EditUi::new();
+        h.open("save-options.bin",&[0x11,0x22],false);
+        h.app.preferences.open().backup=backup;
+        h.app.preferences.open().verify=verify;
+        h.app.preferences.apply(true,&h.ctx);
+        settings_wait(&mut h);
+        assert!(h.app.ws.overwrite(0,0x33,0));
+        let original=h.temp.0.join("save-options.bin");
+        let bak=h.temp.0.join("save-options.bin.bak");
+        h.app.focus_grid=true;
+        h.frame(vec![]);
+        h.key(Key::S,EditUi::ctrl(),None);
+        settle_save(&mut h);
+        assert_eq!(h.app.ws.output.last_core_options,Some((verify,backup)));
+        assert_eq!(std::fs::read(&original).unwrap(), [0x33,0x22]);
+        if backup {assert_eq!(std::fs::read(&bak).unwrap(),[0x11,0x22]);} else {assert!(!bak.exists());}
+        h.click("33");
+        assert!(h.app.ws.overwrite(0,0x44,0));
+        h.key(Key::S,EditUi::ctrl(),None);
+        settle_save(&mut h);
+        assert_eq!(std::fs::read(&original).unwrap(),[0x44,0x22]);
+        if backup { assert_eq!(std::fs::read(&bak).unwrap(),[0x33,0x22]); }
+        h.key(Key::S,EditUi::ctrl(),None);
+        settle_save(&mut h);
+        if backup { assert_eq!(std::fs::read(&bak).unwrap(),[0x33,0x22]); }
+    }
+}
+
+#[test]
+fn save_as_original_recovers_backup_choice_and_never_backs_up_other_destination() {
+    for use_original in [false, true] {
+        let mut h = EditUi::new();
+        h.open("source.bin", &[1, 2], false);
+        h.app.preferences.open().backup=true;
+        h.app.preferences.open().verify=true;
+        h.app.preferences.apply(true,&h.ctx);
+        settings_wait(&mut h);
+        assert!(h.app.ws.overwrite(0,3,0));
+        h.app.focus_grid=true;
+        h.frame(vec![]);
+        save_copy(&mut h);
+        let src=h.temp.0.join("source.bin");
+        let copy=h.temp.0.join("source-copy.bin");
+        if use_original { h.app.export.filename("source.bin"); }
+        confirm_copy(&mut h);
+        if use_original {
+            wait_reload_button(&mut h,"Start save");
+            assert_eq!(std::fs::read(&src).unwrap(),[1,2]);
+            h.click("Start save");
+            settle_save(&mut h);
+            assert_eq!(std::fs::read(&src).unwrap(),[3,2]);
+            assert_eq!(std::fs::read(h.temp.0.join("source.bin.bak")).unwrap(),[1,2]);
+            assert_eq!(h.app.ws.output.last_core_options, Some((true,true)));
+        } else {
+            settle_save(&mut h);
+            assert_eq!(std::fs::read(&src).unwrap(),[1,2]);
+            assert_eq!(std::fs::read(&copy).unwrap(),[3,2]);
+            assert!(!h.temp.0.join("source.bin.bak").exists());
+            assert!(!h.temp.0.join("source-copy.bin.bak").exists());
+            assert_eq!(h.app.ws.output.last_core_options,Some((true,false)));
+        }
     }
 }
