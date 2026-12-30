@@ -241,6 +241,19 @@ impl Layout {
             ..Default::default()
         }
     }
+    #[cfg(test)]
+    pub(crate) fn assert_test_save_ok(&self) {
+        assert!(
+            !(self.failed || self.locked() && self.notice.is_some()),
+            "window state save failed: {:?}",
+            self.notice.as_ref().map(|m| m.get(Lang::En))
+        );
+        if self.closing {
+            assert!(self.writer.is_none(), "window-state writer still running");
+            assert_eq!(self.state, self.saved, "latest window state not saved");
+            assert!(!self.sync_pending, "window-state directory sync pending");
+        }
+    }
     pub fn load() -> Self {
         let mut l = Self::default();
         match store::location(std::env::current_exe().ok(), |k| {
@@ -742,14 +755,30 @@ mod tests {
         }));
         layout.seen = layout.state.clone();
         layout.state.recent.clear();
-        layout.tick(&ctx, false);
+        layout.finish(&ctx, Lang::En);
+        assert!(!layout.closing);
+        assert!(layout.writer.is_some());
+        layout.assert_test_save_ok();
         send.send(()).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         while !layout.closing {
             layout.finish(&ctx, Lang::En);
-            assert!(Instant::now() < until);
+            layout.assert_test_save_ok();
+            assert!(
+                Instant::now() < until,
+                "timed out saving latest recent list"
+            );
             std::thread::yield_now();
         }
+        layout.assert_test_save_ok();
+        let main: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.0.join("state.json")).unwrap()).unwrap();
+        let backup: serde_json::Value =
+            serde_json::from_slice(&fs::read(t.0.join("state.json.bak")).unwrap()).unwrap();
+        assert_eq!(main["schema_version"], 1);
+        assert_eq!(main["recent"], serde_json::json!([]));
+        assert_eq!(backup["schema_version"], 1);
+        assert_eq!(backup["recent"].as_array().unwrap().len(), 1);
         let (_, restored, _) = Store::<State>::load(t.0.clone());
         assert_eq!(restored.recent, initial.recent);
     }

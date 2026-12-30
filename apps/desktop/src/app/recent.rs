@@ -368,6 +368,25 @@ mod tests {
             std::thread::yield_now();
         }
     }
+    // Open completion does not wait for the independent window-state writer.
+    // Finish only after the final assertion, before Temp can remove its directory.
+    fn finish_recent(app: &mut App, ctx: &egui::Context) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !app.layout.closing {
+            ctx.run_ui(Default::default(), |ui| {
+                app.layout.finish(ui.ctx(), Lang::En)
+            })
+            .textures_delta
+            .clear();
+            app.layout.assert_test_save_ok();
+            assert!(
+                Instant::now() < until,
+                "timed out finishing recent-file state"
+            );
+            std::thread::yield_now();
+        }
+        app.layout.assert_test_save_ok();
+    }
     fn fixture() -> (App, egui::Context, Temp) {
         let ctx = egui::Context::default();
         configure_fonts(&ctx);
@@ -424,11 +443,7 @@ mod tests {
             run(&mut app, &ctx, Default::default());
             assert!(Instant::now() < until);
         }
-        app.layout.finish(&ctx, Lang::En);
-        while !app.layout.closing {
-            app.layout.finish(&ctx, Lang::En);
-            assert!(Instant::now() < until);
-        }
+        finish_recent(&mut app, &ctx);
         let saved = crate::layout::Layout::isolated(temp.0.join("state"));
         assert_eq!(saved.state.recent, app.layout.state.recent);
         let mut next = App::empty(&ctx);
@@ -439,6 +454,7 @@ mod tests {
         settle(&mut next, &ctx);
         assert!(next.ws.format_prompt.is_none());
         assert_eq!(next.ws.active_tab().unwrap().cell(3), Cell::Data(128));
+        finish_recent(&mut next, &ctx);
     }
     #[test]
     fn recent_pause_and_removal_block_earlier_completion() {
@@ -462,6 +478,19 @@ mod tests {
         assert_eq!(app.layout.state.recent.len(), 1);
         app.clear_recent(&ctx);
         assert!(app.layout.state.recent.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
+        finish_recent(&mut app, &ctx);
+        let state_dir = temp.0.join("state");
+        let main: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(main["schema_version"], 1);
+        assert_eq!(main["recent"], serde_json::json!([]));
+        assert!(
+            crate::layout::Layout::isolated(state_dir)
+                .state
+                .recent
+                .is_empty()
+        );
         assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
     }
     #[test]
@@ -501,6 +530,7 @@ mod tests {
         assert_eq!(tab.cell(0), Cell::Data(0x3a));
         assert_eq!(app.layout.state.recent[0].format, Format::Binary);
         assert!(app.layout.state.recent[0].read_only);
+        finish_recent(&mut app, &ctx);
     }
     #[derive(Debug)]
     struct Drop(PathBuf);
@@ -578,6 +608,7 @@ mod tests {
         assert_eq!(app.ws.tabs.len(), 2);
         assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x42));
         assert_eq!(app.layout.state.recent[0].path, target);
+        finish_recent(&mut app, &ctx);
     }
     #[test]
     fn drop_is_rejected_in_settings_completed_apply_frame_even_if_recording_stops() {
@@ -614,6 +645,7 @@ mod tests {
         let persisted: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("settings.json")).unwrap()).unwrap();
         assert_eq!(persisted["record_recent"], false);
+        finish_recent(&mut app, &ctx);
     }
     #[test]
     fn drop_respects_new_and_existing_modal_and_native_picker_completion() {
@@ -675,6 +707,7 @@ mod tests {
         assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x9B));
         assert_eq!(app.layout.state.recent[0].path, other);
         assert!(!app.layout.state.recent.iter().any(|e| e.path == target));
+        finish_recent(&mut app, &ctx);
     }
     #[test]
     fn drop_with_exit_request_does_not_start_or_defer_open() {
@@ -709,6 +742,7 @@ mod tests {
             std::fs::read(temp.0.join("existing.bin")).unwrap(),
             [0x11, 0x22]
         );
+        finish_recent(&mut app, &ctx);
     }
     #[test]
     fn known_path_probe_and_native_picker_render_distinct_bilingual_messages() {
@@ -838,6 +872,7 @@ mod tests {
         assert_eq!(app.ws.active_tab().unwrap().cell(0x10), Cell::Data(0xa5));
         assert_eq!(app.layout.state.recent.len(), 1);
         assert_eq!(app.layout.state.recent[0].format, Format::IntelHex);
+        finish_recent(&mut app, &ctx);
     }
     #[test]
     fn file_drop_routes_single_path_and_rejects_batch_and_modal() {
@@ -887,6 +922,7 @@ mod tests {
         );
         settle(&mut app, &ctx);
         assert_eq!(app.ws.tabs.len(), 1);
+        finish_recent(&mut app, &ctx);
     }
 }
 
