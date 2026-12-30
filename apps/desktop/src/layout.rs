@@ -1,4 +1,5 @@
 //! Desktop-only session layout. No document or egui memory is serialized.
+pub(crate) mod preferences;
 mod store;
 use crate::i18n::{Lang, Message};
 use eframe::egui::{self, ViewportCommand as Cmd};
@@ -18,6 +19,8 @@ enum Mode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct State {
     pub width: f32,
+    pub settings_category: u8,
+    pub toolbar: bool,
     pub height: f32,
     maximized: bool,
     pos: Option<[i32; 2]>,
@@ -30,6 +33,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             width: 1060.,
+            settings_category: 0,
+            toolbar: true,
             height: 640.,
             maximized: false,
             pos: None,
@@ -97,7 +102,14 @@ pub fn reserved(root: Option<&std::path::Path>, path: &std::path::Path) -> bool 
             _ => path.to_owned(),
         });
     let root = canonical(root);
-    ["state.json", "state.json.bak"].iter().any(|n| {
+    [
+        "state.json",
+        "state.json.bak",
+        "settings.json",
+        "settings.json.bak",
+    ]
+    .iter()
+    .any(|n| {
         let target = root.join(n);
         path == target || cfg!(windows) && path.as_os_str().eq_ignore_ascii_case(target.as_os_str())
     })
@@ -209,7 +221,7 @@ fn fit(s: &mut State, screens: &[Screen]) {
 impl Layout {
     #[cfg(test)]
     pub fn isolated(root: PathBuf) -> Self {
-        let (store, state, notice) = Store::load(root.clone());
+        let (store, state, notice) = Store::<State>::load(root.clone());
         Self {
             store,
             saved: state.clone(),
@@ -229,7 +241,7 @@ impl Layout {
             Ok((mode, root)) => {
                 l.mode = Some(mode);
                 l.root = Some(root.clone());
-                (l.store, l.state, l.notice) = Store::load(root);
+                (l.store, l.state, l.notice) = Store::<State>::load(root);
             }
             Err(e) => l.notice = Some(reason(e)),
         }
@@ -243,6 +255,7 @@ impl Layout {
     pub fn reset(&mut self, ctx: &egui::Context) {
         self.state = State {
             dirs: self.state.dirs.clone(),
+            settings_category: self.state.settings_category,
             ..Default::default()
         };
         self.epoch += 1;
@@ -493,7 +506,7 @@ mod tests {
         let portable = locate().unwrap();
         assert_eq!(portable, (Mode::Portable, t.0.join("config")));
         for (path, width) in [(&personal.1, 960.), (&portable.1, 1120.)] {
-            Store::load(path.clone())
+            Store::<State>::load(path.clone())
                 .0
                 .unwrap()
                 .save(&State {
@@ -509,7 +522,7 @@ mod tests {
                 fs::remove_file(&flag).unwrap();
             }
             assert_eq!(
-                Store::load(locate().unwrap().1).1.width,
+                Store::<State>::load(locate().unwrap().1).1.width,
                 if on { 1120. } else { 960. }
             );
         }
@@ -546,7 +559,7 @@ mod tests {
         let t = Temp::new();
         let main = t.0.join("state.json");
         let bak = t.0.join("state.json.bak");
-        let load = || Store::load(t.0.clone());
+        let load = || Store::<State>::load(t.0.clone());
         let mut a = State {
             width: 960.,
             height: 580.,
@@ -605,7 +618,7 @@ mod tests {
         let t = Temp::new();
         let main = t.0.join("state.json");
         let bak = t.0.join("state.json.bak");
-        let load = || Store::load(t.0.clone()).0;
+        let load = || Store::<State>::load(t.0.clone()).0;
         let a = State::default();
         let mut s = load().unwrap();
         fs::write(&main, b"external").unwrap();
@@ -634,7 +647,7 @@ mod tests {
         use Problem::*;
         for fault in [Write, Access, Sync, Backup, Replace] {
             let t = Temp::new();
-            let mut s = Store::load(t.0.clone()).0.unwrap();
+            let mut s = Store::<State>::load(t.0.clone()).0.unwrap();
             let mut a = State::default();
             s.save(&a).unwrap();
             a.width = 940.;
@@ -646,18 +659,18 @@ mod tests {
             assert_eq!(s.save(&a), Err(fault));
             assert_eq!(fs::read(&path).unwrap(), old);
             assert_eq!(t.0.read_dir().unwrap().count(), 2);
-            assert!(Store::load(t.0.clone()).0.is_some());
+            assert!(Store::<State>::load(t.0.clone()).0.is_some());
             s.fault = None;
             s.save(&a).unwrap();
             assert_eq!(fs::read(t.0.join("state.json.bak")).unwrap(), old);
-            assert_eq!(Store::load(t.0.clone()).1, a);
+            assert_eq!(Store::<State>::load(t.0.clone()).1, a);
         }
     }
     #[test]
     fn latest_layout_survives_older_reply_and_exit() {
         let t = Temp::new();
         let mut l = Layout {
-            store: Store::load(t.0.clone()).0,
+            store: Store::<State>::load(t.0.clone()).0,
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -676,7 +689,7 @@ mod tests {
             assert!(Instant::now() < until);
             std::thread::yield_now();
         }
-        assert_eq!(Store::load(t.0.clone()).1.width, 1120.);
+        assert_eq!(Store::<State>::load(t.0.clone()).1.width, 1120.);
         let b: serde_json::Value =
             serde_json::from_slice(&fs::read(t.0.join("state.json.bak")).unwrap()).unwrap();
         assert_eq!(b["width"], 960.);
@@ -684,7 +697,12 @@ mod tests {
     #[test]
     fn state_targets_are_reserved_only_in_the_selected_root() {
         let t = Temp::new();
-        for name in ["state.json", "state.json.bak"] {
+        for name in [
+            "state.json",
+            "state.json.bak",
+            "settings.json",
+            "settings.json.bak",
+        ] {
             assert!(reserved(Some(&t.0), &t.0.join(name)));
             assert!(!reserved(Some(&t.0), &t.0.join("other").join(name)));
         }
@@ -773,7 +791,7 @@ mod restoration_tests {
                 format!(r#"{{"schema_version":1,"width":{value},"height":680,"inspector":true}}"#),
             )
             .unwrap();
-            let (store, mut state, warning) = Store::load(t.0.clone());
+            let (store, mut state, warning) = Store::<State>::load(t.0.clone());
             assert!(warning.is_some());
             assert_eq!(
                 (state.width, state.height, state.inspector),

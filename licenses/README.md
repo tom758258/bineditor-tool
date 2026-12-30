@@ -38,3 +38,6 @@ Window state labels add 主人但判受壞安態損攜旗暫替步狀被護 from
 The desktop uses serde_json 1.0.157 with itoa 1.0.19 and zmij 1.0.23 under the
 [MIT terms](JSON-MIT.txt) distributed with all three crates.
 桌面程式的 JSON 讀寫使用上述三個套件，均採 MIT 授權。
+
+Appearance and editor preference labels add 介偏右各否好密寬左所操是級緊觀距面題鬆警？ from Noto Sans CJK TC Regular 2.004, using the same quadratic outline conversion and OFL terms. Toolbar icons are original vector paths in application code and are covered by the project MIT license.
+外觀與編輯偏好新增字元取自同一 Noto Sans CJK TC Regular 2.004，沿用既有轉換與 OFL 授權；工具列圖示為程式內原創向量圖形，採專案 MIT 授權。

@@ -72,14 +72,27 @@ UI language. Linux checks `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG` in that
 order. Chinese locales use Traditional Chinese. Other or unavailable locales
 use English. A missing translation falls back to the complete English message.
 
-Choose **View → Language** (檢視 → 語言) and select **System**, **繁體中文** or
-**English**. The radio button marks your preference. All tabs update immediately.
-System returns to the language detected at launch. This choice lasts for this
-session only. Restart to use the current system language. Native picker controls
-and OS error details may use the OS language. Close any dialog before switching.
+Choose **Tools → Settings** or `Ctrl+,` to preview appearance, editor and
+comparison preferences. **View → Language**, theme and display options
+open the same settings window. System uses the language detected at launch;
+explicit language/theme choices remain after restart when saved. Interface
+font size and data font size are independent. **Apply** saves the complete
+set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
+restores the last applied values. Reset page and Reset all change the draft
+only. New documents and new comparisons use the applied defaults; existing
+documents and the current comparison keep their own unit and arrangement.
 
-Persistent preferences, the settings shortcut
-`Ctrl+,` and built-in help are unavailable.
+The toolbar uses line icons with localized hover names and shortcut hints.
+Use **View → Toolbar** to hide or show it; the selection is remembered.
+The main menu and shortcuts remain available when the toolbar is hidden,
+including **View → Address unit** for the active document. Settings and
+window layout are stored separately in `settings.json` and `state.json`
+in the active personal or portable configuration directory. If settings
+cannot be saved, the window reports the error; where safe, **Use for this
+session** applies values without claiming a persistent save. Native picker
+controls and OS details may still use the operating system language.
+
+Built-in help is unavailable.
 
 ## Development
 

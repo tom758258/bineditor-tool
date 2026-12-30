@@ -400,7 +400,7 @@ impl CompareGrid {
     /// pane title and headers) on *both* sides before a sibling panel uses
     /// the remaining height. Uses exactly the drawing geometry below.
     pub fn minimum_height(&self, ui: &egui::Ui, view: &CompareView) -> f32 {
-        let g = GridGeometry::measure(ui, view, &self.options, &FontId::monospace(14.0));
+        let g = GridGeometry::measure(ui, view, &self.options);
         g.minimum_height(view.stacked)
     }
     pub fn draw(
@@ -412,8 +412,8 @@ impl CompareGrid {
         interactive: bool,
     ) -> GridOutput {
         let before = (view.top, view.horizontal, view.selection_epoch);
-        let font = FontId::monospace(14.0);
-        let geometry = GridGeometry::measure(ui, view, &self.options, &font);
+        let (font, _, _) = self.options.font_metrics(ui);
+        let geometry = GridGeometry::measure(ui, view, &self.options);
         let GridGeometry {
             width,
             body_width,
@@ -1097,8 +1097,8 @@ struct GridGeometry {
 impl GridGeometry {
     // Keep room for the optional horizontal slider and sibling spacing.
     const CONTROLS: f32 = 24.;
-    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, font: &FontId) -> Self {
-        let cw = ui.fonts_mut(|f| f.glyph_width(font, '0')).max(7.0);
+    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions) -> Self {
+        let (_, cw, font_height) = options.font_metrics(ui);
         let unit = view.unit.bytes();
         let digits = format!("{:X}", view.union_bounds().end().saturating_sub(1) / unit)
             .len()
@@ -1114,7 +1114,7 @@ impl GridGeometry {
         .max(1.);
         // On a short window even a wide stacked pane needs compact padding
         // so the ASCII can remain beside HEX instead of using a second row.
-        // The 14pt data font is retained; short windows use compact row metrics for readability.
+        // Short windows retain the selected data font and use compact row metrics for readability.
         let compact = width < 500. || ui.ctx().content_rect().height() <= 500.;
         let cell = cw * 2. + if compact { 1. } else { 6. };
         let ascii_cell = cw + 1.;
@@ -1123,17 +1123,20 @@ impl GridGeometry {
         let body_width = (width - 18.).max(1.);
         let below = options.ascii && left + hex_width + 8. + 16. * ascii_cell > body_width;
         let short = ui.ctx().content_rect().height() <= 500.;
-        let line = if short { 18. } else { 20. };
+        let line = (f32::from(options.data_size)
+            + if short { 4. } else { 6. }
+            + [-2., 0., 5.][usize::from(options.spacing.min(2))])
+        .max(font_height);
         let header = if options.columns {
             if unit > 1 && options.sub_columns {
-                if short { 32. } else { 35. }
+                line * 1.75
             } else {
-                if short { 18. } else { 20. }
+                line
             }
         } else {
             0.
         };
-        let title = if short { 18. } else { 20. };
+        let title = line;
         let row_height = if below { line * 2. } else { line };
         let data_width = if options.ascii && !below {
             hex_width + 8. + 16. * ascii_cell

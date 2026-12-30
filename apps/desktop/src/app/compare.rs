@@ -1082,21 +1082,6 @@ impl App {
         // cannot know its size until the child is complete. Move to the next
         // row before creating it instead of wrapping the label to individual
         // glyphs or leaving an inaccessible control off the right edge.
-        let prepare_button = |ui: &mut egui::Ui, label: &str| {
-            let font = egui::TextStyle::Button.resolve(ui.style());
-            let text = ui.fonts_mut(|f| {
-                f.layout_no_wrap(label.into(), font, egui::Color32::WHITE)
-                    .size()
-                    .x
-            });
-            let width =
-                (text + 2. * ui.spacing().button_padding.x).max(ui.spacing().interact_size.x) + 2.;
-            if ui.available_size_before_wrap().x < width
-                && ui.next_widget_position().x > ui.max_rect().left() + 1.
-            {
-                ui.end_row();
-            }
-        };
         for (label, c, enabled) in [
             (
                 l.text("返回編輯", "Return to editing"),
@@ -1129,12 +1114,28 @@ impl App {
                 true,
             ),
         ] {
-            prepare_button(ui, label);
+            let (icon, key, selected) = match c {
+                Command::CompareReturn => (super::Icon::Back, "Esc", false),
+                Command::ComparePick => (super::Icon::Compare, "Ctrl+M", false),
+                Command::CompareDifference(true) => (super::Icon::Up, "Shift+F7", false),
+                Command::CompareDifference(false) => (super::Icon::Down, "F7", false),
+                Command::CompareLayout => (super::Icon::Layout, "", false),
+                _ => (
+                    super::Icon::List,
+                    "",
+                    self.ws.comparison().is_some_and(|c| c.list_open),
+                ),
+            };
             if ui
                 .push_id((scope, self.compare_command_semantic(c), label), |ui| {
-                    ui.add_enabled(
+                    super::toolbar::button(
+                        ui,
                         enabled && allowed,
-                        egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend),
+                        icon,
+                        label,
+                        key,
+                        l.text("目前無法操作", "Unavailable"),
+                        selected,
                     )
                 })
                 .inner
@@ -1144,15 +1145,18 @@ impl App {
                 command = Some(c)
             }
         }
-        prepare_button(ui, l.text("搜尋 HEX", "Find HEX"));
+
         if ui
             .push_id((scope, "find"), |ui| {
-                ui.add_enabled(
+                super::toolbar::button(
+                    ui,
                     allowed,
-                    egui::Button::new(l.text("搜尋 HEX", "Find HEX"))
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                    super::Icon::Find,
+                    l.text("搜尋 HEX", "Find HEX"),
+                    "Ctrl+F",
+                    l.text("目前無法操作", "Unavailable"),
+                    false,
                 )
-                .on_hover_text("Ctrl+F")
             })
             .inner
             .clicked()
@@ -1575,6 +1579,10 @@ impl App {
         self.observe_comparison_targets();
     }
     pub(super) fn compare_search_window(&mut self, ctx: &egui::Context) {
+        // Preferences only suspend input; they do not cancel an accepted search or retire its results.
+        if self.preferences.draft.is_some() {
+            return;
+        }
         if !self.comparison_ui.search_open {
             return;
         }

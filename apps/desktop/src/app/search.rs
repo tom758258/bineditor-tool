@@ -6,7 +6,7 @@ use bineditor_tool_core::SearchRequest;
 pub(super) struct Panel {
     pub open: bool,
     replace_open: bool,
-    replace_focus: bool,
+    pub(super) replace_focus: bool,
     pub(super) replacement: String,
     replace_instance: u64,
     replace_revision: u64,
@@ -17,7 +17,7 @@ pub(super) struct Panel {
     pub(super) replace_pending: Option<u64>,
     discard_serial: Option<u64>,
     pub(super) replace_plan: Option<(ReplaceReady, usize, u64)>,
-    focus: bool,
+    pub(super) focus: bool,
     expanded: bool,
     instance: u64,
     pub pending: Option<Query>,
@@ -256,6 +256,10 @@ impl App {
         }
     }
     pub(super) fn search_window(&mut self, ctx: &egui::Context) {
+        // Preferences only suspend input; they do not cancel an accepted search or retire its results.
+        if self.preferences.draft.is_some() {
+            return;
+        }
         let l = self.ws.lang;
         self.sync_replace_tab();
         if self.ws.active.is_none() {
@@ -327,7 +331,7 @@ impl App {
                 .default_width(352.)
                 .default_pos(egui::pos2((screen.right() - 395.).max(8.), 76.))
                 .max_width((screen.width() - 40.).max(200.))
-                .max_height((screen.height() - 105.).max(100.))
+                .max_height((screen.height() - 70.).max(100.))
                 .vscroll(true);
             window.show(ctx, |ui| {
                 ui.set_min_width(260.);
