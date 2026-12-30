@@ -899,6 +899,9 @@ impl UnseenTransferError {
 pub(crate) struct Workspace {
     pub dirs: [Option<PathBuf>; 4],
     pub default_unit: bineditor_tool_core::AddressUnit,
+    pub row_bytes: u64,
+    pub default_backup: bool,
+    pub default_verify: bool,
     pub default_stacked: bool,
     pub default_list: Option<bool>,
     pub bad_dir: bool,
@@ -1359,6 +1362,8 @@ impl Workspace {
                     let id = self.next_id();
                     let mut tab = Tab::new(id, *doc);
                     tab.position.unit = self.default_unit;
+                    tab.position
+                        .change_row_bytes(self.row_bytes, tab.visible_rows);
                     tab.requested_read_only = request.options.read_only;
                     self.tabs.push(tab);
                     self.remember(0, &request.path);
@@ -1779,6 +1784,8 @@ impl Workspace {
         let id = self.next_id();
         let mut tab = Tab::new(id, doc);
         tab.position.unit = unit;
+        tab.position
+            .change_row_bytes(self.row_bytes, tab.visible_rows);
         self.tabs.push(tab);
         if epoch == self.epoch || self.active.is_none() {
             self.activate_result(id);
@@ -9175,5 +9182,60 @@ pub(crate) mod tests {
         assert_eq!(p.stage, Stage::PrepareEdit);
         assert_eq!(p.processed, 0);
         assert_eq!(p.total, None);
+    }
+}
+
+#[cfg(test)]
+mod row_width_tests {
+    use super::*;
+    #[test]
+    fn late_read_cannot_publish_an_obsolete_row_width() {
+        let tmp = tests::Temp::new();
+        let ctx = egui::Context::default();
+        let mut w = Workspace::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let path = tmp.0.join("rows.bin");
+        std::fs::write(&path, (0..64).collect::<Vec<u8>>()).unwrap();
+        w.launch_open(
+            OpenRequest::new(
+                path,
+                OpenOptions {
+                    read_only: true,
+                    ..Default::default()
+                },
+            ),
+            &ctx,
+        );
+        while w.opening() {
+            w.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        w.demand_view(1, &ctx);
+        while w.busy() {
+            w.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (release, _) = w.hold_visible_read_for_test(&ctx);
+        let t = w.active_tab_mut().unwrap();
+        t.position.change_row_bytes(32, 1);
+        t.layout_adjusted();
+        w.demand_view(1, &ctx);
+        release.send(()).unwrap();
+        while w.reading.is_some() {
+            w.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        w.demand_view(1, &ctx);
+        while w.busy() {
+            w.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let t = w.active_tab().unwrap();
+        assert_eq!(t.position.visible_range(1), ByteRange::new(0, 32).unwrap());
+        assert_eq!(t.cell(31), Cell::Data(31));
     }
 }

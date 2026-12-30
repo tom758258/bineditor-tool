@@ -294,7 +294,9 @@ fn phase3b_context_edit_targets_same_reverse_selection_but_readonly_has_no_write
         .ctx
         .fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(14.), '0'))
         .max(7.);
-    let cell = width * 2. + 6.;
+    let base = width * 2. + 6.;
+    let factor = ((rect.width() - (10. * width + 12.) - 45. - 12.) / (16. * (base + width + 3.))).max(1.);
+    let cell = base * factor;
     let x = rect.left() + width * 10. + 12. + 6. * (cell + 3.) + cell / 2.;
     phase3b_context_at(&mut h, egui::pos2(x, rect.top() + 23. + 12.));
     let out = h.frame(vec![]);

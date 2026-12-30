@@ -3895,6 +3895,9 @@ impl App {
         if !matches!(effective.data_size, 12 | 14 | 16 | 18 | 20) {
             effective.data_size = self.preferences.applied.data_size;
         }
+        if !matches!(effective.grid.row_bytes, 16 | 32) {
+            effective.grid.row_bytes = self.preferences.applied.grid.row_bytes;
+        }
         if effective.spacing > 2 {
             effective.spacing = self.preferences.applied.spacing;
         }
@@ -3924,7 +3927,19 @@ impl App {
             });
             self.shown_preferences = effective.clone();
         }
+        if matches!(self.view.row_bytes, 16 | 32) {
+            self.ws.row_bytes = self.view.row_bytes;
+            for tab in &mut self.ws.tabs {
+                if tab.position.row_bytes != self.view.row_bytes {
+                    tab.position
+                        .change_row_bytes(self.view.row_bytes, tab.visible_rows);
+                    tab.layout_adjusted();
+                }
+            }
+        }
         self.ws.default_unit = self.preferences.applied.unit;
+        self.ws.default_backup = self.preferences.applied.backup;
+        self.ws.default_verify = self.preferences.applied.verify;
         self.ws.default_stacked = self.preferences.applied.stacked;
         self.ws.default_list = Some(self.preferences.applied.list);
         let lang = self.ws.lang;

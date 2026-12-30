@@ -1,4 +1,4 @@
-//! Integer-row viewport: only visible 16-byte rows are laid out or painted.
+//! Integer-row viewport: only visible 16- or 32-byte rows are laid out or painted.
 use crate::i18n::Lang;
 use crate::workspace::{Cell, Tab};
 use eframe::egui::{
@@ -8,6 +8,8 @@ use eframe::egui::{
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GridOptions {
     pub lines: bool,
+    pub grid_per_byte: bool,
+    pub row_bytes: u64,
     pub data_size: u8,
     pub spacing: u8,
     pub ascii: bool,
@@ -28,6 +30,8 @@ impl Default for GridOptions {
     fn default() -> Self {
         Self {
             lines: true,
+            grid_per_byte: false,
+            row_bytes: 16,
             data_size: 14,
             spacing: 1,
             ascii: true,
@@ -61,6 +65,9 @@ pub(crate) fn wheel_owned(ui: &egui::Ui, retained: &mut bool, eligible: bool) ->
 #[derive(Default)]
 pub(crate) struct GridState {
     dragging: bool,
+    previous_geometry: Option<(Rect, u64, u64, f32, f32, f32, bool)>,
+    pointer_held: bool,
+    pointer_blocked: bool,
     wheel_owner: bool,
     last_scroll: f64,
     drag_col: u64,
@@ -75,6 +82,7 @@ impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.wheel_owner = false;
+        self.pointer_blocked |= self.pointer_held;
         self.hover = None;
         self.context_byte = None;
         self.context_anchor = None;
@@ -91,6 +99,7 @@ struct Layout {
     ascii_cell: f32,
     group_gap: f32,
     unit: u64,
+    cols: u64,
     header: f32,
     line: f32,
     row: f32,
@@ -100,7 +109,7 @@ struct Layout {
 }
 impl Layout {
     fn hex_width(self) -> f32 {
-        16.0 * self.cell + (16 / self.unit - 1) as f32 * self.group_gap
+        self.cols as f32 * self.cell + (self.cols / self.unit - 1) as f32 * self.group_gap
     }
     fn hex_x(self, col: u64) -> f32 {
         self.rect.left() + self.left - self.offset
@@ -118,7 +127,7 @@ impl Layout {
     }
     fn data_width(self) -> f32 {
         if self.ascii && !self.below {
-            self.hex_width() + 12.0 + 16.0 * self.ascii_cell
+            self.hex_width() + 12.0 + self.cols as f32 * self.ascii_cell
         } else {
             self.hex_width()
         }
@@ -129,7 +138,8 @@ impl Layout {
     fn on_hex(self, p: Pos2) -> bool {
         let y = p.y - self.rect.top() - self.header;
         let ascii_row = self.below && y.rem_euclid(self.row) >= self.line;
-        !ascii_row && (0..16).any(|col| p.x >= self.hex_x(col) && p.x < self.hex_x(col) + self.cell)
+        !ascii_row
+            && (0..self.cols).any(|col| p.x >= self.hex_x(col) && p.x < self.hex_x(col) + self.cell)
     }
     fn hit(self, p: Pos2, tab: &Tab, rows: u64) -> Option<u64> {
         if !self.rect.contains(p)
@@ -144,7 +154,7 @@ impl Layout {
             return None;
         }
         let ascii_row = self.below && y - row as f32 * self.row >= self.line;
-        for col in 0..16 {
+        for col in 0..self.cols {
             let hx = self.hex_x(col);
             let ax = self.ascii_x(col);
             if (!ascii_row && p.x >= hx && p.x < hx + self.cell)
@@ -157,12 +167,37 @@ impl Layout {
                     .position
                     .top
                     .checked_add(row)?
-                    .checked_mul(16)?
+                    .checked_mul(self.cols)?
                     .checked_add(col)?;
                 return tab.position.contains(byte).then_some(byte);
             }
         }
         None
+    }
+}
+pub(crate) fn group_border(
+    painter: &egui::Painter,
+    rect: Rect,
+    border: Stroke,
+    column: u64,
+    unit: u64,
+    per_byte: bool,
+) {
+    let group = if per_byte { 1 } else { unit };
+    if column.is_multiple_of(group) {
+        painter.line_segment([rect.left_top(), rect.left_bottom()], border);
+    }
+    if column % group == group - 1 {
+        painter.line_segment([rect.right_top(), rect.right_bottom()], border);
+    }
+    painter.line_segment([rect.left_top(), rect.right_top()], border);
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], border);
+}
+pub(crate) fn data_text(visuals: &egui::Visuals) -> Color32 {
+    if visuals.dark_mode {
+        Color32::WHITE
+    } else {
+        visuals.text_color()
     }
 }
 pub(crate) fn grid_id() -> Id {
@@ -194,6 +229,12 @@ pub(crate) fn draw(
     interactive: bool,
     focus: bool,
 ) -> (Response, u64) {
+    let cols = options.row_bytes;
+    if tab.position.row_bytes != cols {
+        tab.position.change_row_bytes(cols, tab.visible_rows);
+        tab.layout_adjusted();
+        state.reset();
+    }
     let previous = (tab.position.selection, tab.position.top, state.hover);
     let (font, char_width, font_height) = options.font_metrics(ui);
     let unit = tab.position.unit.bytes();
@@ -201,8 +242,11 @@ pub(crate) fn draw(
         .len()
         .max(8);
     let left = (digits as f32 + 2.0) * char_width + 12.0;
-    let cell = char_width * 2.0 + 6.0;
-    let ascii_cell = char_width + 3.0;
+    let mut cell = char_width * 2.0 + 6.0;
+    if cols == 32 && options.columns && options.sub_columns {
+        cell = cell.max(char_width * 3.0 + 2.0);
+    }
+    let mut ascii_cell = char_width + 3.0;
     let group_gap = 3.0;
     let line = (f32::from(options.data_size) + [6., 10., 15.][usize::from(options.spacing.min(2))])
         .max(font_height);
@@ -219,14 +263,29 @@ pub(crate) fn draw(
     let width = (available.x - 34.0).max(100.0);
     let height = (available.y - 28.0).max(48.0);
     let below = options.ascii
-        && left + 16.0 * cell + (16 / unit - 1) as f32 * group_gap + 12.0 + 16.0 * ascii_cell
+        && left
+            + cols as f32 * cell
+            + (cols / unit - 1) as f32 * group_gap
+            + 12.0
+            + cols as f32 * ascii_cell
             > width;
+    if !below {
+        let usable = (width
+            - left
+            - (cols / unit - 1) as f32 * group_gap
+            - if options.ascii { 12. } else { 0. })
+        .max(0.);
+        let baseline = cols as f32 * (cell + if options.ascii { ascii_cell } else { 0. });
+        let factor = (usable / baseline).max(1.);
+        cell *= factor;
+        ascii_cell *= factor;
+    }
     let row = line * if below { 2.0 } else { 1.0 };
     let rows = ((height - header) / row).floor().max(1.0) as u64;
     // Normal size can be zero rows for empty input; no virtual cell is selectable.
     tab.observe_position();
     let previously_visible = tab.position.selection.is_some_and(|selection| {
-        let row = selection.cursor / 16;
+        let row = selection.cursor / cols;
         row >= tab.position.top && row < tab.position.top.saturating_add(tab.visible_rows)
     });
     tab.position.top = tab
@@ -249,6 +308,7 @@ pub(crate) fn draw(
         ascii_cell,
         group_gap,
         unit,
+        cols,
         header,
         line,
         row,
@@ -263,7 +323,7 @@ pub(crate) fn draw(
     {
         // On very narrow windows an explicit navigation must reveal the
         // cursor's HEX column, while manual horizontal browsing stays intact.
-        let col = selection.cursor % 16;
+        let col = selection.cursor % cols;
         let x = col as f32 * cell + (col / unit) as f32 * group_gap;
         let available = width - left;
         if x < tab.position.horizontal {
@@ -294,6 +354,19 @@ pub(crate) fn draw(
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let focused = ui.input(|i| i.focused);
     let down = ui.input(|i| i.pointer.primary_down());
+    let any_down = ui.input(|i| i.pointer.any_down());
+    let geometry = (rect, tab.id, cols, cell, row, header, below);
+    if state.pointer_held && state.previous_geometry.is_some_and(|g| g != geometry) {
+        state.pointer_blocked = true;
+        state.dragging = false;
+        state.secondary = None;
+    }
+    state.previous_geometry = Some(geometry);
+    state.pointer_held = any_down;
+    let pointer_blocked = state.pointer_blocked;
+    if !any_down {
+        state.pointer_blocked = false;
+    }
     // A held selection may outlive a committed shrinking edit. In an empty
     // document there is no Byte to extend to, even during edge auto-scroll.
     if !focused || !interactive || tab.position.bounds.is_empty() {
@@ -305,7 +378,7 @@ pub(crate) fn draw(
         &mut state.wheel_owner,
         interactive && focused && response.hovered() && !state.dragging,
     );
-    if interactive && focused {
+    if interactive && focused && !pointer_blocked {
         if wheel {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
@@ -342,7 +415,7 @@ pub(crate) fn draw(
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
             response.request_focus();
             state.dragging = true;
-            state.drag_col = byte % 16;
+            state.drag_col = byte % cols;
             state.last_scroll = ui.input(|i| i.time);
         }
         // A short press and release can be delivered in one frame.
@@ -404,7 +477,7 @@ pub(crate) fn draw(
                         .min(tab.position.last_row())
                 };
                 let byte = row
-                    .saturating_mul(16)
+                    .saturating_mul(cols)
                     .saturating_add(state.drag_col)
                     .clamp(tab.position.bounds.start(), tab.position.bounds.end() - 1);
                 tab.position.choose(byte, true, rows);
@@ -417,7 +490,7 @@ pub(crate) fn draw(
                     p.y,
                 );
                 if let Some(b) = layout.hit(p, tab, rows) {
-                    state.drag_col = b % 16;
+                    state.drag_col = b % cols;
                     tab.position.choose(b, true, rows)
                 }
             }
@@ -585,7 +658,7 @@ pub(crate) fn draw(
         Pos2::new(rect.left() + left, rect.top()),
         rect.max,
     ));
-    let text = visuals.text_color();
+    let text = data_text(&visuals);
     let weak = visuals.weak_text_color();
     let border = Stroke::new(0.5, visuals.widgets.noninteractive.bg_stroke.color);
     let selection = if visuals.dark_mode {
@@ -609,17 +682,33 @@ pub(crate) fn draw(
     painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
     if options.columns {
         painter.text(
-            Pos2::new(rect.left() + 3.0, rect.top() + 11.0),
+            Pos2::new(
+                rect.left() + 3.0,
+                rect.top()
+                    + if unit > 1 && options.sub_columns {
+                        header * 0.25
+                    } else {
+                        header / 2.
+                    },
+            ),
             Align2::LEFT_CENTER,
             lang.text("位址", "Address"),
             font.clone(),
             text,
         );
-        for col in 0..16 {
+        for col in 0..cols {
             let x = layout.hex_x(col);
             if col % unit == 0 {
                 data_painter.text(
-                    Pos2::new(x + cell / 2.0, rect.top() + 11.0),
+                    Pos2::new(
+                        x + cell / 2.0,
+                        rect.top()
+                            + if unit > 1 && options.sub_columns {
+                                header * 0.25
+                            } else {
+                                header / 2.
+                            },
+                    ),
                     Align2::CENTER_CENTER,
                     format!("+{:X}", col / unit),
                     font.clone(),
@@ -628,7 +717,7 @@ pub(crate) fn draw(
             }
             if unit > 1 && options.sub_columns {
                 data_painter.text(
-                    Pos2::new(x + cell / 2.0, rect.top() + 30.0),
+                    Pos2::new(x + cell / 2.0, rect.top() + header * 0.75),
                     Align2::CENTER_CENTER,
                     format!("{col:X}"),
                     font.clone(),
@@ -638,7 +727,15 @@ pub(crate) fn draw(
         }
         if options.ascii && !below {
             data_painter.text(
-                Pos2::new(layout.ascii_x(0), rect.top() + 11.0),
+                Pos2::new(
+                    layout.ascii_x(0),
+                    rect.top()
+                        + if unit > 1 && options.sub_columns {
+                            header * 0.25
+                        } else {
+                            header / 2.
+                        },
+                ),
                 Align2::LEFT_CENTER,
                 "ASCII",
                 font.clone(),
@@ -653,7 +750,7 @@ pub(crate) fn draw(
             .position
             .top
             .checked_add(r)
-            .and_then(|v| v.checked_mul(16))
+            .and_then(|v| v.checked_mul(cols))
         else {
             break;
         };
@@ -661,7 +758,7 @@ pub(crate) fn draw(
             break;
         }
         let y = layout.row_y(r);
-        if options.current_row && cursor.is_some_and(|b| b / 16 == base / 16) {
+        if options.current_row && cursor.is_some_and(|b| b / cols == base / cols) {
             painter.rect_filled(
                 Rect::from_min_size(Pos2::new(rect.left(), y), Vec2::new(rect.width(), row)),
                 0.0,
@@ -675,7 +772,7 @@ pub(crate) fn draw(
             font.clone(),
             text,
         );
-        for col in 0..16 {
+        for col in 0..cols {
             let Some(byte) = base.checked_add(col) else {
                 continue;
             };
@@ -695,7 +792,14 @@ pub(crate) fn draw(
                     data_painter.rect_filled(area, 1.0, selection);
                 }
                 if options.lines {
-                    data_painter.rect_stroke(area, 0.0, border, StrokeKind::Inside);
+                    group_border(
+                        &data_painter,
+                        area,
+                        border,
+                        col,
+                        unit,
+                        options.grid_per_byte,
+                    );
                 }
                 if value == Cell::Gap {
                     let mut x = area.left() + 2.0;
@@ -792,6 +896,13 @@ pub(crate) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn wide_cell(rect: Rect, char_width: f32, unit: u64) -> (f32, f32) {
+        let hex = 2. * char_width + 6.;
+        let ascii = char_width + 3.;
+        let available = rect.width() - (10. * char_width + 12.) - (16 / unit - 1) as f32 * 3. - 12.;
+        let factor = (available / (16. * (hex + ascii))).max(1.);
+        (hex * factor, ascii * factor)
+    }
     #[test]
     fn ascii_values_and_gap_not_zero() {
         for (byte, expected) in [
@@ -861,7 +972,7 @@ mod tests {
         };
         let (rect, w) = frame(vec![], tab, &mut state);
         let left = 10.0 * w + 12.0;
-        let cell = 2.0 * w + 6.0;
+        let (cell, _) = wide_cell(rect, w, 1);
         let at = |col: u32, row: u32| {
             Pos2::new(
                 rect.left() + left + col as f32 * (cell + 3.0) + cell / 2.0,
@@ -930,7 +1041,7 @@ mod tests {
             frame(vec![], tab, &mut state);
         }
         let (rect, w) = frame(vec![], tab, &mut state);
-        let cell = 2.0 * w + 6.0;
+        let (cell, ascii_cell) = wide_cell(rect, w, 4);
         let left = 10.0 * w + 12.0;
         let hex = |c: u32, r: u32| {
             Pos2::new(
@@ -940,7 +1051,7 @@ mod tests {
         };
         let ascii = |c: u32, r: u32| {
             Pos2::new(
-                rect.left() + left + 16.0 * cell + 9.0 + 12.0 + (c as f32 + 0.5) * (w + 3.0),
+                rect.left() + left + 16.0 * cell + 9.0 + 12.0 + (c as f32 + 0.5) * ascii_cell,
                 rect.top() + 42.0 + r as f32 * 24.0 + 12.0,
             )
         };

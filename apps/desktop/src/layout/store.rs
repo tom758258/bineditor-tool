@@ -239,7 +239,7 @@ impl Stored for State {
         field!(
             "settings_category",
             s.settings_category,
-            |v: &serde_json::Value| v.as_u64().filter(|n| *n <= 2).map(|n| n as u8)
+            |v: &serde_json::Value| v.as_u64().filter(|n| *n <= 3).map(|n| n as u8)
         );
         field!("toolbar", s.toolbar, serde_json::Value::as_bool);
         (s, bad)

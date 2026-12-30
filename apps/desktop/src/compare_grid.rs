@@ -1442,7 +1442,7 @@ fn paint(
         Pos2::new((l.rect.left() + l.left).min(l.rect.right()), l.rect.top()),
         l.rect.max,
     ));
-    let text = v.text_color();
+    let text = crate::grid::data_text(v);
     let weak = v.weak_text_color();
     let border = Stroke::new(0.5, v.widgets.noninteractive.bg_stroke.color);
     let (sel, diff, hit, current) = if v.dark_mode {
@@ -1564,7 +1564,7 @@ fn paint(
                 data.rect_filled(area, 1., sel);
             }
             if options.lines {
-                data.rect_stroke(area, 0., border, StrokeKind::Inside);
+                crate::grid::group_border(&data, area, border, col, l.unit, options.grid_per_byte);
             }
             if marked {
                 data.line_segment(
