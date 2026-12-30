@@ -1,3 +1,4 @@
+use super::compare_layout::{self, Aux};
 use super::*;
 use crate::{
     compare_grid::{CompareGrid, ContextHit, grid_id},
@@ -158,6 +159,11 @@ pub(super) struct Panel {
     pub(super) search_open: bool,
     search_focus: bool,
     hover: Option<(usize, u64)>,
+    dock_key: Option<(DocumentId, [DocumentId; 2], u64)>,
+    dock_requests: (bool, bool),
+    pub(super) dock_choice: Aux,
+    pub(super) dock_plan: Option<compare_layout::Plan>,
+    layout_suppress_pointer: bool,
 }
 impl App {
     pub(super) fn begin_comparison_frame(&mut self) {
@@ -1134,7 +1140,18 @@ impl App {
                         icon,
                         label,
                         key,
-                        l.text("目前無法操作", "Unavailable"),
+                        if c == Command::CompareList
+                            && self
+                                .comparison_ui
+                                .dock_plan
+                                .is_some_and(|p| p.shared.is_some())
+                        {
+                            super::toolbar::Hint::Always(
+                                l.text("可在右欄切換", "Switch in the right panel"),
+                            )
+                        } else {
+                            super::toolbar::Hint::Disabled(l.text("目前無法操作", "Unavailable"))
+                        },
                         selected,
                     )
                 })
@@ -1231,8 +1248,20 @@ impl App {
                     action = Some(Command::ComparePick)
                 }
                 let status = c.status.get(l);
-                ui.add(egui::Label::new(status).truncate())
+                let collapsed = self.comparison_ui.dock_plan.is_some_and(|p| p.collapsed);
+                if collapsed {
+                    ui.add(
+                        egui::Label::new(l.text(
+                            "檢視器或差異暫收，請調整視窗大小",
+                            "Panels temporarily collapsed; enlarge the window",
+                        ))
+                        .truncate(),
+                    )
                     .on_hover_text(status);
+                } else {
+                    ui.add(egui::Label::new(status).truncate())
+                        .on_hover_text(status);
+                }
             })
         });
         for (s, id) in c.pair.ids.into_iter().enumerate() {
@@ -1257,177 +1286,286 @@ impl App {
         let mut flip = None;
         let mut locate = None;
         self.comparison_ui.grid.options = self.view.clone();
-        let min_grid = self.comparison_ui.grid.minimum_height(ui, &view);
-
-        if c.list_open {
-            // The list needs its header, at least one complete item, and
-            // panel margins. When the bottom budget cannot supply both the
-            // list and the two grid rows, keep the list beside the grid.
-            // The temporary side placement must not overwrite the saved
-            // bottom panel size when the user widens or heightens the window.
-            let item_font = egui::TextStyle::Button.resolve(ui.style());
-            let row_height = (ui.fonts_mut(|f| f.row_height(&item_font))
-                + 2. * ui.spacing().button_padding.y)
-                .max(ui.spacing().interact_size.y);
-            let list_min = (2. * row_height + 2. * ui.spacing().item_spacing.y + 16.).max(60.);
-            let panel_max =
-                (ui.available_height() - min_grid - 8.).min(ui.available_height() * 0.55);
-            let beside = panel_max < list_min && ui.available_width() >= 640.;
-            let panel = if beside {
-                let width = (ui.available_width() * 0.36).clamp(210., 260.);
-                egui::Panel::right(("difference-list-side", self.layout.epoch))
-                    .exact_size(width)
-                    .resizable(false)
-            } else {
-                let panel_max = panel_max.max(list_min);
-                egui::Panel::bottom(("difference-list", self.layout.epoch))
-                    .resizable(true)
-                    .min_size(list_min)
-                    .default_size(
-                        self.layout
-                            .state
-                            .list
-                            .unwrap_or(if ui.available_height() < 350. {
-                                list_min
-                            } else {
-                                125.
-                            })
-                            .clamp(list_min, panel_max),
-                    )
-                    .max_size(panel_max)
+        let mut ids = c.pair.ids;
+        ids.sort_unstable();
+        let key = (c.page_id, ids, self.layout.epoch);
+        let requests = (self.inspecting, c.list_open);
+        if self.comparison_ui.dock_key != Some(key) {
+            self.comparison_ui.dock_key = Some(key);
+            self.comparison_ui.dock_choice = Aux::Differences;
+        } else {
+            let previous = self.comparison_ui.dock_requests;
+            if requests.0 && !previous.0 {
+                self.comparison_ui.dock_choice = Aux::Inspector;
             }
-            .show(ui, |ui| {
-                // Own precisely the allocated panel rectangle. The
-                // header and scrolling body must not expand its min_rect:
-                // on a short window that would relocate the bottom panel
-                // outside the parent and leave the list occluded.
-                let rect = ui.available_rect_before_wrap();
-                ui.allocate_space(rect.size());
-                let mut body = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt("difference-list-body")
-                        .max_rect(rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body.shrink_clip_rect(rect);
-                let ui = &mut body;
-                let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
-                let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
-                let list_title = |ui: &mut egui::Ui| {
-                    ui.label(l.text("差異區段", "Difference ranges"));
-                    if let Some(total) = total {
-                        let offset = current.map_or(0, |(o, _)| o);
-                        ui.label(if total == 0 {
-                            l.text("無差異", "No differences").to_owned()
-                        } else {
-                            format!(
-                                "{} / {} · {}",
-                                offset / 200 + 1,
-                                (total - 1) / 200 + 1,
-                                total
-                            )
-                        });
+            if requests.1 && !previous.1 {
+                self.comparison_ui.dock_choice = Aux::Differences;
+            }
+        }
+        self.comparison_ui.dock_requests = requests;
+        let count = self
+            .ws
+            .compare_valid()
+            .then(|| c.result_total())
+            .flatten()
+            .map_or_else(String::new, |total| {
+                let offset = c.shown_page().map_or(0, |(o, _)| o);
+                if total == 0 {
+                    l.text("無差異", "No differences").to_owned()
+                } else {
+                    format!("{} / {} · {total}", offset / 200 + 1, (total - 1) / 200 + 1)
+                }
+            });
+        let aux_names = [l.text("檢視器", "Inspector"), l.text("差異", "Differences")];
+        let measure = compare_layout::ListMeasure::new(
+            ui,
+            l.text("差異區段", "Difference ranges"),
+            &count,
+            l.text("上一頁", "Previous page"),
+            l.text("下一頁", "Next page"),
+            aux_names,
+        );
+        let space = ui.available_rect_before_wrap();
+        let place = |width, height| {
+            compare_layout::choose(
+                ui,
+                space,
+                &self.comparison_ui.grid,
+                &view,
+                compare_layout::Requested {
+                    inspector: requests.0,
+                    list: requests.1,
+                    inspector_width: width,
+                    list_height: height,
+                },
+                measure,
+            )
+        };
+        let plan = place(self.layout.state.inspector_width, self.layout.state.list);
+        // The actual splitter is the only owner allowed to change remembered
+        // dimensions. Candidate normalization, resize, and shared placement
+        // never write the dimensions back.
+        if let Some(rect) = plan.inspector
+            && let Some(width) = compare_layout::resize(
+                ui,
+                rect,
+                true,
+                ui.scope_id().with((
+                    "comparison-inspector-resize",
+                    key,
+                    plan.list_beside,
+                    space.right().to_bits(),
+                    space.bottom().to_bits(),
+                )),
+                interactive,
+            )
+        {
+            let new_plan = place(width.max(160.), self.layout.state.list);
+            if let Some(next) = new_plan.inspector
+                && new_plan.list_beside == plan.list_beside
+                && (next.width() - rect.width()).abs() > 0.01
+                && (next.width() - rect.width()).signum() == (width - rect.width()).signum()
+            {
+                self.layout.state.inspector_width = next.width();
+                ctx.request_repaint();
+            }
+        }
+        if let Some(rect) = plan.list.filter(|_| !plan.list_beside)
+            && let Some(height) = compare_layout::resize(
+                ui,
+                rect,
+                false,
+                ui.scope_id().with((
+                    "comparison-list-resize",
+                    key,
+                    space.right().to_bits(),
+                    space.bottom().to_bits(),
+                )),
+                interactive,
+            )
+        {
+            let new_plan = place(self.layout.state.inspector_width, Some(height.max(60.)));
+            if let Some(next) = new_plan.list.filter(|_| !new_plan.list_beside)
+                && (next.height() - rect.height()).abs() > 0.01
+                && (next.height() - rect.height()).signum() == (height - rect.height()).signum()
+            {
+                self.layout.state.list = Some(next.height());
+                ctx.request_repaint();
+            }
+        }
+        if self.comparison_ui.dock_plan != Some(plan) {
+            self.comparison_ui.grid.reset();
+            self.comparison_ui.layout_suppress_pointer =
+                ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            ctx.request_repaint();
+        }
+        let layout_interactive = interactive && !self.comparison_ui.layout_suppress_pointer;
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.comparison_ui.layout_suppress_pointer = false;
+        }
+        self.comparison_ui.dock_plan = Some(plan);
+        ui.allocate_space(space.size());
+        let mut inspector_ui = plan
+            .inspector
+            .map(|rect| compare_layout::body(ui, rect, ("comparison-inspector", key)));
+        let mut list_ui = plan
+            .list
+            .map(|rect| compare_layout::body(ui, rect, ("difference-list", key, plan.list_beside)));
+        if let Some(rect) = plan.shared {
+            let mut dock = compare_layout::body(ui, rect, ("comparison-shared", key));
+            dock.horizontal_wrapped(|ui| {
+                for (choice, label) in [
+                    (Aux::Inspector, aux_names[0]),
+                    (Aux::Differences, aux_names[1]),
+                ] {
+                    if ui
+                        .add_enabled(
+                            layout_interactive,
+                            egui::Button::new(label)
+                                .selected(self.comparison_ui.dock_choice == choice),
+                        )
+                        .clicked()
+                    {
+                        self.comparison_ui.dock_choice = choice;
                     }
-                };
-                let mut page_controls = |ui: &mut egui::Ui| {
-                    if let Some(total) = total {
-                        let offset = current.map_or(0, |(o, _)| o);
-                        for (back, enabled, label) in [
-                            (true, offset > 0, l.text("上一頁", "Previous page")),
-                            (
-                                false,
-                                offset.saturating_add(200) < total,
-                                l.text("下一頁", "Next page"),
-                            ),
-                        ] {
-                            // A label must not wrap inside a tiny nested UI
-                            // and consume the list's entire vertical budget.
+                }
+            });
+            let body = dock.available_rect_before_wrap();
+            let choice = self.comparison_ui.dock_choice;
+            let mut content = dock.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(choice)
+                    .max_rect(body)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            content.shrink_clip_rect(body);
+            match choice {
+                Aux::Inspector => inspector_ui = Some(content),
+                Aux::Differences => list_ui = Some(content),
+            }
+        }
+        let beside = plan.list_beside || plan.shared.is_some();
+        let row_height = measure.row;
+        if let Some(mut body) = list_ui {
+            let ui = &mut body;
+            let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
+            let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
+            let list_title = |ui: &mut egui::Ui| {
+                ui.label(l.text("差異區段", "Difference ranges"));
+                if let Some(total) = total {
+                    let offset = current.map_or(0, |(o, _)| o);
+                    ui.label(if total == 0 {
+                        l.text("無差異", "No differences").to_owned()
+                    } else {
+                        format!(
+                            "{} / {} · {}",
+                            offset / 200 + 1,
+                            (total - 1) / 200 + 1,
+                            total
+                        )
+                    });
+                }
+            };
+            let mut page_controls = |ui: &mut egui::Ui| {
+                if let Some(total) = total {
+                    let offset = current.map_or(0, |(o, _)| o);
+                    for (back, enabled, label) in [
+                        (true, offset > 0, l.text("上一頁", "Previous page")),
+                        (
+                            false,
+                            offset.saturating_add(200) < total,
+                            l.text("下一頁", "Next page"),
+                        ),
+                    ] {
+                        // A label must not wrap inside a tiny nested UI
+                        // and consume the list's entire vertical budget.
+                        if ui
+                            .push_id(
+                                (
+                                    "difference-page-controls",
+                                    scope,
+                                    display_scope,
+                                    offset,
+                                    back,
+                                ),
+                                |ui| {
+                                    ui.add_enabled(
+                                        layout_interactive && enabled,
+                                        egui::Button::new(label)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                    )
+                                },
+                            )
+                            .inner
+                            .clicked()
+                        {
+                            flip = Some(back);
+                        }
+                    }
+                }
+            };
+            if beside {
+                ui.horizontal_wrapped(list_title);
+                ui.horizontal_wrapped(&mut page_controls);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    list_title(ui);
+                    page_controls(ui);
+                });
+            }
+            if let Some((offset, ranges)) = current {
+                let list_height = ui.available_height().max(0.);
+                egui::ScrollArea::vertical()
+                    // Use the actual remaining panel height so the
+                    // last list row can be completely scrolled in.
+                    .min_scrolled_height(0.0)
+                    .max_height(list_height)
+                    .auto_shrink([false, false])
+                    .id_salt(("compare-page", revision, offset))
+                    .show_rows(ui, row_height, ranges.len(), |ui, rows| {
+                        for i in rows {
+                            let r = ranges[i];
+                            let rank = offset + i as u64;
                             if ui
-                                .push_id(
-                                    (
-                                        "difference-page-controls",
-                                        scope,
-                                        display_scope,
-                                        offset,
-                                        back,
-                                    ),
-                                    |ui| {
-                                        ui.add_enabled(
-                                            interactive && enabled,
-                                            egui::Button::new(label)
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                        )
-                                    },
-                                )
+                                .push_id((scope, row_scope, offset, rank), |ui| {
+                                    let label = format!(
+                                        "{}   0x{:X} – 0x{:X}   {} B",
+                                        rank + 1,
+                                        r.start(),
+                                        r.end() - 1,
+                                        r.len()
+                                    );
+                                    ui.add_enabled(
+                                        layout_interactive,
+                                        egui::Button::new(&label)
+                                            .wrap_mode(egui::TextWrapMode::Truncate)
+                                            .selected(c.last_rank() == Some(rank)),
+                                    )
+                                    .on_hover_text(label)
+                                })
                                 .inner
                                 .clicked()
                             {
-                                flip = Some(back);
+                                locate = Some(rank)
                             }
                         }
-                    }
-                };
-                if beside {
-                    ui.horizontal_wrapped(list_title);
-                    ui.horizontal_wrapped(&mut page_controls);
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        list_title(ui);
-                        page_controls(ui);
                     });
-                }
-                if let Some((offset, ranges)) = current {
-                    let list_height = ui.available_height().max(0.);
-                    egui::ScrollArea::vertical()
-                        // Use the actual remaining panel height so the
-                        // last list row can be completely scrolled in.
-                        .min_scrolled_height(0.0)
-                        .max_height(list_height)
-                        .auto_shrink([false, false])
-                        .id_salt(("compare-page", revision, offset))
-                        .show_rows(ui, row_height, ranges.len(), |ui, rows| {
-                            for i in rows {
-                                let r = ranges[i];
-                                let rank = offset + i as u64;
-                                if ui
-                                    .push_id((scope, row_scope, offset, rank), |ui| {
-                                        let label = format!(
-                                            "{}   0x{:X} – 0x{:X}   {} B",
-                                            rank + 1,
-                                            r.start(),
-                                            r.end() - 1,
-                                            r.len()
-                                        );
-                                        ui.add_enabled(
-                                            interactive,
-                                            egui::Button::new(&label)
-                                                .wrap_mode(egui::TextWrapMode::Truncate)
-                                                .selected(c.last_rank() == Some(rank)),
-                                        )
-                                        .on_hover_text(label)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    locate = Some(rank)
-                                }
-                            }
-                        });
-                }
-            });
-            if !beside {
-                let height = panel.response.rect.height();
-                if height < panel_max || self.layout.state.list.is_none_or(|h| h <= panel_max) {
-                    self.layout.state.list = Some(height.max(60.));
-                }
             }
         }
+        let mut grid_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("comparison-grid-body")
+                .max_rect(plan.grid)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        grid_ui.shrink_clip_rect(plan.grid);
+        let ui = &mut grid_ui;
         // Controls above the grid may have selected a different side in
         // this frame. Their transition also retires an older grid press.
         if view.side != side || view.selection_epoch != old.0 || view.manual_epoch != old.1 {
             self.comparison_ui.grid.reset();
         }
-        let grid_interactive = interactive && !self.ime && !egui::Popup::is_any_open(&ctx);
+        let grid_interactive = layout_interactive && !self.ime && !egui::Popup::is_any_open(&ctx);
         let focus = grid_interactive && std::mem::take(&mut self.focus_grid);
         let output = self.comparison_ui.grid.draw(
             l,
@@ -1622,6 +1760,15 @@ impl App {
         }
         if interactive && !changed && self.compare_pointer_allowed() && action.is_some() {
             self.ws.compare_retry(&ctx)
+        }
+        if let Some(mut panel) = inspector_ui {
+            panel.add_enabled_ui(layout_interactive && !self.modal(), |ui| {
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(0.)
+                    .max_height(ui.available_height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.inspector(ui));
+            });
         }
         self.observe_comparison_targets();
     }

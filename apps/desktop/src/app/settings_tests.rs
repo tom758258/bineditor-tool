@@ -931,3 +931,261 @@ fn tall_view_menu_is_scrollable_at_large_interface_size() {
     assert_eq!(h.app.preferences.preview().language, Preference::Fixed(Lang::En));
     assert!(h.app.preferences.draft.is_some());
 }
+
+fn click_visible_in_popup(h: &mut EditUi, label: &str) {
+    let out = h.frame(vec![]);
+    let p = status_texts(&out).into_iter().filter(|(name, rect, clip)| {
+        name == label && clip.contains_rect(*rect)
+    }).map(|(_, r, _)| r.center()).find(|p|
+        h.ctx.layer_id_at(*p).is_some_and(|layer| layer.order > egui::Order::Background))
+        .unwrap_or_else(|| panic!("visible popup item {label}"));
+    status_click(h, p);
+}
+fn toggle_inspector(h: &mut EditUi) {
+    h.click("檢視");
+    click_visible_in_popup(h, "資料檢視器");
+    h.frame(vec![]);
+}
+fn toggle_differences(h: &mut EditUi) {
+    h.click("比較");
+    click_visible_in_popup(h, "差異清單");
+    h.frame(vec![]);
+}
+fn check_comparison_rows_and_offset(h: &mut EditUi) {
+    h.app.ws.comparison.as_mut().unwrap().view.horizontal = 0.;
+    h.app.ws.comparison.as_mut().unwrap().view.position_at(0);
+    for _ in 0..3 { h.frame(vec![]); }
+    let out = h.frame(vec![]);
+    let plan = h.app.comparison_ui.dock_plan.unwrap();
+    let addresses = status_texts(&out).into_iter().filter(|(text, rect, clip)|
+        text == "0x00000000" && clip.intersect(plan.grid).contains_rect(*rect)).collect::<Vec<_>>();
+    assert!(addresses.len() >= 2 && h.app.ws.comparison().unwrap().view.visible_rows >= 1,
+        "visible row on both sides: {plan:?}");
+    for (side, byte) in [(0, "02"), (1, "BB")] {
+        let out = h.frame(vec![]);
+        let target = status_texts(&out).into_iter().find(|(label, rect, clip)|
+            label == byte && clip.intersect(plan.grid).contains_rect(*rect));
+        // When two side panels use width, the first complete byte remains
+        // visible. Horizontal reveal must expose offset two without changing side.
+        let point = if let Some((_, rect, _)) = target { rect.center() } else {
+            let c = h.app.ws.comparison.as_mut().unwrap();
+            c.view.position_at(2);
+            let out = h.frame(vec![]);
+            status_texts(&out).into_iter().find(|(label, rect, clip)|
+                label == byte && clip.intersect(plan.grid).contains_rect(*rect))
+                .unwrap_or_else(|| panic!("offset 2 not reachable: {side} {plan:?}")).1.center()
+        };
+        status_click(h, point);
+        let view = &h.app.ws.comparison().unwrap().view;
+        assert_eq!((view.side, view.cursor), (side, Some(2)));
+        assert_eq!(view.effective_selection().unwrap().range().len(), 1);
+    }
+    eprintln!("both rows and offset 2: stacked={}, inspector={}, list={}, plan {plan:?}", h.app.ws.comparison().unwrap().view.stacked, h.app.inspecting, h.app.ws.comparison().unwrap().list_open);
+}
+fn comparison_fixture(h: &mut EditUi) -> [DocumentId; 2] {
+    let a = h.open("layout-A.bin", &(0u8..18).collect::<Vec<_>>(), false);
+    let mut data = (0u8..18).collect::<Vec<_>>();
+    data[2] = 0xbb;
+    data[4] = 0xff;
+    let b = h.open("layout-B.bin", &data, false);
+    h.app.ws.accept_pair(crate::workspace::Pair { ids: [a,b], bases: [0,0] }, &h.ctx).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(8);
+    while h.app.ws.busy() || !h.app.ws.compare_valid() {
+        h.frame(vec![]);
+        assert!(std::time::Instant::now() < until);
+    }
+    [a,b]
+}
+fn largest_comparison_preferences(h: &mut EditUi) {
+    h.app.preferences.applied.language = Preference::Fixed(Lang::Zh);
+    h.app.preferences.applied.theme = ThemePreference::Light;
+    h.app.preferences.applied.interface_size = 18;
+    h.app.preferences.applied.data_size = 20;
+    h.app.preferences.applied.spacing = 2;
+    h.app.preferences.applied.grid.lines = false;
+    h.app.ws.comparison.as_mut().unwrap().view.unit = AddressUnit::FourBytes;
+    h.screen = egui::vec2(680., 440.);
+    h.frame(vec![]);
+}
+fn scroll_aux_to(h: &mut EditUi, rect: egui::Rect, label: &str) -> Pos2 {
+    let before = (h.app.ws.comparison().unwrap().view.top, h.app.ws.comparison().unwrap().view.cursor);
+    for _ in 0..20 {
+        let out = h.frame(vec![]);
+        if let Some(pos) = status_texts(&out).into_iter().find_map(|(text, r, clip)|
+            (text == label && clip.intersect(rect).contains_rect(r)).then_some(r.center())) {
+            assert_eq!((h.app.ws.comparison().unwrap().view.top, h.app.ws.comparison().unwrap().view.cursor), before);
+            return pos;
+        }
+        h.frame(vec![egui::Event::PointerMoved(rect.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -70.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            }]);
+    }
+    panic!("auxiliary item {label} not fully visible within {rect:?}");
+}
+
+#[test]
+fn comparison_combined_panels_prioritize_actual_grid_and_keep_requested_switches() {
+    use super::compare_layout::Aux;
+    let mut h = EditUi::new();
+    let ids = comparison_fixture(&mut h);
+    largest_comparison_preferences(&mut h);
+    h.app.ws.comparison.as_mut().unwrap().list_open = false;
+    h.app.layout.state.inspector_width = 280.;
+    h.app.layout.state.list = Some(60.);
+    for stacked in [true, false] {
+        h.app.ws.comparison.as_mut().unwrap().view.stacked = stacked;
+        assert!(!h.app.inspecting && !h.app.ws.comparison().unwrap().list_open);
+        h.frame(vec![]);
+        check_comparison_rows_and_offset(&mut h);
+        toggle_inspector(&mut h);
+        assert!(h.app.inspecting);
+        check_comparison_rows_and_offset(&mut h);
+        toggle_differences(&mut h);
+        assert!(h.app.ws.comparison().unwrap().list_open);
+        check_comparison_rows_and_offset(&mut h);
+        if let Some(rect) = h.app.comparison_ui.dock_plan.unwrap().shared {
+            assert_eq!(h.app.comparison_ui.dock_choice, Aux::Differences);
+            let first = scroll_aux_to(&mut h, rect, "1   0x2 – 0x2   1 B");
+            status_click(&mut h, first);
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(2));
+            let last = scroll_aux_to(&mut h, rect, "2   0x4 – 0x4   1 B");
+            status_click(&mut h, last);
+            assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(4));
+            check_comparison_rows_and_offset(&mut h);
+            h.click("檢視器");
+            h.frame(vec![]);
+            assert_eq!(h.app.comparison_ui.dock_choice, Aux::Inspector);
+            scroll_aux_to(&mut h, rect, "187   0xBB");
+            let plan = h.app.comparison_ui.dock_plan.unwrap();
+            let out = h.frame(vec![]);
+            let a = status_texts(&out).into_iter().find(|(text, r, clip)|
+                text == "02" && clip.intersect(plan.grid).contains_rect(*r)).unwrap().1.center();
+            status_click(&mut h, a);
+            assert_eq!(h.app.ws.comparison().unwrap().view.side, 0);
+            scroll_aux_to(&mut h, rect, "2   0x02");
+            // A press before a layout switch may not acquire a new byte on release.
+            toolbar_pointer(&mut h, a, true);
+            let origin = (h.app.ws.comparison().unwrap().view.side,h.app.ws.comparison().unwrap().view.cursor);
+            h.screen = egui::vec2(1180.,812.);
+            h.frame(vec![]);
+            toolbar_pointer(&mut h, a, false);
+            assert_eq!((h.app.ws.comparison().unwrap().view.side,h.app.ws.comparison().unwrap().view.cursor),origin);
+            h.screen = egui::vec2(680.,440.);
+            h.frame(vec![]);
+            assert_eq!(h.app.comparison_ui.dock_choice, Aux::Inspector);
+        }
+        toggle_inspector(&mut h);
+        assert!(!h.app.inspecting && h.app.ws.comparison().unwrap().list_open);
+        check_comparison_rows_and_offset(&mut h);
+        toggle_inspector(&mut h);
+        assert!(h.app.inspecting && h.app.ws.comparison().unwrap().list_open);
+        check_comparison_rows_and_offset(&mut h);
+        if h.app.comparison_ui.dock_plan.unwrap().shared.is_some() {
+            assert_eq!(h.app.comparison_ui.dock_choice, Aux::Inspector);
+            h.click("差異");
+            h.frame(vec![]);
+            assert_eq!(h.app.comparison_ui.dock_choice, Aux::Differences);
+        }
+        h.app.layout.state.toolbar = false;
+        check_comparison_rows_and_offset(&mut h);
+        h.screen = egui::vec2(1180.,812.);
+        check_comparison_rows_and_offset(&mut h);
+        let wide = h.app.comparison_ui.dock_plan.unwrap();
+        assert!(wide.inspector.is_some() && wide.list.is_some() && !wide.list_beside && wide.shared.is_none());
+        assert_eq!(h.app.layout.state.list, Some(60.));
+        assert_eq!(h.app.layout.state.inspector_width, 280.);
+        h.screen = egui::vec2(680.,440.);
+        check_comparison_rows_and_offset(&mut h);
+        h.app.layout.state.toolbar = true;
+        toggle_differences(&mut h);
+        assert!(h.app.inspecting && !h.app.ws.comparison().unwrap().list_open);
+        check_comparison_rows_and_offset(&mut h);
+        toggle_inspector(&mut h);
+        check_comparison_rows_and_offset(&mut h);
+    }
+    assert_eq!(h.app.ws.comparison().unwrap().pair.ids, ids);
+    h.app.ws.leave_comparison();
+    h.app.ws.switch(ids[0]);
+    h.screen = egui::vec2(1060., 640.);
+    h.frame(vec![]);
+    toggle_inspector(&mut h);
+    let out = h.frame(vec![]);
+    let byte = status_texts(&out).into_iter().find(|(text,r,clip)|
+        text == "02" && clip.contains_rect(*r)).unwrap().1.center();
+    status_click(&mut h, byte);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 2);
+    assert!(h.app.inspecting);
+    assert_eq!(h.app.layout.state.list, Some(60.));
+    assert_eq!(h.app.layout.state.inspector_width, 280.);
+}
+
+#[test]
+fn panel_memory_changes_only_on_actual_separator_drag_and_survives_restart() {
+    for remembered in [Some(60.), Some(149.), None] {
+        let mut h = EditUi::new();
+        let root = h.temp.0.join("window");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut saved = serde_json::json!({"schema_version":1, "width":1180, "height":812, "inspector_width":280});
+        if let Some(height) = remembered { saved["difference_height"] = serde_json::json!(height); }
+        std::fs::write(root.join("state.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        h.app.layout = crate::layout::Layout::isolated(root.clone());
+        comparison_fixture(&mut h);
+        largest_comparison_preferences(&mut h);
+        h.app.inspecting = true;
+        h.app.ws.comparison.as_mut().unwrap().list_open = true;
+        h.app.ws.comparison.as_mut().unwrap().view.stacked = false;
+        for size in [egui::vec2(680.,440.), egui::vec2(1180.,812.), egui::vec2(680.,440.), egui::vec2(1180.,812.)] {
+            h.screen = size;
+            check_comparison_rows_and_offset(&mut h);
+            assert_eq!(h.app.layout.state.list, remembered);
+            assert_eq!(h.app.layout.state.inspector_width, 280.);
+        }
+        let mut actual = remembered;
+        let mut width = 280.;
+        // Positive control: only real drags at the remembered bottom and right
+        // dividers may update their respective settings.
+        if remembered == Some(149.) {
+            let p = h.app.comparison_ui.dock_plan.unwrap();
+            let list = p.list.unwrap();
+            let start = egui::pos2(list.center().x, list.top()-3.);
+            toolbar_pointer(&mut h, start, true);
+            let end = start - egui::vec2(0.,30.);
+            h.frame(vec![egui::Event::PointerMoved(end)]);
+            toolbar_pointer(&mut h, end, false);
+            h.frame(vec![]);
+            actual = h.app.layout.state.list;
+            assert!(actual.unwrap() > 149., "real bottom separator drag");
+            assert_eq!(h.app.layout.state.inspector_width, width);
+            let r = h.app.comparison_ui.dock_plan.unwrap().inspector.unwrap();
+            let start = egui::pos2(r.left()-3.,r.center().y);
+            toolbar_pointer(&mut h, start, true);
+            let end = start - egui::vec2(30.,0.);
+            h.frame(vec![egui::Event::PointerMoved(end)]);
+            toolbar_pointer(&mut h, end, false);
+            h.frame(vec![]);
+            width = h.app.layout.state.inspector_width;
+            assert!(width > 280., "real right separator drag");
+            assert_eq!(h.app.layout.state.list, actual);
+            h.screen = egui::vec2(680.,440.);
+            h.frame(vec![]);
+            h.screen = egui::vec2(1180.,812.);
+            h.frame(vec![]);
+            assert_eq!(h.app.layout.state.list, actual);
+            assert_eq!(h.app.layout.state.inspector_width, width);
+        }
+        settings_close_frame(&mut h);
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while !h.app.layout.closing { h.frame(vec![]); assert!(std::time::Instant::now() < deadline); std::thread::yield_now(); }
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("state.json")).unwrap()).unwrap();
+        assert_eq!(v.get("difference_height").and_then(|x| x.as_f64()).map(|x| x as f32), actual);
+        assert_eq!(v["inspector_width"].as_f64().unwrap() as f32, width);
+        let reopened = crate::layout::Layout::isolated(root);
+        assert_eq!((reopened.state.list, reopened.state.inspector_width),(actual,width));
+        eprintln!("remembered before={remembered:?}, after={actual:?}, inspector={width}; read from real state.json after close/reopen");
+    }
+}

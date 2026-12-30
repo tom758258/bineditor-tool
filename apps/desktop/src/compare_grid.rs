@@ -311,6 +311,7 @@ enum GridPress {
 #[derive(Default)]
 pub(crate) struct CompareGrid {
     drag: Option<Drag>,
+    wheel_owner: bool,
     press: Option<GridPress>,
     pub options: GridOptions,
 }
@@ -338,6 +339,7 @@ pub(crate) fn grid_id(side: usize) -> Id {
 impl CompareGrid {
     pub fn reset(&mut self) {
         self.drag = None;
+        self.wheel_owner = false;
         self.press = None;
     }
     fn update_drag(
@@ -403,9 +405,13 @@ impl CompareGrid {
     /// Reserve one complete data row (HEX, ASCII when enabled, address,
     /// pane title and headers) on *both* sides before a sibling panel uses
     /// the remaining height. Uses exactly the drawing geometry below.
+    #[cfg(test)]
     pub fn minimum_height(&self, ui: &egui::Ui, view: &CompareView) -> f32 {
-        let g = GridGeometry::measure(ui, view, &self.options);
+        let g = GridGeometry::measure(ui, view, &self.options, ui.available_size());
         g.minimum_height(view.stacked)
+    }
+    pub fn fits(&self, ui: &egui::Ui, view: &CompareView, size: Vec2) -> bool {
+        GridGeometry::measure(ui, view, &self.options, size).fits(size, view.stacked)
     }
     pub fn draw(
         &mut self,
@@ -417,7 +423,7 @@ impl CompareGrid {
     ) -> GridOutput {
         let before = (view.top, view.horizontal, view.selection_epoch);
         let (font, _, _) = self.options.font_metrics(ui);
-        let geometry = GridGeometry::measure(ui, view, &self.options);
+        let geometry = GridGeometry::measure(ui, view, &self.options, ui.available_size());
         let GridGeometry {
             width,
             body_width,
@@ -439,7 +445,32 @@ impl CompareGrid {
         let height = geometry.pane_height(ui.available_height(), view.stacked);
         // Read only whole visible rows. Do not claim a row that is clipped
         // by a sibling panel or by the window being smaller than supported.
-        let visible_rows = ((height - title - header) / row_height).floor().max(0.) as u64;
+        let visible_rows = if geometry.fits(ui.available_size(), view.stacked) {
+            ((height - title - header) / row_height).floor().max(0.) as u64
+        } else {
+            0
+        };
+        if visible_rows == 0 {
+            view.visible_rows = 0;
+            self.reset();
+            ui.label(lang.text(
+                "視窗過小，請調整視窗大小",
+                "Not enough space; enlarge the window",
+            ));
+            let responses = std::array::from_fn(|side| {
+                ui.interact(
+                    Rect::from_min_size(ui.next_widget_position(), Vec2::ZERO),
+                    grid_id(side),
+                    Sense::hover(),
+                )
+            });
+            return GridOutput {
+                responses,
+                hover: None,
+                context: None,
+                scroll_owned: [false; 2],
+            };
+        }
         let was_visible = view.cursor.is_some_and(|b| {
             b / 16 >= view.top && b / 16 < view.top.saturating_add(view.visible_rows)
         });
@@ -559,7 +590,11 @@ impl CompareGrid {
             l.offset = view.horizontal;
             l
         });
-        if interactive && self.drag.is_none() && responses.iter().any(Response::hovered) {
+        if crate::grid::wheel_owned(
+            ui,
+            &mut self.wheel_owner,
+            interactive && self.drag.is_none() && responses.iter().any(Response::hovered),
+        ) {
             if delta.y.abs() > 0.01 {
                 scroll_owned[1] = true;
                 let n = if delta.y.abs() < line {
@@ -1139,14 +1174,14 @@ struct GridGeometry {
 impl GridGeometry {
     // Keep room for the optional horizontal slider and sibling spacing.
     const CONTROLS: f32 = 24.;
-    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions) -> Self {
+    fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, size: Vec2) -> Self {
         let (_, cw, font_height) = options.font_metrics(ui);
         let unit = view.unit.bytes();
         let digits = format!("{:X}", view.union_bounds().end().saturating_sub(1) / unit)
             .len()
             .max(8);
         let left = (digits as f32 + 2.) * cw + 6.;
-        let available = ui.available_width();
+        let available = size.x;
         let spacing = 6.;
         let width = if view.stacked {
             available
@@ -1212,7 +1247,7 @@ impl GridGeometry {
         // Reclaim title/header padding first, retaining the selected fonts
         // and data row spacing. Only if two complete rows still cannot fit
         // use the same synchronized horizontal scroll for ASCII and HEX.
-        let available_height = ui.available_height();
+        let available_height = size.y;
         if short
             && (options.data_size > 14
                 || egui::TextStyle::Body.resolve(ui.style()).size > 14.
@@ -1260,6 +1295,11 @@ impl GridGeometry {
             } else {
                 pane
             }
+    }
+    fn fits(self, size: Vec2, stacked: bool) -> bool {
+        size.x > 0.
+            && self.body_width - self.left >= self.cell
+            && size.y >= self.minimum_height(stacked)
     }
     fn pane_height(self, available: f32, stacked: bool) -> f32 {
         if stacked {
@@ -1813,6 +1853,33 @@ mod tests {
             assert!(v.top > 0, "scrolling second pane advances both panes");
         }
     }
+    #[test]
+    fn geometry_fit_rejects_one_point_less_than_complete_cell_or_row() {
+        let ctx = egui::Context::default();
+        crate::app::configure_fonts(&ctx);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 440.))),
+                ..Default::default()
+            },
+            |ui| {
+                let mut view = CompareView::new([r(0, 64); 2]);
+                view.stacked = true;
+                view.unit = AddressUnit::FourBytes;
+                let grid = CompareGrid::default();
+                let size = Vec2::new(200., 400.);
+                let g = GridGeometry::measure(ui, &view, &grid.options, size);
+                let width = g.left + g.cell + 18.;
+                let exact = GridGeometry::measure(ui, &view, &grid.options, Vec2::new(width, 400.));
+                let height = exact.minimum_height(true);
+                assert!(grid.fits(ui, &view, Vec2::new(width, height)));
+                assert!(!grid.fits(ui, &view, Vec2::new(width - 1., height)));
+                assert!(!grid.fits(ui, &view, Vec2::new(width, height - 1.)));
+            },
+        );
+        out.textures_delta.clear();
+    }
+
     #[test]
     fn viewport_budget_matches_actual_complete_rows_and_recovers() {
         use egui::RawInput;

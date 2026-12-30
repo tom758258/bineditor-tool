@@ -38,9 +38,30 @@ impl Default for GridOptions {
         }
     }
 }
+/// egui smooth wheel deltas can outlive the frame in which the actual
+/// wheel event occurred. Do not adopt that tail when the pointer moves
+/// from a menu or auxiliary panel onto a data grid.
+pub(crate) fn wheel_owned(ui: &egui::Ui, retained: &mut bool, eligible: bool) -> bool {
+    let (fresh, press) = ui.input(|i| {
+        (
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. })),
+            i.pointer.any_pressed(),
+        )
+    });
+    if !eligible || press && !fresh {
+        *retained = false;
+    } else if fresh {
+        *retained = true;
+    }
+    *retained
+}
+
 #[derive(Default)]
 pub(crate) struct GridState {
     dragging: bool,
+    wheel_owner: bool,
     last_scroll: f64,
     drag_col: u64,
     pub hover: Option<u64>,
@@ -53,6 +74,7 @@ pub(crate) struct GridState {
 impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
+        self.wheel_owner = false;
         self.hover = None;
         self.context_byte = None;
         self.context_anchor = None;
@@ -278,8 +300,13 @@ pub(crate) fn draw(
         state.dragging = false;
         state.secondary = None;
     }
+    let wheel = wheel_owned(
+        ui,
+        &mut state.wheel_owner,
+        interactive && focused && response.hovered() && !state.dragging,
+    );
     if interactive && focused {
-        if response.hovered() && !state.dragging {
+        if wheel {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 let amount = if scroll.abs() < line {

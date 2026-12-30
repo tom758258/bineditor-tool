@@ -361,6 +361,7 @@ struct Picker {
 }
 
 mod compare;
+mod compare_layout;
 mod settings;
 mod toolbar;
 use toolbar::Icon;
@@ -2004,9 +2005,31 @@ impl App {
                     });
                 ui.menu_button(lang.text("比較", "Compare"), |ui| {
                     for (label, c, enabled) in self.compare_commands(lang) {
-                        if target_item(ui, true, enabled, label, c).clicked() {
+                        let response = if c == Command::CompareList {
+                            let open = self.ws.comparison().is_some_and(|c| c.list_open);
+                            let r = ui
+                                .push_id(("difference-list-menu", command_scope), |ui| {
+                                    ui.add_enabled(enabled, egui::Button::new(label).selected(open))
+                                })
+                                .inner;
+                            if open
+                                && self
+                                    .comparison_ui
+                                    .dock_plan
+                                    .is_some_and(|p| p.shared.is_some())
+                            {
+                                r.on_hover_text(
+                                    lang.text("可在右欄切換", "Switch in the right panel"),
+                                )
+                            } else {
+                                r
+                            }
+                        } else {
+                            target_item(ui, true, enabled, label, c)
+                        };
+                        if response.clicked() {
                             command = Some(c);
-                            ui.close()
+                            ui.close();
                         }
                     }
                 });
@@ -2079,10 +2102,20 @@ impl App {
                         self.layout.reset(ui.ctx());
                         ui.close();
                     }
-                    if ui
-                        .checkbox(&mut self.inspecting, inspection::title(lang))
-                        .clicked()
+                    let inspector = ui.checkbox(&mut self.inspecting, inspection::title(lang));
+                    let inspector = if self.inspecting
+                        && comparing
+                        && self
+                            .comparison_ui
+                            .dock_plan
+                            .is_some_and(|p| p.shared.is_some())
                     {
+                        inspector
+                            .on_hover_text(lang.text("可在右欄切換", "Switch in the right panel"))
+                    } else {
+                        inspector
+                    };
+                    if inspector.clicked() {
                         ui.close();
                     }
                     ui.separator();
@@ -4140,13 +4173,12 @@ impl App {
         let mut command = None;
         let mut rows = 1;
         // Reserve the panel first, then paint from the selection accepted by this frame.
-        let panel = self.inspecting.then(|| {
+        let panel = (self.inspecting && !self.ws.comparison_active()).then(|| {
             let max = (ui.available_width() - 180.).max(160.);
+            let actual = self.layout.state.inspector_width.clamp(160., max);
             let panel = egui::Panel::right(("inspector", self.layout.epoch))
-                .default_size(self.layout.state.inspector_width.min(max))
-                .max_size(max)
-                .min_size(160.)
-                .resizable(true)
+                .exact_size(actual)
+                .resizable(false)
                 .show(ui, |ui| {
                     let rect = ui.available_rect_before_wrap();
                     ui.allocate_space(rect.size());
@@ -4154,9 +4186,22 @@ impl App {
                     panel.set_clip_rect(rect);
                     panel
                 });
-            let width = panel.response.rect.width();
-            if width < max || self.layout.state.inspector_width <= max {
-                self.layout.state.inspector_width = width.max(160.);
+            if let Some(width) = compare_layout::resize(
+                ui,
+                panel.response.rect,
+                true,
+                ui.scope_id().with((
+                    "ordinary-inspector-resize",
+                    self.layout.epoch,
+                    panel.response.rect.right().to_bits(),
+                    panel.response.rect.bottom().to_bits(),
+                )),
+                interactive,
+            ) {
+                let width = width.clamp(160., max);
+                if (width - actual).abs() > 0.01 {
+                    self.layout.state.inspector_width = width;
+                }
             }
             panel.inner
         });

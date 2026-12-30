@@ -297,7 +297,7 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 | Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
 | Portable | `config/state.json` beside the executable or external image |
 
-**View → Reset window layout** restores the normal window (1060 × 640 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
+**View → Reset window layout** restores the normal window (1920 × 1080 logical points, space permitting), closes the inspector, resets its width to 230 and restores the automatic difference list height. It keeps the four folders, current byte order, open documents and edits. Startup restores the normal size, outer position in physical pixels where supported, maximization, inspector visibility and both panel sizes. A missing monitor or changed scaling can adjust placement. On Wayland the compositor may choose the position.
 
 Open, Save As (including first save), file import and selection export each remember the last successful folder. Pickers prefer an explicit choice in the current draft, then that operation’s available folder, then the original default. Native dialogs may override the starting location. Saving in place or cancelling does not change it. No files reopen. Document data, tabs, clipboard, language, theme and tool choices stay out of the state file.
 
@@ -528,7 +528,14 @@ full HEX and ASCII rows would still not fit on both sides, horizontal
 scrolling reaches ASCII alongside HEX without reducing the data font size.
 The difference list moves beside the grids when there is not enough height
 for both the list and the data rows; the saved bottom-panel height is retained
-for larger windows. Tall menus can be scrolled to reach their remaining items.
+for larger windows. If both the data inspector and difference list are open
+but cannot fit separately, they share one right panel. Use its **Inspector**
+and **Differences** buttons to switch without closing either function.
+The most recently opened item is shown first, or the last chosen item for
+the same pair after resizing. If there is no previous choice, differences
+are shown first. Both resume their normal positions when space permits.
+Only dragging the inspector or bottom list separator changes its remembered
+size. Tall menus can be scrolled to reach their remaining items.
 
 The **Difference list** is collapsible, resizable, and contains at most 200
 complete ranges per page, with inclusive end addresses and actual Byte lengths.

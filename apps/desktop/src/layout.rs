@@ -32,10 +32,10 @@ pub struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            width: 1060.,
+            width: 1920.,
             settings_category: 0,
             toolbar: true,
-            height: 640.,
+            height: 1080.,
             maximized: false,
             pos: None,
             inspector: false,
@@ -579,7 +579,7 @@ mod tests {
             fs::write(&main, v.to_string()).unwrap();
             let (s, state, msg) = load();
             assert!(msg.is_some());
-            assert_eq!(state.width, if key == "width" { 1060. } else { 960. });
+            assert_eq!(state.width, if key == "width" { 1920. } else { 960. });
             assert_eq!(
                 (state.height, state.pos, state.maximized),
                 (580., a.pos, false)
@@ -589,7 +589,7 @@ mod tests {
         }
         fs::remove_file(&main).unwrap();
         assert_eq!(load().1.width, 960.);
-        for expected in [960., 1060., 1060.] {
+        for expected in [960., 1920., 1920.] {
             fs::write(&main, b"broken").unwrap();
             let (s, state, msg) = load();
             assert_eq!(state.width, expected);
@@ -735,6 +735,41 @@ mod restoration_tests {
     use std::fs;
 
     #[test]
+    fn first_launch_and_reset_use_large_default_but_fit_smaller_monitors() {
+        let mut first = State::default();
+        assert_eq!((first.width, first.height), (1920., 1080.));
+        fit(&mut first, &[([0, 0], [2560, 1440], 1.)]);
+        assert_eq!((first.width, first.height), (1920., 1080.));
+        fit(&mut first, &[([0, 0], [1280, 720], 1.)]);
+        assert_eq!((first.width, first.height), (1248., 624.));
+        let mut old = State {
+            width: 1060.,
+            height: 640.,
+            pos: Some([40, 50]),
+            maximized: true,
+            ..Default::default()
+        };
+        fit(&mut old, &[([0, 0], [2560, 1440], 1.)]);
+        assert_eq!(
+            (old.width, old.height, old.pos, old.maximized),
+            (1060., 640., Some([40, 50]), true)
+        );
+        let mut layout = Layout {
+            state: old,
+            ..Default::default()
+        };
+        layout.reset(&egui::Context::default());
+        assert_eq!(
+            (
+                layout.state.width,
+                layout.state.height,
+                layout.state.maximized
+            ),
+            (1920., 1080., false)
+        );
+    }
+
+    #[test]
     fn restore_normal_geometry_before_requested_maximization() {
         use RestoreAction::*;
         for want in [false, true] {
@@ -795,7 +830,7 @@ mod restoration_tests {
             assert!(warning.is_some());
             assert_eq!(
                 (state.width, state.height, state.inspector),
-                (1060., 680., true)
+                (1920., 680., true)
             );
             state.width = 930.;
             store.unwrap().save(&state).unwrap();
