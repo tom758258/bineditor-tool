@@ -45,6 +45,22 @@ impl Panel {
     }
 }
 
+fn address_label(unit: bineditor_tool_core::AddressUnit, byte: u64) -> String {
+    let address = unit.display_address(byte);
+    if unit.bytes() == 1 {
+        format!("0x{byte:X}")
+    } else {
+        format!("0x{:X} +{}", address.address, address.offset)
+    }
+}
+fn position_label(unit: bineditor_tool_core::AddressUnit, byte: u64, l: Lang) -> String {
+    let shown = address_label(unit, byte);
+    if unit.bytes() == 1 {
+        shown
+    } else {
+        format!("{shown} · {} 0x{byte:X}", l.text("位元組", "Byte"))
+    }
+}
 fn cursor(t: &crate::workspace::Tab) -> Option<u64> {
     (!t.outside_input_blocked)
         .then_some(t.position.selection)
@@ -250,7 +266,10 @@ impl App {
                 match &confirm {
                     Confirm::Remove(byte, name) => {
                         ui.heading(l.text("移除具名書籤？", "Remove named bookmark?"));
-                        ui.label(format!("0x{byte:X} · {name}"));
+                        ui.label(format!(
+                            "{} · {name}",
+                            position_label(t.position.unit, *byte, l)
+                        ));
                     }
                     Confirm::Clear(list) => {
                         ui.heading(l.text("清空本檔書籤？", "Clear this file's bookmarks?"));
@@ -319,7 +338,11 @@ impl App {
                 ui.label(l.text("本次工作階段", "This session"));
             }
             if let Some(b) = cur {
-                ui.label(format!("{} 0x{b:X}", l.text("目前位置", "Current Byte")));
+                ui.label(format!(
+                    "{} {}",
+                    l.text("目前位置", "Current position"),
+                    position_label(t.position.unit, b, l)
+                ));
             }
             ui.label(l.text("名稱", "Name"));
             ui.text_edit_singleline(&mut d.name);
@@ -349,30 +372,83 @@ impl App {
             egui::ScrollArea::vertical()
                 .max_height((ctx.content_rect().height() * 0.40).clamp(60., 250.))
                 .show(ui, |ui| {
-                    for (&byte, name) in &marks {
-                        let value = t.status_cell(byte);
-                        let status = match value {
-                            Cell::Outside => l.text("超界", "Out of range"),
-                            Cell::Gap => l.text("未定義", "Undefined"),
-                            Cell::Data(_) => l.text("可跳轉", "Available"),
-                            Cell::Pending => l.text("讀取中", "Pending"),
-                            Cell::Unavailable => l.text("錯誤", "Error"),
-                        };
-                        let address = t.position.unit.display_address(byte);
-                        if ui
-                            .selectable_label(
-                                d.selected == Some(byte),
-                                format!(
-                                    "{name} · 0x{byte:X} · 0x{:X} + {} · {status}",
-                                    address.address, address.offset
-                                ),
-                            )
-                            .clicked()
-                        {
-                            d.selected = Some(byte);
-                            d.name = name.clone();
-                        }
-                    }
+                    let unit = t.position.unit;
+                    let grouped = unit.bytes() != 1;
+                    let caption = if grouped {
+                        format!("{} ({} B)", l.text("位址", "Address"), unit.bytes())
+                    } else {
+                        l.text("位元組位址", "Byte address").into()
+                    };
+                    egui::Grid::new("bookmark-columns")
+                        .num_columns(if grouped { 4 } else { 3 })
+                        .spacing([6., 4.])
+                        .max_col_width(if grouped { 124. } else { 166. })
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.strong(l.text("名稱", "Name"));
+                            ui.strong(caption);
+                            if grouped {
+                                ui.strong(l.text("位元組位址", "Byte address"));
+                            }
+                            ui.strong(l.text("狀態", "Status"));
+                            ui.end_row();
+                            for (&byte, name) in &marks {
+                                let status = match t.status_cell(byte) {
+                                    Cell::Outside => l.text("超界", "Out of range"),
+                                    Cell::Gap => l.text("未定義", "Undefined"),
+                                    Cell::Data(_) => l.text("可跳轉", "Available"),
+                                    Cell::Pending => l.text("讀取中", "Pending"),
+                                    Cell::Unavailable => l.text("錯誤", "Error"),
+                                };
+                                let shown_name = if name.is_empty() {
+                                    l.text("未命名書籤", "Unnamed bookmark")
+                                } else {
+                                    name
+                                };
+                                let selected = d.selected == Some(byte);
+                                let short = if shown_name.chars().count() > 10 {
+                                    shown_name
+                                        .chars()
+                                        .take(9)
+                                        .chain(std::iter::once('…'))
+                                        .collect::<String>()
+                                } else {
+                                    shown_name.to_owned()
+                                };
+                                let mut clicked = ui
+                                    .add(egui::Button::selectable(selected, short).wrap())
+                                    .on_hover_text(shown_name)
+                                    .clicked();
+                                clicked |= ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            selected,
+                                            address_label(unit, byte),
+                                        )
+                                        .wrap(),
+                                    )
+                                    .clicked();
+                                if grouped {
+                                    clicked |= ui
+                                        .add(
+                                            egui::Button::selectable(
+                                                selected,
+                                                format!("0x{byte:X}"),
+                                            )
+                                            .wrap(),
+                                        )
+                                        .clicked();
+                                }
+                                clicked |= ui
+                                    .add(egui::Button::selectable(selected, status).wrap())
+                                    .clicked();
+                                if clicked {
+                                    d.selected = Some(byte);
+                                    d.name = name.clone();
+                                }
+                                ui.end_row();
+                            }
+                        });
                 });
             ui.horizontal_wrapped(|ui| {
                 if ui

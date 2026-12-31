@@ -312,6 +312,7 @@ enum GridPress {
 pub(crate) struct CompareGrid {
     drag: Option<Drag>,
     wheel_owner: bool,
+    horizontal_grab: Option<f32>,
     press: Option<GridPress>,
     pub options: GridOptions,
 }
@@ -440,7 +441,7 @@ impl CompareGrid {
             row_height,
             below,
             spacing,
-            controls: _,
+            ..
         } = geometry;
         let height = geometry.pane_height(ui.available_height(), view.stacked);
         // Read only whole visible rows. Do not claim a row that is clipped
@@ -518,7 +519,7 @@ impl CompareGrid {
             below,
             offset: view.horizontal,
         });
-        let max_x = (layouts[0].data_width() - (body_width - left).max(1.)).max(0.);
+        let max_x = crate::grid::horizontal_overflow(layouts[0].data_width(), body_width - left);
         view.horizontal = view.horizontal.clamp(0., max_x);
         if std::mem::take(&mut view.reveal_column)
             && let Some(byte) = view.cursor
@@ -687,38 +688,28 @@ impl CompareGrid {
                 }
             }
         };
-        // Keep egui's own Slider behavior and its keyboard operation, but
-        // require the admitted primary gesture for a pointer proposal.
+        // One proportional track, using the same offset and viewport for
+        // both panes. Keep the existing ordered gesture admission below.
         let mut proposed = view.horizontal;
-        let slider = (max_x > 0.).then(|| {
-            let label = lang.text("水平", "Horizontal");
-            if geometry.controls < GridGeometry::CONTROLS {
-                // In the final compact fallback this is a scrollbar, not
-                // another data row. Its accessible name and hover hint remain.
-                ui.scope(|ui| {
-                    ui.style_mut()
-                        .text_styles
-                        .insert(egui::TextStyle::Body, FontId::proportional(10.));
-                    ui.spacing_mut().interact_size.y = 14.;
-                    let r = ui.add_enabled(
-                        interactive,
-                        egui::Slider::new(&mut proposed, 0.0..=max_x).show_value(false),
-                    );
-                    r.widget_info(|| {
-                        egui::WidgetInfo::slider(interactive, f64::from(proposed), label)
-                    });
-                    r.on_hover_text(label)
-                })
-                .inner
-            } else {
-                ui.add_enabled(
-                    interactive,
-                    egui::Slider::new(&mut proposed, 0.0..=max_x)
-                        .show_value(false)
-                        .text(label),
-                )
+        let slider = if max_x > 0. {
+            let (r, value) = crate::grid::horizontal_bar(
+                ui,
+                lang,
+                grid_id(0).with("shared-horizontal-scroll"),
+                (total.x - 18., left, (body_width - left).max(1.), max_x),
+                proposed,
+                interactive,
+                &mut self.horizontal_grab,
+            );
+            proposed = value;
+            Some(r)
+        } else {
+            self.horizontal_grab = None;
+            if self.press == Some(GridPress::Horizontal) {
+                self.reset();
             }
-        });
+            None
+        };
         let clip = ui.clip_rect();
         let owns_point = |r: &Response, p: Pos2| {
             r.enabled()
@@ -783,7 +774,7 @@ impl CompareGrid {
         // endpoints in the original enabled, clipped, top-layer response
         // can borrow classification from another member of this family.
         // Never borrow a global pointer flag, or another layer's response.
-        // The slider retains its own native value/keyboard behavior.
+        // The horizontal bar retains its own native click/drag classification.
         let click_at = |r: &Response, pos, button, double| {
             let classified = |candidate: &Response| {
                 if double {
@@ -1015,6 +1006,17 @@ impl CompareGrid {
                 }
             }
         }
+        if let Some(r) = &slider {
+            crate::grid::paint_horizontal_bar(
+                ui,
+                lang,
+                r,
+                (body_width - left).max(1.),
+                max_x,
+                view.horizontal,
+                interactive,
+            );
+        }
         let held = match self.press {
             Some(GridPress::Context(..)) => secondary_down,
             Some(_) => down,
@@ -1172,8 +1174,6 @@ struct GridGeometry {
     controls: f32,
 }
 impl GridGeometry {
-    // Keep room for the optional horizontal slider and sibling spacing.
-    const CONTROLS: f32 = 24.;
     fn measure(ui: &egui::Ui, view: &CompareView, options: &GridOptions, size: Vec2) -> Self {
         let (_, cw, font_height) = options.font_metrics(ui);
         let unit = view.unit.bytes();
@@ -1220,11 +1220,15 @@ impl GridGeometry {
         } else {
             hex_width
         };
-        let controls = if data_width > (body_width - left).max(1.) {
-            Self::CONTROLS
-        } else {
-            0.
+        let controls_height = crate::grid::HORIZONTAL_BAR_HEIGHT + ui.spacing().item_spacing.y;
+        let controls_for = |data_width| {
+            if crate::grid::horizontal_overflow(data_width, body_width - left) > 0. {
+                controls_height
+            } else {
+                0.
+            }
         };
+        let controls = controls_for(data_width);
         let mut geometry = Self {
             width,
             body_width,
@@ -1266,7 +1270,7 @@ impl GridGeometry {
             if geometry.below && geometry.minimum_height(view.stacked) > available_height {
                 geometry.below = false;
                 geometry.row_height = line;
-                geometry.controls = Self::CONTROLS;
+                geometry.controls = controls_for(hex_width + 8. + 16. * ascii_cell);
             }
             if geometry.minimum_height(view.stacked) > available_height
                 && options.columns
@@ -1280,9 +1284,6 @@ impl GridGeometry {
             }
             if view.stacked && geometry.minimum_height(view.stacked) > available_height {
                 geometry.spacing = 2.;
-                if geometry.controls > 0. {
-                    geometry.controls = 18.;
-                }
             }
         }
         geometry
@@ -1853,6 +1854,134 @@ mod tests {
             assert!(v.top > 0, "scrolling second pane advances both panes");
         }
     }
+    #[test]
+    fn horizontal_scrollbar_comparison_is_shared_without_retargeting() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        for stacked in [false, true] {
+            let ctx = egui::Context::default();
+            crate::app::configure_fonts(&ctx);
+            let mut v = CompareView::new([r(0, 64); 2]);
+            v.stacked = stacked;
+            v.unit = AddressUnit::TwoBytes;
+            v.set_side(1);
+            let mut grid = CompareGrid {
+                options: GridOptions {
+                    data_size: 20,
+                    spacing: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut tick = 0.;
+            let mut frame = |size, events, v: &mut CompareView, grid: &mut CompareGrid| {
+                tick += 0.1;
+                let mut geometry = None;
+                let mut rects = [Rect::NOTHING; 2];
+                let mut bar = Rect::NOTHING;
+                let mut output = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(tick),
+                        focused: true,
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        // The common right panel reduces the stacked
+                        // comparison's available width on a narrow window.
+                        if stacked && size.x <= 680. {
+                            ui.set_max_width(460.);
+                        }
+                        let g = GridGeometry::measure(ui, v, &grid.options, ui.available_size());
+                        let o = grid.draw(Lang::En, ui, v, |_, byte| Cell::Data(byte as u8), true);
+                        rects = o.responses.map(|r| r.rect);
+                        let bottom =
+                            rects[0].bottom().max(rects[1].bottom()) + ui.spacing().item_spacing.y;
+                        bar = Rect::from_min_max(
+                            Pos2::new(rects[0].left() + g.left, bottom),
+                            Pos2::new(
+                                rects[1].right(),
+                                bottom + crate::grid::HORIZONTAL_BAR_HEIGHT,
+                            ),
+                        );
+                        geometry = Some(g);
+                    },
+                );
+                output.textures_delta.clear();
+                (geometry.unwrap(), rects, bar)
+            };
+            // Both layouts overflow on this supported-size viewport.
+            let narrow = Vec2::new(680., 440.);
+            let (g, _, bar) = frame(narrow, vec![], &mut v, &mut grid);
+            assert!(g.controls > 0.);
+            assert!(v.visible_rows > 0);
+            let before = (
+                v.side,
+                v.cursor,
+                v.selection,
+                v.selection_epoch,
+                v.location_epoch,
+            );
+            let point = Pos2::new(bar.right() - 2., bar.center().y);
+            for _ in 0..5 {
+                frame(
+                    narrow,
+                    vec![Event::PointerMoved(point), button(point, true)],
+                    &mut v,
+                    &mut grid,
+                );
+                frame(narrow, vec![button(point, false)], &mut v, &mut grid);
+                for _ in 0..5 {
+                    frame(narrow, vec![], &mut v, &mut grid);
+                }
+            }
+            assert!(v.horizontal > 0.);
+            assert_eq!(
+                (
+                    v.side,
+                    v.cursor,
+                    v.selection,
+                    v.selection_epoch,
+                    v.location_epoch
+                ),
+                before
+            );
+            // Reaching the tail places the same HEX position on each pane.
+            let (g, rects, _) = frame(narrow, vec![], &mut v, &mut grid);
+            let col = 15;
+            for side in [0, 1] {
+                let x = rects[side].left()
+                    + g.left
+                    + col as f32 * g.cell
+                    + (col / g.unit) as f32 * g.gap
+                    + g.cell / 2.
+                    - v.horizontal;
+                let point = Pos2::new(x, rects[side].top() + g.header + g.line / 2.);
+                assert!(rects[side].contains(point));
+                frame(
+                    narrow,
+                    vec![Event::PointerMoved(point), button(point, true)],
+                    &mut v,
+                    &mut grid,
+                );
+                frame(narrow, vec![button(point, false)], &mut v, &mut grid);
+                assert_eq!((v.side, v.cursor), (side, Some(15)));
+                for _ in 0..6 {
+                    frame(narrow, vec![], &mut v, &mut grid);
+                }
+            }
+            let (wide, _, _) = frame(Vec2::new(2400., 600.), vec![], &mut v, &mut grid);
+            assert_eq!(wide.controls, 0.);
+            assert_eq!(v.horizontal, 0.);
+        }
+    }
+
     #[test]
     fn geometry_fit_rejects_one_point_less_than_complete_cell_or_row() {
         let ctx = egui::Context::default();

@@ -134,6 +134,8 @@ mod external;
 pub(crate) struct Tab {
     pub pending_save: Option<export::save::Pending>,
     external_epoch: u64,
+    external_notice_epoch: u64,
+    external_notice_seen: bool,
     external: external::Status,
     requested_read_only: bool,
     check: u64,
@@ -173,6 +175,8 @@ impl Tab {
             id,
             pending_save: None,
             external_epoch: 0,
+            external_notice_epoch: 0,
+            external_notice_seen: false,
             external: Default::default(),
             requested_read_only: doc.permission() == Permission::RequestedReadOnly,
             check: 0,

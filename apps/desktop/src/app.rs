@@ -11,6 +11,7 @@ use bineditor_tool_core::{
 };
 mod checksum;
 mod edit_dialog;
+mod external_notice;
 mod help;
 mod inspection;
 use inspection::array_label;
@@ -434,6 +435,7 @@ use toolbar::Icon;
 mod search;
 pub(crate) struct App {
     help: help::Help,
+    external_prompt: Option<external_notice::Prompt>,
     layout: crate::layout::Layout,
     preferences: crate::layout::preferences::Settings,
     shown_preferences: crate::layout::preferences::Preferences,
@@ -561,6 +563,7 @@ impl App {
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
             help: Default::default(),
+            external_prompt: None,
             layout: Default::default(),
             preferences: Default::default(),
             shown_preferences: Default::default(),
@@ -612,6 +615,7 @@ impl App {
     }
     fn modal(&self) -> bool {
         self.help.front_open()
+            || self.external_prompt.is_some()
             || self.preferences.draft.is_some()
             || self.bookmarks_ui.open()
             || self.recent_ui.managing
@@ -2456,6 +2460,37 @@ impl App {
                             }
                         }
                     });
+                // Let all seven menus claim their space before adding the
+                // read-only indicator. It never changes mode or wraps the bar.
+                if self.layout.is_local_settings() {
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let color = ui.visuals().text_color();
+                    let remaining = ui.available_width();
+                    for label in [
+                        lang.text("獨立設定", "Local settings"),
+                        lang.text("獨立", "Local"),
+                    ] {
+                        let text = ui.painter().layout_no_wrap(label.into(), font.clone(), color);
+                        let size = text.size() + egui::vec2(10., 0.);
+                        if remaining < size.x {
+                            continue;
+                        }
+                        let right = ui.available_rect_before_wrap().right();
+                        let (_, space) = ui.allocate_space(egui::vec2(remaining, size.y));
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(right - size.x, space.center().y - size.y / 2.),
+                            size,
+                        );
+                        ui.painter().rect_filled(rect, 3., ui.visuals().faint_bg_color);
+                        ui.painter().galley(rect.center() - text.size() / 2., text, color);
+                        ui.interact(rect, ui.scope_id().with("local-settings-label"), egui::Sense::hover())
+                            .on_hover_text(lang.text(
+                                "設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。",
+                                "Settings, recent files and bookmarks are stored in the config folder next to the application.",
+                            ));
+                        break;
+                    }
+                }
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
@@ -3077,8 +3112,18 @@ impl App {
                     tab: None,
                 },
             ));
-        } else if let Some(notice) = &self.ws.notice {
-            ui.label(notice.get(lang));
+        } else {
+            // A settings-store conflict is a low-priority notice, never
+            // a document error or an acknowledgement of one. Keep it ahead
+            // of routine success messages so a short viewport still shows it.
+            if self.ws.active_tab().is_none_or(|t| t.error.is_none())
+                && let Some(notice) = self.layout.status_notice(lang)
+            {
+                ui.label(notice);
+            }
+            if let Some(notice) = &self.ws.notice {
+                ui.label(notice.get(lang));
+            }
         }
         if let Some(t) = self.ws.active_tab()
             && let Some(e) = &t.error
@@ -3175,6 +3220,8 @@ impl App {
                 self.work_status_actions(ui);
                 if let Some(r) = report {
                     progress_label(ui, lang, r);
+                } else if !self.modal() {
+                    self.external_panel(ui);
                 }
             },
         );
@@ -3249,12 +3296,16 @@ impl App {
                 } else {
                     "BIN"
                 };
-                let mut position = if let Some(byte) = self
+                let pointed = self
                     .grid
                     .hover
-                    .or(t.position.selection.map(|s| s.cursor))
-                    .filter(|&b| t.position.contains(b))
-                {
+                    .filter(|&b| self.view.hover && t.position.contains(b))
+                    .or(t
+                        .position
+                        .selection
+                        .map(|s| s.cursor)
+                        .filter(|&b| t.position.contains(b)));
+                let mut position = if let Some(byte) = pointed {
                     let d = display(byte);
                     let value = match t.status_cell(byte) {
                         Cell::Unavailable if t.invalid => lang.text("失效", "Invalid").into(),
@@ -3281,10 +3332,55 @@ impl App {
                         lang.text(" · 未修改", " · Unmodified")
                     });
                     position.push_str(" · Ctrl+S");
-                    ui.label(position);
                 } else {
                     position.push_str(" · ");
                     position.push_str(t.state_label(lang));
+                }
+                let mark = pointed.and_then(|byte| {
+                    self.ws
+                        .bookmarks
+                        .marks(t.id, t.path.as_deref())
+                        .and_then(|marks| marks.get(&byte))
+                });
+                // The required summary owns the row; an optional mark only uses spare width.
+                let width = ui.available_width();
+                let required = ui
+                    .painter()
+                    .layout_no_wrap(
+                        position.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                if let Some(name) = mark
+                    && required + 28. <= width
+                {
+                    let name = if name.is_empty() {
+                        lang.text("未命名書籤", "Unnamed bookmark")
+                    } else {
+                        name
+                    };
+                    let reserve = (width - required - 12.).min(220.);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width - reserve - 8., 0.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(width - reserve - 8.);
+                                ui.label(position);
+                            },
+                        );
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(9., 13.), egui::Sense::hover());
+                        grid::paint_bookmark(ui.painter(), rect, ui.visuals().dark_mode);
+                        response.on_hover_text(name);
+                        if reserve >= 35. {
+                            ui.add(egui::Label::new(name).truncate())
+                                .on_hover_text(name);
+                        }
+                    });
+                } else {
                     ui.label(position);
                 }
             } else {
@@ -3345,24 +3441,35 @@ impl App {
             self.compare_prompt_dialog(ctx, escape);
             return;
         }
+        if self.external_prompt.is_some() {
+            self.external_notice_dialog(ctx, escape);
+            return;
+        }
         if let Some(request) = &self.ws.reload_prompt {
-            let mut answer = escape.then_some(false);
+            let enter = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            let mut answer = (escape || enter).then_some(false);
             egui::Modal::new(Id::unique("reload-edits")).show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 32.).clamp(1., 480.));
-                ui.heading(lang.text("重新載入？", "Reload file?"));
-                ui.label(source_text(&request.path));
-                ui.label(lang.text(
-                    "重新載入會捨棄此頁未儲存的修改與復原、重做歷史。",
-                    "Reloading discards this tab’s unsaved edits and Undo/Redo history.",
-                ));
-                ui.horizontal(|ui| {
+                if dialog_heading(ui, lang.text("重新載入？", "Reload file?")) {
+                    answer = Some(false);
+                }
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() * 0.50).max(50.))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(source_text(&request.path)).wrap());
+                        ui.label(lang.text(
+                            "重新載入會捨棄此頁未儲存的修改與復原、重做歷史。",
+                            "Reloading discards this tab’s unsaved edits and Undo/Redo history.",
+                        ));
+                    });
+                ui.horizontal_wrapped(|ui| {
                     if ui.button(lang.text("返回", "Back")).clicked() {
                         answer = Some(false)
                     }
                     if ui
                         .button(lang.text("捨棄修改並重載", "Discard and reload"))
                         .clicked()
-                        && !escape
+                        && answer.is_none()
                     {
                         answer = Some(true)
                     }
@@ -4221,43 +4328,53 @@ impl App {
         if rows.is_empty() {
             return;
         }
-        let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 6.;
-        egui::Panel::bottom("external-files")
-            .exact_size(12. + rows.len() as f32 * row_height)
-            .resizable(false)
-            .show(ui, |ui| {
-                for (id, side, text, path, ready) in rows {
-                    ui.push_id(id, |ui| {
-                        ui.horizontal(|ui| {
-                            if compare {
-                                ui.strong(["A", "B"][side]);
-                                if ui.button(lang.text("回到文件", "Show document")).clicked() {
-                                    self.ws.switch(id);
-                                }
-                            }
-                            if self.ws.reload_active() {
-                                if ui.button(lang.text("取消重載", "Cancel reload")).clicked() {
-                                    self.ws.cancel_open()
-                                }
-                            } else {
-                                if ui.button(lang.text("重新檢查", "Check again")).clicked() {
-                                    self.ws.recheck(id, ui.ctx())
-                                }
-                                if !compare
-                                    && ready
-                                    && ui.button(lang.text("重新載入", "Reload")).clicked()
-                                {
-                                    self.cancel_edit();
-                                    self.ws.request_reload(id, ui.ctx());
-                                }
-                            }
-                            let details = format!("{text} · {path}");
-                            ui.add(egui::Label::new(details.as_str()).truncate())
-                                .on_hover_text(details);
-                        })
+        let mut details = Vec::new();
+        ui.push_id("external-files", |ui| {
+            for (id, side, text, path, ready) in rows {
+                ui.push_id(id, |ui| {
+                    if compare {
+                        ui.strong(["A", "B"][side]);
+                        if ui
+                            .small_button(lang.text("回到文件", "Show document"))
+                            .clicked()
+                        {
+                            self.select_help_page(id);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if self.ws.reload_active() {
+                        if ui
+                            .small_button(lang.text("取消重載", "Cancel reload"))
+                            .clicked()
+                        {
+                            self.ws.cancel_open()
+                        }
+                    } else {
+                        if ui
+                            .small_button(lang.text("重新檢查", "Check again"))
+                            .clicked()
+                        {
+                            self.ws.recheck(id, ui.ctx())
+                        }
+                        if !compare
+                            && ready
+                            && ui.small_button(lang.text("重新載入", "Reload")).clicked()
+                        {
+                            self.cancel_edit();
+                            self.ws.request_reload(id, ui.ctx());
+                        }
+                    }
+                    details.push(if compare {
+                        format!("{} · {text} · {path}", ["A", "B"][side])
+                    } else {
+                        format!("{text} · {path}")
                     });
-                }
-            });
+                });
+            }
+            let details = details.join("\n");
+            ui.add(egui::Label::new(details.as_str()).truncate())
+                .on_hover_text(details);
+        });
     }
     fn reconcile_polled_page(
         &mut self,
@@ -4298,7 +4415,8 @@ impl App {
             self.grid.broke_edit = false;
         }
     }
-    fn foreground_help_frame(&mut self, ctx: &egui::Context) {
+    fn foreground_help_frame(&mut self, ui: &egui::Ui, ctx: &egui::Context) {
+        self.help.paint_backdrop(ui);
         self.dropped_files(ctx, true);
         self.draw_help_front(ctx);
         let active_before = self.ws.active;
@@ -4313,6 +4431,13 @@ impl App {
         self.reconcile_polled_page(active_before, version_before, ctx);
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
+        let had_front = self.help.front_open();
+        self.frame_body(ui);
+        if !had_front && !self.help.front_open() {
+            self.help.remember_backdrop(ui.ctx());
+        }
+    }
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // A drop received while an earlier interaction owns this frame is
         // rejected even if polling or keys close that interaction in this pass.
@@ -4328,6 +4453,9 @@ impl App {
         let mut effective = self.preferences.preview().clone();
         if !matches!(effective.interface_size, 12 | 14 | 16 | 18) {
             effective.interface_size = self.preferences.applied.interface_size;
+        }
+        if !matches!(effective.manual_size, 14 | 16 | 18 | 20) {
+            effective.manual_size = self.preferences.applied.manual_size;
         }
         if !matches!(effective.data_size, 12 | 14 | 16 | 18 | 20) {
             effective.data_size = self.preferences.applied.data_size;
@@ -4443,6 +4571,7 @@ impl App {
                 picker.ignored = true;
                 self.ws.begin_picker_exit();
             } else if !self.ws.closing() {
+                self.external_prompt = None;
                 self.ws.reload_prompt = None;
                 self.bookmarks_ui.close();
                 self.recent_ui.managing = false;
@@ -4503,8 +4632,12 @@ impl App {
             }
             return;
         }
-        self.layout
-            .update(&ctx, lang, std::mem::take(&mut self.ws.bad_dir));
+        self.layout.update(
+            &ctx,
+            lang,
+            std::mem::take(&mut self.ws.bad_dir),
+            self.recent_ui.managing,
+        );
         self.ws.bookmarks.update(&ctx, lang);
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
@@ -4535,9 +4668,12 @@ impl App {
             self.restore_help_focus(&ctx);
             self.help_f1(&ctx);
             if self.help.front_open() {
-                self.foreground_help_frame(&ctx);
+                self.foreground_help_frame(ui, &ctx);
                 return;
             }
+        }
+        if !close_requested {
+            self.consider_external_notice(&ctx);
         }
         // Actual input elsewhere retires the previous auxiliary owner.
         // Idle frames preserve the visible owner, even across work completion.
@@ -4589,14 +4725,14 @@ impl App {
         } else {
             self.keys(&ctx);
         }
-        self.dropped_files(&ctx, drop_blocked);
+        self.dropped_files(&ctx, drop_blocked || self.external_prompt.is_some());
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
             self.menu(ui, draft_at_press);
             self.tabs(ui);
         });
         if self.help.front_open() {
-            self.foreground_help_frame(&ctx);
+            self.foreground_help_frame(ui, &ctx);
             return;
         }
         self.sync_replace_tab();
@@ -4613,9 +4749,6 @@ impl App {
             ctx.set_theme(self.theme)
         }
         self.ws.check_visible(false, &ctx);
-        ui.add_enabled_ui(self.preferences.draft.is_none(), |ui| {
-            self.external_panel(ui)
-        });
         let narrow = ui.available_width() < 900.0;
         // Reserve a stable status region before drawing the grid. Render it
         // after input so coordinates and values come from the same frame.
@@ -4904,9 +5037,10 @@ impl App {
             });
         }
         status_ui.spacing_mut().item_spacing.y = 1.0;
-        status_ui.add_enabled_ui(self.preferences.draft.is_none(), |ui| {
-            self.progress_status(ui)
-        });
+        status_ui.add_enabled_ui(
+            self.preferences.draft.is_none() && self.external_prompt.is_none(),
+            |ui| self.progress_status(ui),
+        );
         // Compact readable text throughout the status body; actions retain
         // their normal control size.
         status_ui.style_mut().override_font_id = Some(egui::FontId::proportional(f32::from(
@@ -5182,7 +5316,7 @@ mod tests {
         assert!(
             !status_texts(&h.frame(vec![]))
                 .iter()
-                .any(|(text, _, _)| text == "Personal mode" || text == "Portable mode")
+                .any(|(text, _, _)| text == "Standard mode" || text == "Local settings mode")
         );
         h.key(Key::Escape, Modifiers::NONE, None);
         h.key(Key::N, EditUi::ctrl(), None);
@@ -6943,6 +7077,98 @@ mod tests {
     }
 
     #[test]
+    fn help_backdrop_is_visible_but_cannot_accept_underlying_input() {
+        let mut h = EditUi::new();
+        let id = h.open("backdrop.bin", &[0x12, 0x34], false);
+        h.ctx.set_theme(ThemePreference::Light);
+        h.frame(vec![]);
+        h.app.open_about(&h.ctx);
+        assert!(find_text(&h.frame(vec![]), "12").is_some());
+        h.click("View licenses");
+        assert!(find_text(&h.frame(vec![]), "12").is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.help.front_open());
+        h.ctx.set_theme(ThemePreference::Dark);
+        h.click("12");
+        h.typing(Key::A, "A");
+        h.typing(Key::B, "B");
+        h.key(Key::W, EditUi::ctrl(), None);
+        let underneath = h.frame(vec![]);
+        let discard = find_text(&underneath, "Discard").expect("underlying confirmation");
+        h.key(Key::F1, Modifiers::NONE, None);
+        let shown = h.frame(vec![]);
+        assert!(h.app.help.front_open());
+        assert!(
+            find_text(&shown, "Discard").is_some(),
+            "covered confirmation remains painted"
+        );
+        h.frame(vec![
+            egui::Event::PointerMoved(discard),
+            egui::Event::PointerButton {
+                pos: discard,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        h.frame(vec![egui::Event::PointerButton {
+            pos: discard,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(h.app.ws.discard_prompt.is_some());
+        assert_eq!(h.app.ws.active, Some(id));
+        assert_eq!(h.tab().cell(0), Cell::Data(0xAB));
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open());
+        assert!(h.app.ws.discard_prompt.is_some());
+        h.click("Cancel");
+        assert_eq!(
+            std::fs::read(h.temp.0.join("backdrop.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+    }
+
+    #[test]
+    fn manual_font_size_is_independent_and_preserves_reading_target() {
+        let mut h = EditUi::new();
+        h.app.open_manual(&h.ctx, None);
+        h.app.preferences.applied.manual_size = 20;
+        let out = h.frame(vec![]);
+        fn shape_size(shape: &egui::Shape, text: &str, size: f32) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(text)
+                        && t.galley
+                            .job
+                            .sections
+                            .iter()
+                            .any(|s| s.format.font_id.size == size)
+                }
+                egui::Shape::Vec(parts) => parts.iter().any(|part| shape_size(part, text, size)),
+                _ => false,
+            }
+        }
+        let read_size = |out: &egui::FullOutput, text: &str, size: f32| {
+            out.shapes
+                .iter()
+                .any(|shape| shape_size(&shape.shape, text, size))
+        };
+        assert!(read_size(&out, "Use a disposable sample", 20.));
+        assert!(read_size(&out, "File", 14.));
+        assert_eq!(h.app.help.reading_for_test().0, "quick-start");
+        h.app.preferences.applied.manual_size = 14;
+        let out = h.frame(vec![]);
+        assert!(read_size(&out, "Use a disposable sample", 14.));
+        assert_eq!(h.app.help.reading_for_test().0, "quick-start");
+        assert_eq!(h.app.shown_preferences.data_size, 14);
+    }
+
+    #[test]
     fn help_manual_tab_has_no_document_command_target() {
         let mut h = EditUi::new();
         let a = h.open("manual-a.bin", &[0x12, 0x34], false);
@@ -7005,6 +7231,299 @@ mod tests {
         assert!(!h.app.ws.comparison_active());
         assert_eq!(h.app.ws.tabs.len(), 2);
     }
+    #[test]
+    fn local_settings_roots_isolate_recent_preferences_and_bookmarks() {
+        use crate::layout::{Layout, bookmarks::Bookmarks, preferences::Settings};
+        let temp = crate::workspace::tests::Temp::new();
+        let exe = temp.0.join("BinEditor Tool.exe");
+        let flag = temp.0.join("local-config.flag");
+        let shared = temp.0.join("shared.bin");
+        let standard_only = temp.0.join("standard.bin");
+        let local_only = temp.0.join("local.bin");
+        for p in [&shared, &standard_only, &local_only] {
+            std::fs::write(p, [0x12, 0x34]).unwrap();
+        }
+        let fresh = || {
+            let mut h = EditUi::new();
+            let layout = Layout::load_from(Some(exe.clone()), |k| {
+                matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| temp.0.join("user"))
+            });
+            h.app.ws.state_root = layout.root.clone();
+            h.app.preferences = Settings::load(layout.root.clone());
+            h.app.ws.bookmarks = Bookmarks::load(layout.root.clone());
+            h.app.layout = layout;
+            h
+        };
+        let open = |h: &mut EditUi, path: &std::path::Path| {
+            h.app.open_path(path.to_owned(), None, &h.ctx);
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                h.frame(vec![]);
+                if h.app
+                    .ws
+                    .active_tab()
+                    .is_some_and(|t| t.path.as_deref() == Some(path))
+                    && h.app
+                        .layout
+                        .state
+                        .recent
+                        .first()
+                        .is_some_and(|e| e.path == path)
+                {
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "open not accepted");
+                std::thread::yield_now();
+            }
+        };
+        let finish = |h: &mut EditUi| {
+            h.app.ws.exit_ready = true;
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !h.app.layout.closing {
+                h.frame(vec![]);
+                assert!(
+                    std::time::Instant::now() < until,
+                    "configuration did not finish"
+                );
+                std::thread::yield_now();
+            }
+            h.app.layout.assert_test_save_ok();
+        };
+        let mut standard_snapshot = None;
+        for (local, size, name, extra) in [
+            (false, 14, "standard mark", &standard_only),
+            (true, 20, "local mark", &local_only),
+        ] {
+            if local {
+                std::fs::write(&flag, []).unwrap();
+            }
+            let mut h = fresh();
+            assert_eq!(h.app.layout.is_local_settings(), local);
+            assert!(h.app.ws.tabs.is_empty());
+            assert!(h.app.layout.state.recent.is_empty());
+            h.app.preferences.open().manual_size = size;
+            h.app.preferences.apply(true, &h.ctx);
+            settings_wait(&mut h);
+            assert_eq!(h.app.preferences.applied.manual_size, size);
+            open(&mut h, extra);
+            open(&mut h, &shared);
+            let id = h.app.ws.active.unwrap();
+            h.app
+                .ws
+                .bookmarks
+                .set(id, Some(&shared), 1, Some(name.into()));
+            assert_eq!(h.tab().cell(1), Cell::Data(0x34));
+            finish(&mut h);
+            let root = h.app.layout.root.clone().unwrap();
+            let files = ["settings.json", "state.json", "bookmarks.json"];
+            let read = files.map(|f| std::fs::read(root.join(f)).unwrap());
+            assert!(
+                read.iter()
+                    .all(|v| serde_json::from_slice::<serde_json::Value>(v).is_ok())
+            );
+            if !local {
+                standard_snapshot = Some(read);
+            } else {
+                let other = temp.0.join("user/bineditor-tool");
+                assert_eq!(
+                    standard_snapshot.as_ref().unwrap(),
+                    &files.map(|f| std::fs::read(other.join(f)).unwrap())
+                );
+            }
+            let mut reopened = fresh();
+            assert!(reopened.app.ws.tabs.is_empty());
+            assert_eq!(reopened.app.preferences.applied.manual_size, size);
+            assert_eq!(
+                reopened
+                    .app
+                    .layout
+                    .state
+                    .recent
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect::<Vec<_>>(),
+                [shared.clone(), extra.clone()]
+            );
+            open(&mut reopened, &shared);
+            let id = reopened.app.ws.active.unwrap();
+            assert_eq!(
+                reopened
+                    .app
+                    .ws
+                    .bookmarks
+                    .marks(id, Some(&shared))
+                    .unwrap()
+                    .get(&1)
+                    .unwrap(),
+                name
+            );
+            finish(&mut reopened);
+        }
+        std::fs::remove_file(&flag).unwrap();
+        let standard = fresh();
+        assert_eq!(standard.app.preferences.applied.manual_size, 14);
+        assert_eq!(standard.app.layout.state.recent[1].path, standard_only);
+        assert_eq!(
+            standard
+                .app
+                .ws
+                .bookmarks
+                .marks(0, Some(&shared))
+                .unwrap()
+                .get(&1)
+                .unwrap(),
+            "standard mark"
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), [0x12, 0x34]);
+    }
+
+    #[test]
+    fn local_settings_badge_is_noninteractive_and_keeps_all_menus() {
+        let mut h = EditUi::new();
+        let base = h.temp.0.join("program");
+        std::fs::create_dir(&base).unwrap();
+        let flag = base.join("local-config.flag");
+        let install = |h: &mut EditUi| {
+            h.app.layout =
+                crate::layout::Layout::load_from(Some(base.join("BinEditor Tool.exe")), |k| {
+                    matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| base.join("user"))
+                });
+        };
+        for (lang, theme, width, size) in [
+            (Lang::Zh, ThemePreference::Light, 1060., 14),
+            (Lang::En, ThemePreference::Dark, 680., 18),
+        ] {
+            h.screen = egui::vec2(width, 440.);
+            h.app.preferences.applied.language = Preference::Fixed(lang);
+            h.app.preferences.applied.theme = theme;
+            h.app.preferences.applied.interface_size = size;
+            let labels = [
+                lang.text("檔案", "File"),
+                lang.text("編輯", "Edit"),
+                lang.text("搜尋", "Search"),
+                lang.text("比較", "Compare"),
+                lang.text("工具", "Tools"),
+                lang.text("檢視", "View"),
+                lang.text("說明", "Help"),
+            ];
+            let menu_rects = |out: &egui::FullOutput| {
+                let texts = status_texts(out);
+                labels.map(|label| {
+                    texts
+                        .iter()
+                        .find(|(text, r, clip)| {
+                            text == label && r.top() < 40. && clip.contains_rect(*r)
+                        })
+                        .unwrap_or_else(|| panic!("missing menu {label}"))
+                        .1
+                })
+            };
+            install(&mut h);
+            h.frame(vec![]);
+            let standard = h.frame(vec![]);
+            let before = menu_rects(&standard);
+            let badge = lang.text("獨立設定", "Local settings");
+            assert!(find_text(&standard, badge).is_none());
+            assert!(!h.app.layout.is_local_settings());
+            assert_eq!(
+                h.app.layout.mode(lang),
+                lang.text("一般模式", "Standard mode")
+            );
+            h.click(lang.text("說明", "Help"));
+            h.click(lang.text("關於 BinEditor Tool", "About BinEditor Tool"));
+            assert!(find_text(&h.frame(vec![]), lang.text("一般模式", "Standard mode")).is_some());
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+
+            std::fs::write(&flag, []).unwrap();
+            install(&mut h);
+            h.frame(vec![]);
+            let local = h.frame(vec![]);
+            let menus = menu_rects(&local);
+            assert_eq!(before, menus, "badge must not move any menu");
+            let full_badge =
+                find_text(&local, badge).or_else(|| find_text(&local, lang.text("獨立", "Local")));
+            if let Some(pos) = full_badge {
+                assert!(pos.x > menus.last().unwrap().right());
+                assert!(pos.x > width * 0.75);
+                h.frame(vec![egui::Event::PointerMoved(pos)]);
+                let tooltip = lang.text(
+                    "設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。",
+                    "Settings, recent files and bookmarks are stored in the config folder next to the application.",
+                );
+                let mut shown = false;
+                for _ in 0..50 {
+                    let out = h.frame(vec![]);
+                    let text = status_texts(&out)
+                        .into_iter()
+                        .map(|(s, _, _)| s)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if text.contains(tooltip) {
+                        shown = true;
+                        break;
+                    }
+                }
+                assert!(shown, "badge tooltip missing");
+                status_click(&mut h, pos);
+                assert!(h.app.layout.is_local_settings());
+                assert!(!h.app.modal());
+            } else {
+                assert_eq!(width, 680., "normal window must show full badge");
+            }
+            h.app.layout.state.toolbar = false;
+            let hidden = h.frame(vec![]);
+            assert_eq!(menu_rects(&hidden), menus);
+            assert_eq!(
+                find_text(&hidden, badge).is_some(),
+                find_text(&local, badge).is_some()
+            );
+            h.app.ws.test_clipboard(None, false);
+            h.click(lang.text("說明", "Help"));
+            h.click(lang.text("關於 BinEditor Tool", "About BinEditor Tool"));
+            h.frame(vec![]);
+            let expected = lang.text("獨立設定模式", "Local settings mode");
+            let about = h.frame(vec![]);
+            assert!(find_text(&about, expected).is_some());
+            let copy = lang.text("複製版本資訊", "Copy version information");
+            let pos = find_text(&about, copy).unwrap();
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                comparison_gesture_button(pos, true),
+            ]);
+            h.time += 0.04;
+            let mut out = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+                    time: Some(h.time),
+                    focused: true,
+                    events: vec![comparison_gesture_button(pos, false)],
+                    ..Default::default()
+                },
+                |ui| {
+                    h.app.frame(ui);
+                    h.app.send_text_output(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            comparison_gesture_idle(&mut h);
+            let text = h.app.ws.clipboard_text().unwrap();
+            assert!(text.contains(expected));
+            assert!(!text.contains(base.to_string_lossy().as_ref()));
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+            h.app.ws.exit_ready = true;
+            let until = std::time::Instant::now() + Duration::from_secs(6);
+            while !h.app.layout.closing {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            h.app.ws.exit_ready = false;
+            std::fs::remove_file(&flag).unwrap();
+        }
+    }
+
     #[test]
     fn help_context_returns_to_actual_comparison_caret_and_about_copy_is_private() {
         let (mut h, _, _) = comparison_gesture_pair(3);
@@ -9606,6 +10125,56 @@ mod tests {
         assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
     }
     #[test]
+    fn bookmark_display_uses_exact_byte_in_grouped_units_and_status() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1200., 740.);
+        let data: Vec<u8> = (0..80).collect();
+        let id = h.open("grouped.bin", &data, false);
+        let path = h.tab().path.clone().unwrap();
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 0x44, Some("Voltage".into()));
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 0x45, Some("Current".into()));
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .set_selection(Some(Selection {
+                anchor: 0x44,
+                cursor: 0x44,
+            }));
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        assert!(help_visible_text(&h.frame(vec![]), "Voltage", false));
+        for (unit, a, b) in [
+            (AddressUnit::TwoBytes, "0x22 +0", "0x22 +1"),
+            (AddressUnit::FourBytes, "0x11 +0", "0x11 +1"),
+            (AddressUnit::Byte, "0x44", "0x45"),
+        ] {
+            h.app.ws.active_tab_mut().unwrap().position.unit = unit;
+            let target = h.app.bookmark_target().unwrap();
+            h.app
+                .execute(Command::Bookmark(bookmarks::Action::Manage, target), &h.ctx);
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, a).is_some(), "missing {a}");
+            assert!(find_text(&out, b).is_some(), "missing {b}");
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.ws.bookmarks.marks(id, Some(&path)).unwrap().len(), 2);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 0x44);
+        assert!(!h.tab().modified());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+
+    #[test]
     fn bookmark_keyboard_and_manager_keep_exact_byte_and_history() {
         let mut h = EditUi::new();
         let id = h.open("marks.bin", &[0x10, 0x20, 0x30, 0x40], false);
@@ -9929,6 +10498,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
+                .chain(["一般模式 獨立設定模式 獨立設定 無法確認獨立設定旗標 設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。 最近開啟紀錄未能保存，本次仍可正常使用。 視窗配置與使用紀錄的變更僅本次有效。 只更新本次清單，重新啟動後可能再次顯示舊紀錄。"])
                 .chain(["取代 HEX 收起取代 搜尋格式 取代格式 搜尋與取代的位元組數必須相同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }
@@ -11528,8 +12098,24 @@ let mono=FontId::monospace(14.0);
             let p = h.temp.0.join("external.bin");
             std::fs::write(&p, [1, 2, 3]).unwrap();
             let button = lang.text("重新載入", "Reload");
-            wait_reload_button(&mut h, button);
+            let keep = lang.text("保留目前內容", "Keep current content");
+            wait_reload_button(&mut h, keep);
+            assert!(h.app.external_prompt.is_some());
             assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+            h.key(Key::Enter, Modifiers::NONE, None);
+            assert!(h.tab().modified());
+            assert_eq!(std::fs::read(&p).unwrap(), [1, 2, 3]);
+            assert!(
+                h.app.external_prompt.is_none(),
+                "Enter keeps unsaved content"
+            );
+            h.frame_with_focus(vec![], false);
+            h.frame(vec![]);
+            wait_reload_button(&mut h, button);
+            assert!(
+                h.app.external_prompt.is_none(),
+                "same observation should not reopen"
+            );
             eprintln!("before {lang:?} {:?}", h.tab().external_notice(lang));
             h.click(button);
             h.frame(vec![]);
@@ -11552,6 +12138,105 @@ let mono=FontId::monospace(14.0);
             assert_eq!(h.app.ws.history_summary().steps, 0);
             eprintln!("after {lang:?} same tab {id} new bytes 01 02 03");
         }
+    }
+    #[test]
+    fn external_notice_clean_narrow_new_revision_and_input_exclusion() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(680., 440.);
+        let id = h.open("changed.bin", &[0x12, 0x34], false);
+        h.frame(vec![]);
+        let pos = find_text(&h.frame(vec![]), "12").expect("visible original byte");
+        let key = h.tab().external_notice_key();
+        let path = h.tab().path.clone().unwrap();
+        h.frame_with_focus(vec![], false);
+        std::fs::write(&path, [0x51, 0x52, 0x53]).unwrap();
+        wait_reload_button(&mut h, "Keep current content");
+        let frame = h.frame(vec![]);
+        assert!(h.app.external_prompt.is_some());
+        assert!(
+            status_texts(&frame)
+                .iter()
+                .any(|(text, rect, clip)| text == "12" && clip.expand(0.5).contains_rect(*rect)),
+            "central grid remains painted"
+        );
+        status_click(&mut h, pos);
+        h.typing(Key::A, "a");
+        h.typing(Key::B, "b");
+        assert_eq!(h.tab().cell(0), Cell::Data(0x12));
+        assert!(!h.tab().modified());
+        assert_eq!(h.app.ws.history_summary().undo, 0);
+        #[derive(Debug)]
+        struct Drop(std::path::PathBuf);
+        impl egui::DroppedFile for Drop {
+            fn path(&self) -> &std::path::Path {
+                &self.0
+            }
+            fn bytes(&self) -> Result<Vec<u8>, String> {
+                panic!("foreground modal must not read dropped content")
+            }
+        }
+        let dropped = h.temp.0.join("dropped.bin");
+        std::fs::write(&dropped, [0x99]).unwrap();
+        h.time += 0.04;
+        let mut out = h.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+                time: Some(h.time),
+                focused: true,
+                dropped_files: vec![std::sync::Arc::new(Drop(dropped))],
+                ..Default::default()
+            },
+            |ui| h.app.frame(ui),
+        );
+        // Like EditUi::frame, the headless harness does not have a GPU
+        // texture renderer; explicitly discard the collected texture deltas.
+        out.textures_delta.clear();
+        assert_eq!(h.app.ws.tabs.len(), 1);
+        assert!(!h.app.ws.opening());
+        assert!(h.app.external_prompt.is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.external_prompt.is_none());
+        assert_ne!(h.tab().external_notice_key(), key);
+        h.frame_with_focus(vec![], false);
+        h.frame(vec![]);
+        wait_reload_button(&mut h, "Reload");
+        for _ in 0..5 {
+            h.frame(vec![]);
+            assert!(h.app.external_prompt.is_none(), "same observed source");
+        }
+        // A genuinely new disk observation must become a new decision.
+        std::fs::write(&path, [0x61]).unwrap();
+        h.app.ws.recheck(id, &h.ctx);
+        wait_reload_button(&mut h, "Keep current content");
+        h.click("Reload");
+        phase3b_wait(&mut h, |h| h.tab().cell(0) == Cell::Data(0x61));
+        assert_eq!(h.tab().id, id);
+        assert_eq!(std::fs::read(path).unwrap(), [0x61]);
+    }
+    #[test]
+    fn external_notice_waits_for_existing_modal_and_reports_missing() {
+        let mut h = EditUi::new();
+        let id = h.open("removed.bin", &[0x12, 0x34], false);
+        h.key(Key::Comma, EditUi::ctrl(), None);
+        assert!(h.app.preferences.draft.is_some());
+        let path = h.tab().path.clone().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        h.app.ws.recheck(id, &h.ctx);
+        phase3b_wait(&mut h, |h| h.tab().external_notice(Lang::En).is_some());
+        assert!(h.app.preferences.draft.is_some());
+        assert!(h.app.external_prompt.is_none());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        wait_reload_button(&mut h, "Keep current content");
+        assert!(h.app.external_prompt.is_some());
+        assert!(find_text(&h.frame(vec![]), "Reload").is_none());
+        let x = find_texts(&h.frame(vec![]), "×")
+            .last()
+            .copied()
+            .expect("notice close control");
+        status_click(&mut h, x);
+        assert!(h.app.external_prompt.is_none());
+        assert_eq!(h.tab().cell(0), Cell::Data(0x12));
+        assert!(!path.exists());
     }
     #[test]
     fn external_comparison_checks_both_sources() {
@@ -11590,6 +12275,130 @@ let mono=FontId::monospace(14.0);
         assert_eq!(h.app.ws.active, Some(b));
         eprintln!("comparison reentry B replaced, refocus A deleted");
     }
+    #[test]
+    fn external_comparison_narrow_scroll_and_recovery_sides() {
+        let (mut h, a, b) = re_ui_pair(8);
+        h.screen = egui::vec2(680., 440.);
+        phase3b_wait(&mut h, |h| {
+            h.app.ws.tabs.iter().all(|t| !t.external_notice_checking())
+        });
+        let names = ["re-ui-b.bin", "re-ui-a.bin"]; // comparison A, B
+        assert_eq!(h.app.ws.visible_sources(), [b, a]);
+        let path_a = h.temp.0.join(names[1]);
+        let path_b = h.temp.0.join(names[0]);
+        std::fs::write(&path_a, [1, 2, 3]).unwrap();
+        std::fs::write(&path_b, [4, 5, 6]).unwrap();
+        h.app.ws.recheck(a, &h.ctx);
+        h.app.ws.recheck(b, &h.ctx);
+        wait_reload_button(&mut h, "Keep current content");
+        let out = h.frame(vec![]);
+        assert!(h.app.external_prompt.is_some());
+
+        // Take the actual scroll viewport from a fully visible button.
+        // The second entry need not already be painted in a short window.
+        let viewport = status_texts(&out)
+            .iter()
+            .find_map(|(text, r, clip)| {
+                (text == "Show document" && clip.expand(0.5).contains_rect(*r)).then_some(*clip)
+            })
+            .expect("first comparison recovery action");
+        let row_button = |out: &egui::FullOutput, name: &str| {
+            let texts = status_texts(out);
+            let row = texts
+                .iter()
+                .find(|(text, r, clip)| {
+                    text == name
+                        && viewport.expand(0.5).contains_rect(*r)
+                        && clip.expand(0.5).contains_rect(*r)
+                })?
+                .1;
+            let next = texts
+                .iter()
+                .filter(|(text, r, clip)| {
+                    names.contains(&text.as_str())
+                        && text != name
+                        && r.top() > row.bottom()
+                        && viewport.intersects(*r)
+                        && clip.intersects(*r)
+                })
+                .map(|(_, r, _)| r.top())
+                .fold(f32::INFINITY, f32::min);
+            texts.iter().find_map(|(text, r, clip)| {
+                (text == "Show document"
+                    && r.top() > row.bottom()
+                    && r.bottom() < next
+                    && viewport.expand(0.5).contains_rect(*r)
+                    && clip.expand(0.5).contains_rect(*r))
+                .then_some(r.center())
+            })
+        };
+        assert!(
+            row_button(&out, names[0]).is_some(),
+            "comparison A's own action"
+        );
+        let mut found_second = false;
+        for _ in 0..8 {
+            if row_button(&h.frame(vec![]), names[1]).is_some() {
+                found_second = true;
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(viewport.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -75.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(
+            found_second,
+            "comparison B's own action must be reachable by scrolling"
+        );
+        h.click("Keep current content");
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert!(h.app.ws.comparison_active());
+        assert!(h.app.external_prompt.is_none());
+
+        // Both side-specific return/check controls remain in the single
+        // action row after Keep, and still target their own document.
+        for side in [0, 1] {
+            let out = h.frame(vec![]);
+            let buttons: Vec<_> = status_texts(&out)
+                .into_iter()
+                .filter(|(s, _, _)| s == "Show document" || s == "Check again")
+                .collect();
+            assert_eq!(buttons.len(), 4, "two distinct sets of bottom controls");
+            assert!(
+                buttons
+                    .iter()
+                    .all(|(_, r, c)| c.expand(0.5).contains_rect(*r)),
+                "fully visible recovery controls: {buttons:?}"
+            );
+            let mut points: Vec<_> = buttons
+                .iter()
+                .filter(|(s, _, _)| s == "Show document")
+                .map(|(_, r, _)| r.center())
+                .collect();
+            points.sort_by(|a, b| a.x.total_cmp(&b.x));
+            status_click(&mut h, points[side]);
+            assert_eq!(h.app.ws.active, Some([b, a][side]));
+            assert_eq!(h.tab().cell(0), Cell::Data([255, 0][side]));
+            assert_eq!(std::fs::read(&path_a).unwrap(), [1, 2, 3]);
+            assert_eq!(std::fs::read(&path_b).unwrap(), [4, 5, 6]);
+            if side == 0 {
+                h.app.ws.enter_comparison();
+                phase3b_wait(&mut h, |h| {
+                    !h.app.ws.busy() && h.app.ws.tabs.iter().all(|t| !t.external_notice_checking())
+                });
+                assert!(h.app.ws.comparison_active());
+                assert!(h.app.external_prompt.is_none());
+            }
+        }
+    }
+
     fn re_ui_press(h: &mut EditUi, label: &str) -> Pos2 {
         let pos = find_text(&h.frame(vec![]), label).unwrap_or_else(|| panic!("missing {label}"));
         h.frame(vec![

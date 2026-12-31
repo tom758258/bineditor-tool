@@ -14,8 +14,8 @@ use store::{Problem, Store};
 const KEYS: [&str; 4] = ["open_dir", "save_dir", "import_dir", "export_dir"];
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Mode {
-    Personal,
-    Portable,
+    Standard,
+    LocalSettings,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Recent {
@@ -58,12 +58,12 @@ fn reason(e: Problem) -> Message {
     use Problem::*;
     match e {
         Location => msg!("無法判定設定位置", "Cannot locate configuration"),
-        Flag => msg!("無法確認可攜旗標", "Cannot check portable flag"),
+        Flag => msg!("無法確認獨立設定旗標", "Cannot check local settings flag"),
         Access => msg!(
             "無法安全存取狀態檔或目錄",
             "Cannot safely access state file or directory"
         ),
-        Changed => msg!("狀態檔已被更換或修改", "State file replaced or changed"),
+        Changed | VersionConflict => msg!("狀態檔已被更換或修改", "State file replaced or changed"),
         Newer => msg!("狀態檔或備份版本過新", "Newer state file or backup"),
         Preserve => msg!("無法保留損壞的原件", "Cannot preserve damaged original"),
         Write => msg!(
@@ -196,6 +196,12 @@ pub struct Layout {
     writer: Option<Writer>,
     due: Option<Instant>,
     notice: Option<Message>,
+    quiet_conflict: bool,
+    status_notice: Option<Message>,
+    removal_pending: bool,
+    writer_covers_removal: bool,
+    removal_warning: bool,
+    removal_alert: bool,
     failed: bool,
     sync_pending: bool,
     visible: bool,
@@ -240,9 +246,28 @@ impl Layout {
             state,
             notice,
             root: Some(root),
-            mode: Some(Mode::Personal),
+            mode: Some(Mode::Standard),
             ..Default::default()
         }
+    }
+    #[cfg(test)]
+    pub(crate) fn state_saved_for_test(&self) -> bool {
+        self.writer.is_none() && self.state == self.saved && !self.sync_pending && !self.failed
+    }
+    #[cfg(test)]
+    pub(crate) fn hold_state_writer_for_test(&mut self) -> std::sync::mpsc::Sender<()> {
+        assert!(self.writer.is_none());
+        self.seen = self.state.clone();
+        self.writer_covers_removal = self.removal_pending;
+        let snapshot = self.state.clone();
+        let mut store = self.store.take().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        self.writer = Some(std::thread::spawn(move || {
+            receive.recv().unwrap();
+            let result = store.save(&snapshot);
+            (store, result, snapshot)
+        }));
+        send
     }
     #[cfg(test)]
     pub(crate) fn assert_test_save_ok(&self) {
@@ -258,10 +283,13 @@ impl Layout {
         }
     }
     pub fn load() -> Self {
-        let mut l = Self::default();
-        match store::location(std::env::current_exe().ok(), |k| {
+        Self::load_from(std::env::current_exe().ok(), |k| {
             std::env::var_os(k).map(PathBuf::from)
-        }) {
+        })
+    }
+    pub(crate) fn load_from(exe: Option<PathBuf>, get: impl Fn(&str) -> Option<PathBuf>) -> Self {
+        let mut l = Self::default();
+        match store::location(exe, get) {
             Ok((mode, root)) => {
                 l.mode = Some(mode);
                 l.root = Some(root.clone());
@@ -376,12 +404,76 @@ impl Layout {
     fn locked(&self) -> bool {
         self.store.is_none() && self.writer.is_none()
     }
+    pub fn status_notice(&self, lang: Lang) -> Option<&str> {
+        self.status_notice.as_ref().map(|m| m.get(lang))
+    }
+    pub fn recent_removed(&mut self, ctx: &egui::Context) {
+        self.removal_pending = true;
+        // Any existing writer owns an older snapshot, not this removal.
+        self.writer_covers_removal = false;
+        if self.failed || self.locked() && self.notice.is_some() {
+            self.warn_removal();
+        }
+        ctx.request_repaint();
+    }
+    fn warn_removal(&mut self) {
+        // The explicit warning also presents the original reason and
+        // available retry action; do not open a redundant generic warning.
+        self.visible = false;
+        self.removal_warning = true;
+        self.removal_alert = true;
+    }
+    fn clear_removal(&mut self) {
+        self.removal_pending = false;
+        self.removal_warning = false;
+        self.removal_alert = false;
+    }
+    fn recent_unsaved(&self) -> bool {
+        self.removal_pending || self.state.recent != self.saved.recent
+    }
+    fn other_unsaved(&self) -> bool {
+        let mut baseline = self.saved.clone();
+        baseline.recent.clone_from(&self.state.recent);
+        self.state != baseline
+    }
+    fn failed_write(&mut self, e: Problem, exit: bool) {
+        self.failed = true;
+        self.notice = Some(reason(e));
+        if e == Problem::VersionConflict {
+            self.quiet_conflict = true;
+            self.visible = false;
+            if self.removal_pending {
+                self.warn_removal();
+            } else if !exit {
+                self.status_notice = Some(if self.recent_unsaved() {
+                    msg!(
+                        "最近開啟紀錄未能保存，本次仍可正常使用。",
+                        "Recent files could not be saved. You can continue using this session."
+                    )
+                } else {
+                    msg!(
+                        "視窗配置與使用紀錄的變更僅本次有效。",
+                        "Window layout and usage changes apply to this session only."
+                    )
+                });
+            }
+        } else if self.removal_pending {
+            self.visible = false;
+            self.warn_removal();
+        } else {
+            self.visible = true;
+        }
+    }
     fn tick(&mut self, ctx: &egui::Context, exit: bool) {
         let now = Instant::now();
         // Compare snapshots, including a return to the prior saved value while a write is in flight.
         if self.state != self.seen {
             let recent_changed = self.state.recent != self.seen.recent;
-            if recent_changed && (self.locked() && self.notice.is_some() || self.failed) {
+            if recent_changed
+                && (self.locked() && self.notice.is_some() || self.failed)
+                && !self.quiet_conflict
+                && !self.removal_pending
+            {
                 self.visible = true;
             }
             self.seen = self.state.clone();
@@ -397,11 +489,15 @@ impl Layout {
                 ctx.request_repaint_after(Duration::from_millis(40));
                 return;
             }
+            let covered_removal = std::mem::take(&mut self.writer_covers_removal);
             let result = match job.join() {
                 Ok((store, status, snapshot)) => {
                     if !matches!(
                         status,
-                        Err(Problem::Changed | Problem::Newer | Problem::Unknown)
+                        Err(Problem::Changed
+                            | Problem::VersionConflict
+                            | Problem::Newer
+                            | Problem::Unknown)
                     ) {
                         self.store = Some(store);
                     }
@@ -414,12 +510,20 @@ impl Layout {
                 Err(_) => Err(Problem::Unknown),
             };
             if let Err(e) = result {
-                self.failed = true;
-                self.visible = true;
-                self.notice = Some(reason(e));
+                self.failed_write(e, exit);
+            } else if covered_removal {
+                self.clear_removal();
             }
         }
-        if self.state == self.saved && !self.sync_pending || self.failed {
+        if self.failed {
+            return;
+        }
+        if self.state == self.saved && !self.sync_pending {
+            // A removal that restored the saved baseline, with no write
+            // outstanding, needs no additional persistence.
+            if !self.locked() {
+                self.clear_removal();
+            }
             return;
         }
         if !exit
@@ -440,34 +544,24 @@ impl Layout {
                 }) {
                 Ok(job) => {
                     self.writer = Some(job);
+                    self.writer_covers_removal = self.removal_pending;
                     ctx.request_repaint_after(Duration::from_millis(40));
                 }
-                Err(_) => {
-                    self.notice = Some(reason(Problem::Write));
-                    self.visible = true;
-                    self.failed = true;
-                }
+                Err(_) => self.failed_write(Problem::Write, exit),
             }
         }
     }
+    pub fn is_local_settings(&self) -> bool {
+        self.mode == Some(Mode::LocalSettings)
+    }
     pub fn mode(&self, l: Lang) -> &'static str {
         match self.mode {
-            Some(Mode::Personal) => l.text("個人模式", "Personal mode"),
-            Some(Mode::Portable) => l.text("可攜模式", "Portable mode"),
+            Some(Mode::Standard) => l.text("一般模式", "Standard mode"),
+            Some(Mode::LocalSettings) => l.text("獨立設定模式", "Local settings mode"),
             None => l.text("僅本次有效", "Session only"),
         }
     }
-    fn warning(&mut self, ui: &mut egui::Ui, l: Lang) {
-        ui.label(self.mode(l));
-        if let Some(m) = &self.notice {
-            ui.label(m.get(l));
-        }
-        if self.state.recent != self.saved.recent {
-            ui.label(l.text(
-                "最近清單尚未保存，重新啟動可能顯示舊紀錄。",
-                "Recent files not saved. Restarting may show the previous list.",
-            ));
-        }
+    fn failure_actions(&mut self, ui: &mut egui::Ui, l: Lang) {
         if self.locked() {
             ui.label(l.text(
                 "無法保存，變更僅本次有效",
@@ -477,22 +571,79 @@ impl Layout {
             self.failed = false;
             self.visible = false;
             self.notice = None;
+            self.removal_warning = false;
+            self.removal_alert = false;
             ui.ctx().request_repaint();
         }
     }
-    pub fn update(&mut self, ctx: &egui::Context, l: Lang, bad_dir: bool) {
+    fn warning(&mut self, ui: &mut egui::Ui, l: Lang) {
+        if let Some(m) = &self.notice {
+            ui.label(m.get(l));
+        }
+        if self.recent_unsaved() {
+            ui.label(l.text(
+                "最近清單尚未保存，重新啟動可能顯示舊紀錄。",
+                "Recent files not saved. Restarting may show the previous list.",
+            ));
+        }
+        if self.other_unsaved() {
+            ui.label(l.text(
+                "視窗配置與使用紀錄的變更僅本次有效。",
+                "Window layout and usage changes apply to this session only.",
+            ));
+        }
+        self.failure_actions(ui, l);
+    }
+    pub fn has_recent_warning(&self) -> bool {
+        self.removal_warning || self.quiet_conflict && self.recent_unsaved()
+    }
+    pub fn recent_warning_presented(&mut self) {
+        self.removal_alert = false;
+    }
+    pub fn recent_warning(&mut self, ui: &mut egui::Ui, l: Lang) {
+        if !self.removal_warning {
+            if self.quiet_conflict && self.recent_unsaved() {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    l.text(
+                        "最近清單尚未保存，重新啟動可能顯示舊紀錄。",
+                        "Recent files not saved. Restarting may show the previous list.",
+                    ),
+                );
+            }
+            return;
+        }
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            l.text(
+                "只更新本次清單，重新啟動後可能再次顯示舊紀錄。",
+                "Only this session's list was updated. Restarting may show the previous list.",
+            ),
+        );
+        if let Some(m) = &self.notice {
+            ui.label(m.get(l));
+        }
+        self.failure_actions(ui, l);
+    }
+    pub fn update(&mut self, ctx: &egui::Context, l: Lang, bad_dir: bool, managing_recent: bool) {
         if bad_dir && !self.failed && !self.locked() {
             self.notice = Some(msg!("無法記錄此目錄", "Cannot record this directory"));
             self.visible = true;
         }
         self.tick(ctx, false);
-        if self.visible {
+        let outside_removal = self.removal_alert && !managing_recent;
+        if self.visible || outside_removal {
             egui::Window::new(l.text("視窗狀態", "Window state"))
                 .id(egui::Id::unique("layout-warning"))
                 .show(ctx, |ui| {
-                    self.warning(ui, l);
+                    if outside_removal {
+                        self.recent_warning(ui, l);
+                    } else {
+                        self.warning(ui, l);
+                    }
                     if ui.button(l.text("確定", "OK")).clicked() {
                         self.visible = false;
+                        self.removal_alert = false;
                     }
                 });
         }
@@ -508,7 +659,12 @@ impl Layout {
         if self.writer.is_some() {
             return;
         }
-        if self.failed || self.locked() && self.notice.is_some() {
+        if (self.failed || self.locked() && self.notice.is_some())
+            && (!self.quiet_conflict
+                || self.state != self.saved
+                || self.sync_pending
+                || self.removal_pending)
+        {
             egui::Modal::new(egui::Id::unique("layout-exit")).show(ctx, |ui| {
                 ui.heading(l.text("視窗狀態", "Window state"));
                 self.warning(ui, l);
@@ -540,18 +696,25 @@ mod tests {
     fn independent_roots_and_flag_errors() {
         let t = Temp::new();
         let exe = t.0.join("editor");
-        let flag = t.0.join("portable.flag");
+        let flag = t.0.join("local-config.flag");
+        let old = t.0.join("portable.flag");
         let locate = || {
             store::location(Some(exe.clone()), |k| {
                 matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| t.0.join("user"))
             })
         };
-        let personal = locate().unwrap();
-        assert_eq!(personal, (Mode::Personal, t.0.join("user/bineditor-tool")));
+        let standard = locate().unwrap();
+        assert_eq!(standard, (Mode::Standard, t.0.join("user/bineditor-tool")));
+        fs::create_dir(t.0.join("config")).unwrap();
+        fs::write(&old, b"old flag must remain").unwrap();
+        assert_eq!(locate().unwrap(), standard);
         fs::write(&flag, []).unwrap();
-        let portable = locate().unwrap();
-        assert_eq!(portable, (Mode::Portable, t.0.join("config")));
-        for (path, width) in [(&personal.1, 960.), (&portable.1, 1120.)] {
+        let local = locate().unwrap();
+        assert_eq!(local, (Mode::LocalSettings, t.0.join("config")));
+        fs::remove_file(&old).unwrap();
+        assert_eq!(locate().unwrap(), local);
+        fs::write(&old, b"old flag must remain").unwrap();
+        for (path, width) in [(&standard.1, 960.), (&local.1, 1120.)] {
             Store::<State>::load(path.clone())
                 .0
                 .unwrap()
@@ -561,20 +724,39 @@ mod tests {
                 })
                 .unwrap();
         }
+        let local_bytes = fs::read(local.1.join("state.json")).unwrap();
         for on in [true, false, true] {
             if on {
                 fs::write(&flag, []).unwrap();
             } else {
                 fs::remove_file(&flag).unwrap();
             }
+            let selected = locate().unwrap();
             assert_eq!(
-                Store::<State>::load(locate().unwrap().1).1.width,
+                selected.0,
+                if on {
+                    Mode::LocalSettings
+                } else {
+                    Mode::Standard
+                }
+            );
+            assert_eq!(
+                Store::<State>::load(selected.1).1.width,
                 if on { 1120. } else { 960. }
             );
+            assert_eq!(fs::read(&old).unwrap(), b"old flag must remain");
         }
         fs::remove_file(&flag).unwrap();
         fs::create_dir(&flag).unwrap();
         assert_eq!(locate(), Err(Problem::Flag));
+        let unavailable = Layout::load_from(Some(exe), |k| {
+            matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| t.0.join("unused"))
+        });
+        assert!(unavailable.root.is_none());
+        assert!(!unavailable.is_local_settings());
+        assert_eq!(unavailable.mode(Lang::En), "Session only");
+        assert!(!t.0.join("unused").exists());
+        assert_eq!(fs::read(local.1.join("state.json")).unwrap(), local_bytes);
     }
     #[cfg(target_os = "linux")]
     #[test]
@@ -583,7 +765,7 @@ mod tests {
         let image = t.0.join("outer/editor.AppImage");
         fs::create_dir(t.0.join("outer")).unwrap();
         fs::write(&image, []).unwrap();
-        fs::write(t.0.join("portable.flag"), []).unwrap();
+        fs::write(t.0.join("local-config.flag"), []).unwrap();
         let find = |xdg: Option<PathBuf>| {
             store::location(Some(t.0.join("editor")), |k| match k {
                 "APPIMAGE" => Some(image.clone()),
@@ -595,7 +777,7 @@ mod tests {
         for x in [None, Some("".into()), Some("relative".into())] {
             assert_eq!(find(x).unwrap().1, t.0.join(".config/bineditor-tool"));
         }
-        fs::write(t.0.join("outer/portable.flag"), []).unwrap();
+        fs::write(t.0.join("outer/local-config.flag"), []).unwrap();
         assert_eq!(find(None).unwrap().1, t.0.join("outer/config"));
         fs::remove_file(&image).unwrap();
         assert_eq!(find(None), Err(Problem::Location));
@@ -669,6 +851,7 @@ mod tests {
         let mut s = load().unwrap();
         fs::write(&main, b"external").unwrap();
         assert_eq!(s.save(&a), Err(Problem::Changed));
+        assert_eq!(fs::read(&main).unwrap(), b"external");
         let newer = br#"{"schema_version":2,"unknown":true}"#;
         for p in [&main, &bak] {
             fs::write(p, newer).unwrap();
@@ -688,6 +871,196 @@ mod tests {
             assert_eq!(fs::read(&bak).unwrap(), b"KEEP");
         }
     }
+    #[test]
+    fn state_conflict_requires_compatible_main_and_backup() {
+        use Problem::*;
+        enum Change {
+            Keep,
+            OtherVersion,
+            Broken,
+            InvalidField,
+            Newer,
+            Directory,
+            Missing,
+        }
+        use Change::{Broken, Directory, InvalidField, Keep, Missing, OtherVersion};
+        // Two valid persisted versions are reused as actual filesystem
+        // observations. Mixed pairs prove the first valid mismatch cannot
+        // hide an existing error in the other image.
+        for (main_change, backup_change, expected) in [
+            (OtherVersion, Keep, VersionConflict),
+            (Keep, OtherVersion, VersionConflict),
+            (OtherVersion, OtherVersion, VersionConflict),
+            (Broken, OtherVersion, Changed),
+            (OtherVersion, Broken, Changed),
+            (InvalidField, OtherVersion, Changed),
+            (OtherVersion, InvalidField, Changed),
+            (OtherVersion, Change::Newer, Newer),
+            (Change::Newer, OtherVersion, Newer),
+            (OtherVersion, Directory, Access),
+            (Missing, Keep, Changed),
+        ] {
+            let t = Temp::new();
+            let main = t.0.join("state.json");
+            let backup = t.0.join("state.json.bak");
+            let mut competing = Store::<State>::load(t.0.clone()).0.unwrap();
+            competing.save(&State::default()).unwrap();
+            competing
+                .save(&State {
+                    width: 940.,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut stale = Store::<State>::load(t.0.clone()).0.unwrap();
+            let valid_main = fs::read(&main).unwrap();
+            let valid_backup = fs::read(&backup).unwrap();
+            let install = |path: &std::path::Path, change, other: &[u8]| match change {
+                Keep => {}
+                OtherVersion => fs::write(path, other).unwrap(),
+                Broken => fs::write(path, b"external").unwrap(),
+                InvalidField => fs::write(path, br#"{"schema_version":1,"width":[]}"#).unwrap(),
+                Change::Newer => fs::write(path, br#"{"schema_version":2,"width":1100}"#).unwrap(),
+                Directory => {
+                    fs::remove_file(path).unwrap();
+                    fs::create_dir(path).unwrap();
+                }
+                Missing => fs::remove_file(path).unwrap(),
+            };
+            install(&main, main_change, &valid_backup);
+            install(&backup, backup_change, &valid_main);
+            let observe =
+                |path: &std::path::Path| (path.exists(), path.is_dir(), fs::read(path).ok());
+            let before = [&main, &backup].map(|p| observe(p));
+            let count = fs::read_dir(&t.0).unwrap().count();
+            let proposed = State {
+                width: 1100.,
+                ..Default::default()
+            };
+            assert_eq!(stale.save(&proposed), Err(expected));
+            assert_eq!([&main, &backup].map(|p| observe(p)), before);
+            assert_eq!(
+                fs::read_dir(&t.0).unwrap().count(),
+                count,
+                "no temporary or backup mutation"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_external_state_warns_and_remains_unsaved_on_clear_and_exit() {
+        let t = Temp::new();
+        let root = t.0.clone();
+        let main = root.join("state.json");
+        let backup = root.join("state.json.bak");
+        let recent = Recent {
+            path: root.join("sample.bin"),
+            format: bineditor_tool_core::Format::Binary,
+            read_only: false,
+        };
+        fs::write(&recent.path, [1, 2]).unwrap();
+        let mut seed = Store::<State>::load(root.clone()).0.unwrap();
+        let mut state = State {
+            recent: vec![recent.clone()],
+            ..Default::default()
+        };
+        seed.save(&state).unwrap();
+        state.width = 940.;
+        seed.save(&state).unwrap();
+        let mut layout = Layout::isolated(root.clone());
+        let mut newer = seed;
+        newer
+            .save(&State {
+                width: 980.,
+                ..state
+            })
+            .unwrap();
+        // Valid main version plus genuinely invalid backup, including a
+        // direct early mismatch that previously hid the later bad item.
+        fs::write(&backup, br#"{"schema_version":1,"width":[]}"#).unwrap();
+        let before = [&main, &backup].map(|p| fs::read(p).unwrap());
+
+        layout.state.recent.push(Recent {
+            path: root.join("another.bin"),
+            ..recent.clone()
+        });
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !layout.failed {
+            layout.tick(&ctx, false);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(layout.visible && layout.locked() && !layout.quiet_conflict);
+        assert!(layout.status_notice(Lang::En).is_none());
+        assert_eq!(
+            layout.notice.as_ref().unwrap().get(Lang::En),
+            "State file replaced or changed"
+        );
+        let daily_frame = |layout: &mut Layout, managing, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1060., 640.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    layout.update(ui.ctx(), Lang::En, false, managing);
+                    if managing {
+                        layout.recent_warning(ui, Lang::En);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..4 {
+            daily_frame(&mut layout, false, vec![]);
+        }
+        let out = daily_frame(&mut layout, false, vec![]);
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(exit_text(&out, "Retry").is_none());
+
+        // A user explicitly clears the session list; the existing error
+        // remains visible along with the precise unsaved-removal warning.
+        layout.state.recent.clear();
+        layout.recent_removed(&ctx);
+        let out = daily_frame(&mut layout, true, vec![]);
+        assert!(
+            exit_text(
+                &out,
+                "Only this session's list was updated. Restarting may show the previous list."
+            )
+            .is_some()
+        );
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(!layout.closing);
+        for _ in 0..4 {
+            exit_frame(&mut layout, &ctx, vec![]);
+        }
+        let out = exit_frame(&mut layout, &ctx, vec![]);
+        assert!(
+            exit_text(
+                &out,
+                "Recent files not saved. Restarting may show the previous list."
+            )
+            .is_some()
+        );
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(exit_text(&out, "Retry").is_none());
+        exit_click(
+            &mut layout,
+            &ctx,
+            "Exit without saving window state and recent files",
+        );
+        assert!(layout.closing);
+        assert_eq!([&main, &backup].map(|p| fs::read(p).unwrap()), before);
+        assert_eq!(fs::read(&recent.path).unwrap(), [1, 2]);
+    }
+
     #[test]
     fn failed_publication_keeps_valid_files_and_retries() {
         use Problem::*;
@@ -711,6 +1084,25 @@ mod tests {
             assert_eq!(fs::read(t.0.join("state.json.bak")).unwrap(), old);
             assert_eq!(Store::<State>::load(t.0.clone()).1, a);
         }
+    }
+    #[test]
+    fn state_late_conflict_after_backup_publication_is_not_quiet() {
+        let t = Temp::new();
+        let mut store = Store::<State>::load(t.0.clone()).0.unwrap();
+        let mut state = State::default();
+        store.save(&state).unwrap();
+        state.width = 940.;
+        store.save(&state).unwrap();
+        let main = t.0.join("state.json");
+        let backup = t.0.join("state.json.bak");
+        let before = fs::read(&main).unwrap();
+        assert_ne!(fs::read(&backup).unwrap(), before);
+        store.fault = Some(Problem::VersionConflict);
+        state.width = 1120.;
+        assert_eq!(store.save(&state), Err(Problem::Changed));
+        assert_eq!(fs::read(&main).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        assert_eq!(fs::read_dir(&t.0).unwrap().count(), 2);
     }
     #[test]
     fn latest_layout_survives_older_reply_and_exit() {
@@ -761,6 +1153,7 @@ mod tests {
         }));
         layout.seen = layout.state.clone();
         layout.state.recent.clear();
+        layout.recent_removed(&ctx);
         layout.finish(&ctx, Lang::En);
         assert!(!layout.closing);
         assert!(layout.writer.is_some());
@@ -787,6 +1180,193 @@ mod tests {
         assert_eq!(backup["recent"].as_array().unwrap().len(), 1);
         let (_, restored, _) = Store::<State>::load(t.0.clone());
         assert_eq!(restored.recent, initial.recent);
+        assert!(!layout.removal_pending);
+        assert!(!layout.removal_warning);
+        assert!(!layout.removal_alert);
+    }
+    fn exit_frame(
+        layout: &mut Layout,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1060., 640.),
+                )),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| layout.finish(ui.ctx(), Lang::En),
+        );
+        out.textures_delta.clear();
+        out
+    }
+    fn exit_text(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn visit(s: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
+            match s {
+                egui::Shape::Text(t) => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    (t.galley.text() == label && clip.expand(0.5).contains_rect(rect))
+                        .then_some(rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, clip, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .find_map(|s| visit(&s.shape, s.clip_rect, label))
+    }
+    fn exit_click(layout: &mut Layout, ctx: &egui::Context, label: &str) {
+        let p = exit_text(&exit_frame(layout, ctx, vec![]), label).expect(label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        exit_frame(
+            layout,
+            ctx,
+            vec![egui::Event::PointerMoved(p), button(true)],
+        );
+        exit_frame(layout, ctx, vec![button(false)]);
+    }
+    #[test]
+    fn state_conflict_geometry_only_and_exit_decision() {
+        use std::fs;
+        for discovered_on_exit in [false, true] {
+            let ctx = egui::Context::default();
+            let t = Temp::new();
+            let root = t.0.clone();
+            let mut seed = Store::<State>::load(root.clone()).0.unwrap();
+            seed.save(&State::default()).unwrap();
+            let mut a = Layout::isolated(root.clone());
+            let mut b = Layout::isolated(root.clone());
+            b.state.width = 940.;
+            b.store.as_mut().unwrap().save(&b.state).unwrap();
+            let before =
+                ["state.json", "state.json.bak"].map(|name| fs::read(root.join(name)).unwrap());
+            a.state.width = 1100.;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            if discovered_on_exit {
+                while !a.failed {
+                    exit_frame(&mut a, &ctx, vec![]);
+                    assert!(Instant::now() < deadline);
+                }
+                assert!(
+                    a.status_notice(Lang::En).is_none(),
+                    "no separate daily warning on exit"
+                );
+            } else {
+                a.tick(&ctx, false);
+                a.due = Some(Instant::now());
+                while !a.failed {
+                    a.tick(&ctx, false);
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let message = "Window layout and usage changes apply to this session only.";
+                assert_eq!(a.status_notice(Lang::En), Some(message));
+                assert!(!a.visible);
+                // No generic recent warning until an actual later mutation.
+                a.state.recent.push(Recent {
+                    path: root.join("later.bin"),
+                    format: bineditor_tool_core::Format::Binary,
+                    read_only: false,
+                });
+                a.tick(&ctx, false);
+                assert_eq!(a.status_notice(Lang::En), Some(message));
+                assert!(!a.visible);
+                assert!(a.recent_unsaved());
+                assert!(a.has_recent_warning());
+                let mut shown = ctx.run_ui(Default::default(), |ui| a.recent_warning(ui, Lang::En));
+                assert!(
+                    exit_text(
+                        &shown,
+                        "Recent files not saved. Restarting may show the previous list."
+                    )
+                    .is_some()
+                );
+                assert!(exit_text(&shown, "Only this session's list was updated. Restarting may show the previous list.").is_none());
+                shown.textures_delta.clear();
+                assert!(!a.removal_alert);
+            }
+            assert!(a.quiet_conflict && a.locked());
+            // The first modal frame may be only an area sizing pass.
+            // Verify the fully painted dialog at the controlled screen size.
+            for _ in 0..4 {
+                exit_frame(&mut a, &ctx, vec![]);
+            }
+            let out = exit_frame(&mut a, &ctx, vec![]);
+            assert!(!a.closing);
+            assert!(exit_text(&out, "Retry").is_none());
+            assert!(exit_text(&out, "State file replaced or changed").is_some());
+            assert_eq!(
+                exit_text(
+                    &out,
+                    "Recent files not saved. Restarting may show the previous list."
+                )
+                .is_some(),
+                !discovered_on_exit
+            );
+            exit_click(
+                &mut a,
+                &ctx,
+                "Exit without saving window state and recent files",
+            );
+            assert!(a.closing);
+            assert_eq!(
+                ["state.json", "state.json.bak"].map(|name| fs::read(root.join(name)).unwrap()),
+                before
+            );
+        }
+    }
+    #[test]
+    fn state_write_fault_retry_on_exit_and_changed_remains_visible() {
+        let ctx = egui::Context::default();
+        let t = Temp::new();
+        let mut l = Layout::isolated(t.0.clone());
+        l.state.width = 1100.;
+        l.store.as_mut().unwrap().fault = Some(Problem::Write);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !l.failed {
+            exit_frame(&mut l, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        assert!(!l.closing && !l.quiet_conflict && l.status_notice(Lang::En).is_none());
+        assert!(l.store.is_some());
+        l.store.as_mut().unwrap().fault = None;
+        exit_click(&mut l, &ctx, "Retry");
+        while !l.closing {
+            exit_frame(&mut l, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        assert!(l.state_saved_for_test());
+        assert_eq!(Layout::isolated(t.0.clone()).state.width, 1100.);
+        assert!(
+            !t.0.join("state.json.bak").exists(),
+            "retry must not duplicate publication"
+        );
+
+        // A Changed response from unstable reading or staging is deliberately
+        // NOT the confirmed version mismatch, and keeps its original warning.
+        let mut l = Layout::isolated(t.0.clone());
+        let store = l.store.take().unwrap();
+        let snapshot = l.state.clone();
+        l.writer = Some(std::thread::spawn(move || {
+            (store, Err(Problem::Changed), snapshot)
+        }));
+        while !l.failed {
+            l.tick(&ctx, false);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(l.visible && l.locked() && !l.quiet_conflict);
+        assert!(l.status_notice(Lang::En).is_none());
     }
     #[test]
     fn state_targets_are_reserved_only_in_the_selected_root() {

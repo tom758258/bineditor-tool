@@ -19,6 +19,7 @@ pub(crate) struct Preferences {
     pub language: Preference,
     pub theme: ThemePreference,
     pub interface_size: u8,
+    pub manual_size: u8,
     pub data_size: u8,
     pub spacing: u8,
     pub grid: GridOptions,
@@ -37,6 +38,7 @@ impl Default for Preferences {
             language: Preference::System,
             theme: ThemePreference::System,
             interface_size: 14,
+            manual_size: 16,
             data_size: 14,
             spacing: 1,
             grid: GridOptions::default(),
@@ -69,6 +71,7 @@ impl Preferences {
 
     pub fn valid(&self) -> bool {
         matches!(self.interface_size, 12 | 14 | 16 | 18)
+            && matches!(self.manual_size, 14 | 16 | 18 | 20)
             && matches!(self.data_size, 12 | 14 | 16 | 18 | 20)
             && self.spacing <= 2
             && matches!(self.grid.row_bytes, 16 | 32)
@@ -76,10 +79,11 @@ impl Preferences {
             && fill_byte(&self.gap_fill).is_some()
     }
 }
-const FIELDS: [&str; 21] = [
+const FIELDS: [&str; 22] = [
     "language",
     "theme",
     "interface_size",
+    "manual_size",
     "data_size",
     "spacing",
     "lines",
@@ -147,6 +151,10 @@ impl Stored for Preferences {
                 .filter(|n| matches!(n, 12 | 14 | 16 | 18))
                 .map(|n| n as u8)
         );
+        field!("manual_size", p.manual_size, |v: &serde_json::Value| v
+            .as_u64()
+            .filter(|n| matches!(n, 14 | 16 | 18 | 20))
+            .map(|n| n as u8));
         field!("data_size", p.data_size, |v: &serde_json::Value| v
             .as_u64()
             .filter(|n| matches!(n, 12 | 14 | 16 | 18 | 20))
@@ -217,7 +225,7 @@ impl Stored for Preferences {
         };
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema_version": 1, "language": language, "theme":theme,
-            "interface_size":self.interface_size,"data_size":self.data_size,
+            "interface_size":self.interface_size,"manual_size":self.manual_size,"data_size":self.data_size,
             "spacing":(["compact","standard","loose"][usize::from(self.spacing)]),
             "lines":self.grid.lines,"grid_per_byte":self.grid.grid_per_byte,"bytes_per_row":self.grid.row_bytes,"ascii":self.grid.ascii,"hover":self.grid.hover,
             "current_row":self.grid.current_row,"columns":self.grid.columns,"sub_columns":self.grid.sub_columns,
@@ -453,6 +461,7 @@ mod tests {
         assert_eq!(fill_byte(" a5 "), Some(165));
         let (value, bad) = Preferences::decode(serde_json::from_str(r#"{"new_fill":0,"gap_fill":256,"backup":true,"verify":false,"bytes_per_row":32,"grid_per_byte":true}"#).unwrap());
         assert!(bad);
+        assert_eq!(value.manual_size, 16);
         assert_eq!(value.new_fill, "00");
         assert_eq!(value.gap_fill, "FF");
         assert!(value.backup && !value.verify && value.grid.grid_per_byte);
@@ -465,12 +474,13 @@ mod tests {
         let root = dir.0.join("prefs");
         let ctx = egui::Context::default();
         let mut settings = Settings::load(Some(root.clone()));
-        settings.open().data_size = 20;
+        settings.open().manual_size = 20;
         settings.cancel();
         assert!(!root.exists());
         let first = settings.open();
         first.language = Preference::Fixed(Lang::Zh);
         first.data_size = 18;
+        first.manual_size = 18;
         first.grid.ascii = false;
         first.unit = AddressUnit::FourBytes;
         let a = first.clone();
@@ -479,7 +489,7 @@ mod tests {
         assert_eq!(settings.applied, a);
         assert!(settings.draft.is_some());
         let bytes = fs::read(root.join("settings.json")).unwrap();
-        settings.open().data_size = 12;
+        settings.open().manual_size = 20;
         settings.cancel();
         assert_eq!(settings.applied, a);
         assert_eq!(fs::read(root.join("settings.json")).unwrap(), bytes);
@@ -491,6 +501,7 @@ mod tests {
         finish(&mut settings, &ctx);
         assert!(settings.draft.is_none());
         assert_eq!(Settings::load(Some(root.clone())).applied, b);
+        assert_eq!(Settings::load(Some(root.clone())).applied.manual_size, 18);
         assert_eq!(fs::read(root.join("settings.json.bak")).unwrap(), bytes);
         let backup = fs::read(root.join("settings.json.bak")).unwrap();
         settings.open();
@@ -539,11 +550,12 @@ mod tests {
         let backup = root.join("settings.json.bak");
         fs::write(
             &main,
-            br#"{"schema_version":1,"data_size":9,"hover":false,"unit":4,"interface_size":16}"#,
+            br#"{"schema_version":1,"data_size":9,"manual_size":99,"hover":false,"unit":4,"interface_size":16}"#,
         )
         .unwrap();
         let read = Settings::load(Some(root.clone()));
         assert_eq!(read.applied.data_size, 14);
+        assert_eq!(read.applied.manual_size, 16);
         assert!(!read.applied.grid.hover);
         assert_eq!(read.applied.unit, AddressUnit::FourBytes);
         assert_eq!(read.applied.interface_size, 16);
@@ -620,9 +632,9 @@ mod tests {
     fn state_and_settings_modes_and_protection_are_independent() {
         use super::super::State;
         let temp = Temp::new();
-        let personal = temp.0.join("personal");
-        let portable = temp.0.join("portable");
-        let mut state = super::super::store::Store::<State>::load(personal.clone())
+        let standard = temp.0.join("standard");
+        let local = temp.0.join("local");
+        let mut state = super::super::store::Store::<State>::load(standard.clone())
             .0
             .unwrap();
         let chosen = State {
@@ -631,31 +643,31 @@ mod tests {
             ..Default::default()
         };
         state.save(&chosen).unwrap();
-        let mut prefs = Settings::load(Some(personal.clone()));
+        let mut prefs = Settings::load(Some(standard.clone()));
         let ctx = egui::Context::default();
         prefs.open().data_size = 20;
         prefs.apply(true, &ctx);
         finish(&mut prefs, &ctx);
-        assert_eq!(Settings::load(Some(portable.clone())).applied.data_size, 14);
-        let mut separate = Settings::load(Some(portable.clone()));
+        assert_eq!(Settings::load(Some(local.clone())).applied.data_size, 14);
+        let mut separate = Settings::load(Some(local.clone()));
         separate.open().data_size = 12;
         separate.apply(true, &ctx);
         finish(&mut separate, &ctx);
-        assert_eq!(Settings::load(Some(personal.clone())).applied.data_size, 20);
-        assert_eq!(Settings::load(Some(portable)).applied.data_size, 12);
-        let loaded = super::super::store::Store::<State>::load(personal.clone()).1;
+        assert_eq!(Settings::load(Some(standard.clone())).applied.data_size, 20);
+        assert_eq!(Settings::load(Some(local)).applied.data_size, 12);
+        let loaded = super::super::store::Store::<State>::load(standard.clone()).1;
         assert_eq!(loaded.settings_category, 2);
         assert!(!loaded.toolbar);
         let future = br#"{"schema_version":999,"unrecognized":{"deeper":true}}"#;
-        fs::write(personal.join("state.json"), future).unwrap();
-        let mut next = Settings::load(Some(personal.clone()));
+        fs::write(standard.join("state.json"), future).unwrap();
+        let mut next = Settings::load(Some(standard.clone()));
         next.open().data_size = 16;
         next.apply(true, &ctx);
         finish(&mut next, &ctx);
-        assert_eq!(fs::read(personal.join("state.json")).unwrap(), future);
-        assert_eq!(Settings::load(Some(personal.clone())).applied.data_size, 16);
+        assert_eq!(fs::read(standard.join("state.json")).unwrap(), future);
+        assert_eq!(Settings::load(Some(standard.clone())).applied.data_size, 16);
         assert!(
-            super::super::store::Store::<State>::load(personal)
+            super::super::store::Store::<State>::load(standard)
                 .0
                 .is_none()
         );

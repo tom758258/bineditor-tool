@@ -19,3 +19,6 @@ rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "p
 async-io = "2.6"
 futures-lite = "2.6"
 zbus = { version = "5.12", default-features = false, features = ["async-io"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

@@ -20,59 +20,6 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
     }
     ui.checkbox(&mut k.verify, l.text("寫入後驗證", "Verify after writing"));
 }
-fn preview_text(l: Lang, p: &Preview) -> String {
-    use bineditor_tool_core::output::Effect;
-    let range = |r: Option<bineditor_tool_core::ByteRange>| {
-        r.map_or_else(
-            || l.text("空文件", "Empty file").into(),
-            |b| format!("0x{:X}–0x{:X} ({} B)", b.start(), b.end() - 1, b.len()),
-        )
-    };
-    let source = if p.origin.format == Format::Binary {
-        "BIN"
-    } else {
-        "Intel HEX"
-    };
-    let format = match p.target {
-        Target::Binary(fill) => format!(
-            "BIN · {} {:02X}",
-            l.text("填值", "Gap byte"),
-            fill.unwrap_or(255)
-        ),
-        Target::IntelHex(_) => "Intel HEX".into(),
-    };
-    let impact = match p.effect {
-        Effect::Rebuild { read_only: true } => l.text(
-            "將清除此頁復原與重做，回到開頭，改為分頁唯讀",
-            "Clear this tab’s undo and redo, return to start and open as paged read-only",
-        ),
-        Effect::Rebuild { read_only: false } => l.text(
-            "將清除此頁復原與重做，回到開頭",
-            "Clear this tab’s undo and redo and return to start",
-        ),
-        _ => l.text("保留位置及復原與重做", "Keep position, undo and redo"),
-    };
-    format!(
-        "{source} {} → {format} {}\n{} {} B · {} {} B · {} {} B · {} {} B\n03/05 · {} {} · {} {}\n{impact}",
-        range(p.effective),
-        range(p.mapped),
-        l.text("有效", "Defined"),
-        p.defined,
-        l.text("空缺", "Gaps"),
-        p.holes,
-        l.text("填補", "Filled"),
-        p.filled,
-        l.text("成品", "Output"),
-        p.length,
-        l.text(
-            "保留原執行起始位址",
-            "Keep original execution start addresses"
-        ),
-        p.preserved_starts,
-        l.text("省略", "Omit"),
-        p.omitted_starts
-    )
-}
 
 impl Draft {
     fn save_target(&self, span: u64) -> Option<Target> {
@@ -195,27 +142,46 @@ impl App {
         )))
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
-            if mode == Mode::Copy {
-                ui.set_height((ctx.content_rect().height() * 0.8).min(440.));
+            if dialog_heading(
+                ui,
+                if mode == Mode::Copy {
+                    l.text("另存新檔", "Save As")
+                } else {
+                    l.text("儲存", "Save")
+                },
+            ) {
+                back = true;
+                return;
             }
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.8)
+                .max_height((ctx.content_rect().height() - 148.).max(72.))
                 .show(ui, |ui| {
-                    if dialog_heading(
-                        ui,
-                        if mode == Mode::Copy {
-                            l.text("另存新檔", "Save As")
-                        } else {
-                            l.text("儲存", "Save")
-                        },
-                    ) {
-                        back = true;
-                        return;
+                    if let Some(path) = &t.path {
+                        path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                    } else {
+                        ui.strong(tr!(
+                            l, "來源檔案：{}", "Source file: {}", t.source_label().get(l)
+                        ));
                     }
-                    ui.label(t.source_label().get(l));
                     if let Some(p) = ready {
-                        ui.label(source_text(p.to.as_ref().or(t.path.as_ref()).unwrap()));
-                        ui.label(preview_text(l, p.plan.preview()));
+                        ui.separator();
+                        let destination_label = if p.to.is_some() {
+                            l.text("另存為", "Save as")
+                        } else {
+                            l.text("儲存至原件", "Save to original")
+                        };
+                        path_summary(ui, l, destination_label, p.to.as_ref().or(t.path.as_ref()).unwrap());
+                        ui.separator();
+                        preview_summary(ui, l, p.plan.preview());
+                        if p.to.is_some() {
+                            ui.label(l.text("儲存後：切換至新檔；若目的檔已存在，須另行確認覆寫。", "After saving: switch to the new file; if the destination exists, confirm replacement separately."));
+                        }
+                        use bineditor_tool_core::output::Effect;
+                        ui.label(match p.plan.preview().effect {
+                            Effect::Rebuild { read_only: true } => l.text("將清除此頁復原與重做，回到開頭，改為分頁唯讀", "Clear this tab’s undo and redo, return to start and open as paged read-only"),
+                            Effect::Rebuild { read_only: false } => l.text("將清除此頁復原與重做，回到開頭", "Clear this tab’s undo and redo and return to start"),
+                            _ => l.text("保留位置及復原與重做", "Keep position, undo and redo"),
+                        });
                         if !named
                             && let Some(to) = p.to.as_deref()
                             && let Some(note) = self.ws.bookmarks.first_save_note(
@@ -229,25 +195,18 @@ impl App {
                         {
                             ui.label(note.get(l));
                         }
-                        ui.label(format!(
-                            "{} {} · {} {}",
-                            l.text("寫入後驗證", "Verify after writing"),
-                            if k.verify {
-                                l.text("開", "On")
-                            } else {
-                                l.text("關", "Off")
-                            },
-                            l.text("覆寫原件備份", "Backup on replacement"),
-                            if k.backup && p.to.is_none() {
-                                l.text("開", "On")
-                            } else {
-                                l.text("關", "Off")
-                            }
-                        ));
-                        dialog_actions(ui, |ui| {
-                            submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
-                            back |= ui.button(l.text("返回", "Back")).clicked();
-                        });
+                        let on_off = |enabled| if enabled {
+                            l.text("開", "On")
+                        } else {
+                            l.text("關", "Off")
+                        };
+                        let backup = if p.to.is_some() {
+                            l.text("不適用，另存不備份原件", "Not applicable; Save As leaves the original untouched")
+                        } else {
+                            on_off(k.backup)
+                        };
+                        ui.label(tr!(l, "寫入後驗證：{}", "Verify after writing: {}", on_off(k.verify)));
+                        ui.label(tr!(l, "原檔備份：{}", "Original backup: {}", backup));
                     } else {
                         if mode == Mode::Original {
                             ui.label(l.text(
@@ -307,7 +266,7 @@ impl App {
                             }
                             to = d.path();
                             if let Some(p) = &to {
-                                ui.label(source_text(p));
+                                path_summary(ui, l, l.text("另存為", "Save as"), p);
                             } else {
                                 ui.label(l.text(
                                     "請選資料夾並填寫有效檔名",
@@ -316,32 +275,36 @@ impl App {
                             }
                         }
                         options(ui, l, &mut k, named && mode != Mode::Copy);
-                        dialog_actions(ui, |ui| {
-                            let action = ui
-                                .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
-                                    ui.add_enabled(
-                                        mode != Mode::Copy || to.is_some() && target.is_some(),
-                                        egui::Button::new(if mode == Mode::Copy {
-                                            l.text("預覽儲存", "Preview save")
-                                        } else {
-                                            l.text("開始儲存", "Start save")
-                                        }),
-                                    )
-                                })
-                                .inner;
-                            if let Some(id) = field_enter {
-                                if enter && action.enabled() && !changed {
-                                    action.request_focus();
-                                } else {
-                                    ui.memory_mut(|m| m.request_focus(id));
-                                }
-                            } else {
-                                submit = action.clicked();
-                            }
-                            back |= ui.button(l.text("返回", "Back")).clicked();
-                        });
                     }
                 });
+            dialog_actions(ui, |ui| {
+                if ready.is_some() {
+                    submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
+                } else {
+                    let action = ui
+                        .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
+                            ui.add_enabled(
+                                mode != Mode::Copy || to.is_some() && target.is_some(),
+                                egui::Button::new(if mode == Mode::Copy {
+                                    l.text("預覽儲存", "Preview save")
+                                } else {
+                                    l.text("開始儲存", "Start save")
+                                }),
+                            )
+                        })
+                        .inner;
+                    if let Some(id) = field_enter {
+                        if enter && action.enabled() && !changed {
+                            action.request_focus();
+                        } else {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                    } else {
+                        submit = action.clicked();
+                    }
+                }
+                back |= ui.button(l.text("返回", "Back")).clicked();
+            });
         });
         if back {
             self.export.save = None;

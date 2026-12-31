@@ -100,32 +100,129 @@ impl Draft {
         d
     }
 }
-fn preview(l: Lang, p: &Preview) -> String {
-    let b = p.effective.unwrap();
-    let m = p.mapped.unwrap();
-    let bineditor_tool_core::output::Scope::Selection(r) = p.scope else {
-        unreachable!()
-    };
-    tr!(
-        l,
-        "原選區 {:X}–{:X} ({} B)\n有效 {:X}–{:X} · 已定義 {} B · 跨度 {} B\n裁去首尾 {} / {} B · 內洞 {} B · 填補 {} B\n輸出 {:X}–{:X} · 檔案 {} B · 省略 03/05 記錄 {}",
-        "Selection {:X}–{:X} ({} B)\nEffective {:X}–{:X} · defined {} B · span {} B\nTrim start/end {} / {} B · gaps {} B · fill {} B\nOutput {:X}–{:X} · file {} B · omitted 03/05 records {}",
-        r.start(),
-        r.end() - 1,
-        r.len(),
-        b.start(),
-        b.end() - 1,
-        p.defined,
-        b.len(),
-        b.start() - r.start(),
-        r.end() - b.end(),
-        p.holes,
-        p.filled,
-        m.start(),
-        m.end() - 1,
-        p.length,
-        p.omitted_starts
+fn format_name(format: Format) -> &'static str {
+    match format {
+        Format::Binary => "BIN",
+        Format::IntelHex => "Intel HEX",
+    }
+}
+fn range_text(l: Lang, range: Option<bineditor_tool_core::ByteRange>) -> String {
+    range.map_or_else(
+        || l.text("空文件", "Empty file").into(),
+        |r| format!("0x{:X}–0x{:X} ({} B)", r.start(), r.end() - 1, r.len()),
     )
+}
+pub(super) fn path_summary(ui: &mut egui::Ui, l: Lang, label: &str, path: &Path) {
+    let name = path.file_name().map(Path::new).unwrap_or(path);
+    ui.strong(format!("{label}: {}", source_text(name)));
+    if let Some(parent) = path.parent() {
+        ui.add(egui::Label::new(tr!(l, "資料夾：{}", "Folder: {}", source_text(parent))).wrap());
+    }
+}
+// Reuse the Core preview for both whole-file and selection outputs. Only
+// actual format, address, gap and execution-start effects are prominent.
+fn preview_summary(ui: &mut egui::Ui, l: Lang, p: &Preview) {
+    use bineditor_tool_core::output::Scope;
+    let target = match p.target {
+        Target::Binary(_) => "BIN",
+        Target::IntelHex(_) => "Intel HEX",
+    };
+    ui.strong(tr!(
+        l,
+        "輸出格式與大小：{} · {} Bytes",
+        "Output format and size: {} · {} Bytes",
+        target,
+        p.length
+    ));
+    if format_name(p.origin.format) != target {
+        ui.label(tr!(
+            l,
+            "轉換格式：{} → {}",
+            "Convert format: {} → {}",
+            format_name(p.origin.format),
+            target
+        ));
+    }
+    if let Scope::Selection(r) = p.scope {
+        ui.label(tr!(
+            l,
+            "原選區：{}",
+            "Selection: {}",
+            range_text(l, Some(r))
+        ));
+        if let Some(effective) = p.effective {
+            let start = effective.start() - r.start();
+            let end = r.end() - effective.end();
+            if start != 0 || end != 0 {
+                ui.label(tr!(
+                    l,
+                    "裁去首尾 {} / {} B",
+                    "Trim start/end {} / {} B",
+                    start,
+                    end
+                ));
+            }
+        }
+    }
+    if p.effective != p.mapped {
+        ui.label(tr!(
+            l,
+            "位址範圍：{} → {}",
+            "Address range: {} → {}",
+            range_text(l, p.effective),
+            range_text(l, p.mapped)
+        ));
+    }
+    if p.filled != 0
+        && let Target::Binary(fill) = p.target
+    {
+        ui.label(tr!(
+            l,
+            "填補 {} Bytes 空缺，填值 {:02X}",
+            "Fill {} gap Bytes with {:02X}",
+            p.filled,
+            fill.unwrap_or(255)
+        ));
+    }
+    if p.omitted_starts != 0 {
+        ui.label(tr!(
+            l,
+            "略過 {} 筆執行起始位址記錄（03/05）",
+            "Omit {} execution-start address records (03/05)",
+            p.omitted_starts
+        ));
+    }
+    if p.preserved_starts != 0 {
+        ui.label(tr!(
+            l,
+            "保留 {} 筆原執行起始位址記錄（03/05）",
+            "Keep {} original execution-start address records (03/05)",
+            p.preserved_starts
+        ));
+    }
+    egui::CollapsingHeader::new(l.text("完整資訊", "Details")).show(ui, |ui| {
+        ui.label(tr!(
+            l,
+            "有效範圍：{}",
+            "Effective range: {}",
+            range_text(l, p.effective)
+        ));
+        ui.label(tr!(
+            l,
+            "輸出範圍：{}",
+            "Output range: {}",
+            range_text(l, p.mapped)
+        ));
+        if p.origin.format == Format::IntelHex || target == "Intel HEX" {
+            ui.label(tr!(
+                l,
+                "已定義 {} B · 空缺 {} B",
+                "Defined {} B · Gaps {} B",
+                p.defined,
+                p.holes
+            ));
+        }
+    });
 }
 fn step(l: Lang, s: Step) -> &'static str {
     use Step::*;
@@ -266,23 +363,35 @@ impl App {
                             "Source changed. Use the previous read-only snapshot?",
                         )
                     });
-                    ui.label(source_text(&q.path));
-                    if let Some(v) = &q.version {
-                        ui.label(format!(
-                            "{} B · {:?} · {:02x?}",
-                            v.length,
-                            v.modified,
-                            &v.digest[..8]
-                        ));
-                    }
-                    if external
-                        && let Some(t) = self.ws.tabs.iter().find(|t| Some(t.id) == w.target())
-                    {
-                        ui.label(if t.modified() {
-                            l.text("有未存修改", "Unsaved edits")
-                        } else {
-                            l.text("無未存修改", "No unsaved edits")
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 230.).max(48.))
+                        .show(ui, |ui| {
+                            let file_label = if q.reason == Reason::ResidentSnapshot {
+                                l.text("來源檔案", "Source file")
+                            } else {
+                                l.text("目的檔案", "Destination file")
+                            };
+                            path_summary(ui, l, file_label, &q.path);
+                            if let Some(v) = &q.version {
+                                ui.label(format!(
+                                    "{} B · {:?} · {:02x?}",
+                                    v.length,
+                                    v.modified,
+                                    &v.digest[..8]
+                                ));
+                            }
+                            if external
+                                && let Some(t) =
+                                    self.ws.tabs.iter().find(|t| Some(t.id) == w.target())
+                            {
+                                ui.label(if t.modified() {
+                                    l.text("有未存修改", "Unsaved edits")
+                                } else {
+                                    l.text("無未存修改", "No unsaved edits")
+                                });
+                            }
                         });
+                    if external && self.ws.tabs.iter().any(|t| Some(t.id) == w.target()) {
                         if ui.button(l.text("另存新檔", "Save As")).clicked() {
                             route = Some(Route::Copy)
                         }
@@ -448,27 +557,29 @@ impl App {
         let mut changed = false;
         egui::Modal::new(Id::unique("selection-output")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
-            ui.set_height((ctx.content_rect().height() * 0.8).min(if comparing {
-                600.
-            } else {
-                480.
-            }));
+            if rescue {
+                ui.set_height((ctx.content_rect().height() * 0.8).min(480.));
+            }
+            if dialog_heading(
+                ui,
+                if inspect {
+                    l.text("檢查殘留暫存檔", "Check for leftover temporary files")
+                } else if rescue {
+                    l.text("原樣另存新檔", "Copy raw bytes to a new file")
+                } else {
+                    label(l)
+                },
+            ) {
+                back = true;
+                return;
+            }
+            let mut focus = None;
+            let mut valid = false;
+            let mut ready_now = false;
+            let mut action = l.text("預覽", "Preview");
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.8)
+                .max_height((ctx.content_rect().height() - 148.).max(72.))
                 .show(ui, |ui| {
-                    if dialog_heading(
-                        ui,
-                        if inspect {
-                            l.text("檢查殘留暫存檔", "Check for leftover temporary files")
-                        } else if rescue {
-                            l.text("原樣另存新檔", "Copy raw bytes to a new file")
-                        } else {
-                            label(l)
-                        },
-                    ) {
-                        back = true;
-                        return;
-                    }
                     if comparing {
                         ui.horizontal_wrapped(|ui| {
                             for (side, label) in
@@ -524,7 +635,16 @@ impl App {
                         ));
                     }
                     if let Some(t) = d.key.and_then(|k| self.ws.export_tab(k)) {
-                        ui.label(t.source_label().get(l));
+                        if let Some(path) = &t.path {
+                            path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                        } else {
+                            ui.strong(tr!(
+                                l,
+                                "來源檔案：{}",
+                                "Source file: {}",
+                                t.source_label().get(l)
+                            ));
+                        }
                         if let Some(note) = t.external_notice(l) {
                             ui.label(note);
                             ui.label(l.text(
@@ -535,34 +655,46 @@ impl App {
                     }
                     pick = ui.button(l.text("選擇資料夾", "Choose folder")).clicked();
                     ui.label(l.text("檔名（格式獨立）", "File name (independent of format)"));
-                    let mut field = ui.text_edit_singleline(&mut d.name);
+                    let field = ui.text_edit_singleline(&mut d.name);
                     changed |= field.changed();
-                    let mut focus = owner.filter(|id| pressed && *id == field.id);
+                    focus = owner.filter(|id| pressed && *id == field.id);
                     if !rescue {
                         ui.horizontal(|ui| {
                             changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
                             changed |= ui.radio_value(&mut d.hex, true, "Intel HEX").changed();
                         });
-                        field = if d.hex {
+                        let source_hex = d
+                            .key
+                            .and_then(|key| self.ws.export_tab(key))
+                            .is_some_and(|t| t.format == Format::IntelHex);
+                        let offset = if d.hex {
                             ui.label(l.text(
                                 "新起點（十六進位，空白保留原址及內洞）",
                                 "New start (hex, blank keeps addresses and gaps)",
                             ));
-                            ui.text_edit_singleline(&mut d.offset)
-                        } else {
+                            Some(ui.text_edit_singleline(&mut d.offset))
+                        } else if source_hex {
                             ui.label(l.text("中間空缺填值（00–FF）", "Fill internal gaps (00–FF)"));
-                            ui.text_edit_singleline(&mut d.fill)
+                            Some(ui.text_edit_singleline(&mut d.fill))
+                        } else {
+                            None
                         };
-                        changed |= field.changed();
-                        if pressed && owner == Some(field.id) {
-                            focus = owner;
+                        if let Some(field) = offset {
+                            changed |= field.changed();
+                            if pressed && owner == Some(field.id) {
+                                focus = owner;
+                            }
                         }
                         changed |= ui
                             .checkbox(&mut d.verify, l.text("寫入後驗證", "Verify after writing"))
                             .changed();
                     }
                     if let Some(p) = d.path() {
-                        ui.label(source_text(&p));
+                        if rescue {
+                            ui.label(source_text(&p));
+                        } else {
+                            path_summary(ui, l, l.text("匯出至", "Export to"), &p);
+                        }
                     } else {
                         ui.label(l.text(
                             "請選資料夾並輸入單一檔名",
@@ -580,12 +712,15 @@ impl App {
                         .as_ref()
                         .filter(|(s, _)| Some(s) == d.spec().as_ref());
                     if let Some((_, plan)) = ready {
-                        ui.label(preview(l, plan.preview()));
+                        ui.separator();
+                        preview_summary(ui, l, plan.preview());
+                        ui.label(l.text("保留來源文件及路徑", "Keep source document and path"));
                     }
                     if let Some((_, label)) = self.ws.work_labels(None).0.first() {
                         ui.label(label);
                     }
-                    let valid = if rescue {
+                    ready_now = ready.is_some();
+                    valid = if rescue {
                         d.path().is_some() && incumbent.is_none()
                     } else {
                         d.spec().is_some()
@@ -596,7 +731,7 @@ impl App {
                             "Check options or wait for current job",
                         ));
                     }
-                    let action = if inspect {
+                    action = if inspect {
                         l.text("只檢查", "Inspect only")
                     } else if rescue {
                         l.text("原樣另存", "Copy raw bytes")
@@ -607,37 +742,37 @@ impl App {
                     } else {
                         l.text("預覽", "Preview")
                     };
-                    dialog_actions(ui, |ui| {
-                        ui.push_id((d.serial, ready.is_some(), incumbent), |ui| {
-                            let b = ui.add_enabled(valid, egui::Button::new(action));
-                            if let Some(id) = focus {
-                                if enter && valid && !changed {
-                                    b.request_focus()
-                                } else {
-                                    ui.memory_mut(|m| m.request_focus(id));
-                                }
-                            } else {
-                                submit = b.clicked();
-                            }
-                            if !rescue
-                                && valid
-                                && self.ws.can_replace()
-                                && ui
-                                    .button(l.text(
-                                        "排入等候並取消目前工作",
-                                        "Queue this request and cancel the current job",
-                                    ))
-                                    .clicked()
-                            {
-                                replace = incumbent;
-                                submit = true
-                            }
-                        });
-                        if ui.button(l.text("返回", "Back")).clicked() {
-                            back = true;
-                        }
-                    });
                 });
+            dialog_actions(ui, |ui| {
+                ui.push_id((d.serial, ready_now, incumbent), |ui| {
+                    let b = ui.add_enabled(valid, egui::Button::new(action));
+                    if let Some(id) = focus {
+                        if enter && valid && !changed {
+                            b.request_focus()
+                        } else {
+                            ui.memory_mut(|m| m.request_focus(id));
+                        }
+                    } else {
+                        submit = b.clicked();
+                    }
+                    if !rescue
+                        && valid
+                        && self.ws.can_replace()
+                        && ui
+                            .button(l.text(
+                                "排入等候並取消目前工作",
+                                "Queue this request and cancel the current job",
+                            ))
+                            .clicked()
+                    {
+                        replace = incumbent;
+                        submit = true
+                    }
+                });
+                if ui.button(l.text("返回", "Back")).clicked() {
+                    back = true;
+                }
+            });
         });
         if comparing && (back || submit && !changed) {
             self.focus_grid = true;
