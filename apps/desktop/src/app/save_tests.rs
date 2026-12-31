@@ -90,7 +90,10 @@ fn save_frames_external_backup_and_recreate() {
     h.click("Confirm this version");
     settle_save(&mut h);
     assert_eq!(std::fs::read(&p).unwrap(), [5, 6, 7]);
-    assert!(!bak.exists(), "rejected stale consent must not create a backup");
+    assert!(
+        !bak.exists(),
+        "rejected stale consent must not create a backup"
+    );
     assert_eq!(h.tab().cell(0), Cell::Data(1));
     assert_eq!(h.tab().cell(1), Cell::Data(2));
     assert_eq!(h.app.ws.history_summary(), original_history);
@@ -178,23 +181,42 @@ fn save_frames_background_target_and_reload() {
     comparison_context_right(&mut h, pos);
     h.click("Save this tab");
     wait_reload_button(&mut h, "Reload original");
+    // Returning from the background tab save focuses A and schedules a
+    // fresh visible-source check. Hold that independent check, not the
+    // save worker, to exercise the legitimate unavailable Reload interval.
+    h.app.ws.hold_source_checks = true;
     h.click("Reload original");
     settle_save(&mut h);
     assert_eq!(h.tab().id, a);
     assert!(h.app.ws.reload_prompt.is_some());
+    let observed = h.tab().external_notice_key();
+    let history = h.app.ws.history_summary();
     h.click("Back");
     assert!(h.tab().modified());
-    h.frame(vec![]);
+    let checking = h.frame(vec![]);
+    assert!(h.tab().external_notice_checking());
+    assert!(!h.tab().can_reload());
+    assert!(find_text(&checking, "Reload").is_none());
     assert!(
         h.app.external_prompt.is_none(),
         "the explicit reload decision already acknowledged this observation"
     );
+    assert_eq!(h.tab().external_notice_key(), observed);
+    assert_eq!(h.app.ws.history_summary(), history);
+    h.app.ws.hold_source_checks = false;
+    phase3b_wait(&mut h, |h| h.tab().can_reload());
+    wait_reload_button(&mut h, "Reload");
+    assert_eq!(h.tab().external_notice_key(), observed);
+    assert!(h.app.external_prompt.is_none());
     assert_eq!(h.tab().cell(0), Cell::Data(9));
     assert_eq!(h.tab().cell(1), Cell::Data(6));
     assert_eq!(std::fs::read(&p).unwrap(), [7, 8, 9]);
     // The existing confirmation has equivalent safety for Escape and X.
     // Re-entry via the lower status must not regenerate the automatic prompt.
     for close_with_escape in [true, false] {
+        phase3b_wait(&mut h, |h| h.tab().can_reload());
+        wait_reload_button(&mut h, "Reload");
+        assert!(h.app.external_prompt.is_none());
         h.click("Reload");
         assert!(h.app.ws.reload_prompt.is_some());
         if close_with_escape {
@@ -207,7 +229,10 @@ fn save_frames_background_target_and_reload() {
         assert!(h.app.ws.reload_prompt.is_none());
         assert!(h.app.external_prompt.is_none());
         assert!(h.tab().modified());
+        assert_eq!(h.tab().cell(0), Cell::Data(9));
         assert_eq!(h.tab().cell(1), Cell::Data(6));
+        assert_eq!(h.tab().external_notice_key(), observed);
+        assert_eq!(h.app.ws.history_summary(), history);
         assert_eq!(std::fs::read(&p).unwrap(), [7, 8, 9]);
     }
     h.click("Save");

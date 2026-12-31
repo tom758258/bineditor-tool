@@ -467,6 +467,28 @@ impl<T: Stored> Store<T> {
     }
     fn verify(&self) -> Result<()> {
         check_root(&self.root)?;
+        if T::VERSION_CONFLICT == VersionConflict {
+            // A quiet State conflict requires two safely read observations,
+            // not merely the first differing image. On an unchanged pair,
+            // preserve normal recovery of the originally observed damaged data.
+            let main = read(&self.root.join(T::MAIN))?;
+            let backup = read(&self.root.join(T::BACKUP))?;
+            if main == self.main && backup == self.backup {
+                return Ok(());
+            }
+            let mut compatible = true;
+            for (now, expected) in [(&main, &self.main), (&backup, &self.backup)] {
+                // A missing image is compatible only if it was already absent.
+                // A broken file or rejected fields are not a normal version,
+                // and decoding a newer version remains a distinct error.
+                compatible &= match decode::<T>(now)? {
+                    Data::Current(_, false) => true,
+                    Data::Missing => expected.is_none(),
+                    Data::Broken | Data::Current(_, true) => false,
+                };
+            }
+            return Err(if compatible { VersionConflict } else { Changed });
+        }
         for (name, expected) in [(T::MAIN, &self.main), (T::BACKUP, &self.backup)] {
             let now = read(&self.root.join(name))?;
             if &now != expected {

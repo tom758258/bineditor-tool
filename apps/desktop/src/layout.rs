@@ -850,7 +850,8 @@ mod tests {
         let a = State::default();
         let mut s = load().unwrap();
         fs::write(&main, b"external").unwrap();
-        assert_eq!(s.save(&a), Err(Problem::VersionConflict));
+        assert_eq!(s.save(&a), Err(Problem::Changed));
+        assert_eq!(fs::read(&main).unwrap(), b"external");
         let newer = br#"{"schema_version":2,"unknown":true}"#;
         for p in [&main, &bak] {
             fs::write(p, newer).unwrap();
@@ -870,6 +871,196 @@ mod tests {
             assert_eq!(fs::read(&bak).unwrap(), b"KEEP");
         }
     }
+    #[test]
+    fn state_conflict_requires_compatible_main_and_backup() {
+        use Problem::*;
+        enum Change {
+            Keep,
+            OtherVersion,
+            Broken,
+            InvalidField,
+            Newer,
+            Directory,
+            Missing,
+        }
+        use Change::{Broken, Directory, InvalidField, Keep, Missing, OtherVersion};
+        // Two valid persisted versions are reused as actual filesystem
+        // observations. Mixed pairs prove the first valid mismatch cannot
+        // hide an existing error in the other image.
+        for (main_change, backup_change, expected) in [
+            (OtherVersion, Keep, VersionConflict),
+            (Keep, OtherVersion, VersionConflict),
+            (OtherVersion, OtherVersion, VersionConflict),
+            (Broken, OtherVersion, Changed),
+            (OtherVersion, Broken, Changed),
+            (InvalidField, OtherVersion, Changed),
+            (OtherVersion, InvalidField, Changed),
+            (OtherVersion, Change::Newer, Newer),
+            (Change::Newer, OtherVersion, Newer),
+            (OtherVersion, Directory, Access),
+            (Missing, Keep, Changed),
+        ] {
+            let t = Temp::new();
+            let main = t.0.join("state.json");
+            let backup = t.0.join("state.json.bak");
+            let mut competing = Store::<State>::load(t.0.clone()).0.unwrap();
+            competing.save(&State::default()).unwrap();
+            competing
+                .save(&State {
+                    width: 940.,
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut stale = Store::<State>::load(t.0.clone()).0.unwrap();
+            let valid_main = fs::read(&main).unwrap();
+            let valid_backup = fs::read(&backup).unwrap();
+            let install = |path: &std::path::Path, change, other: &[u8]| match change {
+                Keep => {}
+                OtherVersion => fs::write(path, other).unwrap(),
+                Broken => fs::write(path, b"external").unwrap(),
+                InvalidField => fs::write(path, br#"{"schema_version":1,"width":[]}"#).unwrap(),
+                Change::Newer => fs::write(path, br#"{"schema_version":2,"width":1100}"#).unwrap(),
+                Directory => {
+                    fs::remove_file(path).unwrap();
+                    fs::create_dir(path).unwrap();
+                }
+                Missing => fs::remove_file(path).unwrap(),
+            };
+            install(&main, main_change, &valid_backup);
+            install(&backup, backup_change, &valid_main);
+            let observe =
+                |path: &std::path::Path| (path.exists(), path.is_dir(), fs::read(path).ok());
+            let before = [&main, &backup].map(|p| observe(p));
+            let count = fs::read_dir(&t.0).unwrap().count();
+            let proposed = State {
+                width: 1100.,
+                ..Default::default()
+            };
+            assert_eq!(stale.save(&proposed), Err(expected));
+            assert_eq!([&main, &backup].map(|p| observe(p)), before);
+            assert_eq!(
+                fs::read_dir(&t.0).unwrap().count(),
+                count,
+                "no temporary or backup mutation"
+            );
+        }
+    }
+
+    #[test]
+    fn damaged_external_state_warns_and_remains_unsaved_on_clear_and_exit() {
+        let t = Temp::new();
+        let root = t.0.clone();
+        let main = root.join("state.json");
+        let backup = root.join("state.json.bak");
+        let recent = Recent {
+            path: root.join("sample.bin"),
+            format: bineditor_tool_core::Format::Binary,
+            read_only: false,
+        };
+        fs::write(&recent.path, [1, 2]).unwrap();
+        let mut seed = Store::<State>::load(root.clone()).0.unwrap();
+        let mut state = State {
+            recent: vec![recent.clone()],
+            ..Default::default()
+        };
+        seed.save(&state).unwrap();
+        state.width = 940.;
+        seed.save(&state).unwrap();
+        let mut layout = Layout::isolated(root.clone());
+        let mut newer = seed;
+        newer
+            .save(&State {
+                width: 980.,
+                ..state
+            })
+            .unwrap();
+        // Valid main version plus genuinely invalid backup, including a
+        // direct early mismatch that previously hid the later bad item.
+        fs::write(&backup, br#"{"schema_version":1,"width":[]}"#).unwrap();
+        let before = [&main, &backup].map(|p| fs::read(p).unwrap());
+
+        layout.state.recent.push(Recent {
+            path: root.join("another.bin"),
+            ..recent.clone()
+        });
+        let ctx = egui::Context::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !layout.failed {
+            layout.tick(&ctx, false);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(layout.visible && layout.locked() && !layout.quiet_conflict);
+        assert!(layout.status_notice(Lang::En).is_none());
+        assert_eq!(
+            layout.notice.as_ref().unwrap().get(Lang::En),
+            "State file replaced or changed"
+        );
+        let daily_frame = |layout: &mut Layout, managing, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1060., 640.),
+                    )),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    layout.update(ui.ctx(), Lang::En, false, managing);
+                    if managing {
+                        layout.recent_warning(ui, Lang::En);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..4 {
+            daily_frame(&mut layout, false, vec![]);
+        }
+        let out = daily_frame(&mut layout, false, vec![]);
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(exit_text(&out, "Retry").is_none());
+
+        // A user explicitly clears the session list; the existing error
+        // remains visible along with the precise unsaved-removal warning.
+        layout.state.recent.clear();
+        layout.recent_removed(&ctx);
+        let out = daily_frame(&mut layout, true, vec![]);
+        assert!(
+            exit_text(
+                &out,
+                "Only this session's list was updated. Restarting may show the previous list."
+            )
+            .is_some()
+        );
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(!layout.closing);
+        for _ in 0..4 {
+            exit_frame(&mut layout, &ctx, vec![]);
+        }
+        let out = exit_frame(&mut layout, &ctx, vec![]);
+        assert!(
+            exit_text(
+                &out,
+                "Recent files not saved. Restarting may show the previous list."
+            )
+            .is_some()
+        );
+        assert!(exit_text(&out, "State file replaced or changed").is_some());
+        assert!(exit_text(&out, "Retry").is_none());
+        exit_click(
+            &mut layout,
+            &ctx,
+            "Exit without saving window state and recent files",
+        );
+        assert!(layout.closing);
+        assert_eq!([&main, &backup].map(|p| fs::read(p).unwrap()), before);
+        assert_eq!(fs::read(&recent.path).unwrap(), [1, 2]);
+    }
+
     #[test]
     fn failed_publication_keeps_valid_files_and_retries() {
         use Problem::*;
