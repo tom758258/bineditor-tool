@@ -177,9 +177,10 @@ Standard mode is the default. Add an empty `local-config.flag` next to the EXE a
 | Component | Responsibility |
 | --- | --- |
 | [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits, history and read-only comparison; no GUI dependencies. |
+| [Option Table](crates/bineditor-tool-option-table) | Independent Rust library for in-memory table and parse template JSON validation. No Desktop integration. |
 | [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
 
-Both packages use one Cargo workspace, version and root lockfile.
+All three packages use one Cargo workspace, version and root lockfile.
 
 ### Requirements
 
@@ -229,6 +230,7 @@ The bundled fonts need no runtime file installation.
 
 ```sh
 cargo test --locked -p bineditor-tool-core
+cargo test --locked -p bineditor-tool-option-table
 cargo test --locked -p bineditor-tool-desktop
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings

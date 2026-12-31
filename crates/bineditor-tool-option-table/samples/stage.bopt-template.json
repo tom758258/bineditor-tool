@@ -1,0 +1,69 @@
+{
+  "kind": "parse_template",
+  "format_version": 1,
+  "name": "Stage",
+  "columns": [
+    {
+      "role": "address",
+      "header": "Address",
+      "offset": 0,
+      "radix": "hex",
+      "source": "display",
+      "blank": "carry_within_block"
+    },
+    {
+      "role": "bit",
+      "header": "Bit",
+      "offset": 1,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    },
+    {
+      "role": "name",
+      "header": "Name",
+      "offset": 2,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    },
+    {
+      "role": {
+        "custom": {
+          "title": "Code",
+          "level": "feature",
+          "selected": true
+        }
+      },
+      "header": "Code",
+      "offset": 3,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    },
+    {
+      "role": "value",
+      "header": "Value",
+      "offset": 4,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    },
+    {
+      "role": "option",
+      "header": "Option",
+      "offset": 5,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    },
+    {
+      "role": "description",
+      "header": "Description",
+      "offset": 6,
+      "radix": "auto",
+      "source": "display",
+      "blank": "empty"
+    }
+  ]
+}

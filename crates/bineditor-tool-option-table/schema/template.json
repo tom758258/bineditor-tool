@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["kind", "format_version", "name", "columns"],
+  "additionalProperties": false,
+  "properties": {
+    "kind": {"const": "parse_template"},
+    "format_version": {"const": 1},
+    "name": {"type": "string"},
+    "columns": {"type": "array", "items": {"$ref": "#/$defs/assignment"}}
+  },
+  "$defs": {
+    "assignment": {
+      "type": "object",
+      "required": ["role", "header", "offset", "radix", "source", "blank"],
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "oneOf": [
+            {"enum": ["address", "bit", "name", "value", "option", "description"]},
+            {
+              "type": "object",
+              "required": ["custom"],
+              "additionalProperties": false,
+              "properties": {
+                "custom": {
+                  "type": "object",
+                  "required": ["title", "level", "selected"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {"type": "string"},
+                    "level": {"enum": ["feature", "option"]},
+                    "selected": {"type": "boolean"}
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "header": {"type": "string"},
+        "offset": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+        "radix": {"enum": ["auto", "binary", "decimal", "hex"]},
+        "source": {"enum": ["display", "stored"]},
+        "blank": {"enum": ["empty", "carry_within_block"]}
+      }
+    }
+  }
+}
