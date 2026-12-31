@@ -87,9 +87,8 @@ impl App {
                         egui::Label::new(egui::RichText::new(t.name().get(l)).strong()).truncate(),
                     )
                     .on_hover_text(source.get(l));
-                    if t.path.is_some() {
-                        ui.add(egui::Label::new(source.get(l)).truncate())
-                            .on_hover_text(source.get(l));
+                    if let Some(path) = &t.path {
+                        details::location(ui, l, path);
                     }
                     ui.label(format!(
                         "{} · {}",
@@ -171,7 +170,9 @@ impl App {
                             }
                         });
                     });
-                    parameters(ui, l, calc.method);
+                    ui.collapsing(l.text("參數", "Parameters"), |ui| {
+                        parameters(ui, l, calc.method)
+                    });
                     ui.separator();
                     if !ready {
                         ui.label(l.text("來源失效或查驗中", "Source invalid or being checked"));

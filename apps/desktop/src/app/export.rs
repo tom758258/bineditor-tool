@@ -121,10 +121,14 @@ fn output_field(ui: &mut egui::Ui, name: &mut String) -> egui::Response {
     response
 }
 
-fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>) -> bool {
+fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>, saving: bool) -> bool {
     let pick = ui
         .horizontal_wrapped(|ui| {
-            ui.label(l.text("資料夾", "Folder"));
+            ui.label(if saving {
+                l.text("儲存位置", "Save location")
+            } else {
+                l.text("資料夾", "Folder")
+            });
             if dir.is_none() {
                 ui.weak(l.text("尚未選擇", "Not selected"));
             }
@@ -728,7 +732,7 @@ impl App {
                             ));
                         }
                     }
-                    pick = folder_picker(ui, l, d.dir.as_deref());
+                    pick = folder_picker(ui, l, d.dir.as_deref(), false);
                     ui.label(if rescue {
                         l.text("檔名", "File name")
                     } else {

@@ -3,6 +3,7 @@
   "recent": "recent",
   "new": "editing",
   "range": "navigate#op-range",
+  "bits": "editing#op-bits",
   "sequence": "editing#op-sequence",
   "size": "resize",
   "transfer": "transfer",

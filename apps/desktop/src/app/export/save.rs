@@ -117,15 +117,18 @@ impl App {
             self.export.draft = None;
             return false;
         }
+        let tab = self.ws.tabs.iter().find(|t| k.matches(t));
         if !self.ws.valid_save(k)
             || ready.is_some_and(|p| {
                 p.key != k
-                    || k.draft.is_some()
-                        && self
-                            .export
-                            .draft
-                            .as_ref()
-                            .is_none_or(|d| k.draft.unwrap().0 != d.serial || d.path() != p.to)
+                    || k.draft.is_some_and(|(generation, _)| {
+                        self.export.draft.as_ref().is_none_or(|d| {
+                            generation != d.serial
+                                || d.path() != p.to
+                                || d.save_target(tab.unwrap().position.bounds.len())
+                                    != Some(k.target)
+                        })
+                    })
             })
         {
             self.ws.cancel_copy_plan(k);
@@ -137,7 +140,7 @@ impl App {
                 .record_failure(msg!("原頁已變，請重新儲存", "Page changed. Save again"));
             return true;
         }
-        let t = self.ws.tabs.iter().find(|t| k.matches(t)).unwrap();
+        let t = tab.unwrap();
         let named = t.path.is_some();
         let impact = ready.is_some_and(|p| {
             let v = p.plan.preview();
@@ -191,23 +194,20 @@ impl App {
                 .max_height(form_height(ui))
                 .show(ui, |ui| {
                     if let Some(path) = &t.path {
-                        details::source(ui, l, l.text("來源檔案", "Source file"), path);
+                        details::source(ui, l, if copy {l.text("來源檔案", "Source file")}else{l.text("儲存至原件","Save to original")}, path);
                     } else {
                         ui.strong(tr!(
                             l, "來源檔案：{}", "Source file: {}", t.source_label().get(l)
                         ));
                     }
-                    if !copy || !self.export.collapsed {
-                    if let Some(p) = ready {
+                    if let Some(p) = ready.filter(|_| !copy || !self.export.collapsed) {
                         ui.separator();
-                        if !copy {
-                        let destination_label = if p.to.is_some() {
-                            l.text("另存為", "Save as")
-                        } else {
-                            l.text("儲存至原件", "Save to original")
-                        };
-                        path_summary(ui, l, destination_label, p.to.as_ref().or(t.path.as_ref()).unwrap());
-                        ui.separator();
+                        if !copy && let Some(path)=&p.to {
+                            path_summary(ui, l, l.text("另存為", "Save as"),path);
+                            ui.separator();
+                        }
+                        if p.waited {
+                            ui.strong(l.text("等待已結束，請再次確認儲存目的與內容","After waiting, confirm the destination and contents again"));
                         }
                         preview_summary(ui, l, p.plan.preview());
                         if !copy && p.to.is_some() {
@@ -245,9 +245,8 @@ impl App {
                         ui.label(tr!(l, "寫入後驗證：{}", "Verify after writing: {}", on_off(k.verify)));
                         ui.label(tr!(l, "原檔備份：{}", "Original backup: {}", backup));
                     }
-                    }
                     if ready.is_none() || copy {
-                        if busy {ui.disable();}
+                        if busy { ui.disable(); }
                         if mode == Mode::Original {
                             ui.label(l.text(
                                 "這是原檔，改用一般儲存並重新檢查？",
@@ -255,7 +254,7 @@ impl App {
                             ));
                         }
                         if let Some(d) = &mut self.export.draft {
-                            if folder_picker(ui, l, d.dir.as_deref()) {
+                            if folder_picker(ui, l, d.dir.as_deref(),true) {
                                 pick = Some(d.serial)
                             }
                             ui.label(l.text(
@@ -264,16 +263,17 @@ impl App {
                             ));
                             // A single-line editor releases focus on Enter. Keep its
                             // original owner until the entire draft has been validated.
-                            let mut field = |ui: &mut egui::Ui, value: &mut String| {
-                                let response = output_field(ui, value);
+                            let mut field = |ui: &mut egui::Ui, field_name:&str,value: &mut String| {
+                                let response = ui.add(egui::TextEdit::singleline(value).id(Id::unique(("save-field", serial, field_name))).desired_width(f32::INFINITY));
+                                if response.changed() || response.gained_focus() {response.scroll_to_me(None);}
                                 if pressed && owner == Some(response.id) {
                                     field_enter = Some(response.id);
                                 }
                                 response.changed()
                             };
-                            changed = field(ui, &mut d.name);
+                            changed = field(ui, "name", &mut d.name);
                             let span = t.position.bounds.len();
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(l.text("輸出格式", "Output format"));
                                 changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
                                 changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
@@ -283,12 +283,12 @@ impl App {
                                     "起始 Byte 位址（十六進位，留空保留原址，BIN 從 0）",
                                     "Start byte (hex). Blank keeps addresses, BIN starts at 0",
                                 ));
-                                changed |= field(ui, &mut d.offset);
+                                changed |= field(ui, "offset", &mut d.offset);
                             } else if !d.hex && t.format == Format::IntelHex && span != 0 {
                                 ui.label(
                                     l.text("中間空缺填值（00–FF）", "Fill internal gaps (00–FF)"),
                                 );
-                                changed |= field(ui, &mut d.fill);
+                                changed |= field(ui, "fill", &mut d.fill);
                             }
                             target = d.save_target(span);
                             if target.is_none() {
@@ -315,25 +315,40 @@ impl App {
                         ui.separator();
                         options(ui, l, &mut k, named && mode != Mode::Copy);
                     }
-                    changed |= was_verify!=k.verify;
-                    if copy {ui.label(l.text("儲存後會切換至新檔","Switch to the new file after saving"));}
+                    changed |= was_verify != k.verify;
+                    if copy { ui.label(l.text("儲存後會切換至新檔", "Switch to the new file after saving")); }
                 });
             dialog_actions(ui, |ui| {
                 if busy {
-                    ui.label(l.text("規劃中或等待工作完成","Planning or waiting for another job"));
+                    ui.label(l.text("規劃中或等待工作完成", "Planning or waiting for another job"));
                 } else if copy {
-                    let enabled=to.is_some() && target.is_some() && !changed;
-                    ui.push_id((self.export.draft.as_ref().unwrap().serial,ready.map(|p|p.serial)),|ui|{
-                        submit=ui.add_enabled(enabled,egui::Button::new(l.text("儲存","Save"))).clicked();
-                        let action=ui.add_enabled(enabled,egui::Button::new(if ready.is_some() && !self.export.collapsed {l.text("收合預覽","Hide preview")}else{l.text("預覽","Preview")}));
-                        if let Some(id)=field_enter{
-                            submit=false;
-                            if enter && enabled {action.request_focus()}else{ui.memory_mut(|m|m.request_focus(id))}
-                        }else{preview=action.clicked()}
+                    let enabled = to.is_some() && target.is_some() && !changed;
+                    let generation = (self.export.draft.as_ref().unwrap().serial, ready.map(|p| p.serial));
+                    ui.push_id(generation, |ui| {
+                        submit = ui.add_enabled(enabled, egui::Button::new(l.text("儲存", "Save"))).clicked();
+                        let label = if ready.is_some() && !self.export.collapsed {
+                            l.text("收合預覽", "Hide preview")
+                        } else {
+                            l.text("預覽", "Preview")
+                        };
+                        let action = ui.add_enabled(enabled, egui::Button::new(label));
+                        if let Some(id) = field_enter {
+                            submit = false;
+                            if enter && enabled {
+                                action.request_focus()
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(id))
+                            }
+                        } else {
+                            preview = action.clicked()
+                        }
                     });
-                }else if ready.is_some(){submit=ui.button(l.text("確認儲存","Confirm save")).clicked();}
-                else{submit=ui.button(l.text("開始儲存","Start save")).clicked();}
-                back|=ui.button(if copy {l.text("取消","Cancel")}else{l.text("返回","Back")}).clicked();
+                } else if ready.is_some() {
+                    submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
+                } else {
+                    submit = ui.button(l.text("開始儲存", "Start save")).clicked();
+                }
+                back |= ui.button(if copy { l.text("取消", "Cancel") } else { l.text("返回", "Back") }).clicked();
             });
         });
         if changed {

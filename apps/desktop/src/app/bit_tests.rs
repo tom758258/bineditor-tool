@@ -2,13 +2,13 @@ fn choose_bit(h: &mut EditUi, bit: u8, choice: &str) {
     for _ in 0..3 {
         h.frame(vec![]);
     }
-    if bit == 1 {
-        for _ in 0..6 {
+    if matches!(bit, 1 | 31) {
+        for _ in 0..if bit == 31 { 1 } else { 6 } {
             h.frame(vec![
                 egui::Event::PointerMoved(h.screen.to_pos2() * 0.5),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., -160.),
+                    delta: egui::vec2(0., if bit == 31 { -82. } else { -160. }),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Unknown,
                     modifiers: Modifiers::NONE,
@@ -133,6 +133,8 @@ fn edit_bits_widths_order_and_insert_history() {
             vec![0; 4]
         };
         h.screen = egui::vec2(680., 440.);
+        h.app.preferences.applied.interface_size = 18;
+        h.app.preferences.applied.theme = ThemePreference::Dark;
         h.open("word.bin", &original, false);
         h.app.ws.active_tab_mut().unwrap().set_address_unit(unit);
         h.app.ws.toggle_mode();

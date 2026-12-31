@@ -434,19 +434,21 @@ impl NewDialog {
                     ui.horizontal(|ui| {
                         radio_value(ui, &mut d.radix, Radix::Dec, "DEC");
                         radio_value(ui, &mut d.radix, Radix::Hex, "HEX");
-                        egui::ComboBox::from_id_salt("new-unit")
-                            .selected_text(
-                                unit_options(lang)
-                                    .iter()
-                                    .find(|(u, _)| *u == d.unit)
-                                    .unwrap()
-                                    .1,
-                            )
-                            .show_ui(ui, |ui| {
-                                for (u, label) in unit_options(lang) {
-                                    ui.selectable_value(&mut d.unit, u, label);
-                                }
-                            });
+                        if d.inclusive_end {
+                            egui::ComboBox::from_id_salt("new-unit")
+                                .selected_text(
+                                    unit_options(lang)
+                                        .iter()
+                                        .find(|(u, _)| *u == d.unit)
+                                        .unwrap()
+                                        .1,
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (u, label) in unit_options(lang) {
+                                        ui.selectable_value(&mut d.unit, u, label);
+                                    }
+                                });
+                        }
                     });
                     if old_radix != d.radix
                         && let Some(v) = old_value

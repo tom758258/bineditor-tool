@@ -284,7 +284,10 @@ impl App {
                         ui.label(format!("{} {}", list.len(), l.text("筆", "marks")));
                     }
                 }
-                let source = t.source_label();
+                let source = t.name();
+                if let Some(path) = &t.path {
+                    details::location(ui, l, path);
+                }
                 ui.add(egui::Label::new(source.get(l)).truncate())
                     .on_hover_text(source.get(l));
                 if ui.button(l.text("返回", "Back")).clicked() {
@@ -338,7 +341,10 @@ impl App {
                 done = true;
                 return;
             }
-            let source = t.source_label();
+            let source = t.name();
+            if let Some(path) = &t.path {
+                details::location(ui, l, path);
+            }
             ui.add(egui::Label::new(source.get(l)).truncate())
                 .on_hover_text(source.get(l));
             ui.label(format!("{} {}", marks.len(), l.text("筆", "marks")));

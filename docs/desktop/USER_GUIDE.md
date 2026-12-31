@@ -168,6 +168,16 @@ After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
 HEX expansion/cropping remain unavailable; BIN size operations are unchanged.
 
+### Edit bits
+
+<a id="op-bits"></a>
+
+Right-click a HEX or ASCII cell and choose **Edit bits…**. Shift+F10 targets the cursor. The absolute byte address selects one aligned group of 1, 2 or 4 bytes regardless of selection direction. Read-only documents, comparisons, gaps and partial groups cannot be edited. Keep each original bit or set it to 0 or 1. Bit 0 is the least significant bit.
+
+With 2 bytes per address, byte `0x45` targets `0x44–0x45`. For `34 12` in Little Endian, set Bit 8 to 1 and Bit 2 to 0 for `0x1234 → 0x1330`. Big Endian shows `0x3412 → 0x3013` and labels the changes Bit 0 and Bit 10. The pending bytes stay `30 13`. The initial order comes from Data inspector. Changes here stay local.
+
+**Reset** clears choices. Esc closes an open dropdown first, then cancels editing. **Apply** overwrites in memory even in Insert mode. Undo restores the group in one step. Save separately to write to disk.
+
 ### Write multiple Bytes, repeat or fill
 
 <a id="op-sequence"></a>
@@ -423,8 +433,7 @@ In an editable BIN or Intel HEX document, choose **Search → Replace HEX (Ctrl+
 
 Use **Compare → Choose comparison files (Ctrl+M)**, the Compare toolbar button,
 or a document tab's context menu. Open two documents first (the chooser also
-offers ordinary and read-only opening). With two documents the other document
-is preselected; with three or more, choose B explicitly. Different physical
+offers ordinary and read-only opening). Click two distinct tabs in order to prefill A and B. A right-clicked tab takes priority as A. Without a current pair, two documents pair automatically. With three or more, choose B. Different physical
 documents can have identical content. Comparison uses each current in-memory
 version, including unsaved edits. Each BIN base is an absolute hexadecimal Byte
 address, default 0; Intel HEX uses its absolute addresses. Swapping the sides
@@ -436,7 +445,7 @@ The comparison tab is independent of the editing tabs. Choose left/right or
 stacked layout, and select the active A or B side or click a cell. The views
 scroll together in aligned Byte coordinates; display units remain 1, 2, or 4
 Bytes. Undefined gaps and out-of-range cells are distinct from real FF values.
-Orange underlines identify definite differences; pending reads are not data.
+Red backgrounds and short underlines on both HEX and ASCII sides identify definite differences; pending reads are not data.
 In a short comparison window, pane labels and controls use less space. If the
 full HEX and ASCII rows would still not fit on both sides, horizontal
 scrolling reaches ASCII alongside HEX without reducing the data font size. Drag the shared scrollbar at the bottom or click the track. Both sides scroll together; the active side and selection remain unchanged. The bar disappears when both sides fit.
@@ -528,7 +537,7 @@ Esc or closing the window hides it. Use the status bar to withdraw a waiting cal
 <a id="inspector"></a>
 ## Data inspector and C arrays
 
-Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to Little Endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
 
 ### Copy a C array
 
@@ -538,7 +547,9 @@ Choose **Tools → Copy as C array** or use the grid context menu. Check the sou
 
 ### Byte order example
 
-At the first byte of `12 34 56 78`, the 16-bit value is `0x3412` in little endian and `0x1234` in big endian. Inspection extends beyond the selection. Each width reports gaps, pending reads or insufficient data independently. Comparisons use the active side. Subtract that side’s base from the comparison address for BIN offsets. Intel HEX addresses stay absolute.
+In ascending address order, `0x1234` is stored as `34 12` in Little Endian or `12 34` in Big Endian. The same bytes `34 12` read as `0x1234` or `0x3412`, respectively.
+
+At the first byte of `12 34 56 78`, the 16-bit value is `0x3412` in Little Endian and `0x1234` in Big Endian. Inspection extends beyond the selection. Each width reports gaps, pending reads or insufficient data independently. Comparisons use the active side. Subtract that side’s base from the comparison address for BIN offsets. Intel HEX addresses stay absolute.
 
 ### Review the selection and preview
 
@@ -612,8 +623,8 @@ or the tab’s context menu. Check the path when names match.
 ### Save a copy
 
 1. Press **Ctrl+Shift+S** or choose File → Save As. Choose a folder and enter one file name.
-2. Preview the output. Check the source, destination name and folder, format, size, verification, backup and what happens after saving. Expand **Details** to inspect additional information. The summary separates Save As, Output format and size, and Original file backup.
-3. Return to adjust the input, or confirm to save. An existing destination requires separate approval.
+2. Check the destination, name and format. Expand **Location** to copy the full path. **Preview** is optional and shows output size and changes without writing.
+3. Press **Save** directly for an ordinary new file. If conversion, gap filling, history or bookmark consequences first appear, review them and press Save again. Replacing an existing file requires separate approval. Editing inputs invalidates the plan.
 
 Save As switches the tab to its new path; later Ctrl+S saves there. The extension does not change the format. A first save uses the same folder, name and preview steps.
 

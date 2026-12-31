@@ -780,7 +780,7 @@ fn save_frames_readable_summary_and_safe_return() {
         for name in [
             "Source file",
             "sample.bin",
-            "Folder",
+            "Save location",
             filename,
             "Output format and size: BIN · 1874 Bytes",
             "Original backup: Not applicable; Save As leaves the original untouched",
@@ -983,4 +983,99 @@ fn save_frames_direct_conversion_and_late_cancel() {
     h.key(Key::Escape, Modifiers::NONE, None);
     settle_save(&mut h);
     assert!(!h.temp.0.join("new-copy.bin").exists());
+}
+
+#[test]
+fn save_frames_location_and_hint_do_not_grant_consent() {
+    let mut h = EditUi::new();
+    h.open("firmware.bin", &[1, 2], false);
+    h.app.ws.test_clipboard(Some("KEEP"), false);
+    save_copy(&mut h);
+    let dir = h
+        .temp
+        .0
+        .join("測試版 資料")
+        .join("case ".repeat(8))
+        .join("輸出");
+    h.app.export.choose(dir.clone());
+    h.click("?");
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(h.app.export.save.is_some());
+    let point = *find_texts(&h.frame(vec![]), "Location").last().unwrap();
+    status_click(&mut h, point);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let path = source_text(&dir);
+    h.click(&path);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.time += 0.04;
+    let mut out = h.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+            time: Some(h.time),
+            focused: true,
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        },
+        |ui| {
+            h.app.frame(ui);
+            h.app.send_text_output(ui.ctx());
+        },
+    );
+    out.textures_delta.clear();
+    settle_save(&mut h);
+    assert_eq!(h.app.ws.clipboard_text(), Some(path));
+    assert_eq!(
+        h.app.export.destination(),
+        Some(dir.join("firmware-copy.bin"))
+    );
+    h.click("Cancel");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn save_frames_edit_after_preview_invalidates_destination_and_options() {
+    let mut h = EditUi::new();
+    h.open("draft.bin", &[1, 2], false);
+    assert!(h.app.ws.overwrite(0, 3, 0));
+    save_copy(&mut h);
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
+    h.click("draft-copy.bin");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("other".into())]);
+    h.frame(vec![egui::Event::Text(".bin".into())]);
+    assert!(h.app.ws.output.saves.ready.is_none());
+    assert_eq!(h.app.export.destination(), Some(h.temp.0.join("other.bin")));
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
+    for _ in 0..4 {
+        h.frame(vec![
+            egui::Event::PointerMoved(h.screen.to_pos2() * 0.5),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -160.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(
+        status_texts(&h.frame(vec![]))
+            .iter()
+            .any(|(s, r, c)| s == "Verify after writing" && c.contains_rect(*r))
+    );
+    h.click("Verify after writing");
+    assert!(h.app.ws.output.saves.ready.is_none());
+    h.click("Cancel");
+    assert!(h.tab().modified());
+    for name in ["other.bin", "draft-copy.bin"] {
+        assert!(!h.temp.0.join(name).exists());
+    }
 }
