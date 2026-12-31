@@ -3133,6 +3133,9 @@ impl App {
         }
         if let Some(id) = select {
             self.select_help_page(id);
+            if self.ws.active == Some(id) {
+                self.remember_click(id);
+            }
         }
         if let Some(id) = close {
             self.execute(Command::Close(Close::Page(id)), ui.ctx())
@@ -6972,6 +6975,26 @@ mod tests {
     include!("app/transfer_tests.rs");
     include!("app/language_tests.rs");
     include!("app/settings_tests.rs");
+    #[test]
+    fn comparison_defaults_follow_distinct_tab_clicks() {
+        let mut h = EditUi::new();
+        let a = h.open("first.bin", &[1], false);
+        let b = h.open("second.bin", &[2], true);
+        let c = h.open("third.bin", &[3], false);
+        for name in ["first.bin", "third.bin", "third.bin"] {
+            h.click(name);
+        }
+        h.key(Key::M, EditUi::ctrl(), None);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(a), Some(c)]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.open_pair(Some(b));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app.open_pair(Some(c));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(c), Some(a)]);
+        h.app.ws.switch(b);
+        h.app.open_pair(None);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+    }
     #[test]
     fn actual_comparison_pair_readonly_keys_and_return() {
         let mut h = EditUi::new();

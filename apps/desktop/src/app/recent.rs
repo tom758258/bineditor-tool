@@ -28,34 +28,7 @@ fn display_path(path: &std::path::Path) -> String {
     }
 }
 fn label(entry: &Recent, list: &[Recent], lang: Lang) -> String {
-    let name = entry.path.file_name().unwrap_or(entry.path.as_os_str());
-    let mut name = display_path(std::path::Path::new(name));
-    if list
-        .iter()
-        .any(|other| other.path != entry.path && other.path.file_name() == entry.path.file_name())
-        && let Some(parent) = entry.path.parent()
-    {
-        // Keep the distinguishing path even when folder names coincide.
-        let peers = list
-            .iter()
-            .filter(|other| {
-                other.path != entry.path && other.path.file_name() == entry.path.file_name()
-            })
-            .collect::<Vec<_>>();
-        let components = parent.components().collect::<Vec<_>>();
-        let mut suffix = parent.to_owned();
-        for len in 1..=components.len() {
-            let candidate: PathBuf = components[components.len() - len..].iter().collect();
-            if peers
-                .iter()
-                .all(|other| !other.path.parent().is_some_and(|p| p.ends_with(&candidate)))
-            {
-                suffix = candidate;
-                break;
-            }
-        }
-        name = format!("{} / {}", name, display_path(&suffix));
-    }
+    let name = distinct(&entry.path, list.iter().map(|e| e.path.as_path()));
     let access = if entry.read_only {
         lang.text(" · 指定唯讀", " · Requested read-only")
     } else {
@@ -1335,4 +1308,31 @@ mod additional_tests {
         assert!(second.contains("Intel HEX"));
         assert!(second.contains("指定唯讀"));
     }
+}
+
+pub(super) fn distinct<'a>(
+    path: &std::path::Path,
+    others: impl Iterator<Item = &'a std::path::Path>,
+) -> String {
+    let name = display_path(std::path::Path::new(
+        path.file_name().unwrap_or(path.as_os_str()),
+    ));
+    let Some(parent) = path.parent() else {
+        return name;
+    };
+    let peers: Vec<_> = others
+        .filter(|p| *p != path && p.file_name() == path.file_name())
+        .filter_map(|p| p.parent())
+        .collect();
+    if peers.is_empty() {
+        return name;
+    }
+    let parts = parent.components().collect::<Vec<_>>();
+    for len in 1..=parts.len() {
+        let suffix: PathBuf = parts[parts.len() - len..].iter().collect();
+        if peers.iter().all(|p| !p.ends_with(&suffix)) {
+            return format!("{} / {}", name, display_path(&suffix));
+        }
+    }
+    format!("{} / {}", name, display_path(parent))
 }

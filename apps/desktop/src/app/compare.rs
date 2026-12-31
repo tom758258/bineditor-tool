@@ -142,6 +142,7 @@ struct CompareContext {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    clicks: [Option<(DocumentId, u64)>; 2],
     pub pair: Option<PairDraft>,
     pub grid: CompareGrid,
     grid_authority: Option<GridAuthority>,
@@ -313,6 +314,21 @@ impl App {
     pub(super) fn compare_pointer_allowed(&self) -> bool {
         !self.comparison_ui.nav_priority
     }
+    pub(super) fn remember_click(&mut self, id: DocumentId) {
+        if let Some(t) = self.ws.tabs.iter().find(|t| t.id == id && !t.invalid) {
+            let clicked = Some((id, t.identity()));
+            let pair = &mut self.comparison_ui.clicks;
+            if pair[1] != clicked {
+                *pair = [pair[1], clicked];
+            }
+        }
+    }
+    fn comparison_name(&self, t: &crate::workspace::Tab) -> String {
+        t.path.as_deref().map_or_else(
+            || t.name().get(self.ws.lang).to_owned(),
+            |path| recent::distinct(path, self.ws.tabs.iter().filter_map(|t| t.path.as_deref())),
+        )
+    }
     pub(super) fn open_pair(&mut self, preselected: Option<DocumentId>) {
         let old = self
             .ws
@@ -327,10 +343,32 @@ impl App {
                     .active
                     .filter(|id| self.ws.tabs.iter().any(|t| t.id == *id)))
                 .or_else(|| self.ws.tabs.first().map(|t| t.id));
-            let b = if self.ws.tabs.len() == 2 {
-                self.ws.tabs.iter().find(|t| Some(t.id) != a).map(|t| t.id)
+            let clicks = self.comparison_ui.clicks.map(|entry| {
+                entry.and_then(|(id, core)| {
+                    self.ws
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id && t.identity() == core && !t.invalid)
+                        .map(|t| t.id)
+                })
+            });
+            let (a, b) = if let [Some(first), Some(last)] = clicks
+                && preselected.is_none()
+                && a == Some(last)
+            {
+                (Some(first), Some(last))
+            } else if preselected.is_some()
+                && clicks.contains(&a)
+                && clicks.iter().all(Option::is_some)
+            {
+                (a, clicks.into_iter().find(|id| *id != a).flatten())
             } else {
-                None
+                let b = if self.ws.tabs.len() == 2 {
+                    self.ws.tabs.iter().find(|t| Some(t.id) != a).map(|t| t.id)
+                } else {
+                    None
+                };
+                (a, b)
             };
             ([a, b], ["0".into(), "0".into()])
         };
@@ -409,7 +447,7 @@ impl App {
                         .and_then(|id| self.ws.tabs.iter().find(|t| t.id == id))
                         .map_or_else(
                             || lang.text("請選擇文件", "Select a document").into(),
-                            |t| t.name().get(lang).to_owned(),
+                            |t| self.comparison_name(t),
                         );
                     egui::ComboBox::from_id_salt("source")
                         .selected_text(selected)
@@ -418,7 +456,7 @@ impl App {
                             for t in &self.ws.tabs {
                                 let label = format!(
                                     "{} · {}",
-                                    t.source_label().get(lang),
+                                    self.comparison_name(t),
                                     t.state_label(lang)
                                 );
                                 if ui
@@ -1290,7 +1328,7 @@ impl App {
             if let Some(t) = self.ws.tabs.iter().find(|t| t.id == id) {
                 view.labels[s] = format!(
                     "{} · {} · {}{}",
-                    t.name().get(l),
+                    self.comparison_name(t),
                     if t.format == Format::Binary {
                         "BIN"
                     } else {
@@ -2207,5 +2245,11 @@ impl App {
         } else {
             ui.label(format!("{prefix} · {}", l.text("唯讀", "Read-only")));
         }
+    }
+}
+#[cfg(test)]
+impl Panel {
+    pub(super) fn chosen(&self) -> [Option<DocumentId>; 2] {
+        self.pair.as_ref().unwrap().ids
     }
 }
