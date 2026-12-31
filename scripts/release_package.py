@@ -1,4 +1,4 @@
-"""Windows desktop ZIP and candidate verification, using Python's standard library."""
+"""Native Windows ZIP or Linux AppImage packaging and verification."""
 from __future__ import annotations
 import argparse
 import hashlib
@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 import stat
+import sys
 import struct
 import subprocess
 import tempfile
@@ -58,6 +59,8 @@ def source_commit(root):
     require(re.fullmatch(r"[0-9a-f]{40}", head), "Cannot identify source commit")
     require(subprocess.run(["git", "diff", "--quiet", "HEAD"], cwd=root).returncode == 0,
             "Tracked source has unsaved changes; build a committed revision")
+    require(not subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard"], cwd=root),
+            "Untracked source files; build a clean revision")
     return head
 
 
@@ -191,11 +194,15 @@ def validate_exe(data, version, ico):
             and strings.get("ProductVersion") == version, "Windows name/version strings mismatch")
 
 
-def build_receipt(root, exe):
+def build_receipt(root, exe, target=TARGET):
     version = workspace_version(root)
     data = plain(exe)
-    validate_exe(data, version, plain(root / ICON))
-    return {"version": version, "target": TARGET, "commit": source_commit(root),
+    if target == TARGET:
+        validate_exe(data, version, plain(root / ICON))
+    else:
+        from linux_package import validate_elf
+        validate_elf(exe, data)
+    return {"version": version, "target": target, "commit": source_commit(root),
             "lock_sha256": digest(plain(root / "Cargo.lock")), "exe_sha256": digest(data)}
 
 
@@ -263,9 +270,14 @@ def verify_candidate(root=ROOT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true", help="Verify the existing ZIP without rebuilding")
+    parser.add_argument("--verify", action="store_true", help="Verify the existing package without rebuilding")
     args = parser.parse_args()
-    print(verify_candidate() if args.verify else package())
+    if sys.platform == "linux":
+        from linux_package import release
+        print(release(ROOT, args.verify))
+    else:
+        require(sys.platform == "win32", "Unsupported release host")
+        print(verify_candidate() if args.verify else package())
 
 
 if __name__ == "__main__":

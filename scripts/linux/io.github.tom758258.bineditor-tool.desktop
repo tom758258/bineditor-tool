@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=BinEditor Tool
+Exec=bineditor-tool
+Icon=io.github.tom758258.bineditor-tool
+Terminal=false
+Categories=Utility;

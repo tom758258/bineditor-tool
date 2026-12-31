@@ -91,6 +91,32 @@ const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
 
 說明選單提供內建離線手冊（F1）、快捷鍵一覽及關於。關於顯示 Cargo 程式版本及生效語言偏好，不顯示 Git 提交或工作樹狀態。
 
+## Linux x86_64 AppImage
+
+將 AppImage 和同版的 `checksums.txt` 放在同一資料夾，與 Windows ZIP 的校驗檔分開。先在該處核對 SHA-256，成功後才允許執行。也可在檔案管理員設定執行權限後開啟。
+
+```sh
+sha256sum -c checksums.txt
+chmod +x ./bineditor-tool-0.1.0-linux-x86_64.AppImage
+./bineditor-tool-0.1.0-linux-x86_64.AppImage
+```
+
+需要相容的 glibc、libgcc、X11 或 Wayland 桌面與圖形驅動。系統提供 Fontconfig、桌面入口服務或 Zenity 選檔。一般掛載需要 FUSE，若缺少可暫時解壓執行：
+`APPIMAGE_EXTRACT_AND_RUN=1 ./bineditor-tool-0.1.0-linux-x86_64.AppImage`。
+無須 Python 或 Rust。程式不安裝系統選單或關聯檔案。圖示呈現由桌面決定。獨立設定的 `local-config.flag` 和 `config/` 位於下載檔旁，兩種啟動方式相同。
+
+### 自行建置 Linux 版
+
+在乾淨的已提交版本使用 x86_64 Linux、Rust stable、下列原生建置相依、Python 3.11 以上、binutils、ImageMagick（convert）及 PATH 上的 linuxdeploy（07333c6，含 AppImage 外掛）。外掛會下載 Type 2 runtime，核對版本為 fedfad5。若建置機缺少 FUSE，可在封裝指令前加上 `APPIMAGE_EXTRACT_AND_RUN=1`。相容的 glibc 最低版本取決於建置主機。
+
+```sh
+python3 scripts/build_desktop.py
+python3 scripts/release_package.py
+python3 scripts/release_package.py --verify
+```
+
+保留 `dist/linux-x86_64/` 和 `dist/linux-appimage.json` 供原機驗證。只交付 `release/` 內的 AppImage 與校驗檔。再次建置前請移走原產物及紀錄。
+
 ## Windows 免安裝版
 
 在 Windows x64（MSVC／Windows SDK、Rust stable、Python 3.11 以上）從乾淨的已提交版本執行：
@@ -247,7 +273,7 @@ Intel HEX 沿用絕對位址。未定義與實際 `FF` 視為不同。首次完�
 
 ## 目前限制
 
-尚未提供資料格剪下及 Linux AppImage 封裝。重啟不恢復分頁。
+尚未提供資料格剪下。重啟不恢復分頁。
 原生選檔依平台而異，部分標籤與路徑字元需要相符的系統字型。背景取消無法中斷已進入系統的 I/O。
 
 一件大型工作可與一次可見區讀取同時進行，另可等候一件請求。等候儲存須再次確認才寫入。

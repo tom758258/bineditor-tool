@@ -103,6 +103,32 @@ controls and OS details may still use the operating system language.
 
 Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded. About reports the Cargo product version and effective language preference, without Git revision or working-tree status.
 
+## Linux x86_64 AppImage
+
+Keep the AppImage and its matching `checksums.txt` together, separate from the Windows ZIP checksum. Check SHA-256 in that folder before allowing execution. You can also grant execute permission and open the file in your file manager.
+
+```sh
+sha256sum -c checksums.txt
+chmod +x ./bineditor-tool-0.1.0-linux-x86_64.AppImage
+./bineditor-tool-0.1.0-linux-x86_64.AppImage
+```
+
+Use a compatible glibc and libgcc, X11 or Wayland session and graphics drivers. The host supplies Fontconfig and a desktop portal or Zenity for file selection. Normal mounting needs FUSE. If unavailable, run a temporary extraction with
+`APPIMAGE_EXTRACT_AND_RUN=1 ./bineditor-tool-0.1.0-linux-x86_64.AppImage`.
+No Python or Rust is needed. The application installs no menu entries or file associations. Icon display depends on the desktop. Both launch methods use the downloaded image's folder for `local-config.flag` and local `config/`.
+
+### Building on Linux
+
+Use a clean committed revision on x86_64 Linux with Rust stable, the native build dependencies below, Python 3.11+, binutils, ImageMagick (convert) and linuxdeploy (07333c6 with AppImage plugin) on PATH. The plugin downloads the Type 2 runtime, checked against revision fedfad5. Prefix the packaging command with `APPIMAGE_EXTRACT_AND_RUN=1` on build hosts without FUSE. Minimum glibc depends on the build host.
+
+```sh
+python3 scripts/build_desktop.py
+python3 scripts/release_package.py
+python3 scripts/release_package.py --verify
+```
+
+Keep `dist/linux-x86_64/` and `dist/linux-appimage.json` for local verification. Distribute only the image and checksum from `release/`. Move prior output and receipts aside before building again.
+
 ## Windows portable ZIP
 
 On Windows x64 (MSVC/Windows SDK, Rust stable and Python 3.11 or newer), build from a clean committed revision:
@@ -299,7 +325,7 @@ Use **File → Export selection** (Ctrl+E) on regular, read-only or comparison t
 
 ## Limitations
 
-Grid cut and Linux AppImage packaging are unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
+Grid cut is unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
 platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 

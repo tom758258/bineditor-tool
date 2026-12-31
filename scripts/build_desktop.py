@@ -1,37 +1,43 @@
-"""Build the Windows x64 desktop once, then stage the exact validated executable."""
+"""Build the native x64 desktop once, then stage the exact validated executable."""
 from pathlib import Path
 import json
 import os
 import platform
 import shutil
+import sys
 import subprocess
 import tempfile
 from release_package import ROOT, TARGET, STAGED, EXE, require, workspace_version, source_commit, build_receipt
 
 
 def main():
-    require(os.name == "nt" and platform.machine().lower() in {"amd64", "x86_64"},
-            "Windows x64 native build environment required")
+    linux = sys.platform == "linux"
+    require((linux or os.name == "nt") and platform.machine().lower() in {"amd64", "x86_64"},
+            "Linux x86_64 or Windows x64 native build environment required")
+    if linux:
+        from linux_package import TARGET as target_name, STAGED as folder, EXE as name
+    else:
+        target_name, folder, name = TARGET, STAGED, EXE
     workspace_version(ROOT)
     commit = source_commit(ROOT)
     rust = subprocess.check_output(["rustc", "-vV"], cwd=ROOT, text=True)
-    require(f"host: {TARGET}" in rust.splitlines(), "Rust x64 MSVC host required")
-    stage = ROOT / STAGED
-    require(not stage.exists(), "Build staging directory already exists; move it before building")
+    require(f"host: {target_name}" in rust.splitlines(), f"Expected native Rust host {target_name}")
+    stage = ROOT / folder
+    require(not os.path.lexists(stage), "Build staging directory already exists; move it before building")
     target = ROOT / "target"
     target.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="windows-desktop-", dir=target) as directory:
-        subprocess.run(["cargo", "build", "--locked", "--release", "--target", TARGET,
+    with tempfile.TemporaryDirectory(prefix="native-desktop-", dir=target) as directory:
+        subprocess.run(["cargo", "build", "--locked", "--release", "--target", target_name,
                         "-p", "bineditor-tool-desktop", "--target-dir", directory],
                        cwd=ROOT, check=True)
-        result = Path(directory) / TARGET / "release" / "bineditor-tool-desktop.exe"
-        receipt = build_receipt(ROOT, result)
+        result = Path(directory) / target_name / "release" / ("bineditor-tool-desktop" if linux else "bineditor-tool-desktop.exe")
+        receipt = build_receipt(ROOT, result, target_name)
         require(receipt["commit"] == commit, "Source changed during build")
         stage.mkdir(parents=True)
-        shutil.copyfile(result, stage / EXE)
-        require(build_receipt(ROOT, stage / EXE) == receipt, "Staged executable differs from built executable")
+        shutil.copy(result, stage / name)
+        require(build_receipt(ROOT, stage / name, target_name) == receipt, "Staged executable differs from built executable")
         (stage / "build.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        print(f"Staged {EXE}: {receipt['exe_sha256']}")
+        print(f"Staged {name}: {receipt['exe_sha256']}")
 
 
 if __name__ == "__main__":
