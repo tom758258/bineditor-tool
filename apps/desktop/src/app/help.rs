@@ -300,6 +300,7 @@ struct Reader {
     selected: usize,
     wrapped: bool,
     language: Option<Lang>,
+    rendered_size: u8,
 }
 impl Reader {
     fn show_at(&mut self, id: &'static str) {
@@ -636,6 +637,7 @@ impl Reader {
         textures: &mut Textures,
         search: bool,
         chapter_only: bool,
+        manual_size: u8,
     ) {
         self.language(lang);
         if ui.visuals().dark_mode {
@@ -646,6 +648,11 @@ impl Reader {
         if !chapter_only {
             self.controls(ui, lang, search);
         }
+        if self.rendered_size != manual_size {
+            self.rendered_size = manual_size;
+            self.jump = Some(self.location);
+        }
+        manual_style(ui, manual_size);
         let reveal_toc = !toc_before && self.toc || self.jump.is_some();
         let wide = ui.available_width() >= 680.;
         let mut go = None;
@@ -741,6 +748,16 @@ impl Reader {
         }
     }
 }
+fn manual_style(ui: &mut egui::Ui, size: u8) {
+    for (kind, font) in &mut ui.style_mut().text_styles {
+        font.size = f32::from(size)
+            + if *kind == egui::TextStyle::Heading {
+                2.
+            } else {
+                0.
+            };
+    }
+}
 #[derive(Default)]
 struct Textures {
     images: std::collections::HashMap<&'static str, egui::TextureHandle>,
@@ -828,8 +845,38 @@ pub(super) struct Help {
     front: Option<Front>,
     restore: Option<Front>,
     textures: Textures,
+    backdrop: Option<(f32, Vec<egui::epaint::ClippedShape>)>,
 }
 impl Help {
+    // Keep only the previous frame's paint list, never its interactive widgets.
+    // Foreground Help must not route input to any covered control.
+    pub(super) fn remember_backdrop(&mut self, ctx: &egui::Context) {
+        let (order, transforms) =
+            ctx.memory(|m| (m.layer_ids().collect::<Vec<_>>(), m.to_global.clone()));
+        let shapes = ctx.graphics(Clone::clone).drain(&order, &transforms);
+        self.backdrop = Some((ctx.pixels_per_point(), shapes));
+    }
+    pub(super) fn paint_backdrop(&self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
+        let screen = ctx.content_rect();
+        // A changed scale can invalidate cached font glyphs. In that case,
+        // a theme-matched neutral background is safer than replaying them.
+        ui.painter()
+            .rect_filled(screen, 0., ui.visuals().panel_fill);
+        if let Some((scale, shapes)) = &self.backdrop
+            && *scale == ctx.pixels_per_point()
+        {
+            ctx.graphics_mut(|graphics| {
+                let list = graphics.entry(ui.layer_id());
+                for shape in shapes {
+                    let idx = list.add(shape.clip_rect.intersect(screen), shape.shape.clone());
+                    list.mutate_shape(idx, |entry| {
+                        entry.transform_after_tessellation = shape.transform_after_tessellation
+                    });
+                }
+            });
+        }
+    }
     pub fn front_open(&self) -> bool {
         self.front.is_some()
     }
@@ -1313,11 +1360,12 @@ impl App {
         }
     }
     pub(super) fn draw_manual(&mut self, ui: &mut egui::Ui) {
+        let size = self.shown_preferences.manual_size;
         self.help
             .reader
-            .body(ui, self.ws.lang, &mut self.help.textures, true, false);
+            .body(ui, self.ws.lang, &mut self.help.textures, true, false, size);
     }
-    // A foreground Help panel does not paint the covered widgets, so the
+    // A foreground Help panel does not rebuild the covered widgets, so the
     // UI library cannot deliver release/shortcut events to an old approval.
     pub(super) fn draw_help_front(&mut self, ctx: &egui::Context) {
         let Some(mut front) = self.help.front.take() else {
@@ -1328,7 +1376,15 @@ impl App {
         let mut dismiss = false;
         let esc = self.fresh_escape(ctx) && !egui::Popup::is_any_open(ctx);
         let screen = ctx.content_rect();
-        egui::Modal::new(Id::unique("help-foreground")).show(ctx, |ui| {
+        let size = self.shown_preferences.manual_size;
+        let shade = if ctx.theme() == egui::Theme::Dark {
+            85
+        } else {
+            45
+        };
+        let modal = egui::Modal::new(Id::unique("help-foreground"))
+            .backdrop_color(egui::Color32::from_black_alpha(shade));
+        modal.show(ctx, |ui| {
             ui.set_width((screen.width() - 42.).clamp(
                 200.,
                 if front.kind == FrontKind::About {
@@ -1356,9 +1412,14 @@ impl App {
                             .id_salt("context-content")
                             .max_height((screen.height() - 160.).max(80.))
                             .show(ui, |ui| {
-                                front
-                                    .reader
-                                    .body(ui, lang, &mut self.help.textures, false, true)
+                                front.reader.body(
+                                    ui,
+                                    lang,
+                                    &mut self.help.textures,
+                                    false,
+                                    true,
+                                    size,
+                                )
                             });
                         if ui
                             .button(lang.text("返回摘要", "Back to summary"))
@@ -1368,8 +1429,11 @@ impl App {
                         }
                     } else {
                         if let Some((chapter, block)) = topic_summary(lang, topic) {
-                            ui.heading(&chapter.title);
-                            ui.add(egui::Label::new(&block.text).wrap().selectable(true));
+                            ui.scope(|ui| {
+                                manual_style(ui, size);
+                                ui.heading(&chapter.title);
+                                ui.add(egui::Label::new(&block.text).wrap().selectable(true));
+                            });
                         }
                         if ui
                             .button(lang.text("閱讀完整章節", "Read full chapter"))

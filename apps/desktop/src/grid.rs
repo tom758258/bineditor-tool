@@ -734,7 +734,14 @@ pub(crate) fn draw(
         let d = tab.position.unit.display_address(byte);
         let mark = marks
             .and_then(|m| m.get(&byte))
-            .map(|n| format!("\n{} · {n}", lang.text("書籤", "Bookmark")))
+            .map(|n| {
+                let name = if n.is_empty() {
+                    lang.text("未命名書籤", "Unnamed bookmark")
+                } else {
+                    n
+                };
+                format!("\n{} · {name}", lang.text("書籤", "Bookmark"))
+            })
             .unwrap_or_default();
         response.clone().on_hover_text(format!(
             "0x{:X} +{} / {} 0x{byte:X} · {}{mark}",
@@ -922,7 +929,7 @@ pub(crate) fn draw(
                 } else {
                     glyph(value, ascii)
                 };
-                data_painter.text(
+                let label_rect = data_painter.text(
                     area.center(),
                     Align2::CENTER_CENTER,
                     label,
@@ -958,14 +965,13 @@ pub(crate) fn draw(
                     }
                 }
                 if !ascii && marks.is_some_and(|m| m.contains_key(&byte)) {
-                    let r = area.shrink(2.0);
-                    let p = r.right_top() + egui::vec2(-2.0, 2.0);
-                    let color = if visuals.dark_mode {
-                        Color32::from_rgb(120, 220, 255)
-                    } else {
-                        Color32::from_rgb(0, 83, 139)
-                    };
-                    data_painter.circle_filled(p, 1.7, color);
+                    // Fit entirely in the unused right margin, not across the digits.
+                    let width = (area.right() - label_rect.right() - 1.5).clamp(1., 4.);
+                    let r = Rect::from_min_size(
+                        area.right_top() + egui::vec2(-width - 1.5, 1.5),
+                        egui::vec2(width, 6.),
+                    );
+                    paint_bookmark(&data_painter, r, visuals.dark_mode);
                 }
                 if cursor == Some(byte) {
                     data_painter.rect_stroke(area, 0.0, Stroke::new(1.5, text), StrokeKind::Inside);
@@ -992,6 +998,25 @@ pub(crate) fn draw(
         ui.ctx().request_repaint();
     }
     (response, rows)
+}
+
+pub(crate) fn paint_bookmark(painter: &egui::Painter, rect: Rect, dark: bool) {
+    let color = if dark {
+        Color32::from_rgb(120, 220, 255)
+    } else {
+        Color32::from_rgb(0, 83, 139)
+    };
+    let middle = rect.center().x;
+    painter.add(egui::Shape::closed_line(
+        vec![
+            rect.left_top(),
+            rect.right_top(),
+            rect.right_bottom(),
+            egui::pos2(middle, rect.bottom() - rect.height() * 0.28),
+            rect.left_bottom(),
+        ],
+        Stroke::new(1., color),
+    ));
 }
 
 #[cfg(test)]

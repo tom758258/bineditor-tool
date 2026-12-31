@@ -3249,12 +3249,16 @@ impl App {
                 } else {
                     "BIN"
                 };
-                let mut position = if let Some(byte) = self
+                let pointed = self
                     .grid
                     .hover
-                    .or(t.position.selection.map(|s| s.cursor))
-                    .filter(|&b| t.position.contains(b))
-                {
+                    .filter(|&b| self.view.hover && t.position.contains(b))
+                    .or(t
+                        .position
+                        .selection
+                        .map(|s| s.cursor)
+                        .filter(|&b| t.position.contains(b)));
+                let mut position = if let Some(byte) = pointed {
                     let d = display(byte);
                     let value = match t.status_cell(byte) {
                         Cell::Unavailable if t.invalid => lang.text("失效", "Invalid").into(),
@@ -3281,10 +3285,55 @@ impl App {
                         lang.text(" · 未修改", " · Unmodified")
                     });
                     position.push_str(" · Ctrl+S");
-                    ui.label(position);
                 } else {
                     position.push_str(" · ");
                     position.push_str(t.state_label(lang));
+                }
+                let mark = pointed.and_then(|byte| {
+                    self.ws
+                        .bookmarks
+                        .marks(t.id, t.path.as_deref())
+                        .and_then(|marks| marks.get(&byte))
+                });
+                // The required summary owns the row; an optional mark only uses spare width.
+                let width = ui.available_width();
+                let required = ui
+                    .painter()
+                    .layout_no_wrap(
+                        position.clone(),
+                        egui::TextStyle::Body.resolve(ui.style()),
+                        ui.visuals().text_color(),
+                    )
+                    .size()
+                    .x;
+                if let Some(name) = mark
+                    && required + 28. <= width
+                {
+                    let name = if name.is_empty() {
+                        lang.text("未命名書籤", "Unnamed bookmark")
+                    } else {
+                        name
+                    };
+                    let reserve = (width - required - 12.).min(220.);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width - reserve - 8., 0.),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_width(width - reserve - 8.);
+                                ui.label(position);
+                            },
+                        );
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(9., 13.), egui::Sense::hover());
+                        grid::paint_bookmark(ui.painter(), rect, ui.visuals().dark_mode);
+                        response.on_hover_text(name);
+                        if reserve >= 35. {
+                            ui.add(egui::Label::new(name).truncate())
+                                .on_hover_text(name);
+                        }
+                    });
+                } else {
                     ui.label(position);
                 }
             } else {
@@ -4298,7 +4347,8 @@ impl App {
             self.grid.broke_edit = false;
         }
     }
-    fn foreground_help_frame(&mut self, ctx: &egui::Context) {
+    fn foreground_help_frame(&mut self, ui: &egui::Ui, ctx: &egui::Context) {
+        self.help.paint_backdrop(ui);
         self.dropped_files(ctx, true);
         self.draw_help_front(ctx);
         let active_before = self.ws.active;
@@ -4313,6 +4363,13 @@ impl App {
         self.reconcile_polled_page(active_before, version_before, ctx);
     }
     fn frame(&mut self, ui: &mut egui::Ui) {
+        let had_front = self.help.front_open();
+        self.frame_body(ui);
+        if !had_front && !self.help.front_open() {
+            self.help.remember_backdrop(ui.ctx());
+        }
+    }
+    fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // A drop received while an earlier interaction owns this frame is
         // rejected even if polling or keys close that interaction in this pass.
@@ -4328,6 +4385,9 @@ impl App {
         let mut effective = self.preferences.preview().clone();
         if !matches!(effective.interface_size, 12 | 14 | 16 | 18) {
             effective.interface_size = self.preferences.applied.interface_size;
+        }
+        if !matches!(effective.manual_size, 14 | 16 | 18 | 20) {
+            effective.manual_size = self.preferences.applied.manual_size;
         }
         if !matches!(effective.data_size, 12 | 14 | 16 | 18 | 20) {
             effective.data_size = self.preferences.applied.data_size;
@@ -4535,7 +4595,7 @@ impl App {
             self.restore_help_focus(&ctx);
             self.help_f1(&ctx);
             if self.help.front_open() {
-                self.foreground_help_frame(&ctx);
+                self.foreground_help_frame(ui, &ctx);
                 return;
             }
         }
@@ -4596,7 +4656,7 @@ impl App {
             self.tabs(ui);
         });
         if self.help.front_open() {
-            self.foreground_help_frame(&ctx);
+            self.foreground_help_frame(ui, &ctx);
             return;
         }
         self.sync_replace_tab();
@@ -6940,6 +7000,98 @@ mod tests {
                 .content_version(),
             version
         );
+    }
+
+    #[test]
+    fn help_backdrop_is_visible_but_cannot_accept_underlying_input() {
+        let mut h = EditUi::new();
+        let id = h.open("backdrop.bin", &[0x12, 0x34], false);
+        h.ctx.set_theme(ThemePreference::Light);
+        h.frame(vec![]);
+        h.app.open_about(&h.ctx);
+        assert!(find_text(&h.frame(vec![]), "12").is_some());
+        h.click("View licenses");
+        assert!(find_text(&h.frame(vec![]), "12").is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        assert!(!h.app.help.front_open());
+        h.ctx.set_theme(ThemePreference::Dark);
+        h.click("12");
+        h.typing(Key::A, "A");
+        h.typing(Key::B, "B");
+        h.key(Key::W, EditUi::ctrl(), None);
+        let underneath = h.frame(vec![]);
+        let discard = find_text(&underneath, "Discard").expect("underlying confirmation");
+        h.key(Key::F1, Modifiers::NONE, None);
+        let shown = h.frame(vec![]);
+        assert!(h.app.help.front_open());
+        assert!(
+            find_text(&shown, "Discard").is_some(),
+            "covered confirmation remains painted"
+        );
+        h.frame(vec![
+            egui::Event::PointerMoved(discard),
+            egui::Event::PointerButton {
+                pos: discard,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        h.frame(vec![egui::Event::PointerButton {
+            pos: discard,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!(h.app.ws.discard_prompt.is_some());
+        assert_eq!(h.app.ws.active, Some(id));
+        assert_eq!(h.tab().cell(0), Cell::Data(0xAB));
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(!h.app.help.front_open());
+        assert!(h.app.ws.discard_prompt.is_some());
+        h.click("Cancel");
+        assert_eq!(
+            std::fs::read(h.temp.0.join("backdrop.bin")).unwrap(),
+            [0x12, 0x34]
+        );
+    }
+
+    #[test]
+    fn manual_font_size_is_independent_and_preserves_reading_target() {
+        let mut h = EditUi::new();
+        h.app.open_manual(&h.ctx, None);
+        h.app.preferences.applied.manual_size = 20;
+        let out = h.frame(vec![]);
+        fn shape_size(shape: &egui::Shape, text: &str, size: f32) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains(text)
+                        && t.galley
+                            .job
+                            .sections
+                            .iter()
+                            .any(|s| s.format.font_id.size == size)
+                }
+                egui::Shape::Vec(parts) => parts.iter().any(|part| shape_size(part, text, size)),
+                _ => false,
+            }
+        }
+        let read_size = |out: &egui::FullOutput, text: &str, size: f32| {
+            out.shapes
+                .iter()
+                .any(|shape| shape_size(&shape.shape, text, size))
+        };
+        assert!(read_size(&out, "Use a disposable sample", 20.));
+        assert!(read_size(&out, "File", 14.));
+        assert_eq!(h.app.help.reading_for_test().0, "quick-start");
+        h.app.preferences.applied.manual_size = 14;
+        let out = h.frame(vec![]);
+        assert!(read_size(&out, "Use a disposable sample", 14.));
+        assert_eq!(h.app.help.reading_for_test().0, "quick-start");
+        assert_eq!(h.app.shown_preferences.data_size, 14);
     }
 
     #[test]
@@ -9605,6 +9757,56 @@ mod tests {
         assert_eq!(h.tab().content_version(), 4);
         assert_eq!(std::fs::read(h.temp.0.join("rapid.bin")).unwrap(), data);
     }
+    #[test]
+    fn bookmark_display_uses_exact_byte_in_grouped_units_and_status() {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1200., 740.);
+        let data: Vec<u8> = (0..80).collect();
+        let id = h.open("grouped.bin", &data, false);
+        let path = h.tab().path.clone().unwrap();
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 0x44, Some("Voltage".into()));
+        h.app
+            .ws
+            .bookmarks
+            .set(id, Some(&path), 0x45, Some("Current".into()));
+        h.app
+            .ws
+            .active_tab_mut()
+            .unwrap()
+            .position
+            .set_selection(Some(Selection {
+                anchor: 0x44,
+                cursor: 0x44,
+            }));
+        h.app.focus_grid = true;
+        h.frame(vec![]);
+        assert!(help_visible_text(&h.frame(vec![]), "Voltage", false));
+        for (unit, a, b) in [
+            (AddressUnit::TwoBytes, "0x22 +0", "0x22 +1"),
+            (AddressUnit::FourBytes, "0x11 +0", "0x11 +1"),
+            (AddressUnit::Byte, "0x44", "0x45"),
+        ] {
+            h.app.ws.active_tab_mut().unwrap().position.unit = unit;
+            let target = h.app.bookmark_target().unwrap();
+            h.app
+                .execute(Command::Bookmark(bookmarks::Action::Manage, target), &h.ctx);
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, a).is_some(), "missing {a}");
+            assert!(find_text(&out, b).is_some(), "missing {b}");
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+        }
+        assert_eq!(h.app.ws.bookmarks.marks(id, Some(&path)).unwrap().len(), 2);
+        assert_eq!(h.tab().position.selection.unwrap().cursor, 0x44);
+        assert!(!h.tab().modified());
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+
     #[test]
     fn bookmark_keyboard_and_manager_keep_exact_byte_and_history() {
         let mut h = EditUi::new();

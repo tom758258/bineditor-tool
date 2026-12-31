@@ -146,6 +146,12 @@ impl App {
                                                 );
                                             }
                                         });
+                                        ui.horizontal_wrapped(|ui| {
+                                            setting_label(ui, lang.text("手冊字級", "Manual font size"));
+                                            for n in [14, 16, 18, 20] {
+                                                ui.radio_value(&mut draft.manual_size, n, n.to_string());
+                                            }
+                                        });
                                     }
                                     1 => {
                                         ui.horizontal_wrapped(|ui| {
@@ -276,6 +282,8 @@ impl App {
                 if !draft.valid() {
                     let (target, label) = if !matches!(draft.interface_size, 12 | 14 | 16 | 18) {
                         (0, lang.text("介面字級無效", "Invalid interface font size"))
+                    } else if !matches!(draft.manual_size, 14 | 16 | 18 | 20) {
+                        (0, lang.text("手冊字級無效", "Invalid manual font size"))
                     } else if crate::layout::preferences::fill_byte(&draft.new_fill).is_none() {
                         (3, lang.text("檔案預設：新檔初始填值必須為兩位十六進位數", "File defaults: Initial fill for new files requires two hex digits"))
                     } else if crate::layout::preferences::fill_byte(&draft.gap_fill).is_none() {
@@ -322,6 +330,7 @@ impl App {
                                 draft.language = defaults.language;
                                 draft.theme = defaults.theme;
                                 draft.interface_size = defaults.interface_size;
+                                draft.manual_size = defaults.manual_size;
                             }
                             1 => {
                                 draft.grid = defaults.grid;

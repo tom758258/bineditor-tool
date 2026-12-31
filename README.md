@@ -75,8 +75,7 @@ use English. A missing translation falls back to the complete English message.
 Choose **View → Settings** and select Appearance, Editor, Comparison or File defaults.
 `Ctrl+,` opens the last category. Language and theme are in Appearance; display options
 continue to use the same settings window. System uses the language detected at launch;
-explicit language/theme choices remain after restart when saved. Interface
-font size and data font size are independent. **Apply** saves the complete
+explicit language/theme choices remain after restart when saved. Interface, data and manual font sizes are independent. In View → Settings → Appearance, the manual font size offers 14/16/18/20 (default 16). **Apply** saves the complete
 set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
 restores the last applied values. Reset page and Reset all change the draft
 only. New documents and new comparisons use the applied defaults; existing
@@ -93,6 +92,20 @@ session** applies values without claiming a persistent save. Native picker
 controls and OS details may still use the operating system language.
 
 Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded. About reports the Cargo product version and effective language preference, without Git revision or working-tree status.
+
+## Windows portable ZIP
+
+On Windows x64 (MSVC/Windows SDK, Rust stable and Python 3.11 or newer), build from a clean committed revision:
+
+```powershell
+python scripts/build_desktop.py
+python scripts/release_package.py
+python scripts/release_package.py --verify
+```
+
+Build output is staged in `dist/windows-x64/`. The resulting package `release/bineditor-tool-<version>-windows-x64.zip` and adjacent `checksums.txt` provide the installer-free ZIP and its SHA-256.
+Extract outside the project and open `bineditor-tool-<version>/BinEditor Tool.exe`. Keep LICENSE, THIRD_PARTY_NOTICES.txt and licenses/ beside it. No development tools are needed for use.
+Personal settings are the default; add an empty `portable.flag` next to the EXE to use portable mode. Move existing build/package output before another build. Ordinary CI does not establish native Windows desktop acceptance.
 
 ## Development
 
@@ -276,8 +289,7 @@ Use **File → Export selection** (Ctrl+E) on regular, read-only or comparison t
 
 ## Limitations
 
-Grid cut, persistent preferences,
-packaging is unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
+Grid cut and Linux AppImage packaging are unavailable. Tabs do not persist between sessions. Native dialog behavior depends on the
 platform. Some labels and path characters require matching system fonts. Background cancellation cannot
 interrupt pending OS I/O.
 
@@ -304,6 +316,6 @@ View → Settings includes four categories. File defaults set new BIN fill (20),
 
 Drop one file onto the main window to open it without changing the current edits or comparison. `.bin` and `.hex` (case-insensitive) open automatically; other extensions or no extension ask for the format. Use the existing Open or Open read-only menu when an explicit format or access mode is needed. Directories and identifiable multiple-file drops are rejected. Windows and Linux X11 provide file drop events; native Wayland support is not established. If dropping is unavailable, use Open or Recent files. The original-file backup, when selected, is one `.bak` beside the original.
 
-Fixed Byte bookmarks are available under Search → Bookmarks. Ctrl+F2 toggles the current mark; F2/Shift+F2 cycle across valid marks. Bookmarks are stored separately from firmware by the accepted file path.
+Fixed Byte bookmarks are available under Search → Bookmarks. Ctrl+F2 toggles the current mark; F2/Shift+F2 cycle across valid marks. Bookmarks are stored separately from firmware by the accepted file path. Manage bookmarks shows both the selected display unit and exact Byte address; the grid and status summary identify the mark.
 
 Validate the bilingual embedded guides with `python3 scripts/check_help.py`.

@@ -5,6 +5,8 @@
 <a id="quick-start"></a>
 ## Quick start
 
+Extract the Windows portable ZIP and open BinEditor Tool.exe inside its folder. Keep the license files. About, licenses and contextual Help keep the covered view visible without accepting background input.
+
 Use a disposable sample for your first operation. Edits stay in memory until a confirmed save.
 
 1. Open or create a document from File.
@@ -465,7 +467,7 @@ const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
 
 Choose Search → Bookmarks or use the grid context menu. Ctrl+F2 toggles the cursor's exact Byte; removing a named mark requires confirmation. F2 and Shift+F2 cycle forward/backward, skipping out-of-range marks until their address becomes valid again. In Manage bookmarks, name or rename the current Byte, select a mark to jump to or remove, and confirm before clearing this file. Names are optional. Intel HEX holes within the address span can be marked without defining data. A bookmark does not modify bytes, dirty state or history. Read-only documents support marks; comparison does not.
 
-Marks stay at the same absolute Byte even after edits or address-unit changes. Bookmarks are stored by the accepted full path independently of recent files and preferences in bookmarks.json and its one-generation .bak under the current personal/portable configuration location. An unnamed document's marks are session-only. On the first compatible save, they transfer only when the destination has no marks; conversion, relocation or an existing destination group does not transfer them. Save As for an already named document always uses the destination's own group after successful adoption; selection export does not change groups. If bookmark storage is unavailable, the firmware result remains separate and the application reports the bookmark save limitation.
+Manage bookmarks shows the current address unit with its offset and exact Byte address. In 2 Bytes mode, 0x22 +1 means Byte 0x45. The grid mark and bottom summary identify the bookmark; when hover is enabled, the summary follows the pointed cell and returns to the cursor when the pointer leaves. Marks stay at the same absolute Byte even after edits or address-unit changes. Bookmarks are stored by the accepted full path independently of recent files and preferences in bookmarks.json and its one-generation .bak under the current personal/portable configuration location. An unnamed document's marks are session-only. On the first compatible save, they transfer only when the destination has no marks; conversion, relocation or an existing destination group does not transfer them. Save As for an already named document always uses the destination's own group after successful adoption; selection export does not change groups. If bookmark storage is unavailable, the firmware result remains separate and the application reports the bookmark save limitation.
 
 <a id="history"></a>
 ## Undo, Redo and closing
@@ -615,8 +617,7 @@ use English. A missing translation falls back to the complete English message.
 Choose **View → Settings** and select Appearance, Editor, Comparison or File defaults.
 `Ctrl+,` opens the last category. Language and theme are in Appearance; display options
 continue to use the same settings window. System uses the language detected at launch;
-explicit language/theme choices remain after restart when saved. Interface
-font size and data font size are independent. **Apply** saves the complete
+explicit language/theme choices remain after restart when saved. Interface, data and manual font sizes are independent. In View → Settings → Appearance, the manual font size offers 14/16/18/20 (default 16). **Apply** saves the complete
 set of preferences, **OK** saves and closes, and **Cancel** (or Escape)
 restores the last applied values. Reset page and Reset all change the draft
 only. New documents and new comparisons use the applied defaults; existing
