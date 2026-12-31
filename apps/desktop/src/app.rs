@@ -9,6 +9,7 @@ use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
+mod bits;
 mod checksum;
 mod details;
 mod edit_dialog;
@@ -399,6 +400,7 @@ enum Command {
     Copy,
     Array,
     Paste,
+    Bits,
     Close(Close),
     Cycle(bool),
     Jump,
@@ -609,6 +611,8 @@ pub(crate) struct App {
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<(DocumentId, u64)>,
     export_context: Option<crate::workspace::export::Key>,
+    bits: Option<bits::Editor>,
+    bit_hit: Option<bits::Hit>,
     array_context: Option<(DocumentId, u64, u64, u64)>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
@@ -744,12 +748,15 @@ impl App {
             keyboard_anchor: None,
             context_select_all: None,
             export_context: None,
+            bits: None,
+            bit_hit: None,
             array_context: None,
             undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
-        self.help.front_open()
+        self.bits.is_some()
+            || self.help.front_open()
             || self.external_prompt.is_some()
             || self.preferences.draft.is_some()
             || self.bookmarks_ui.open()
@@ -1010,6 +1017,7 @@ impl App {
             Command::Append => self.open_pattern(EditKind::Insert, false, true, String::new()),
             Command::Delete => self.open_size(true),
             Command::Resize => self.open_size(false),
+            Command::Bits => self.open_bits(),
             Command::Array => self.ws.prepare_array(ctx),
             Command::Copy => {
                 self.ws.copy(ctx);
@@ -1666,6 +1674,7 @@ impl App {
                     ui.separator();
                     for (label, c) in [
                         (paste(lang), Command::Paste),
+                        (lang.text("位元編輯…", "Edit bits…"), Command::Bits),
                         (
                             lang.text("重複寫入 (Ctrl+R)", "Repeat write (Ctrl+R)"),
                             Command::Repeat(EditKind::Overwrite),
@@ -3543,6 +3552,10 @@ impl App {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.bits.is_some() {
+            self.bit_dialog(ctx, escape);
+            return;
+        }
         if self.bookmark_dialog(ctx, escape) {
             return;
         }
@@ -4721,6 +4734,9 @@ impl App {
                 if let Some(mut d) = self.transfer.take() {
                     d.cancel(&mut self.ws);
                 }
+                if let Some(work) = self.bits.take().and_then(|d| d.pending) {
+                    self.ws.cancel_preview(work)
+                }
                 self.number = None;
                 self.new_dialog = None;
                 if let Some(mut d) = self.pattern_dialog.take() {
@@ -5082,6 +5098,7 @@ impl App {
                     .then_some(response.rect.center())
                     .or(self.grid.context_anchor);
                 if requested.is_some() || response.secondary_clicked() {
+                    self.bit_hit = self.capture_hit();
                     self.export_context = key;
                     self.array_context = Some(context);
                     self.bookmarks_ui.context = self.bookmark_target();
@@ -6930,7 +6947,7 @@ mod tests {
             }
             panic!("preview labels not reachable by scrolling: {remaining:?}");
         }
-        fn right_click(&mut self, label: &str) {
+        fn open_context(&mut self, label: &str) {
             let out = self.frame(vec![]);
             let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
             self.frame(vec![
@@ -6949,6 +6966,9 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
             assert!(egui::Popup::is_any_open(&self.ctx));
+        }
+        fn right_click(&mut self, label: &str) {
+            self.open_context(label);
             self.key(Key::Escape, Modifiers::NONE, None);
             self.frame(vec![]);
             assert!(!egui::Popup::is_any_open(&self.ctx));
@@ -6967,6 +6987,7 @@ mod tests {
             self.key(key, Modifiers::NONE, Some(text));
         }
     }
+    include!("app/bit_tests.rs");
     include!("app/save_tests.rs");
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
