@@ -540,7 +540,7 @@ impl TransferDialog {
         let lang = ws.lang;
         let mut changed = false;
         if let Some(path) = &self.path {
-            ui.label(tr!(lang, "來源 · {}", "Source · {}", source_text(path)));
+            super::export::path_summary(ui, lang, lang.text("來源檔案", "Source file"), path);
             ui.label(lang.text(
                 "磁碟版本，不含分頁未儲存的修改",
                 "Disk version, excludes unsaved tab edits",
@@ -556,7 +556,7 @@ impl TransferDialog {
                 self.source = None;
             }
         } else {
-            ui.label(lang.text("剪貼簿 · HEX", "Clipboard · HEX"));
+            ui.strong(lang.text("來源：剪貼簿 · HEX", "Source: Clipboard · HEX"));
         }
         let Some(src) = self.source.as_ref() else {
             return false;
@@ -640,17 +640,21 @@ impl TransferDialog {
     fn preview(&mut self, ui: &mut egui::Ui, ws: &Workspace) {
         let lang = ws.lang;
         if let Some(t) = ws.active_tab() {
-            ui.label(tr!(
-                lang,
-                "目標 · {} · {}",
-                "Target · {} · {}",
-                t.source_label().get(lang),
-                if t.format == Format::IntelHex {
-                    "Intel HEX"
-                } else {
-                    "BIN"
-                }
-            ));
+            if let Some(path) = &t.path {
+                super::export::path_summary(ui, lang, lang.text("目標檔案", "Target file"), path);
+            } else {
+                ui.strong(tr!(
+                    lang,
+                    "目標檔案：{}",
+                    "Target file: {}",
+                    t.source_label().get(lang)
+                ));
+            }
+            ui.label(if t.format == Format::IntelHex {
+                "Intel HEX"
+            } else {
+                "BIN"
+            });
         }
         if let Some(prompt) = &self.format_prompt {
             ui.label(prompt.get(lang));
@@ -693,10 +697,22 @@ impl TransferDialog {
         ui.label(tr!(
             lang,
             "相異或新增 {} · 選區外 {}",
-            "Changed or added {} · Outside {}",
+            "Changed or added {} · Outside selection {}",
             p.changed,
             p.outside
         ));
+        if p.filled > 0 {
+            ui.label(tr!(lang, "空缺填值：{}", "Gap fill value: {}", self.fill));
+        }
+        if p.outside > 0 {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                lang.text(
+                    "將修改選區外的資料",
+                    "Data outside the selection will change",
+                ),
+            );
+        }
         ui.label(tr!(
             lang,
             "有效資料 {} → {} {}",

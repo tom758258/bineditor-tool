@@ -66,6 +66,60 @@ impl Tab {
             lang.text("記憶體舊版，無未存修改", "Previous copy, no edits")
         }
     }
+    pub fn external_notice_key(&self) -> (DocumentId, u64, u64, u64) {
+        (
+            self.id,
+            self.core_id,
+            self.external_notice_epoch,
+            self.version,
+        )
+    }
+    pub fn external_notice_checking(&self) -> bool {
+        self.check != 0
+    }
+    pub fn has_external_notice(&self) -> bool {
+        self.invalid || !matches!(self.external, Status::Current)
+    }
+    pub fn external_notice_unseen(&self) -> bool {
+        !self.external_notice_seen && self.has_external_notice()
+    }
+    pub fn acknowledge_external_notice(&mut self) {
+        self.external_notice_seen = true;
+    }
+    pub(super) fn observe_external_notice(&mut self, next: &Status, serial: u64) {
+        // A repeated source check or save conflict for the same observation
+        // should not reopen the notice. The existing external_epoch remains
+        // stricter for independently invalidated previews/bookmark drafts.
+        let same = match (&self.external, next) {
+            (Status::Current, Status::Current) | (Status::Missing, Status::Missing) => true,
+            (Status::Changed(a), Status::Changed(b)) => {
+                a.same_snapshot(b) && a.canonical_path() == b.canonical_path()
+            }
+            (Status::Unknown(a), Status::Unknown(b)) => a == b,
+            _ => false,
+        };
+        if !same {
+            self.external_notice_epoch = serial;
+            self.external_notice_seen = false;
+        }
+    }
+    pub fn external_notice_hint(&self, lang: Lang) -> Option<&'static str> {
+        match self.external {
+            Status::Missing => Some(lang.text(
+                "請恢復檔案後重新檢查。",
+                "Restore the file, then check again.",
+            )),
+            Status::Unknown(_) => Some(lang.text(
+                "請確認檔案可讀取後重新檢查。",
+                "Check that the file is readable, then check again.",
+            )),
+            Status::Current if self.invalid => Some(lang.text(
+                "來源無法使用，請重新檢查。",
+                "Source unavailable. Check again.",
+            )),
+            _ => None,
+        }
+    }
     pub fn can_reload(&self) -> bool {
         self.check == 0 && matches!(self.external, Status::Changed(_))
     }
@@ -211,6 +265,7 @@ impl Workspace {
             }
             _ => false,
         };
+        t.observe_external_notice(&next, serial);
         t.external = next;
         if !unchanged {
             t.external_epoch = serial;
@@ -280,12 +335,33 @@ impl Workspace {
         }
     }
     pub fn request_reload(&mut self, id: DocumentId, ctx: &egui::Context) {
-        self.prepare_reload(id, false, ctx)
+        self.prepare_reload(id, false, false, ctx)
     }
     pub(super) fn request_save_reload(&mut self, id: DocumentId, ctx: &egui::Context) {
-        self.prepare_reload(id, true, ctx)
+        self.prepare_reload(id, true, false, ctx)
     }
-    fn prepare_reload(&mut self, id: DocumentId, confirm: bool, ctx: &egui::Context) {
+    // The central notice already presents the explicit dirty-data decision.
+    // Validate its exact observation and version before reusing the normal
+    // source-checked reload. No second confirmation or alternate reload path.
+    pub fn request_noticed_reload(
+        &mut self,
+        key: (DocumentId, u64, u64, u64),
+        ctx: &egui::Context,
+    ) {
+        if self
+            .active_tab()
+            .is_some_and(|t| t.external_notice_key() == key && t.can_reload())
+        {
+            self.prepare_reload(key.0, false, true, ctx)
+        }
+    }
+    fn prepare_reload(
+        &mut self,
+        id: DocumentId,
+        confirm: bool,
+        already_confirmed: bool,
+        ctx: &egui::Context,
+    ) {
         let Some(t) = self.active_tab().filter(|t| t.id == id && t.can_reload()) else {
             return;
         };
@@ -306,17 +382,26 @@ impl Workspace {
         };
         let dirty = t.modified();
         self.break_group();
-        if dirty || confirm {
+        if (dirty || confirm) && !already_confirmed {
             self.reload_prompt = Some(request)
         } else {
             self.start_reload(request, ctx)
         }
     }
     pub fn answer_reload(&mut self, yes: bool, ctx: &egui::Context) {
-        if let Some(r) = self.reload_prompt.take()
-            && yes
-        {
-            self.start_reload(r, ctx)
+        if let Some(r) = self.reload_prompt.take() {
+            // The existing explicit reload confirmation (including the
+            // save-conflict route) already presents this disk observation.
+            // A response must not lead to a second automatic question for
+            // the same version, or acknowledge an intervening change.
+            if self.reload_valid(&r)
+                && let Some(t) = self.active_tab_mut()
+            {
+                t.acknowledge_external_notice();
+            }
+            if yes {
+                self.start_reload(r, ctx)
+            }
         }
     }
     fn reload_valid(&self, r: &OpenRequest) -> bool {
@@ -464,6 +549,66 @@ mod tests {
     fn check(w: &mut Workspace, c: &egui::Context) {
         w.check_visible(true, c);
         wait(w, c);
+    }
+    #[test]
+    fn external_notice_generation_and_stale_confirmation() {
+        let tmp = Temp::new();
+        let c = egui::Context::default();
+        let mut w = Workspace::default();
+        let p = tmp.0.join("observed.bin");
+        fs::write(&p, [0x10, 0x20]).unwrap();
+        let id = load(&mut w, &c, &p, Format::Binary, false);
+        fs::write(&p, [1, 2, 3]).unwrap();
+        check(&mut w, &c);
+        let changed = w.tabs[0].external_notice_key();
+        assert!(w.tabs[0].external_notice_unseen());
+        w.tabs[0].acknowledge_external_notice();
+        check(&mut w, &c);
+        assert_eq!(w.tabs[0].external_notice_key(), changed);
+        assert!(!w.tabs[0].external_notice_unseen());
+        fs::write(&p, [4]).unwrap();
+        check(&mut w, &c);
+        assert!(w.tabs[0].external_notice_unseen());
+        w.request_noticed_reload(changed, &c);
+        assert!(!w.opening());
+        assert_eq!(w.tabs[0].cell(0), Cell::Data(0x10));
+
+        let before_edit = w.tabs[0].external_notice_key();
+        assert!(w.type_byte(0, 0xab, 1, &c));
+        w.request_noticed_reload(before_edit, &c);
+        assert!(!w.opening());
+        assert_eq!(w.tabs[0].cell(0), Cell::Data(0xab));
+        assert_eq!(w.history_summary().undo, 1);
+        w.request_reload(id, &c);
+        assert!(w.reload_prompt.is_some());
+        fs::write(&p, [8, 9]).unwrap();
+        check(&mut w, &c);
+        // Closing an old explicit confirmation must not acknowledge the
+        // newly observed revision that arrived while it was open.
+        w.answer_reload(false, &c);
+        assert!(w.tabs[0].external_notice_unseen());
+        assert!(!w.opening());
+        assert_eq!(w.tabs[0].cell(0), Cell::Data(0xab));
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+        check(&mut w, &c);
+        assert!(w.tabs[0].external_notice_unseen());
+        assert!(!w.tabs[0].can_reload());
+        let unknown = w.tabs[0].external_notice_key();
+        w.tabs[0].acknowledge_external_notice();
+        check(&mut w, &c);
+        assert_eq!(w.tabs[0].external_notice_key(), unknown);
+        assert!(!w.tabs[0].external_notice_unseen());
+        fs::remove_dir(&p).unwrap();
+        fs::write(&p, [5, 6]).unwrap();
+        check(&mut w, &c);
+        assert!(w.tabs[0].external_notice_unseen());
+        assert_eq!(w.active, Some(id));
+        w.request_noticed_reload(w.tabs[0].external_notice_key(), &c);
+        wait(&mut w, &c);
+        assert_eq!(w.active, Some(id));
+        assert_eq!(w.tabs[0].cell(0), Cell::Data(5));
+        assert_eq!(w.history_summary().steps, 0);
     }
     #[test]
     fn external_recheck_during_edit_reload_and_alias() {

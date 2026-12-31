@@ -72,6 +72,9 @@ struct Block {
     anchor: Option<String>,
     cells: Vec<Range<usize>>,
     header: bool,
+    // The list marker stays in the searchable text but is displayed separately
+    // so wrapped continuation lines align with the item text.
+    marker_end: usize,
 }
 impl Block {
     fn push(&mut self, text: &str, style: Style) {
@@ -150,7 +153,11 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
                                 block.anchor = Some(format!("op-{anchor}"));
                             }
                         }
-                        Event::Start(Tag::Paragraph) => flush(&mut blocks, &mut block),
+                        Event::Start(Tag::Paragraph) => {
+                            if block.marker_end == 0 || block.text.len() > block.marker_end {
+                                flush(&mut blocks, &mut block);
+                            }
+                        }
                         Event::Start(Tag::Heading { .. }) => {
                             flush(&mut blocks, &mut block);
                             block.kind = Kind::Heading;
@@ -190,6 +197,7 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
                             } else {
                                 block.push("• ", style);
                             }
+                            block.marker_end = block.text.len();
                         }
                         Event::Start(Tag::Strong) => style.strong = true,
                         Event::Start(Tag::Emphasis) => style.emph = true,
@@ -525,8 +533,16 @@ impl Reader {
                 if run.style.code {
                     format.font_id = egui::TextStyle::Monospace.resolve(ui.style());
                 }
-                if run.style.strong || b.header {
-                    format.font_id.size += 1.;
+                if run.style.strong || b.header || matches!(b.kind, Kind::Heading) {
+                    // The bundled fonts are regular weight. A clearly visible,
+                    // contrasting underline provides emphasis in both scripts
+                    // without changing glyph widths or relying on another font.
+                    let emphasis = if ui.visuals().dark_mode {
+                        egui::Color32::from_rgb(112, 193, 255)
+                    } else {
+                        egui::Color32::from_rgb(27, 86, 147)
+                    };
+                    format.underline = egui::Stroke::new(1.5, emphasis);
                 }
                 format.italics = run.style.emph;
                 if let Some((n, _)) = hit {
@@ -624,6 +640,26 @@ impl Reader {
                     });
                 })
                 .response
+        } else if b.marker_end > 0 && b.marker_end < b.text.len() {
+            ui.horizontal_top(|ui| {
+                ui.add(
+                    egui::Label::new(self.text_job(ui, b, loc, 0..b.marker_end)).selectable(true),
+                );
+                let width = ui.available_width().max(1.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_max_width(width);
+                        ui.add(
+                            egui::Label::new(self.text_job(ui, b, loc, b.marker_end..b.text.len()))
+                                .selectable(true)
+                                .wrap(),
+                        );
+                    },
+                );
+            })
+            .response
         } else {
             let job = self.text_job(ui, b, loc, 0..b.text.len());
             ui.add(egui::Label::new(job).selectable(true).wrap())
@@ -719,6 +755,9 @@ impl Reader {
                                     chapter: c.id,
                                     block: index,
                                 };
+                                if index > 0 && matches!(b.kind, Kind::Heading) {
+                                    ui.add_space(8.);
+                                }
                                 let r = self.draw_block(ui, b, loc);
                                 if visible.is_none()
                                     && r.rect.bottom() >= ui.clip_rect().top()
@@ -732,7 +771,12 @@ impl Reader {
                                 if let Some(image) = b.image {
                                     textures.draw(ui, image, ui.available_width());
                                 }
-                                ui.add_space(5.);
+                                ui.add_space(match b.kind {
+                                    Kind::Heading => 8.,
+                                    Kind::Table => 1.,
+                                    _ if b.marker_end > 0 => 3.,
+                                    _ => 8.,
+                                });
                             }
                         }
                     });
@@ -752,7 +796,7 @@ fn manual_style(ui: &mut egui::Ui, size: u8) {
     for (kind, font) in &mut ui.style_mut().text_styles {
         font.size = f32::from(size)
             + if *kind == egui::TextStyle::Heading {
-                2.
+                4.
             } else {
                 0.
             };
@@ -1140,7 +1184,7 @@ impl App {
             Some("size")
         } else if self.transfer.is_some() {
             Some("transfer")
-        } else if self.ws.reload_prompt.is_some() {
+        } else if self.ws.reload_prompt.is_some() || self.external_prompt.is_some() {
             Some("reload")
         } else if self.ws.discard_prompt.is_some() {
             Some("unsaved-close")
@@ -1432,7 +1476,8 @@ impl App {
                             ui.scope(|ui| {
                                 manual_style(ui, size);
                                 ui.heading(&chapter.title);
-                                ui.add(egui::Label::new(&block.text).wrap().selectable(true));
+                                let loc = topic_location(lang, topic);
+                                front.reader.draw_block(ui, block, loc);
                             });
                         }
                         if ui
@@ -1699,6 +1744,101 @@ mod tests {
                 );
             });
             job.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn help_manual_emphasis_and_wrapped_steps_keep_search_and_font_size() {
+        for (lang, size, dark, phrase, button) in [
+            (Lang::Zh, 16, false, "按套用", "套用"),
+            (Lang::En, 20, true, "Choose Apply", "Apply"),
+        ] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            let chapter = chapters(lang).iter().find(|c| c.id == "settings").unwrap();
+            let (index, block) = chapter
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.marker_end > 0 && b.text.contains(phrase))
+                .unwrap();
+            assert_eq!(&block.text[..block.marker_end], "3. ");
+            let loc = Location {
+                chapter: chapter.id,
+                block: index,
+            };
+            let mut reader = Reader {
+                query: phrase.into(),
+                ..Default::default()
+            };
+            reader.find(lang, true);
+            assert!(reader.matches.iter().any(|h| h.location == loc));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680., 440.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    manual_style(ui, size);
+                    ui.set_width(210.);
+                    ui.set_max_width(210.);
+                    let job = reader.text_job(ui, block, loc, block.marker_end..block.text.len());
+                    assert!(
+                        job.sections
+                            .iter()
+                            .all(|s| s.format.font_id.size == f32::from(size))
+                    );
+                    if dark {
+                        assert!(
+                            job.sections
+                                .iter()
+                                .all(|s| s.format.color == egui::Color32::WHITE)
+                        );
+                    }
+                    let mut emphasized = false;
+                    let mut normal_search = false;
+                    for section in &job.sections {
+                        let text = &job.text[section.byte_range.start.0..section.byte_range.end.0];
+                        if text == button {
+                            emphasized |= section.format.underline.width >= 1.
+                                && section.format.background != egui::Color32::TRANSPARENT;
+                        } else if section.format.underline.width == 0. {
+                            normal_search |=
+                                section.format.background != egui::Color32::TRANSPARENT;
+                        }
+                    }
+                    assert!(
+                        emphasized && normal_search,
+                        "highlight spans regular and emphasized runs"
+                    );
+                    let response = reader.draw_block(ui, block, loc);
+                    assert!(response.rect.width() <= 211.);
+                },
+            );
+            out.textures_delta.clear();
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text(), t.pos, t.galley.rows.len())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let (_, marker, _) = texts.iter().find(|(text, _, _)| *text == "3. ").unwrap();
+            let (_, body, rows) = texts
+                .iter()
+                .find(|(text, _, _)| text.contains(phrase))
+                .unwrap();
+            assert!(body.x > marker.x);
+            assert!(*rows > 1, "long item wraps under its own text");
         }
     }
 

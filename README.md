@@ -104,7 +104,7 @@ python scripts/release_package.py --verify
 ```
 
 Build output is staged in `dist/windows-x64/`. The resulting package `release/bineditor-tool-<version>-windows-x64.zip` and adjacent `checksums.txt` provide the installer-free ZIP and its SHA-256.
-Extract outside the project and open `bineditor-tool-<version>/BinEditor Tool.exe`. Keep LICENSE, THIRD_PARTY_NOTICES.txt and licenses/ beside it. No development tools are needed for use.
+Extract outside the project and open `bineditor-tool-<version>/BinEditor Tool.exe`. Keep LICENSE, THIRD_PARTY_NOTICES.txt and licenses/ beside it. No development tools are needed for use. The Windows x64 Microsoft Visual C++ runtime is required; use the supported system runtime if it is missing. The Release executable uses the Windows GUI subsystem; Debug retains the console for diagnostics.
 Personal settings are the default; add an empty `portable.flag` next to the EXE to use portable mode. Move existing build/package output before another build. Ordinary CI does not establish native Windows desktop acceptance.
 
 ## Development

@@ -260,17 +260,31 @@ impl Workspace {
                         return true;
                     }
                     Some(disk::Problem::Declined(
-                        disk::Reason::External | disk::Reason::Recreate,
+                        reason @ (disk::Reason::External | disk::Reason::Recreate),
                     )) => {
                         t.check = 0;
                         t.external_epoch = operation_id();
-                        t.external = if let Some(s) = external {
+                        let next = if let Some(s) = external {
                             external::Status::Changed(s)
                         } else if r.previous.is_none() {
                             external::Status::Missing
                         } else {
                             external::Status::Unknown(msg!("請重查", "Recheck"))
                         };
+                        t.observe_external_notice(&next, t.external_epoch);
+                        // The explicit save-conflict question already showed
+                        // this identifiable observation. Do not immediately
+                        // repeat it on Back. An unidentifiable or intervening
+                        // observation has not been presented and stays new.
+                        let shown = matches!(
+                            (&next, reason),
+                            (external::Status::Changed(_), disk::Reason::External)
+                                | (external::Status::Missing, disk::Reason::Recreate)
+                        );
+                        t.external = next;
+                        if shown {
+                            t.acknowledge_external_notice();
+                        }
                         if route == Some(Route::Copy) {
                             self.output.saves.follow = Some((k, Route::Copy));
                             return true;
@@ -355,6 +369,8 @@ impl Workspace {
             t.check = 0;
             t.external = Default::default();
             t.external_epoch = operation_id();
+            t.external_notice_epoch = t.external_epoch;
+            t.external_notice_seen = false;
             t.search.edited();
             t.refresh();
         }

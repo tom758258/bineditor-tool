@@ -105,6 +105,13 @@ fn save_frames_external_backup_and_recreate() {
     h.click("Back");
     settle_save(&mut h);
     assert!(!p.exists());
+    h.frame(vec![]);
+    assert!(
+        h.app.external_prompt.is_none(),
+        "the missing-file save conflict was already presented"
+    );
+    assert_eq!(h.tab().cell(0), Cell::Data(8));
+    assert_eq!(std::fs::read(&bak).unwrap(), [1, 2]);
     h.click("Save");
     wait_reload_button(&mut h, "Recreate…");
     h.click("Recreate…");
@@ -144,6 +151,32 @@ fn save_frames_background_target_and_reload() {
     assert!(h.app.ws.reload_prompt.is_some());
     h.click("Back");
     assert!(h.tab().modified());
+    h.frame(vec![]);
+    assert!(
+        h.app.external_prompt.is_none(),
+        "the explicit reload decision already acknowledged this observation"
+    );
+    assert_eq!(h.tab().cell(0), Cell::Data(9));
+    assert_eq!(h.tab().cell(1), Cell::Data(6));
+    assert_eq!(std::fs::read(&p).unwrap(), [7, 8, 9]);
+    // The existing confirmation has equivalent safety for Escape and X.
+    // Re-entry via the lower status must not regenerate the automatic prompt.
+    for close_with_escape in [true, false] {
+        h.click("Reload");
+        assert!(h.app.ws.reload_prompt.is_some());
+        if close_with_escape {
+            h.key(Key::Escape, Modifiers::NONE, None);
+        } else {
+            let close = find_texts(&h.frame(vec![]), "×").last().copied().unwrap();
+            status_click(&mut h, close);
+        }
+        h.frame(vec![]);
+        assert!(h.app.ws.reload_prompt.is_none());
+        assert!(h.app.external_prompt.is_none());
+        assert!(h.tab().modified());
+        assert_eq!(h.tab().cell(1), Cell::Data(6));
+        assert_eq!(std::fs::read(&p).unwrap(), [7, 8, 9]);
+    }
     h.click("Save");
     wait_reload_button(&mut h, "Reload original");
     h.click("Reload original");
@@ -661,4 +694,109 @@ fn save_frames_mapping_enter_keeps_invalid_input_and_previews_once() {
         }
         assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), data);
     }
+}
+
+#[test]
+fn save_frames_readable_summary_and_safe_return() {
+    let mut h = EditUi::new();
+    let original: Vec<u8> = (0..1874).map(|i| (i % 251) as u8).collect();
+    h.open("sample.bin", &original, false);
+    let folder = h
+        .temp
+        .0
+        .join("測試 目錄")
+        .join("long path with spaces".repeat(4));
+    std::fs::create_dir_all(&folder).unwrap();
+    let destination = folder.join("sample-copy.otp");
+    for (filename, confirm) in [
+        ("sample.bin", false),
+        ("sample-copy.otp", false),
+        ("sample-copy.otp", true),
+    ] {
+        save_copy(&mut h);
+        h.app.export.choose(folder.clone());
+        h.app.export.filename(filename);
+        h.click("Preview save");
+        wait_reload_button(&mut h, "Confirm save");
+        let preview = h.frame(vec![]);
+        for name in [
+            "Source file: sample.bin",
+            &format!("Save as: {filename}"),
+            "Output format and size: BIN · 1874 Bytes",
+            "Original backup: Not applicable; Save As leaves the original untouched",
+            "Keep position, undo and redo",
+        ] {
+            assert!(find_text(&preview, name).is_some(), "missing {name}");
+        }
+        fn has_hex_details(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text().contains("03/05") || t.galley.text().contains("Gap byte")
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(has_hex_details),
+                _ => false,
+            }
+        }
+        assert!(!preview.shapes.iter().any(|s| has_hex_details(&s.shape)));
+        assert!(find_text(&preview, &format!("Folder: {}", source_text(&folder))).is_some());
+        assert!(find_text(&preview, &format!("Folder: {}", source_text(&h.temp.0))).is_some());
+        assert!(find_text(&preview, "Details").is_some());
+        h.click("Details");
+        assert!(!folder.join(filename).exists());
+        let expanded = h.frame(vec![]);
+        assert!(find_text(&expanded, "Effective range: 0x0–0x751 (1874 B)").is_some());
+        h.click("Details");
+        h.screen = egui::vec2(680., 440.);
+        let narrow = h.frame(vec![]);
+        for name in ["Confirm save", "Back", "×"] {
+            let point = find_text(&narrow, name).expect(name);
+            assert!(egui::Rect::from_min_size(Pos2::ZERO, h.screen).contains(point));
+        }
+        h.click(if confirm { "Confirm save" } else { "Back" });
+        if !confirm {
+            assert!(!folder.join(filename).exists());
+            h.screen = egui::vec2(1000., 700.);
+        }
+    }
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(&destination).unwrap(), original);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("sample.bin")).unwrap(),
+        original
+    );
+    assert_eq!(h.tab().path.as_deref(), Some(destination.as_path()));
+}
+
+#[test]
+fn save_frames_sparse_conversion_summary_shows_nonzero_effects() {
+    let mut h = EditUi::new();
+    // data at 0 and 2, execution-start address, end-of-file.
+    let data = b":0100000011EE\n:0100020033CA\n:0400000500000001F6\n:00000001FF\n";
+    h.open("sparse-preview.hex", data, false);
+    save_copy(&mut h);
+    h.click("BIN");
+    h.app.export.filename("filled.bin");
+    h.app.export.mapping("", "FF");
+    h.click("Preview save");
+    wait_reload_button(&mut h, "Confirm save");
+    let preview = h.frame(vec![]);
+    for name in [
+        "Output format and size: BIN · 3 Bytes",
+        "Convert format: Intel HEX → BIN",
+        "Fill 1 gap Bytes with FF",
+        "Omit 1 execution-start address records (03/05)",
+        "Clear this tab’s undo and redo and return to start",
+    ] {
+        assert!(find_text(&preview, name).is_some(), "missing {name}");
+    }
+    h.click("Confirm save");
+    settle_save(&mut h);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("filled.bin")).unwrap(),
+        [0x11, 0xFF, 0x33]
+    );
+    assert_eq!(
+        std::fs::read(h.temp.0.join("sparse-preview.hex")).unwrap(),
+        data
+    );
 }

@@ -19,7 +19,7 @@ def synthetic_ico():
     return bytes(header) + pixels * 15
 
 
-def synthetic_pe(ico, version=(0, 1, 0), machine=0x8664):
+def synthetic_pe(ico, version=(0, 1, 0), machine=0x8664, subsystem=2):
     # Valid shape of the Windows resource tree, using deliberately non-image fixture bytes.
     entries = release.icon_entries(ico)
     group = struct.pack("<HHH", 0, 1, len(entries))
@@ -71,6 +71,7 @@ def synthetic_pe(ico, version=(0, 1, 0), machine=0x8664):
     struct.pack_into("<HHIIIHH", data, 0x84, machine, 1, 0, 0, 0, 0xf0, 2)
     optional = 0x98
     struct.pack_into("<H", data, optional, 0x20b)
+    struct.pack_into("<H", data, optional+68, subsystem)
     struct.pack_into("<I", data, optional+108, 16)
     struct.pack_into("<II", data, optional+128, 0x1000, len(rsrc))
     section = optional+0xf0
@@ -119,6 +120,10 @@ class ReleaseTests(unittest.TestCase):
                      b"MZ"]:
             with self.subTest(data=data[:2]), self.assertRaises(ValueError):
                 release.validate_exe(data, "0.1.0", self.ico)
+
+    def test_console_executable_refused(self):
+        with self.assertRaisesRegex(ValueError, "GUI subsystem"):
+            release.validate_exe(synthetic_pe(self.ico, subsystem=3), "0.1.0", self.ico)
 
     def test_missing_license_and_extra_settings_refused(self):
         path = self.root / "licenses" / release.LICENSE_FILES[0]

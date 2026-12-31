@@ -78,6 +78,7 @@ def pe_resources(data):
     optional = pe + 24
     require(optional_size >= 136 and unpack(data, "<H", optional) == (0x20B,),
             "Expected PE32+ executable")
+    require(unpack(data, "<H", optional + 68) == (2,), "Expected Windows GUI subsystem (Release executable)")
     require(unpack(data, "<I", optional + 108)[0] >= 3, "Missing PE resource directory")
     resource_rva, resource_size = unpack(data, "<II", optional + 112 + 2 * 8)
     require(resource_rva and resource_size, "Missing PE resources")

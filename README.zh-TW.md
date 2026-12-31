@@ -92,7 +92,7 @@ python scripts/release_package.py --verify
 ```
 
 建置產物位於 `dist/windows-x64/`；封裝後的 `release/bineditor-tool-<版本>-windows-x64.zip` 及同層 `checksums.txt` 分別是免安裝包與 SHA-256。
-解壓至專案外，開啟 `bineditor-tool-<版本>/BinEditor Tool.exe`。保留同層 LICENSE、第三方聲明與 licenses/。使用者不需要開發套件。
+解壓至專案外，開啟 `bineditor-tool-<版本>/BinEditor Tool.exe`。保留同層 LICENSE、第三方聲明與 licenses/。使用者不需要開發套件，但需有 Windows x64 Microsoft Visual C++ 執行階段；缺少時請安裝系統支援的執行階段。正式版不會額外開啟命令列，Debug 保留主控台診斷。
 個人模式為預設；需要可攜模式時，在 EXE 旁自行添加空白 `portable.flag`。請先保留既有建置／封裝輸出，再執行下一次建置。日常 CI 成功不代表 Windows 原生桌面已驗收。
 
 ## 開發

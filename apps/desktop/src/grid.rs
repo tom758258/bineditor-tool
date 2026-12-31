@@ -69,6 +69,8 @@ pub(crate) struct GridState {
     pointer_held: bool,
     pointer_blocked: bool,
     wheel_owner: bool,
+    horizontal_grab: Option<f32>,
+    horizontal_held: bool,
     last_scroll: f64,
     drag_col: u64,
     pub hover: Option<u64>,
@@ -82,6 +84,8 @@ impl GridState {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.wheel_owner = false;
+        self.horizontal_grab = None;
+        self.horizontal_held = false;
         self.pointer_blocked |= self.pointer_held;
         self.hover = None;
         self.context_byte = None;
@@ -132,24 +136,19 @@ impl Layout {
             self.hex_width()
         }
     }
+    fn horizontal_limit(self) -> f32 {
+        horizontal_overflow(self.data_width(), self.rect.width() - self.left)
+    }
     fn needs_horizontal_scroll(self) -> bool {
-        self.data_width() > self.rect.width() - self.left
+        self.horizontal_limit() > 0.
     }
     fn footer_height(self, ui: &egui::Ui) -> f32 {
-        if self.needs_horizontal_scroll() {
-            // The slider hides its value field. Its actual thickness is
-            // max(Body row height, interact_size.y), followed by the layout's
-            // vertical item spacing; unlike a button, it has no padding.
-            (ui.spacing()
-                .interact_size
-                .y
-                .max(ui.text_style_height(&egui::TextStyle::Body))
-                + ui.spacing().item_spacing.y)
-                .ceil()
-                .max(28.)
-        } else {
-            28.
-        }
+        ui.spacing().item_spacing.y
+            + if self.needs_horizontal_scroll() {
+                HORIZONTAL_BAR_HEIGHT
+            } else {
+                0.
+            }
     }
     fn row_y(self, row: u64) -> f32 {
         self.rect.top() + self.header + row as f32 * self.row
@@ -219,6 +218,128 @@ pub(crate) fn data_text(visuals: &egui::Visuals) -> Color32 {
         visuals.text_color()
     }
 }
+/// Discard only roundoff from stretching the columns to the available width.
+/// Even a subpixel real overflow can be reached on the horizontal bar.
+pub(crate) fn horizontal_overflow(content: f32, visible: f32) -> f32 {
+    let overflow = content - visible.max(1.);
+    if overflow > content.abs().max(visible.abs()) * f32::EPSILON * 4. {
+        overflow
+    } else {
+        0.
+    }
+}
+
+pub(crate) const HORIZONTAL_BAR_HEIGHT: f32 = 14.;
+
+fn horizontal_thumb(bar: Rect, visible: f32, limit: f32, offset: f32) -> Rect {
+    let width = (bar.width() * visible.max(1.) / (visible.max(1.) + limit))
+        .max(20.)
+        .min(bar.width());
+    let x = bar.left() + (bar.width() - width) * (offset / limit);
+    Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(width, bar.height()))
+}
+
+/// Both grids use their real data viewport width for the thumb proportion.
+/// The comparison draws one track for the two synchronized panes.
+pub(crate) fn horizontal_bar(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    id: Id,
+    (width, left, visible, limit): (f32, f32, f32, f32),
+    offset: f32,
+    interactive: bool,
+    grab: &mut Option<f32>,
+) -> (Response, f32) {
+    let (area, _) = ui.allocate_exact_size(Vec2::new(width, HORIZONTAL_BAR_HEIGHT), Sense::hover());
+    let track = Rect::from_min_max(
+        Pos2::new((area.left() + left).min(area.right()), area.top()),
+        area.right_bottom(),
+    );
+    let r = ui.interact(track, id, Sense::click_and_drag());
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            id,
+            egui::EventFilter {
+                horizontal_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+    let thumb = horizontal_thumb(track, visible, limit, offset);
+    let travel = track.width() - thumb.width();
+    let mut value = offset;
+    if interactive && r.enabled() {
+        if r.drag_started_by(egui::PointerButton::Primary) && travel > 0. {
+            let origin = ui.input(|i| i.pointer.press_origin());
+            *grab = origin.map(|p| {
+                if thumb.contains(p) {
+                    p.x - thumb.left()
+                } else {
+                    thumb.width() / 2.
+                }
+            });
+            r.request_focus();
+        }
+        if (r.dragged_by(egui::PointerButton::Primary)
+            || r.drag_stopped_by(egui::PointerButton::Primary))
+            && travel > 0.
+            && let (Some(g), Some(p)) = (*grab, r.interact_pointer_pos())
+        {
+            value = ((p.x - track.left() - g) / travel).clamp(0., 1.) * limit;
+        } else if r.clicked_by(egui::PointerButton::Primary)
+            && let Some(p) = r.interact_pointer_pos()
+        {
+            r.request_focus();
+            if p.x < thumb.left() {
+                value -= visible;
+            } else if p.x > thumb.right() {
+                value += visible;
+            }
+        }
+        if r.has_focus() {
+            ui.input_mut(|i| {
+                let step = 16.;
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                    value -= step;
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                    value += step;
+                }
+            });
+        }
+    }
+    if !interactive || !r.dragged_by(egui::PointerButton::Primary) {
+        *grab = None;
+    }
+    value = value.clamp(0., limit);
+    let name = lang.text("水平捲動條", "Horizontal scrollbar");
+    let r = r.on_hover_text(name);
+    (r, value)
+}
+
+pub(crate) fn paint_horizontal_bar(
+    ui: &egui::Ui,
+    lang: Lang,
+    r: &Response,
+    visible: f32,
+    limit: f32,
+    offset: f32,
+    interactive: bool,
+) {
+    let track = r.rect;
+    ui.painter()
+        .rect_filled(track, 3., ui.visuals().faint_bg_color);
+    let color = if interactive && (r.hovered() || r.dragged() || r.has_focus()) {
+        ui.visuals().widgets.hovered.fg_stroke.color
+    } else {
+        ui.visuals().widgets.inactive.fg_stroke.color
+    };
+    ui.painter()
+        .rect_filled(horizontal_thumb(track, visible, limit, offset), 3., color);
+    let name = lang.text("水平捲動條", "Horizontal scrollbar");
+    r.widget_info(|| egui::WidgetInfo::slider(interactive, f64::from(offset), name));
+}
+
 pub(crate) fn grid_id() -> Id {
     Id::unique("binary-data-grid")
 }
@@ -396,7 +517,7 @@ pub(crate) fn draw(
     };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, grid_height), Sense::hover());
     layout.rect = rect;
-    let max_x = (layout.data_width() - (width - left)).max(0.0);
+    let max_x = layout.horizontal_limit();
     tab.position.horizontal = tab.position.horizontal.clamp(0.0, max_x);
     if std::mem::take(&mut tab.position.reveal_column)
         && let Some(selection) = tab.position.selection
@@ -420,6 +541,75 @@ pub(crate) fn draw(
         }
     }
     tab.layout_adjusted();
+    let any_down = ui.input(|i| i.pointer.any_down());
+    let geometry = (rect, tab.id, cols, cell, row, header, below);
+    if state.pointer_held && state.previous_geometry.is_some_and(|g| g != geometry) {
+        state.pointer_blocked = true;
+        state.dragging = false;
+        state.secondary = None;
+    }
+    state.previous_geometry = Some(geometry);
+    state.pointer_held = any_down;
+    let pointer_blocked = state.pointer_blocked;
+    if !any_down {
+        state.pointer_blocked = false;
+    }
+    // Process the scrollbar before hit testing and painting. A held bar
+    // gesture owns the pointer until release, including across the data area.
+    let focused = ui.input(|i| i.focused);
+    let mut bar_gesture = state.horizontal_held;
+    if max_x > 0. {
+        let (bar, value) = horizontal_bar(
+            ui,
+            lang,
+            grid_id().with("horizontal-scroll"),
+            (width, left, (width - left).max(1.), max_x),
+            tab.position.horizontal,
+            interactive && focused && !pointer_blocked,
+            &mut state.horizontal_grab,
+        );
+        let start = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        let starts_on_bar = start.is_some_and(|pos| {
+            bar.enabled()
+                && bar.interact_rect.contains(pos)
+                && ui.clip_rect().contains(pos)
+                && ui.ctx().layer_id_at(pos) == Some(bar.layer_id)
+        });
+        bar_gesture |= starts_on_bar;
+        state.horizontal_held = bar_gesture && ui.input(|i| i.pointer.primary_down());
+        let keyboard = !ui
+            .input(|i| i.pointer.any_pressed() || i.pointer.any_released() || i.pointer.any_down())
+            && bar.has_focus();
+        if (bar_gesture || keyboard) && value != tab.position.horizontal {
+            tab.position.horizontal = value;
+            // Manual scrolling retires stale search positioning results;
+            // only resizing/automatic reveal above adopts a layout change.
+            tab.observe_position();
+            ui.ctx().request_repaint();
+        }
+        paint_horizontal_bar(
+            ui,
+            lang,
+            &bar,
+            (width - left).max(1.),
+            max_x,
+            tab.position.horizontal,
+            interactive && focused && !pointer_blocked,
+        );
+    } else {
+        state.horizontal_grab = None;
+        state.horizontal_held = false;
+    }
     layout.offset = tab.position.horizontal;
     state.context_anchor = None;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
@@ -439,21 +629,7 @@ pub(crate) fn draw(
         )
     });
     let pointer = ui.input(|i| i.pointer.interact_pos());
-    let focused = ui.input(|i| i.focused);
     let down = ui.input(|i| i.pointer.primary_down());
-    let any_down = ui.input(|i| i.pointer.any_down());
-    let geometry = (rect, tab.id, cols, cell, row, header, below);
-    if state.pointer_held && state.previous_geometry.is_some_and(|g| g != geometry) {
-        state.pointer_blocked = true;
-        state.dragging = false;
-        state.secondary = None;
-    }
-    state.previous_geometry = Some(geometry);
-    state.pointer_held = any_down;
-    let pointer_blocked = state.pointer_blocked;
-    if !any_down {
-        state.pointer_blocked = false;
-    }
     // A held selection may outlive a committed shrinking edit. In an empty
     // document there is no Byte to extend to, even during edge auto-scroll.
     if !focused || !interactive || tab.position.bounds.is_empty() {
@@ -465,7 +641,7 @@ pub(crate) fn draw(
         &mut state.wheel_owner,
         interactive && focused && response.hovered() && !state.dragging,
     );
-    if interactive && focused && !pointer_blocked {
+    if interactive && focused && !pointer_blocked && !bar_gesture {
         if wheel {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.01 {
@@ -986,14 +1162,6 @@ pub(crate) fn draw(
         ],
         border,
     );
-    if max_x > 0.0 {
-        ui.add_enabled(
-            interactive,
-            egui::Slider::new(&mut tab.position.horizontal, 0.0..=max_x)
-                .show_value(false)
-                .text(lang.text("水平", "Horizontal")),
-        );
-    }
     if previous != (tab.position.selection, tab.position.top, state.hover) {
         ui.ctx().request_repaint();
     }
@@ -1022,6 +1190,257 @@ pub(crate) fn paint_bookmark(painter: &egui::Painter, rect: Rect, dark: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn horizontal_overflow_ignores_roundoff_and_preserves_real_tail() {
+        assert_eq!(horizontal_overflow(640., 640.), 0.);
+        assert_eq!(horizontal_overflow(640.00006, 640.), 0.);
+        assert_eq!(horizontal_overflow(640.25, 640.), 0.25);
+        let bar = Rect::from_min_size(Pos2::ZERO, Vec2::new(300., HORIZONTAL_BAR_HEIGHT));
+        let first = horizontal_thumb(bar, 100., 200., 0.);
+        let last = horizontal_thumb(bar, 100., 200., 200.);
+        assert_eq!(first.width(), 100.);
+        assert_eq!(first.left(), bar.left());
+        assert_eq!(last.right(), bar.right());
+    }
+
+    #[test]
+    fn horizontal_scrollbar_real_pointer_pages_and_drags_both_ends() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let ctx = egui::Context::default();
+        let mut grab = None;
+        let mut position = 0.;
+        let mut tick = 0.;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |events, position: &mut f32, interactive| {
+            tick += 0.1;
+            let mut rect = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(680., 440.))),
+                    time: Some(tick),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let (r, value) = horizontal_bar(
+                        ui,
+                        Lang::En,
+                        Id::unique("bar"),
+                        (480., 80., 100., 300.),
+                        *position,
+                        interactive,
+                        &mut grab,
+                    );
+                    *position = value;
+                    paint_horizontal_bar(ui, Lang::En, &r, 100., 300., *position, interactive);
+                    rect = r.rect;
+                },
+            );
+            output.textures_delta.clear();
+            rect
+        };
+        let rect = frame(vec![], &mut position, true);
+        frame(vec![], &mut position, true);
+        let far = Pos2::new(rect.right() - 2., rect.center().y);
+        // Track click pages by one real viewport; it does not jump directly
+        // to the clicked proportional fraction.
+        frame(
+            vec![Event::PointerMoved(far), button(far, true)],
+            &mut position,
+            true,
+        );
+        frame(vec![button(far, false)], &mut position, true);
+        assert_eq!(position, 100.);
+        let thumb = horizontal_thumb(rect, 100., 300., position);
+        let p = thumb.center();
+        frame(
+            vec![Event::PointerMoved(p), button(p, true)],
+            &mut position,
+            true,
+        );
+        frame(vec![Event::PointerMoved(far)], &mut position, true);
+        frame(vec![button(far, false)], &mut position, true);
+        assert_eq!(position, 300.);
+        let last = horizontal_thumb(rect, 100., 300., position).center();
+        let near = Pos2::new(rect.left() + 2., rect.center().y);
+        frame(
+            vec![Event::PointerMoved(last), button(last, true)],
+            &mut position,
+            true,
+        );
+        frame(vec![Event::PointerMoved(near)], &mut position, true);
+        frame(vec![button(near, false)], &mut position, true);
+        assert_eq!(position, 0.);
+        frame(
+            vec![Event::PointerMoved(far), button(far, true)],
+            &mut position,
+            false,
+        );
+        frame(vec![button(far, false)], &mut position, false);
+        assert_eq!(position, 0.);
+    }
+
+    #[test]
+    fn horizontal_scrollbar_ordinary_grid_reaches_last_byte_and_reclaims_width() {
+        use crate::workspace::{OpenRequest, Workspace};
+        use bineditor_tool_core::{AddressUnit, OpenOptions};
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let temp = crate::workspace::tests::Temp::new();
+        let path = temp.0.join("scroll.bin");
+        std::fs::write(&path, (0..64u8).collect::<Vec<_>>()).unwrap();
+        let ctx = egui::Context::default();
+        crate::app::configure_fonts(&ctx);
+        let mut ws = Workspace::default();
+        ws.launch_open(OpenRequest::new(path, OpenOptions::default()), &ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ws.opening() {
+            ws.poll(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let tab = ws.active_tab_mut().unwrap();
+        tab.position.unit = AddressUnit::TwoBytes;
+        let options = GridOptions {
+            row_bytes: 32,
+            data_size: 20,
+            spacing: 2,
+            ..Default::default()
+        };
+        let mut state = GridState::default();
+        let mut tick = 0.;
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let mut frame = |size, events, tab: &mut Tab, state: &mut GridState| {
+            tick += 0.1;
+            let mut geometry = None;
+            let mut bar = Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                    focused: true,
+                    time: Some(tick),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut l = measure(ui, tab, &options, ui.available_width(), true).0;
+                    if l.below && ui.available_height() < l.header + l.row + l.footer_height(ui) {
+                        l = measure(ui, tab, &options, ui.available_width(), false).0;
+                    }
+                    let (r, _) = draw(Lang::En, ui, tab, state, &options, (true, false), None);
+                    l.rect = r.rect;
+                    l.offset = tab.position.horizontal;
+                    if l.needs_horizontal_scroll() {
+                        let top = r.rect.bottom() + ui.spacing().item_spacing.y;
+                        bar = Rect::from_min_max(
+                            Pos2::new(r.rect.left() + l.left, top),
+                            Pos2::new(r.rect.right(), top + HORIZONTAL_BAR_HEIGHT),
+                        );
+                    }
+                    geometry = Some(l);
+                },
+            );
+            output.textures_delta.clear();
+            (geometry.unwrap(), bar)
+        };
+        let narrow = Vec2::new(680., 440.);
+        let (l, bar) = frame(narrow, vec![], tab, &mut state);
+        assert!(l.horizontal_limit() > 0.);
+        assert!(l.row > 0.);
+        // Pick the same Byte in each band without moving the viewport.
+        let hex = Pos2::new(l.hex_x(3) + l.cell / 2., l.row_y(0) + l.line / 2.);
+        let ascii = Pos2::new(
+            l.ascii_x(3) + l.ascii_cell / 2.,
+            l.row_y(0) + l.line * if l.below { 1.5 } else { 0.5 },
+        );
+        for (point, expected_hex) in [(hex, true), (ascii, false)] {
+            frame(
+                narrow,
+                vec![Event::PointerMoved(point), button(point, true)],
+                tab,
+                &mut state,
+            );
+            frame(narrow, vec![button(point, false)], tab, &mut state);
+            assert_eq!(tab.position.selection.unwrap().cursor, 3);
+            assert_eq!(tab.hex_input, expected_hex);
+            // Do not classify selecting two bands as a native double-click.
+            for _ in 0..6 {
+                frame(narrow, vec![], tab, &mut state);
+            }
+        }
+        let before = tab.position.selection;
+        let p = Pos2::new(bar.right() - 2., bar.center().y);
+        for _ in 0..5 {
+            frame(
+                narrow,
+                vec![Event::PointerMoved(p), button(p, true)],
+                tab,
+                &mut state,
+            );
+            frame(narrow, vec![button(p, false)], tab, &mut state);
+            for _ in 0..5 {
+                frame(narrow, vec![], tab, &mut state);
+            }
+        }
+        let (l, bar) = frame(narrow, vec![], tab, &mut state);
+        assert_eq!(tab.position.horizontal, l.horizontal_limit());
+        assert_eq!(tab.position.selection, before);
+        let right = Pos2::new(l.hex_x(31) + l.cell / 2., l.row_y(0) + l.line / 2.);
+        assert!(l.rect.contains(right));
+        // A gesture starting on the track may end inside the data grid,
+        // but must not move the Byte selection.
+        let grip =
+            horizontal_thumb(bar, l.rect.width() - l.left, l.horizontal_limit(), l.offset).center();
+        frame(
+            narrow,
+            vec![Event::PointerMoved(grip), button(grip, true)],
+            tab,
+            &mut state,
+        );
+        frame(
+            narrow,
+            vec![Event::PointerMoved(right), button(right, false)],
+            tab,
+            &mut state,
+        );
+        assert_eq!(tab.position.selection, before);
+        for _ in 0..5 {
+            frame(
+                narrow,
+                vec![Event::PointerMoved(p), button(p, true)],
+                tab,
+                &mut state,
+            );
+            frame(narrow, vec![button(p, false)], tab, &mut state);
+            for _ in 0..5 {
+                frame(narrow, vec![], tab, &mut state);
+            }
+        }
+        let (l, _) = frame(narrow, vec![], tab, &mut state);
+        let right = Pos2::new(l.hex_x(31) + l.cell / 2., l.row_y(0) + l.line / 2.);
+        frame(
+            narrow,
+            vec![Event::PointerMoved(right), button(right, true)],
+            tab,
+            &mut state,
+        );
+        frame(narrow, vec![button(right, false)], tab, &mut state);
+        assert_eq!(tab.position.selection.unwrap().cursor, 31);
+        let (l, _) = frame(Vec2::new(2400., 600.), vec![], tab, &mut state);
+        assert!(!l.needs_horizontal_scroll());
+        assert_eq!(tab.position.horizontal, 0.);
+    }
+
     fn wide_cell(rect: Rect, char_width: f32, unit: u64) -> (f32, f32) {
         let hex = 2. * char_width + 6.;
         let ascii = char_width + 3.;
