@@ -73,7 +73,13 @@ fn save_frames_copy_protected_and_original() {
 #[test]
 fn save_frames_external_backup_and_recreate() {
     let mut h = EditUi::new();
-    h.open("disk.bin", &[1, 2], false);
+    let id = h.open("disk.bin", &[1, 2], false);
+    // Opening also issues a visible-source check, which is independent of
+    // the main work queue. Settle it before beginning the deliberate write
+    // race, rather than relying on the platform's worker scheduling.
+    phase3b_wait(&mut h, |h| !h.tab().external_notice_checking());
+    let original_observation = h.tab().external_notice_key();
+    let original_history = h.app.ws.history_summary();
     let p = h.temp.0.join("disk.bin");
     let bak = h.temp.0.join("disk.bin.bak");
     std::fs::write(&p, [3, 4]).unwrap();
@@ -84,6 +90,33 @@ fn save_frames_external_backup_and_recreate() {
     h.click("Confirm this version");
     settle_save(&mut h);
     assert_eq!(std::fs::read(&p).unwrap(), [5, 6, 7]);
+    assert!(!bak.exists(), "rejected stale consent must not create a backup");
+    assert_eq!(h.tab().cell(0), Cell::Data(1));
+    assert_eq!(h.tab().cell(1), Cell::Data(2));
+    assert_eq!(h.app.ws.history_summary(), original_history);
+
+    // The source version changed after it was presented for confirmation.
+    // Observe that new version explicitly; it is not an already answered
+    // save conflict and is entitled to its own central notification.
+    h.app.ws.recheck(id, &h.ctx);
+    phase3b_wait(&mut h, |h| !h.tab().external_notice_checking());
+    wait_reload_button(&mut h, "Keep current content");
+    assert!(h.app.external_prompt.is_some());
+    let observed = h.tab().external_notice_key();
+    assert_ne!(observed, original_observation);
+    h.click("Keep current content");
+    assert!(h.app.external_prompt.is_none());
+    assert_eq!(h.tab().cell(0), Cell::Data(1));
+    assert_eq!(h.tab().cell(1), Cell::Data(2));
+    assert_eq!(h.app.ws.history_summary(), original_history);
+    assert_eq!(std::fs::read(&p).unwrap(), [5, 6, 7]);
+
+    // The same observation must not steal the File menu on the retry.
+    h.app.ws.recheck(id, &h.ctx);
+    phase3b_wait(&mut h, |h| !h.tab().external_notice_checking());
+    h.frame(vec![]);
+    assert_eq!(h.tab().external_notice_key(), observed);
+    assert!(h.app.external_prompt.is_none());
     save_options(&mut h);
     wait_reload_button(&mut h, "Overwrite anyway…");
     h.click("Overwrite anyway…");

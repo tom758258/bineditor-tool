@@ -366,7 +366,12 @@ impl App {
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 230.).max(48.))
                         .show(ui, |ui| {
-                            path_summary(ui, l, l.text("目的檔案", "Destination file"), &q.path);
+                            let file_label = if q.reason == Reason::ResidentSnapshot {
+                                l.text("來源檔案", "Source file")
+                            } else {
+                                l.text("目的檔案", "Destination file")
+                            };
+                            path_summary(ui, l, file_label, &q.path);
                             if let Some(v) = &q.version {
                                 ui.label(format!(
                                     "{} B · {:?} · {:02x?}",

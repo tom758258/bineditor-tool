@@ -11936,6 +11936,130 @@ let mono=FontId::monospace(14.0);
         assert_eq!(h.app.ws.active, Some(b));
         eprintln!("comparison reentry B replaced, refocus A deleted");
     }
+    #[test]
+    fn external_comparison_narrow_scroll_and_recovery_sides() {
+        let (mut h, a, b) = re_ui_pair(8);
+        h.screen = egui::vec2(680., 440.);
+        phase3b_wait(&mut h, |h| {
+            h.app.ws.tabs.iter().all(|t| !t.external_notice_checking())
+        });
+        let names = ["re-ui-b.bin", "re-ui-a.bin"]; // comparison A, B
+        assert_eq!(h.app.ws.visible_sources(), [b, a]);
+        let path_a = h.temp.0.join(names[1]);
+        let path_b = h.temp.0.join(names[0]);
+        std::fs::write(&path_a, [1, 2, 3]).unwrap();
+        std::fs::write(&path_b, [4, 5, 6]).unwrap();
+        h.app.ws.recheck(a, &h.ctx);
+        h.app.ws.recheck(b, &h.ctx);
+        wait_reload_button(&mut h, "Keep current content");
+        let out = h.frame(vec![]);
+        assert!(h.app.external_prompt.is_some());
+
+        // Take the actual scroll viewport from a fully visible button.
+        // The second entry need not already be painted in a short window.
+        let viewport = status_texts(&out)
+            .iter()
+            .find_map(|(text, r, clip)| {
+                (text == "Show document" && clip.expand(0.5).contains_rect(*r)).then_some(*clip)
+            })
+            .expect("first comparison recovery action");
+        let row_button = |out: &egui::FullOutput, name: &str| {
+            let texts = status_texts(out);
+            let row = texts
+                .iter()
+                .find(|(text, r, clip)| {
+                    text == name
+                        && viewport.expand(0.5).contains_rect(*r)
+                        && clip.expand(0.5).contains_rect(*r)
+                })?
+                .1;
+            let next = texts
+                .iter()
+                .filter(|(text, r, clip)| {
+                    names.contains(&text.as_str())
+                        && text != name
+                        && r.top() > row.bottom()
+                        && viewport.intersects(*r)
+                        && clip.intersects(*r)
+                })
+                .map(|(_, r, _)| r.top())
+                .fold(f32::INFINITY, f32::min);
+            texts.iter().find_map(|(text, r, clip)| {
+                (text == "Show document"
+                    && r.top() > row.bottom()
+                    && r.bottom() < next
+                    && viewport.expand(0.5).contains_rect(*r)
+                    && clip.expand(0.5).contains_rect(*r))
+                .then_some(r.center())
+            })
+        };
+        assert!(
+            row_button(&out, names[0]).is_some(),
+            "comparison A's own action"
+        );
+        let mut found_second = false;
+        for _ in 0..8 {
+            if row_button(&h.frame(vec![]), names[1]).is_some() {
+                found_second = true;
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(viewport.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -75.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(
+            found_second,
+            "comparison B's own action must be reachable by scrolling"
+        );
+        h.click("Keep current content");
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert!(h.app.ws.comparison_active());
+        assert!(h.app.external_prompt.is_none());
+
+        // Both side-specific return/check controls remain in the single
+        // action row after Keep, and still target their own document.
+        for side in [0, 1] {
+            let out = h.frame(vec![]);
+            let buttons: Vec<_> = status_texts(&out)
+                .into_iter()
+                .filter(|(s, _, _)| s == "Show document" || s == "Check again")
+                .collect();
+            assert_eq!(buttons.len(), 4, "two distinct sets of bottom controls");
+            assert!(
+                buttons
+                    .iter()
+                    .all(|(_, r, c)| c.expand(0.5).contains_rect(*r)),
+                "fully visible recovery controls: {buttons:?}"
+            );
+            let mut points: Vec<_> = buttons
+                .iter()
+                .filter(|(s, _, _)| s == "Show document")
+                .map(|(_, r, _)| r.center())
+                .collect();
+            points.sort_by(|a, b| a.x.total_cmp(&b.x));
+            status_click(&mut h, points[side]);
+            assert_eq!(h.app.ws.active, Some([b, a][side]));
+            assert_eq!(h.tab().cell(0), Cell::Data([255, 0][side]));
+            assert_eq!(std::fs::read(&path_a).unwrap(), [1, 2, 3]);
+            assert_eq!(std::fs::read(&path_b).unwrap(), [4, 5, 6]);
+            if side == 0 {
+                h.app.ws.enter_comparison();
+                phase3b_wait(&mut h, |h| {
+                    !h.app.ws.busy() && h.app.ws.tabs.iter().all(|t| !t.external_notice_checking())
+                });
+                assert!(h.app.ws.comparison_active());
+                assert!(h.app.external_prompt.is_none());
+            }
+        }
+    }
+
     fn re_ui_press(h: &mut EditUi, label: &str) -> Pos2 {
         let pos = find_text(&h.frame(vec![]), label).unwrap_or_else(|| panic!("missing {label}"));
         h.frame(vec![

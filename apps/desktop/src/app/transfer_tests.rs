@@ -1209,3 +1209,108 @@ fn transfer_paste_queued_before_the_write_error_is_drawn() {
         assert_eq!(h.app.ws.history_summary().steps, 0);
     }
 }
+
+#[test]
+fn selection_export_resident_snapshot_identifies_source() {
+    // The worker asks about the source (not the output) after a previously
+    // valid preview. Both responses must preserve the disk source and page.
+    for confirm in [false, true] {
+        let mut h = EditUi::new();
+        let old = [0x81, 0x12, 0x23];
+        h.open("resident.bin", &old, true);
+        phase3b_wait(&mut h, |h| !h.tab().external_notice_checking());
+        hex_select(&mut h, 2, 1);
+        h.key(Key::E, EditUi::ctrl(), None);
+        h.app.export.choose(h.temp.0.clone());
+        h.app.export.filename("output.bin");
+        h.frame(vec![]);
+        h.click("Preview");
+        phase3b_wait(&mut h, |h| h.app.ws.output.ready.is_some());
+        let source = h.temp.0.join("resident.bin");
+        let destination = h.temp.0.join("output.bin");
+        let new = [0x41, 0x42, 0x43, 0x44];
+        std::fs::write(&source, new).unwrap();
+        h.click("Confirm export");
+        wait_reload_button(&mut h, "Confirm this version");
+        let shown = h.frame(vec![]);
+        assert!(
+            find_text(
+                &shown,
+                "Source changed. Use the previous read-only snapshot?"
+            )
+            .is_some()
+        );
+        assert!(find_text(&shown, "Source file: resident.bin").is_some());
+        assert!(find_text(&shown, "Destination file: resident.bin").is_none());
+        assert!(!destination.exists());
+        h.click(if confirm {
+            "Confirm this version"
+        } else {
+            "Back"
+        });
+        phase3b_wait(&mut h, |h| !h.app.ws.busy());
+        assert_eq!(std::fs::read(&source).unwrap(), new);
+        assert_eq!(h.tab().path.as_deref(), Some(source.as_path()));
+        assert!(!h.tab().editable());
+        phase3b_data(&h, &old);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        if confirm {
+            assert_eq!(std::fs::read(destination).unwrap(), [0x12, 0x23]);
+        } else {
+            assert!(!destination.exists());
+        }
+    }
+}
+
+#[test]
+fn transfer_narrow_import_outside_consent_and_cancel() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.app.preferences.applied.interface_size = 18;
+    h.app.preferences.applied.data_size = 20;
+    let original = [0x11, 0x22, 0x33, 0x44];
+    h.open("target.bin", &original, false);
+    let input = [0xaa, 0xbb, 0xcc];
+    let source = h.temp.0.join("source.bin");
+    std::fs::write(&source, input).unwrap();
+    for confirm in [false, true] {
+        // Two selected Bytes, three input Bytes: precisely one outside.
+        hex_select(&mut h, 1, 0);
+        assert_eq!(h.tab().position.selection.unwrap().range().len(), 2);
+        transfer_picker(&mut h, "source.bin");
+        transfer_ready(&mut h);
+        let shown = h.frame(vec![]);
+        let consent =
+            status_readable(&shown, "Confirm outside selection · 1 Byte").expect("visible consent");
+        let apply = status_readable(&shown, "Overwrite 3 Bytes").expect("visible apply");
+        let cancel = status_readable(&shown, "Cancel").expect("visible cancel");
+        let bounds = egui::Rect::from_min_size(Pos2::ZERO, h.screen);
+        assert!(
+            [consent, apply, cancel]
+                .into_iter()
+                .all(|p| bounds.contains(p))
+        );
+        status_click(&mut h, apply);
+        phase3b_data(&h, &original);
+        assert_eq!(h.app.ws.history_summary().steps, 0);
+        status_click(&mut h, consent);
+        h.click(if confirm {
+            "Overwrite 3 Bytes"
+        } else {
+            "Cancel"
+        });
+        phase3b_wait(&mut h, |h| h.app.transfer.is_none() && !h.app.ws.busy());
+        assert_eq!(std::fs::read(&source).unwrap(), input);
+        assert_eq!(
+            std::fs::read(h.temp.0.join("target.bin")).unwrap(),
+            original
+        );
+        if confirm {
+            phase3b_data(&h, &[0xaa, 0xbb, 0xcc, 0x44]);
+            assert_eq!(h.app.ws.history_summary().undo, 1);
+        } else {
+            phase3b_data(&h, &original);
+            assert_eq!(h.app.ws.history_summary().steps, 0);
+        }
+    }
+}

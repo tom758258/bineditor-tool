@@ -1494,6 +1494,56 @@ fn sequence_quantity_controls_fit_and_editing_caret_survives_float() {
     }
 }
 
+// Match the actual interaction rectangle to its painted track and thumb,
+// rather than expecting the removed "Horizontal" text. Reading a response
+// can also return last frame's widget, so require its paint in this frame.
+fn painted_horizontal_bar(h: &EditUi, out: &egui::FullOutput) -> Option<(egui::Rect, egui::Rect)> {
+    fn visit(
+        shape: &egui::Shape,
+        clip: egui::Rect,
+        track: egui::Rect,
+        painted: &mut bool,
+        thumb: &mut Option<egui::Rect>,
+    ) {
+        match shape {
+            egui::Shape::Rect(r) if clip.expand(0.01).contains_rect(r.rect) => {
+                if r.rect == track {
+                    *painted = true;
+                } else if r.rect.top() == track.top()
+                    && r.rect.bottom() == track.bottom()
+                    && track.expand(0.01).contains_rect(r.rect)
+                    && r.rect.width() > 0.
+                    && r.rect.width() < track.width()
+                {
+                    *thumb = Some(r.rect);
+                }
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    visit(shape, clip, track, painted, thumb);
+                }
+            }
+            _ => {}
+        }
+    }
+    let response = h.ctx.read_response(grid::grid_id().with("horizontal-scroll"))?;
+    let track = response.rect;
+    let mut painted = false;
+    let mut thumb = None;
+    for shape in &out.shapes {
+        visit(&shape.shape, shape.clip_rect, track, &mut painted, &mut thumb);
+    }
+    if !painted {
+        return None;
+    }
+    assert!(response.interact_rect.expand(0.01).contains_rect(track));
+    let data = h.ctx.read_response(grid::grid_id()).unwrap().rect;
+    assert!(data.bottom() <= track.top());
+    assert!(track.left() > data.left() && (track.right()-data.right()).abs() < 0.1);
+    let thumb = thumb.expect("a painted proportional thumb must fit inside the track");
+    Some((track, thumb))
+}
+
 #[test]
 fn narrow_large_font_thirty_two_columns_preserve_horizontal_slider() {
     let mut h=EditUi::new();
@@ -1506,23 +1556,25 @@ fn narrow_large_font_thirty_two_columns_preserve_horizontal_slider() {
     h.app.ws.active_tab_mut().unwrap().position.unit=AddressUnit::TwoBytes;
     h.frame(vec![]);
     let out=h.frame(vec![]);
-    let label=status_texts(&out).into_iter().find_map(|(t,r,c)|{
-        (t=="Horizontal" && c.contains_rect(r)).then_some(r)
-    }).expect("entire horizontal slider label must remain above status area");
+    let (track,thumb)=painted_horizontal_bar(&h,&out)
+        .expect("entire horizontal track must remain above status area");
     let status_top=status_texts(&out).into_iter().filter_map(|(t,r,_)| {
         (t.starts_with("Selection ") || t.contains(" · BIN · ")).then_some(r.top())
     }).fold(f32::INFINITY, f32::min);
-    assert!(status_top.is_finite() && label.bottom() < status_top, "slider must not overlap status summary");
+    assert!(status_top.is_finite() && track.bottom() < status_top, "scrollbar must not overlap status summary");
     let previous=h.tab().position.selection;
-    let pos=egui::pos2(label.left()-10., label.center().y);
+    let pos=egui::pos2((thumb.right()+track.right())/2., track.center().y);
     status_click(&mut h,pos);
     let right = h.tab().position.horizontal;
     assert!(right>0.);
-    let left = egui::pos2(label.left()-90., label.center().y);
+    let out=h.frame(vec![]);
+    let (_, thumb)=painted_horizontal_bar(&h,&out).expect("scrollbar after paging");
+    let pos=thumb.center();
+    let left=egui::pos2(track.left(), track.center().y);
     toolbar_pointer(&mut h,pos,true);
     h.frame(vec![egui::Event::PointerMoved(left)]);
     toolbar_pointer(&mut h,left,false);
-    assert!(h.tab().position.horizontal<right, "visible slider drag must update the view");
+    assert!(h.tab().position.horizontal<right, "visible scrollbar drag must update the view");
     assert_eq!(h.tab().position.selection,previous);
     assert_eq!(h.tab().content_version(),0);
 }
@@ -1563,7 +1615,10 @@ fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
         let ascii_data=texts.iter().find_map(|(t,r,c)| {
             (t=="A" && (r.center().y>hex.center().y+1. || ((r.center().y-hex.center().y).abs()<=1. && r.center().x>hex.center().x))).then_some((*r,*c))
         });
-        let slider=texts.iter().find_map(|(t,r,c)| (t=="Horizontal").then_some((*r,*c)));
+        let slider=painted_horizontal_bar(&h,&out);
+        if width==1920. {
+            assert!(slider.is_none(),"a wide fitting grid must not paint a scrollbar");
+        }
         let status_top=texts.iter().filter_map(|(t,_,c)| t.starts_with("Selection ").then_some(c.top())).fold(f32::INFINITY,f32::min);
         assert!(status_top.is_finite(),"status summary must be present");
         eprintln!("{width}x{height} {cols} cols {unit:?} ascii={ascii} inspector={inspector} sparse={sparse}; HEX={hex:?} clip={hex_clip:?}; ASCII={ascii_data:?}; slider={slider:?}; status_top={status_top}");
@@ -1577,11 +1632,28 @@ fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
                 // The HEX insertion warning and required status in this
                 // exact viewport cannot accommodate a stacked row.
                 assert!(ascii_data.is_none_or(|(r,c)| !c.contains_rect(r)),"narrow fallback initially shows HEX, with ASCII outside the horizontal clip");
-                let (r,c)=slider.expect("fallback requires horizontal scrolling");
-                assert!(c.contains_rect(r));
-                status_click(&mut h,egui::pos2(r.left()-10.,r.center().y));
-                let out=h.frame(vec![]);
-                status_texts(&out).into_iter().find_map(|(t,r,c)| (t=="A" && r.top()>100. && r.bottom()<status_top && c.contains_rect(r)).then_some((r,c))).expect("side-by-side ASCII must be reachable by the scrollbar")
+                let (track,_)=slider.expect("fallback requires horizontal scrolling");
+                let mut reached=None;
+                for _ in 0..8 {
+                    let out=h.frame(vec![]);
+                    if let Some(glyph)=status_texts(&out).into_iter().find_map(|(t,r,c)| {
+                        // The second HEX header also paints the text "A"
+                        // for Byte column 0xA. Only match the actual data
+                        // band of the previously verified 41 glyph.
+                        (t=="A" && c==hex_clip
+                            && (r.center().y-hex.center().y).abs()<=1.
+                            && r.bottom()<status_top && c.contains_rect(r)).then_some((r,c))
+                    }) {
+                        reached=Some(glyph);
+                        break;
+                    }
+                    let (_,thumb)=painted_horizontal_bar(&h,&out).expect("fallback track while paging");
+                    let page=egui::pos2((thumb.right()+track.right())/2.,track.center().y);
+                    let before=h.tab().position.horizontal;
+                    status_click(&mut h,page);
+                    assert!(h.tab().position.horizontal>before,"scrolling must bring the ASCII band into reach");
+                }
+                reached.expect("side-by-side ASCII must be reachable by the scrollbar")
             } else { ascii_data.expect("ASCII data glyph must exist") };
             assert!(ac.contains_rect(a) && a.bottom()<status_top,"ASCII data glyph clipped");
             let before=h.tab().position.horizontal;
@@ -1592,16 +1664,30 @@ fn ordinary_grid_keeps_both_data_lines_and_slider_at_minimum_window() {
         } else {
             assert!(!texts.iter().any(|(t,r,c)| t=="A" && *c==hex_clip && r.center().y>=hex.center().y-0.5),"hidden ASCII must not paint a data glyph");
         }
-        if let Some((r,c))=slider {
-            assert!(c.contains_rect(r) && r.bottom()<status_top,"slider label clipped");
+        if let Some((track,_))=slider {
+            assert!(track.bottom()<status_top,"scrollbar must not overlap the summary");
             if width==680. && cols==32 && unit==AddressUnit::TwoBytes && ascii {
                 let chosen=h.tab().position.selection;
-                let right=egui::pos2(r.left()-10.,r.center().y);
-                let left=egui::pos2(r.left()-90.,r.center().y);
+                let out=h.frame(vec![]);
+                let (_,thumb)=painted_horizontal_bar(&h,&out).expect("scrollbar still present");
+                // ASCII may already be scrolled to the last page: move
+                // left first, then page right so drag has nonzero travel.
+                if (thumb.right()-track.right()).abs()<0.1 {
+                    let left=egui::pos2(track.left(),track.center().y);
+                    toolbar_pointer(&mut h,thumb.center(),true);
+                    h.frame(vec![egui::Event::PointerMoved(left)]);
+                    toolbar_pointer(&mut h,left,false);
+                }
+                let out=h.frame(vec![]);
+                let (_,thumb)=painted_horizontal_bar(&h,&out).expect("scrollbar after moving left");
+                let right=egui::pos2((thumb.right()+track.right())/2.,track.center().y);
                 status_click(&mut h,right);
                 let shifted=h.tab().position.horizontal;
                 assert!(shifted>0.);
-                toolbar_pointer(&mut h,right,true);
+                let out=h.frame(vec![]);
+                let (_,thumb)=painted_horizontal_bar(&h,&out).expect("scrollbar after paging right");
+                let left=egui::pos2(track.left(),track.center().y);
+                toolbar_pointer(&mut h,thumb.center(),true);
                 h.frame(vec![egui::Event::PointerMoved(left)]);
                 toolbar_pointer(&mut h,left,false);
                 assert!(h.tab().position.horizontal<shifted);
