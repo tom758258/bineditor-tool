@@ -1,0 +1,87 @@
+name: Build Windows Desktop
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: Choose build or full release acceptance
+        required: true
+        default: build
+        type: choice
+        options: [build, release-acceptance]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    env:
+      BUILD_MODE: ${{ inputs.build_mode }}
+      BUILD_PLATFORM: windows-x64
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check mode and source
+        id: source
+        shell: bash
+        run: |
+          case "$BUILD_MODE" in
+            build|release-acceptance) ;;
+            *) exit 1 ;;
+          esac
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Rust stable
+        shell: bash
+        run: |
+          rustup update stable
+          rustup default stable
+          if [[ "$BUILD_MODE" == release-acceptance ]]; then rustup component add rustfmt clippy; fi
+      - name: Build and verify Windows ZIP
+        id: desktop
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
+          if not defined VSROOT exit /b 1
+          call "%VSROOT%\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          python scripts/release_acceptance.py
+      - name: Check both report files
+        id: reports
+        if: always() && inputs.build_mode == 'release-acceptance' && steps.desktop.outputs.evidence != ''
+        env:
+          REPORT_SHA: ${{ steps.desktop.outputs.report_sha }}
+        run: python scripts/release_acceptance.py --check-report
+      - name: Upload acceptance report
+        if: always() && steps.reports.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bineditor-tool-acceptance-evidence-windows-x64-${{ steps.source.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.desktop.outputs.evidence }}/report.json
+            ${{ steps.desktop.outputs.evidence }}/summary.md
+          retention-days: 30
+          if-no-files-found: error
+      - name: Recheck Windows upload
+        env:
+          PRODUCT_SHA: ${{ steps.desktop.outputs.sha256 }}
+        run: python scripts/release_acceptance.py --check-upload
+      - name: Upload verified Windows ZIP
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bineditor-tool-${{ inputs.build_mode == 'release-acceptance' && 'release-acceptance-' || '' }}windows-x64-${{ steps.source.outputs.short_sha }}
+          path: |
+            ${{ steps.desktop.outputs.product }}
+            release/checksums.txt
+          retention-days: 30
+          if-no-files-found: error
+      - name: Mark incomplete run
+        if: failure()
+        shell: bash
+        run: echo '## 失敗 · 本次執行未完整交付' >> "$GITHUB_STEP_SUMMARY"

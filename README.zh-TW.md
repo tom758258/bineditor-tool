@@ -91,6 +91,29 @@ const unsigned char data[] = {0x00, 0x35, 0x46, 0xF7};
 
 說明選單提供內建離線手冊（F1）、快捷鍵一覽及關於。關於顯示 Cargo 程式版本及生效語言偏好，不顯示 Git 提交或工作樹狀態。
 
+## 手動建置桌面版
+
+在 GitHub Actions 選 **Build Windows Desktop** 或 **Build Linux Desktop**，按 **Run workflow** 並選分支。全程使用該次選定的提交。日常 CI 不產生下載檔。
+
+| 模式 | 執行內容 |
+| --- | --- |
+| `build`（預設） | 原生 Release 建置一次，再封裝與驗包。 |
+| `release-acceptance` | 先檢查說明、封裝測試、格式、Clippy、測試和開發建置，再建置及封裝一次 Release。隔離視窗檢查前後核對同一成品，直接選這個模式即可。 |
+
+Windows 工作成功後，下載 `bineditor-tool-windows-x64-<短提交碼>` 或 `bineditor-tool-release-acceptance-windows-x64-<短提交碼>`。先解開 GitHub 外層壓縮檔，在 PowerShell 依同層校驗檔核對**內層產品 ZIP**，確認相符才解壓。
+
+```powershell
+$zip = 'bineditor-tool-0.1.0-windows-x64.zip'
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+if ((Get-Content -Raw checksums.txt) -cne "$hash  $zip`n") { throw 'Checksum mismatch' }
+```
+
+請依實際版本調整檔名。開啟產品資料夾內的 `BinEditor Tool.exe`，保留該 ZIP、完整提交、執行編號與 SHA-256 供實機驗收。缺少桌面時可能只完成驗包，啟動失敗或原因不明的退出會停止交付。下載前請確認整次執行成功。
+
+Linux 為選配。兩種模式都在建置主機驗包，**本次不提供 AppImage 下載**。一般建置只留摘要。個人自用可依下方指令在本機封裝。
+
+兩平台正式模式另存 `bineditor-tool-acceptance-evidence-<平台>-<短提交碼>-<執行編號>-<嘗試次數>`，包含 `report.json` 及 `summary.md`。儲存庫公開，登入且有讀取權者可下載上傳的成品及報告，保留 30 天。自動檢查成功仍需在同一檔案實測編輯、選檔、設定及圖形相容性，請另記結果，勿重建替換。
+
 ## Linux x86_64 AppImage
 
 將 AppImage 和同版的 `checksums.txt` 放在同一資料夾，與 Windows ZIP 的校驗檔分開。先在該處核對 SHA-256，成功後才允許執行。也可在檔案管理員設定執行權限後開啟。
