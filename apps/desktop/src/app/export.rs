@@ -18,6 +18,7 @@ pub(super) fn label(l: Lang) -> &'static str {
 pub(super) struct Panel {
     pub(super) return_focus: bool,
     pub(super) save: Option<(Save, save::Mode, u64)>,
+    collapsed: bool,
     confirm: Option<u64>,
     draft: Option<Draft>,
     folder: Option<(u64, JoinHandle<Option<PathBuf>>)>,
@@ -358,6 +359,9 @@ impl App {
                 .is_some_and(|w| w.monitor.lock().unwrap().prompt.is_some())
     }
     pub(super) fn leave_output(&mut self) -> bool {
+        if let Some((k, _, _)) = self.export.save {
+            self.ws.cancel_copy_plan(k)
+        }
         self.export.save = None;
         self.ws.output.saves.ready = None;
         self.ws.output.saves.follow = None;
@@ -383,6 +387,11 @@ impl App {
                         d.dir = Some(dir);
                         d.picked = true;
                         d.serial = operation_id();
+                        if let Some((k, _, _)) = &mut self.export.save {
+                            k.draft = None;
+                        }
+                        self.export.collapsed = false;
+                        self.ws.output.saves.ready = None;
                         self.ws.output.ready = None;
                     }
                 }
@@ -1112,5 +1121,11 @@ impl Panel {
     }
     pub(super) fn choose(&mut self, p: PathBuf) {
         self.draft.as_mut().unwrap().dir = Some(p)
+    }
+}
+#[cfg(test)]
+impl Panel {
+    pub(super) fn destination(&self) -> Option<PathBuf> {
+        self.draft.as_ref()?.path()
     }
 }

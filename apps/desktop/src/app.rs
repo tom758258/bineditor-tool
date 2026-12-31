@@ -6846,6 +6846,8 @@ mod tests {
                             .is_some_and(|layer| layer.order == egui::Order::Foreground)
                     })
                     .or_else(|| find_text(&out, label))
+            } else if self.app.export.save.is_some() && label == "Save" {
+                find_texts(&out, label).last().copied()
             } else {
                 find_text(&out, label)
             }
