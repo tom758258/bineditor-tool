@@ -41,7 +41,26 @@ def request_close(process, windows):
     return False
 
 
-def observe(exe, folder, windows, extract):
+def raise_cleanup(primary, errors):
+    """Append cleanup failures in order without replacing an earlier cause."""
+    failure = primary if primary is not None else errors[0]
+    failure.cleanup_errors = getattr(failure, "cleanup_errors", []) + [type(e).__name__ for e in errors]
+    raise failure
+
+
+def window_result(process, windows):
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            return "FAIL: exited before window"
+        if request_close(process, windows):
+            return "PASS" if process.wait(timeout=20) == 0 else "FAIL: abnormal exit"
+        time.sleep(0.5)
+    return "FAIL: window unconfirmed"
+
+
+def observe(exe, folder, route, results):
+    windows = route == "desktop"
     cwd = folder / "working"
     cwd.mkdir(parents=True)
     env = os.environ.copy()
@@ -51,20 +70,13 @@ def observe(exe, folder, windows, extract):
         path = folder / key
         path.mkdir()
         env[key] = str(path)
-    if extract:
+    if route == "extract":
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     process = subprocess.Popen([exe], cwd=cwd, env=env, start_new_session=not windows,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     primary = None
     try:
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                return "FAIL: exited before window"
-            if request_close(process, windows):
-                return "PASS" if process.wait(timeout=20) == 0 else "FAIL: abnormal exit"
-            time.sleep(0.5)
-        return "FAIL: window unconfirmed"
+        results[route] = window_result(process, windows)
     except Exception as exc:
         primary = exc
         raise
@@ -85,10 +97,7 @@ def observe(exe, folder, windows, extract):
         except (OSError, subprocess.TimeoutExpired) as exc:
             cleanup.append(exc)
         if cleanup:
-            failure = primary if primary is not None else cleanup[0]
-            failure.cleanup_errors = [type(exc).__name__ for exc in cleanup]
-            if primary is None:
-                raise failure
+            raise_cleanup(primary, cleanup)
 
 
 def check(package, expected, results):
@@ -112,4 +121,4 @@ def check(package, expected, results):
             results[route] = "NOT RUN: X11 observation unavailable"
         else:
             results[route] = "FAIL: launch or observation error"
-            results[route] = observe(exe, package.parent / route, windows, route == "extract")
+            observe(exe, package.parent / route, route, results)

@@ -1,4 +1,5 @@
 """Run exactly one native build, optionally with release checks, on Actions."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,23 @@ def execute(cmd, root, env):
     subprocess.run(cmd, cwd=root, env=env, check=True)
 
 
+@contextmanager
+def isolated_directory():
+    # Hold the operation error until the directory has attempted cleanup.
+    primary = None
+    directory = tempfile.TemporaryDirectory(prefix="桌面 測試 ")
+    try:
+        with directory as tmp:
+            try:
+                yield tmp
+            except Exception as exc:
+                primary = exc
+    except OSError as cleanup:
+        release_smoke.raise_cleanup(primary, [cleanup])
+    if primary is not None:
+        raise primary
+
+
 def run(root, report):
     windows = report["platform"] == "windows-x64"
     formal = report["mode"] == "release-acceptance"
@@ -102,7 +120,7 @@ def run(root, report):
     check_source(root, report)
     if formal:
         report["stage"] = "isolated window check"
-        with tempfile.TemporaryDirectory(prefix="桌面 測試 ") as tmp:
+        with isolated_directory() as tmp:
             require(not Path(tmp).resolve().is_relative_to(root.resolve()), "Temporary path in project")
             copy = Path(tmp) / path.name
             shutil.copyfile(path, copy)

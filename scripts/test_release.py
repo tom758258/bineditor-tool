@@ -394,9 +394,31 @@ class DesktopBuildTests(unittest.TestCase):
         self.assertIn("summary_failure", saved)
         self.assertEqual(saved["status"], "FAIL")
 
-    def test_observation_and_cleanup_errors(self):
+    def test_unconfirmed_window_survives_process_cleanup_failure(self):
         smoke = self.flow.release_smoke
         with patch.object(smoke, "desktop_available", return_value=True), \
+                patch.object(smoke.subprocess, "Popen") as start, \
+                patch.object(smoke, "time") as clock:
+            clock.monotonic.side_effect = [0, 31]
+            start.return_value.poll.return_value = None
+            start.return_value.kill.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                self.invoke()
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["windows"]["desktop"], "FAIL: window unconfirmed")
+        self.assertEqual(saved["cleanup_errors"], ["PermissionError"])
+        self.assertNotIn("product", self.load_outputs())
+
+    def test_observation_and_cleanup_errors(self):
+        smoke = self.flow.release_smoke
+
+        class LockedDirectory(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                raise OSError("private directory")
+
+        with patch.object(tempfile, "TemporaryDirectory", LockedDirectory), \
+                patch.object(smoke, "desktop_available", return_value=True), \
                 patch.object(smoke.subprocess, "Popen") as start, \
                 patch.object(smoke, "request_close", side_effect=TimeoutError("private")):
             process = start.return_value
@@ -407,7 +429,7 @@ class DesktopBuildTests(unittest.TestCase):
             self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
         saved = json.loads(self.report.read_bytes())
         self.assertEqual(saved["failure"], "TimeoutError")
-        self.assertEqual(saved["cleanup_errors"], ["PermissionError"])
+        self.assertEqual(saved["cleanup_errors"], ["PermissionError", "OSError"])
         self.assertNotIn("private", self.report.read_text())
         self.assertNotIn("product", self.load_outputs())
 
@@ -472,8 +494,9 @@ class DesktopBuildTests(unittest.TestCase):
                     patch.object(smoke, "request_close", return_value=True):
                 start.return_value.poll.return_value = early
                 start.return_value.wait.return_value = code
-                result = smoke.observe(self.work / "editor", folder, True, False)
-                self.assertTrue(result.startswith(expected))
+                results = {}
+                smoke.observe(self.work / "editor", folder, "desktop", results)
+                self.assertTrue(results["desktop"].startswith(expected))
                 options = start.call_args.kwargs
                 self.assertEqual(options["cwd"].parent, folder)
                 self.assertEqual(Path(options["env"]["APPDATA"]).parent, folder)
