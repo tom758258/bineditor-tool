@@ -732,6 +732,13 @@ impl App {
                             ));
                         }
                     }
+                    if inspect {
+                        details::field(ui,
+                            l.text("請指定原目的資料夾與檔名。主檔不存在時仍可檢查。", "Choose the original folder and file name, even if the destination file is missing."),
+                            l.text("識別紀錄用於核對暫存輸出與原目的檔。", "The record identifies staged output and its intended destination."));
+                    } else if rescue {
+                        ui.label(l.text("請指定未使用的新檔案路徑，不可使用原目的地。內容將原樣複製，不會修復。", "Choose an unused path other than the original destination. Bytes are copied as-is, without repairs."));
+                    }
                     pick = folder_picker(ui, l, d.dir.as_deref(), false);
                     ui.label(if rescue {
                         l.text("檔名", "File name")
@@ -742,7 +749,9 @@ impl App {
                     changed |= field.changed();
                     focus = owner.filter(|id| pressed && *id == field.id);
                     if !rescue {
+                        details::field(ui,l.text("保留來源文件、路徑及未儲存修改", "Keep the document, path and unsaved edits"),l.text("另存會切換路徑，匯出則不會。比較用的 BIN 基址不會套用到輸出。","Only Save As switches files. The BIN comparison base does not apply to export."));
                         ui.horizontal(|ui| {
+                            details::output_hint(ui,l);
                             changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
                             changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
                         });
@@ -768,12 +777,7 @@ impl App {
                                 focus = owner;
                             }
                         }
-                        changed |= ui
-                            .add(check_box(
-                                &mut d.verify,
-                                l.text("寫入後驗證", "Verify after writing"),
-                            ))
-                            .changed();
+                        changed |= details::verify_option(ui, l, &mut d.verify);
                     }
                     if d.path().is_none() {
                         ui.label(l.text(
@@ -794,7 +798,6 @@ impl App {
                     if let Some((_, plan)) = ready {
                         ui.separator();
                         preview_summary(ui, l, plan.preview());
-                        ui.label(l.text("保留來源文件及路徑", "Keep source document and path"));
                     }
                     if let Some((_, label)) = self.ws.work_labels(None).0.first() {
                         ui.label(label);
@@ -959,6 +962,10 @@ impl App {
                         }
                     }
                     path_summary(ui, l, l.text("目的檔案", "Destination file"), &found.0);
+                    details::hint(ui, l.text(
+                        "可另存暫存內容，或稍後再檢查。刪除前請核對完整性及衝突。",
+                        "Save the temporary contents separately or check again later. Review integrity and conflicts before deleting.",
+                    ));
                     ui.label(if v.published() {
                         l.text(
                             "已確認目標檔與本次輸出相符",

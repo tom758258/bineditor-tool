@@ -3,7 +3,13 @@ use std::path::Path;
 
 pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
     let button = ui.small_button("?");
-    if egui::Popup::from_toggle_button_response(&button)
+    let popup = egui::Popup::from_toggle_button_response(&button);
+    // Docked controls draw before their owning dialog handles Escape.
+    if popup.is_open() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        egui::Popup::close_id(ui.ctx(), popup.get_id());
+        return;
+    }
+    if popup
         .width(260.)
         .show(|ui| {
             ui.label(text);
@@ -18,11 +24,40 @@ pub(super) fn hint(ui: &mut egui::Ui, text: &str) {
     }
 }
 
-pub(super) fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str) {
+pub(super) fn format_hint(ui: &mut egui::Ui, l: Lang) {
+    hint(ui,l.text("自動辨識 .bin 與 .hex，其餘須指定格式。指定 Intel HEX 時若解析失敗會停止。","Auto recognizes .bin and .hex. Choose a format for other extensions. Invalid Intel HEX is rejected when selected."));
+}
+
+pub(super) fn output_hint(ui: &mut egui::Ui, l: Lang) {
+    hint(ui,l.text("BIN 將內部空缺填為實際資料，不保留位址。Intel HEX 保留空缺，起點留空保留原址，輸入 0 則從零開始。","BIN fills internal gaps with real bytes and omits addresses. Intel HEX keeps gaps. Leave the start blank to keep addresses or enter 0 to relocate to zero."));
+}
+
+pub(super) fn field(ui: &mut egui::Ui, label: &str, text: &str) {
     ui.horizontal_wrapped(|ui| {
-        ui.add(check_box(value, label));
+        ui.label(label);
         hint(ui, text);
     });
+}
+
+pub(super) fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        let changed = ui.add(check_box(value, label)).changed();
+        hint(ui, text);
+        changed
+    })
+    .inner
+}
+
+pub(super) fn verify_option(ui: &mut egui::Ui, l: Lang, verify: &mut bool) -> bool {
+    option(
+        ui,
+        verify,
+        l.text("寫入後驗證", "Verify after writing"),
+        l.text(
+            "在輸出檔案就位前再讀取並核對暫存內容，需多一點時間。",
+            "Reread and check the temporary output before moving it into place. This takes extra time.",
+        ),
+    )
 }
 
 pub(super) fn order(ui: &mut egui::Ui, l: Lang, big: &mut bool) {

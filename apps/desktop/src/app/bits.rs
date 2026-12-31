@@ -200,6 +200,17 @@ impl App {
                 bytes(&d.original),
                 bytes(&result)
             ));
+            details::field(
+                ui,
+                l.text(
+                    "等長覆寫，不受插入模式影響。",
+                    "Equal-length overwrite regardless of insert mode.",
+                ),
+                l.text(
+                    "保留會使用原值，0 或 1 只設定該位元。",
+                    "Keep uses the original bit. Choose 0 or 1 to set that bit.",
+                ),
+            );
             if !valid {
                 ui.label(l.text("目標已變更，請重新選取", "Target changed. Select again."));
             }

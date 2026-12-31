@@ -346,6 +346,7 @@ impl App {
                 .open(&mut open)
                 .collapsible(false)
                 .default_width(352.)
+                .default_height((screen.height() - 140.).clamp(120., 500.))
                 .default_pos(egui::pos2((screen.right() - 395.).max(8.), 76.))
                 .max_width((screen.width() - 40.).max(200.))
                 .max_height((screen.height() - 70.).max(100.))
@@ -382,10 +383,15 @@ impl App {
                     s.control_key(),
                     t.position.selection.map(|v| (v.anchor, v.cursor)),
                 );
+                let fixed_mode = s.fixed.is_some();
                 ui.push_id(controls, |ui| {
                     ui.horizontal_wrapped(|ui| {
+                        details::hint(ui, l.text(
+                            "完整 HEX 位元組可重疊命中，不能跨越空缺。再次按固定目前選區可更新範圍。F3 向後搜尋，Shift+F3 反向搜尋。",
+                            "Complete hex bytes can match at overlapping positions but never across gaps. Select the current selection again to refresh it. F3 searches forward and Shift+F3 backward.",
+                        ));
                         if ui
-                            .selectable_label(s.fixed.is_none(), l.text("全檔", "Whole file"))
+                            .add(segment(!fixed_mode, l.text("全檔", "Whole file")))
                             .clicked()
                             && s.fixed.is_some()
                         {
@@ -396,8 +402,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 t.position.selection.is_some(),
-                                egui::Button::new(l.text("固定目前選區", "Use current selection"))
-                                    .selected(s.fixed.is_some() && !s.stale),
+                                segment(fixed_mode, l.text("固定目前選區", "Use current selection")),
                             )
                             .clicked()
                         {
@@ -415,15 +420,20 @@ impl App {
                     } else if !ready {
                         ui.label(l.text("正在檢查來源…", "Checking source…"));
                     } else if s.stale {
-                        ui.label(l.text("請重新指定選區", "Select the range again"));
+                        ui.label(if t.position.selection.is_some() {
+                            l.text("固定範圍已失效，請再按「固定目前選區」", "Range expired. Click Use current selection again.")
+                        } else {
+                            l.text("固定範圍已失效，請改選全檔，或建立選區後重新取得。", "Range expired. Choose Whole file or create a selection first, then click Use current selection.")
+                        });
                     } else if r.is_empty() {
                         ui.label("0 Bytes");
                     } else {
                         ui.monospace(format!(
-                            "0x{:X} - 0x{:X} · {} Bytes",
+                            "0x{:X} - 0x{:X} · {} {}",
                             r.start(),
                             r.end() - 1,
-                            r.len()
+                            r.len(),
+                            l.bytes(r.len())
                         ));
                     }
                     ui.add_enabled_ui(can_submit && !s.stale && ready, |ui| {
@@ -466,6 +476,7 @@ impl App {
                         }
                     }
                     if self.search.replace_open {
+                        details::field(ui,l.text("只等長覆寫，不受插入模式影響。單筆須先定位。","Equal-length overwrite even in Insert. Locate a hit for single replacement."),l.text("例如 AA AA 可換為 11 22。全部取代略過重疊，AA AA AA 只換一次。","Replace AA AA with 11 22. Replace all skips overlaps, so AA AA AA changes only once."));
                         let field = transfer_dialog::show_field(
                             ui,
                             egui::TextEdit::multiline(&mut self.search.replacement)

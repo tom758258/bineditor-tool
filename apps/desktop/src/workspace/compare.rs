@@ -1961,7 +1961,7 @@ impl Workspace {
                     }
                     let total = origin.map(|o| o.total).or(r.total).unwrap();
                     s.list = Some(search::make_compare_list(origin, offset, r, total));
-                    s.status = msg!("共 {total} 筆", "{total} matches");
+                    s.status = msg!(lang, "共 {total} {}", "{total} {}", lang.match_unit(total));
                 } else if let Some(&a) = r.starts.first() {
                     if active
                         && c.view.side == side

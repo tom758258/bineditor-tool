@@ -65,6 +65,9 @@ impl Lang {
             _ => en,
         }
     }
+    pub fn match_unit(self, n: u64) -> &'static str {
+        self.text("筆", if n == 1 { "match" } else { "matches" })
+    }
     pub fn bytes(self, n: u64) -> &'static str {
         match self {
             Self::Zh => "位元組",

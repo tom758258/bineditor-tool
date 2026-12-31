@@ -348,6 +348,10 @@ impl App {
             ui.add(egui::Label::new(source.get(l)).truncate())
                 .on_hover_text(source.get(l));
             ui.label(format!("{} {}", marks.len(), l.text("筆", "marks")));
+            ui.label(l.text(
+                "書籤固定於 Byte 位址，不隨插入或刪除移動。",
+                "Bookmarks stay at fixed byte addresses after insertion or deletion.",
+            ));
             if path.is_none() {
                 ui.label(l.text("本次工作階段", "This session"));
             }
@@ -358,7 +362,14 @@ impl App {
                     position_label(t.position.unit, b, l)
                 ));
             }
-            ui.label(l.text("名稱", "Name"));
+            details::field(
+                ui,
+                l.text("名稱", "Name"),
+                l.text(
+                    "具名文件依路徑保存書籤，未命名文件只保留於本次工作階段。",
+                    "Marks are stored by file path. Unnamed files keep marks for this session.",
+                ),
+            );
             ui.text_edit_singleline(&mut d.name);
             let name = clean_name(&d.name);
             ui.horizontal_wrapped(|ui| {

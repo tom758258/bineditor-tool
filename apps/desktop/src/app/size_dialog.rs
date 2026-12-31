@@ -1,12 +1,12 @@
 //! Exact Byte deletion and file-size operations. Core owns every edit plan;
 //! this dialog owns only input representation, preview and confirmation.
 use super::{
-    Radix, check_box,
+    Radix, check_box, details,
     edit_dialog::{
         DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample, sparse_info,
         sparse_sample,
     },
-    model, radio_value,
+    model, radio_value, segment_value,
 };
 use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
@@ -52,7 +52,7 @@ pub(super) struct SizeDialog {
     conversion_hint: Option<&'static str>,
     error: Option<Message>,
 }
-fn number(n: u64, radix: Radix) -> String {
+pub(super) fn number(n: u64, radix: Radix) -> String {
     if radix == Radix::Hex {
         format!("{n:X}")
     } else {
@@ -270,8 +270,8 @@ impl SizeDialog {
     fn controls(&mut self, lang: Lang, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
         let before_radix = self.radix;
         ui.horizontal(|ui| {
-            radio_value(ui, &mut self.radix, Radix::Hex, "HEX");
-            radio_value(ui, &mut self.radix, Radix::Dec, "DEC");
+            segment_value(ui, &mut self.radix, Radix::Hex, "HEX");
+            segment_value(ui, &mut self.radix, Radix::Dec, "DEC");
         });
         let mut move_focus = false;
         let mut field_changed = false;
@@ -323,7 +323,7 @@ impl SizeDialog {
                         );
                     }
                 }
-                ui.label(lang.text("起點（位元組）", "Start (Byte)"));
+                details::field(ui,lang.text("起點（位元組）", "Start (Byte)"),lang.text("起點和終點都會刪除。從 2 到 4 共刪除 3 Bytes，後段前移 3 Bytes。","Both endpoints are deleted. Removing 2 through 4 shifts later bytes back by 3."));
                 field(ui, start, std::mem::take(&mut self.fresh));
                 ui.label(if *by_length {
                     lang.text("長度（位元組）", "Length (Bytes)")
@@ -347,7 +347,17 @@ impl SizeDialog {
                 ui.horizontal_wrapped(|ui| {
                     radio_value(ui, expand, true, lang.text("擴充", "Expand"));
                     radio_value(ui, expand, false, lang.text("裁切", "Crop"));
+                    details::hint(ui, lang.text(
+                        "最後位址以整組計算。保留不完整尾組時請指定精確位元組數。",
+                        "Last address counts full units. Use exact bytes for a partial final group.",
+                    ));
                 });
+                if !*expand {
+                    ui.label(lang.text(
+                        "移除超過目標大小的尾端資料。",
+                        "Remove trailing data beyond the target size.",
+                    ));
+                }
                 mode_changed |= was_expand != *expand;
                 let old = *end_address;
                 ui.horizontal_wrapped(|ui| {
@@ -418,7 +428,14 @@ impl SizeDialog {
                     alternate.clear();
                 }
                 if *expand {
-                    ui.label(lang.text("填值（HEX 位元組）", "Fill value (HEX Byte)"));
+                    details::field(
+                        ui,
+                        lang.text("填值（HEX 位元組）", "Fill value (HEX Byte)"),
+                        lang.text(
+                            "輸入兩位 HEX，例如 FF，重複填滿新增部分。",
+                            "Enter two hex digits such as FF to repeat over the added bytes.",
+                        ),
+                    );
                     field(ui, fill, false);
                 }
             }

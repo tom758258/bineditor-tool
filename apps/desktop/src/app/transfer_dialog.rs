@@ -547,7 +547,11 @@ impl TransferDialog {
             ));
             let old = self.format;
             ui.horizontal_wrapped(|ui| {
-                for (choice, label) in formats(lang) {
+                details::hint(ui, lang.text(
+                    "BIN 從零開始。Intel HEX 使用記錄位址，空缺不是實際 FF。",
+                    "BIN begins at zero. Intel HEX uses record addresses. A gap differs from an explicit FF.",
+                ));
+for (choice, label) in formats(lang) {
                     radio_value(ui, &mut self.format, choice, label);
                 }
             });
@@ -556,11 +560,22 @@ impl TransferDialog {
                 self.source = None;
             }
         } else {
-            ui.strong(lang.text("來源：剪貼簿 · HEX", "Source: Clipboard · HEX"));
+            details::field(
+                ui,
+                lang.text("來源：剪貼簿 · HEX", "Source: Clipboard · HEX"),
+                lang.text(
+                    "請使用完整位元組，例如 3784 或 37 84。",
+                    "Use complete bytes such as 3784 or 37 84.",
+                ),
+            );
         }
         let Some(src) = self.source.as_ref() else {
             return false;
         };
+        ui.label(lang.text(
+            "本次寫入方式獨立設定，不受格線模式影響。",
+            "This write mode is independent of the grid mode.",
+        ));
         let origin = src.bounds();
         ui.label(format!(
             "{} · 0x{:X}–0x{:X}",
@@ -583,14 +598,18 @@ impl TransferDialog {
             lang.bytes(origin.len())
         ));
         ui.horizontal_wrapped(|ui| {
-            changed |= radio_value(
+            details::hint(ui, lang.text(
+                "覆寫不移動資料。插入會後移資料，追加會切換為插入並定位到檔尾。",
+                "Overwrite keeps positions. Insert shifts later bytes. Append selects insertion at EOF.",
+            ));
+            changed |= segment_value(
                 ui,
                 &mut self.mode,
                 EditMode::Overwrite,
                 lang.text("覆寫", "Overwrite"),
             )
             .changed();
-            changed |= radio_value(
+            changed |= segment_value(
                 ui,
                 &mut self.mode,
                 EditMode::Insert,
@@ -611,7 +630,7 @@ impl TransferDialog {
                 changed = true;
             }
         });
-        ui.label(lang.text("起點（絕對位元組位址，HEX）", "Absolute Byte address (HEX)"));
+        details::field(ui,lang.text("起點（絕對位元組位址，HEX）", "Absolute Byte address (HEX)"),lang.text("BIN 與貼上從選區起點或游標開始，Intel HEX 從最低有效位址開始。輸入 100 將首 Byte 移至 0x100。","BIN and paste start at the selection or cursor. Intel HEX starts at its lowest defined address. Enter 100 to relocate the first byte to 0x100."));
         let (mut focus, edited) = input(ui, &mut self.start, enter);
         changed |= edited;
         if self.has_gaps() {
@@ -622,6 +641,11 @@ impl TransferDialog {
                         lang.text("填補來源空缺", "Fill source gaps"),
                     ))
                     .changed();
+            } else {
+                ui.label(lang.text(
+                    "按完整跨度插入，來源空缺必須填補。",
+                    "Insertion uses the full span and fills all source gaps.",
+                ));
             }
             if self.fill_gaps || self.mode == EditMode::Insert {
                 ui.label(lang.text("空缺填值 (00–FF)", "Gap fill (00–FF)"));

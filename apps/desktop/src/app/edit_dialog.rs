@@ -1,4 +1,6 @@
-use super::{Radix, check_box, model, radio_value, unit_options};
+use super::{
+    Radix, check_box, details, model, radio_value, segment_value, size_dialog::number, unit_options,
+};
 use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
@@ -29,7 +31,6 @@ impl EditKind {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Amount {
-    Once,
     Groups,
     Bytes,
 }
@@ -410,7 +411,6 @@ impl NewDialog {
         let mut move_focus = false;
         let old_radix = self.radix;
         let old_value = model::parse(&self.size, old_radix).ok();
-        ui.label(super::memory_notice(lang));
         let before = (self.inclusive_end, self.unit, self.radix);
         let mut input_changed = false;
         egui::ScrollArea::vertical()
@@ -432,8 +432,12 @@ impl NewDialog {
                         );
                     });
                     ui.horizontal(|ui| {
-                        radio_value(ui, &mut d.radix, Radix::Dec, "DEC");
-                        radio_value(ui, &mut d.radix, Radix::Hex, "HEX");
+                        segment_value(ui, &mut d.radix, Radix::Dec, "DEC");
+                        segment_value(ui, &mut d.radix, Radix::Hex, "HEX");
+                        details::hint(ui, lang.text(
+                            "大小 =（最後位址 + 1）× 每位址位元組數。",
+                            "Size is the last address plus one, multiplied by bytes per address.",
+                        ));
                         if d.inclusive_end {
                             egui::ComboBox::from_id_salt("new-unit")
                                 .selected_text(
@@ -464,7 +468,7 @@ impl NewDialog {
                         r.request_focus();
                     }
                     let field_enter = enter && (r.has_focus() || r.lost_focus());
-                    ui.label(lang.text("初始填值 (HEX)", "Initial pattern (HEX)"));
+                    details::field(ui,lang.text("初始填值 (HEX)", "Initial pattern (HEX)"),lang.text("循環填入完整 HEX 位元組，最後一組只取需要的部分。","Repeat complete hex bytes and use only as much of the final group as fits."));
                     let pattern_changed =
                         pattern_field(ui, &mut d.pattern, false, false, &mut None);
                     if pattern_changed {
@@ -612,7 +616,7 @@ impl PatternDialog {
                 pattern: initial,
                 quantity: "1".into(),
                 radix: Radix::Dec,
-                amount: if inline { Amount::Once } else { Amount::Groups },
+                amount: Amount::Groups,
                 kind,
                 append,
             },
@@ -681,7 +685,6 @@ impl PatternDialog {
                 .ok_or(msg!("無選區", "No selection"))?
         } else {
             match self.params.amount {
-                Amount::Once => pattern.len() as u64,
                 Amount::Groups => checked_group_length(
                     model::parse(&self.params.quantity, self.params.radix)?,
                     pattern.len() as u64,
@@ -774,23 +777,47 @@ impl PatternDialog {
             self.rounding,
         );
         let mut quantity_changed = false;
-        let before_amount = self.params.amount;
-        let old_radix = self.params.radix;
-        let old_value = model::parse(&self.params.quantity, old_radix).ok();
         ui.horizontal_wrapped(|ui| {
             for kind in [EditKind::Overwrite, EditKind::Insert, EditKind::Fill] {
-                ui.selectable_value(&mut self.params.kind, kind, kind.label(lang));
+                segment_value(ui,&mut self.params.kind, kind, kind.label(lang));
             }
-        });
-        if self.params.kind == EditKind::Insert {
-            ui.add(check_box(
-                &mut self.params.append,
-                lang.text("檔尾追加", "Append at EOF"),
+            details::hint(ui, lang.text(
+                "插入從選區起點開始，追加則從最後一個 Byte 之後開始。填滿 3 Bytes 時，37 84 會寫成 37 84 37。",
+                "Insert starts at the selection. Append starts after the last byte. Filling 3 bytes with 37 84 writes 37 84 37.",
             ));
-        } else {
-            self.params.append = false;
-        }
-        ui.label(lang.text("HEX 序列", "HEX pattern"));
+            if self.params.kind == EditKind::Insert {
+                ui.add(check_box(&mut self.params.append,lang.text("檔尾追加","Append at EOF")));
+            } else { self.params.append=false; }
+        });
+        ui.label(match self.params.kind {
+            EditKind::Overwrite => lang.text(
+                "覆寫原有資料，長度不變。",
+                "Overwrite without changing length.",
+            ),
+            EditKind::Insert if self.params.append => lang.text(
+                "從最後一個 Byte 之後開始寫入。",
+                "Write after the last byte.",
+            ),
+            EditKind::Insert => lang.text(
+                "插入後，後續資料向後移動。",
+                "Insert and shift following bytes forward.",
+            ),
+            EditKind::Fill => lang.text(
+                "循環寫入，只覆寫目前選區。",
+                "Repeat the pattern over the selection only.",
+            ),
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(lang.text("HEX 序列", "HEX pattern"));
+            details::hint(
+                ui,
+                lang.text(
+                    "每兩位 HEX 表示一個 Byte。",
+                    "Two hex digits form one byte.",
+                ),
+            );
+            ui.weak(lang.text("例如 3784 或 37 84", "e.g. 3784 or 37 84"));
+        });
         let pattern_changed = pattern_field(
             ui,
             &mut self.params.pattern,
@@ -807,125 +834,146 @@ impl PatternDialog {
         }
         self.parsed.ensure(&self.params.pattern);
         let mut move_focus = false;
+        let group_size = self
+            .parsed
+            .bytes()
+            .ok()
+            .map(|p| p.len() as u64)
+            .filter(|&n| n > 0);
         if self.params.kind != EditKind::Fill {
-            ui.horizontal_wrapped(|ui| {
-                radio_value(
-                    ui,
-                    &mut self.params.amount,
-                    Amount::Once,
-                    lang.text("一次", "Once"),
-                );
-                radio_value(
-                    ui,
-                    &mut self.params.amount,
-                    Amount::Groups,
-                    lang.text("組數", "Groups"),
-                );
-                radio_value(
-                    ui,
-                    &mut self.params.amount,
-                    Amount::Bytes,
-                    lang.text("總位元組數", "Total Bytes"),
-                );
+            let old_radix = self.params.radix;
+            ui.horizontal_wrapped(|ui|{
+                ui.label(lang.text("寫入長度","Write length"));
+                details::hint(ui, lang.text(
+                    "組數只寫完整序列。總長度可寫入部分尾組，例如 37 84 指定 5 Bytes 得到 37 84 37 84 37。",
+                    "Groups repeat the entire pattern. Total Bytes can end partway through a group. For 5 bytes, 37 84 becomes 37 84 37 84 37.",
+                ));
+                segment_value(ui,&mut self.params.radix,Radix::Dec,"DEC");
+                segment_value(ui,&mut self.params.radix,Radix::Hex,"HEX");
+                if let Some(n)=group_size {ui.label(tr!(lang,"每組 {n} B","{n} B/group"));}
             });
-            if before_amount != self.params.amount {
-                self.rounding = None;
-                if let (Ok(p), Some(v)) = (self.parsed.bytes(), old_value) {
-                    let n = p.len() as u64;
-                    let converted = match (before_amount, self.params.amount) {
-                        (Amount::Groups, Amount::Bytes) => checked_group_length(v, n).ok(),
-                        (Amount::Bytes, Amount::Groups) if v % n == 0 => Some(v / n),
-                        (Amount::Bytes, Amount::Groups) => {
-                            self.params.amount = Amount::Bytes;
-                            if let Some(upper) =
-                                (v / n).checked_add(1).and_then(|g| g.checked_mul(n))
-                            {
-                                self.rounding = Some((v / n, (v / n) * n, upper));
-                            }
-                            None
-                        }
-                        _ => None,
-                    };
-                    if let Some(v) = converted {
-                        self.params.quantity = if self.params.radix == Radix::Hex {
-                            format!("{v:X}")
-                        } else {
-                            v.to_string()
-                        };
-                    }
-                }
-            }
-            if self.params.amount == Amount::Once && self.restore_focus == Some(quantity_input_id())
+            let radix = self.params.radix;
+            if radix != old_radix
+                && let Ok(v) = model::parse(&self.params.quantity, old_radix)
             {
-                self.restore_focus = None;
+                self.params.quantity = number(v, radix);
             }
-            if self.params.amount != Amount::Once {
-                let before_radix_value =
-                    model::parse(&self.params.quantity, self.params.radix).ok();
-                ui.horizontal(|ui| {
-                    radio_value(ui, &mut self.params.radix, Radix::Dec, "DEC");
-                    radio_value(ui, &mut self.params.radix, Radix::Hex, "HEX");
-                });
-                if old_radix != self.params.radix
-                    && let Some(v) = before_radix_value
-                {
-                    self.params.quantity = if self.params.radix == Radix::Hex {
-                        format!("{v:X}")
+            let mut choice = self.params.amount;
+            for (amount, label) in [
+                (Amount::Groups, lang.text("指定組數", "Groups")),
+                (Amount::Bytes, lang.text("指定總長度", "Total Bytes")),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.allocate_ui(egui::vec2(140., ui.spacing().interact_size.y), |ui| {
+                        ui.set_min_width(126.);
+                        radio_value(ui, &mut choice, amount, label);
+                    });
+                    if amount == self.params.amount {
+                        let id = quantity_input_id();
+                        restore_field_focus(ui, id, &mut self.restore_focus, None);
+                        let response = super::transfer_dialog::show_field(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.params.quantity)
+                                .desired_width(188.)
+                                .id(id),
+                        )
+                        .response;
+                        restore_field_focus(ui, id, &mut self.restore_focus, Some(&response));
+                        move_focus = enter && (response.has_focus() || response.lost_focus());
+                        quantity_changed = response.changed();
+                        if quantity_changed {
+                            self.rounding = None;
+                        }
                     } else {
-                        v.to_string()
-                    };
+                        let v = model::parse(&self.params.quantity, radix).ok();
+                        let converted = group_size.zip(v).and_then(|(n, v)| match amount {
+                            Amount::Groups => (v % n == 0).then_some(v / n),
+                            Amount::Bytes => checked_group_length(v, n).ok(),
+                        });
+                        let mut text = converted
+                            .map(|v| number(v, radix))
+                            .unwrap_or_else(|| "—".into());
+                        ui.add(
+                            egui::TextEdit::singleline(&mut text)
+                                .desired_width(188.)
+                                .interactive(false),
+                        );
+                    }
+                });
+            }
+            if choice != self.params.amount {
+                self.rounding = None;
+                let value = model::parse(&self.params.quantity, radix).ok();
+                if let Some((n, v)) = group_size.zip(value) {
+                    if choice == Amount::Groups && v % n != 0 {
+                        let lower = v / n;
+                        if let Some(upper) = (lower + 1).checked_mul(n) {
+                            self.rounding = Some((lower, lower * n, upper));
+                        }
+                    } else {
+                        let next = if choice == Amount::Bytes {
+                            checked_group_length(v, n).ok()
+                        } else {
+                            Some(v / n)
+                        };
+                        if let Some(next) = next {
+                            self.params.amount = choice;
+                            self.params.quantity = number(next, radix);
+                        }
+                    }
+                } else {
+                    self.params.amount = choice;
                 }
-                let id = quantity_input_id();
-                restore_field_focus(ui, id, &mut self.restore_focus, None);
-                let response = super::transfer_dialog::show_field(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.params.quantity).id(id),
-                )
-                .response;
-                restore_field_focus(ui, id, &mut self.restore_focus, Some(&response));
-                move_focus = enter && (response.has_focus() || response.lost_focus());
-                quantity_changed = response.changed();
-                if quantity_changed {
-                    self.rounding = None;
-                }
+                ui.ctx().request_repaint();
             }
             if let Some((lower, lower_bytes, upper_bytes)) = self.rounding {
                 ui.label(lang.text(
                     "選擇組數，不自動調整長度",
                     "Choose groups. Length is not rounded automatically.",
                 ));
-                for (g, n) in [(lower, lower_bytes), (lower + 1, upper_bytes)] {
+                ui.horizontal_wrapped(|ui| {
+                    let display = |v| {
+                        if radix == Radix::Hex {
+                            format!("0x{v:X}")
+                        } else {
+                            number(v, radix)
+                        }
+                    };
+                    for (g, n) in [(lower, lower_bytes), (lower + 1, upper_bytes)] {
+                        if ui
+                            .add_enabled(
+                                g > 0 && n <= EDIT_LIMIT,
+                                egui::Button::new(tr!(
+                                    lang,
+                                    "{} {} = {} {}",
+                                    "{} {} = {} {}",
+                                    display(g),
+                                    lang.text("組", if g == 1 { "group" } else { "groups" }),
+                                    display(n),
+                                    lang.bytes(n)
+                                )),
+                            )
+                            .clicked()
+                        {
+                            self.params.amount = Amount::Groups;
+                            self.params.quantity = number(g, radix);
+                            self.rounding = None;
+                        }
+                    }
                     if ui
-                        .add_enabled(
-                            g > 0 && n <= EDIT_LIMIT,
-                            egui::Button::new(tr!(
-                                lang,
-                                "{g} {} = {n} {}",
-                                "{g} {} = {n} {}",
-                                lang.text("組", if g == 1 { "group" } else { "groups" }),
-                                lang.bytes(n)
-                            )),
-                        )
+                        .button(lang.text("保留總長度", "Keep total Bytes"))
                         .clicked()
                     {
-                        self.params.amount = Amount::Groups;
-                        self.params.quantity = if self.params.radix == Radix::Hex {
-                            format!("{g:X}")
-                        } else {
-                            g.to_string()
-                        };
                         self.rounding = None;
                     }
-                }
-                if ui
-                    .button(lang.text("保留總長度", "Keep total Bytes"))
-                    .clicked()
-                {
-                    self.rounding = None;
-                }
+                });
             }
         } else {
             self.rounding = None;
+            if let Some(s) = self.target.selection {
+                let n = s.range().len();
+                ui.label(tr!(lang, "選區長度：{n} B", "Selection length: {n} B"));
+            }
         }
         (
             move_focus,
@@ -971,6 +1019,16 @@ impl PatternDialog {
                 ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
             State::Ready(p) => {
+                if let Ok(bytes) = self.parsed.bytes() {
+                    let n = bytes.len() as u64;
+                    let groups = p.range.len() / n;
+                    let tail = p.range.len() % n;
+                    ui.label(tr!(
+                        lang,
+                        "每組 {n} B × {groups} 組 + {tail} B",
+                        "{n} B × {groups} + {tail} B"
+                    ));
+                }
                 ui.label(format!(
                     "{} · {} 0x{:X}～0x{:X}",
                     self.params.kind.label(lang),
@@ -1083,7 +1141,7 @@ impl PatternDialog {
     }
     // Keep one stable docked height for all ordinary modes. The largest
     // normal form contains the mode, append, pattern label, two-line editor,
-    // amount, radix and quantity rows. Long preview/error/rounding text scrolls.
+    // impact, radix and two quantity rows. Long preview/error/rounding text scrolls.
     pub(super) fn minimum_docked_height(ui: &egui::Ui) -> f32 {
         let body = ui.text_style_height(&egui::TextStyle::Body);
         let row = body.max(ui.spacing().interact_size.y) + ui.spacing().item_spacing.y;
@@ -1094,7 +1152,7 @@ impl PatternDialog {
         } else {
             0.
         };
-        heading + row * 8. + editor + preview + 24.
+        heading + row * 9. + editor + preview + 24.
     }
 
     pub(super) fn draw(
@@ -1124,7 +1182,9 @@ impl PatternDialog {
             .max(ui.spacing().interact_size.y)
             + ui.spacing().item_spacing.y;
         let footer =
-            row + if self.error.is_some() {
+            // Include dialog_actions padding. Otherwise a one-point overflow
+            // per frame can grow a resizable bottom panel up to its maximum.
+            4. + row + if self.error.is_some() {
                 42. + ui.spacing().item_spacing.y
             } else {
                 0.
