@@ -21,6 +21,65 @@ mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
 use transfer_dialog::TransferDialog;
+// Keep egui's original widget, ID, focus and label hit area. Only the icon
+// palette changes, and only while the individual option is painted.
+fn option_style(ui: &mut egui::Ui, checked_box: bool, widget: impl egui::Widget) -> egui::Response {
+    let old = ui.style().clone();
+    let dark = ui.visuals().dark_mode;
+    let accent = egui::Color32::from_rgb(24, 101, 200);
+    let border = egui::Color32::from_gray(if dark { 183 } else { 100 });
+    let focus = if dark {
+        egui::Color32::from_rgb(134, 196, 255)
+    } else {
+        egui::Color32::from_rgb(0, 56, 130)
+    };
+    let style = ui.style_mut();
+    style.spacing.icon_width = 16.;
+    style.spacing.icon_width_inner = 10.;
+    let w = &mut style.visuals.widgets;
+    for (state, active) in [
+        (&mut w.inactive, false),
+        (&mut w.hovered, true),
+        (&mut w.active, true),
+    ] {
+        state.bg_stroke = if active {
+            egui::Stroke::new(2., focus)
+        } else {
+            egui::Stroke::new(1.5, if checked_box { accent } else { border })
+        };
+        if checked_box {
+            state.bg_fill = accent;
+            state.fg_stroke = egui::Stroke::new(2., egui::Color32::WHITE);
+        }
+    }
+    let response = widget.ui(ui);
+    ui.set_style(old);
+    response
+}
+
+fn check_box<'a>(value: &'a mut bool, label: impl Into<String>) -> impl egui::Widget + 'a {
+    let label = label.into();
+    move |ui: &mut egui::Ui| {
+        let text = egui::RichText::new(label).color(ui.visuals().text_color());
+        option_style(ui, *value, egui::Checkbox::new(value, text))
+    }
+}
+
+fn radio<'a>(selected: bool, label: impl egui::IntoAtoms<'a> + 'a) -> impl egui::Widget + 'a {
+    move |ui: &mut egui::Ui| option_style(ui, false, egui::RadioButton::new(selected, label))
+}
+
+fn radio_value<'a, T: PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choice: T,
+    label: impl egui::IntoAtoms<'a> + 'a,
+) -> egui::Response {
+    option_style(ui, false, |ui: &mut egui::Ui| {
+        ui.radio_value(value, choice, label)
+    })
+}
+
 // Menu shortcuts are presentation only; commands and keyboard routing remain unchanged.
 fn menu_button(label: &str) -> egui::Button<'_> {
     let (name, shortcut) = menu_label_parts(label);
@@ -46,31 +105,98 @@ fn menu_label_parts(label: &str) -> (&str, Option<&str>) {
     (label, None)
 }
 
+fn scroll_menu(contents: impl FnOnce(&mut egui::Ui)) -> impl FnOnce(&mut egui::Ui) {
+    move |ui| {
+        let height = (ui.ctx().content_rect().height() - 50.).max(60.);
+        egui::ScrollArea::vertical()
+            .id_salt("menu-scroll")
+            .min_scrolled_height(0.)
+            .max_height(height)
+            .show(ui, |ui| {
+                menu_rows(ui);
+                contents(ui);
+            });
+    }
+}
 fn menu_rows(ui: &mut egui::Ui) {
     // Native menu widgets retain focus, selection and popup lifetime.
-    ui.spacing_mut().button_padding = egui::vec2(8., 1.);
-    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body);
+    ui.spacing_mut().button_padding = egui::vec2(8., 3.);
+    ui.spacing_mut().interact_size.y = ui.text_style_height(&egui::TextStyle::Body) + 6.;
     ui.spacing_mut().item_spacing.y = 1.;
     let preferred = 320. * egui::TextStyle::Button.resolve(ui.style()).size / 14.;
     ui.set_max_width((ui.ctx().content_rect().width() - 36.).clamp(160., preferred));
 }
 // Modal forms use the same safe cancel result for the title-bar X.
 fn dialog_heading(ui: &mut egui::Ui, title: &str) -> bool {
-    ui.horizontal(|ui| {
-        ui.heading(title);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.small_button("×").clicked()
-        })
-        .inner
-    })
-    .inner
+    title_band(ui, title, true)
+}
+
+pub(crate) fn title_band(ui: &mut egui::Ui, title: &str, close: bool) -> bool {
+    let width = ui
+        .available_width()
+        .min(ui.ctx().content_rect().width() - 36.)
+        .max(1.);
+    let side = ui.spacing().interact_size.y.max(24.) + 8.;
+    let inset = if close { side } else { 8. };
+    let mut job = egui::text::LayoutJob::simple(
+        title.to_owned(),
+        egui::TextStyle::Heading.resolve(ui.style()),
+        ui.visuals().strong_text_color(),
+        (width - 2. * inset).max(1.),
+    );
+    job.halign = egui::Align::Center;
+    let text = ui.painter().layout_job(job);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(width, (text.size().y + 12.).max(side)),
+        egui::Sense::hover(),
+    );
+    let (fill, line) = if ui.visuals().dark_mode {
+        (48, 84)
+    } else {
+        (235, 194)
+    };
+    ui.painter()
+        .rect_filled(rect, 3., egui::Color32::from_gray(fill));
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        (1., egui::Color32::from_gray(line)),
+    );
+    ui.painter().galley(
+        rect.center() - text.rect.center().to_vec2(),
+        text,
+        ui.visuals().strong_text_color(),
+    );
+    ui.add_space(4.);
+    close
+        && ui
+            .place(
+                egui::Rect::from_center_size(
+                    egui::pos2(rect.right() - side * 0.5, rect.center().y),
+                    egui::Vec2::splat(side - 8.),
+                ),
+                egui::Button::new("×").frame(false),
+            )
+            .clicked()
 }
 
 fn dialog_actions(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.with_layout(
+    ui.add_space(4.);
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
         egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
         add,
     );
+}
+
+fn form_height(ui: &egui::Ui) -> f32 {
+    let row =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2. * ui.spacing().button_padding.y,
+        );
+    // Reserve room for a second row when long actions wrap.
+    let header = ui.min_rect().height();
+    (ui.ctx().content_rect().height() - header - 2. * row - 52.).max(48.)
 }
 fn import(lang: Lang) -> &'static str {
     lang.text("匯入檔案 (Ctrl+I)", "Import file (Ctrl+I)")
@@ -1450,8 +1576,7 @@ impl App {
         let popup_id = popup.get_id();
         let mut command = None;
         let shown = popup
-            .show(|ui| {
-                menu_rows(ui);
+            .show(scroll_menu(|ui| {
                 if !has_value {
                     ui.label(cell.label(lang));
                     ui.separator();
@@ -1551,7 +1676,7 @@ impl App {
                         }
                     }
                 }
-            })
+            }))
             .is_some();
         if !egui::Popup::is_id_open(&response.ctx, popup_id)
             && keyboard_anchor.take().is_some()
@@ -1829,19 +1954,7 @@ impl App {
         title: &str,
         contents: impl FnOnce(&mut egui::Ui),
     ) -> egui::InnerResponse<Option<()>> {
-        ui.menu_button(title, |ui| {
-            // Keep tall menus reachable at large UI fonts and short heights.
-            let max_height = (ui.ctx().content_rect().height() - 50.).max(60.);
-            egui::ScrollArea::vertical()
-                .id_salt("menu-scroll")
-                .min_scrolled_height(0.)
-                .max_height(max_height)
-                .auto_shrink([true, true])
-                .show(ui, |ui| {
-                    menu_rows(ui);
-                    contents(ui);
-                });
-        })
+        ui.menu_button(title, scroll_menu(contents))
     }
     fn menu(&mut self, ui: &mut egui::Ui, draft_at_press: Option<DocumentId>) {
         let lang = self.ws.lang;
@@ -2358,7 +2471,7 @@ impl App {
                     ui.separator();
                     let inspector = ui.add_enabled(
                         !self.help.active,
-                        egui::Checkbox::new(&mut self.inspecting, inspection::title(lang)),
+                        check_box(&mut self.inspecting, inspection::title(lang)),
                     );
                     if inspector.changed() && self.inspecting {
                         self.help.claim_surface(
@@ -2383,11 +2496,10 @@ impl App {
                         ui.close();
                     }
                     ui.separator();
-                    if ui
-                        .checkbox(
+                    if ui.add(check_box(
                             &mut self.layout.state.toolbar,
                             lang.text("工具列", "Toolbar"),
-                        )
+                        ))
                         .clicked()
                     {
                         ui.close();
@@ -2423,7 +2535,7 @@ impl App {
                     .enumerate()
                     {
                         let mut chosen = value;
-                        if ui.checkbox(&mut chosen, label).clicked() {
+                        if ui.add(check_box(&mut chosen, label)).clicked() {
                             let p = self.open_preferences(ui.ctx());
                             match index {
                                 0 => p.grid.lines = chosen,
@@ -2851,8 +2963,7 @@ impl App {
                                 if r.middle_clicked() {
                                     close = Some(t.id)
                                 }
-                                r.context_menu(|ui| {
-                                    menu_rows(ui);
+                                r.context_menu(scroll_menu(|ui| {
                                     ui.set_max_width(420.);
                                     ui.label(t.source_label().get(lang));
                                     let key = self.ws.save_key(t.id);
@@ -2909,7 +3020,7 @@ impl App {
                                         close = Some(t.id);
                                         ui.close()
                                     }
-                                });
+                                }));
                                 if ui
                                     .small_button("×")
                                     .on_hover_text(command_labels(lang)[2])
@@ -2933,8 +3044,7 @@ impl App {
                                 if r.middle_clicked() {
                                     close = Some(id)
                                 }
-                                r.context_menu(|ui| {
-                                    menu_rows(ui);
+                                r.context_menu(scroll_menu(|ui| {
                                     if ui
                                         .push_id(("return", tab_action_scope), |ui| {
                                             ui.button(lang.text("返回編輯", "Return to editing"))
@@ -2955,7 +3065,7 @@ impl App {
                                         close = Some(id);
                                         ui.close();
                                     }
-                                });
+                                }));
                                 if ui
                                     .push_id(("close-button", tab_action_scope), |ui| {
                                         ui.small_button("×")
@@ -2975,13 +3085,12 @@ impl App {
                                 );
                                 manual_select |= r.clicked();
                                 manual_close |= r.middle_clicked();
-                                r.context_menu(|ui| {
-                                    menu_rows(ui);
+                                r.context_menu(scroll_menu(|ui| {
                                     if ui.button(lang.text("關閉", "Close")).clicked() {
                                         manual_close = true;
                                         ui.close();
                                     }
-                                });
+                                }));
                                 manual_close |= ui.small_button("×").clicked();
                             });
                         }
@@ -3520,7 +3629,7 @@ impl App {
                 |ui| {
                     let screen = ctx.content_rect();
                     ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
-                    ui.heading(lang.text("未儲存的修改", "Unsaved changes"));
+                    title_band(ui, lang.text("未儲存的修改", "Unsaved changes"), false);
                     ui.label(memory_notice(lang));
                     // Keep decisions visible even with many dirty files or a
                     // long background failure. All details remain scrollable.
@@ -3584,11 +3693,11 @@ impl App {
             egui::Modal::new(Id::unique(("close-work", self.gesture_epoch, which, &ids))).show(
                 ctx,
                 |ui| {
-                    ui.heading(if labels.is_empty() {
+                    title_band(ui, if labels.is_empty() {
                         lang.text("目前工作已完成", "Current work finished")
                     } else {
                         lang.text("工作進行中", "Work in progress")
-                    });
+                    }, false);
                     match which {
                         Close::Page(id) => {
                             if let Some(tab) = self.ws.tabs.iter().find(|tab| tab.id == id) {
@@ -3820,16 +3929,20 @@ impl App {
         if let Some(mut opts) = self.open_options.take() {
             let mut action = None;
             egui::Modal::new(Id::unique("open-options")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 480.));
                 if dialog_heading(ui, lang.text("開啟選項", "Open options")) {
                     action = Some(false);
                     return;
                 }
                 ui.horizontal(|ui| {
                     for (format, label) in formats(lang) {
-                        ui.radio_value(&mut opts.format, format, label);
+                        radio_value(ui, &mut opts.format, format, label);
                     }
                 });
-                ui.checkbox(&mut opts.read_only, lang.text("指定唯讀", "Read-only"));
+                ui.add(check_box(
+                    &mut opts.read_only,
+                    lang.text("指定唯讀", "Read-only"),
+                ));
                 dialog_actions(ui, |ui| {
                     if ui.button(lang.text("選擇檔案", "Choose file")).clicked() {
                         action = Some(true)
@@ -3881,17 +3994,21 @@ impl App {
                 for (_, label) in self.ws.work_labels(None).0 {
                     ui.add(work_label(&label)).on_hover_text(label);
                 }
-                ui.heading(if self.ws.searching() {
-                    lang.text("搜尋進行中", "Search in progress")
-                } else if self.ws.tabs.iter().any(|t| self.ws.calculating(t.id)) {
-                    "CRC / Checksum"
-                } else if self.ws.editing() || self.ws.grid_copy_pending() {
-                    lang.text("目前工作進行中", "Current edit in progress")
-                } else if self.ws.open_incumbent() {
-                    lang.text("另一份正在開啟", "Another file is opening")
-                } else {
-                    lang.text("目前工作已完成", "Current work finished")
-                });
+                title_band(
+                    ui,
+                    if self.ws.searching() {
+                        lang.text("搜尋進行中", "Search in progress")
+                    } else if self.ws.tabs.iter().any(|t| self.ws.calculating(t.id)) {
+                        "CRC / Checksum"
+                    } else if self.ws.editing() || self.ws.grid_copy_pending() {
+                        lang.text("目前工作進行中", "Current edit in progress")
+                    } else if self.ws.open_incumbent() {
+                        lang.text("另一份正在開啟", "Another file is opening")
+                    } else {
+                        lang.text("目前工作已完成", "Current work finished")
+                    },
+                    false,
+                );
                 ui.add(work_label(self.ws.work_path(&r.path)))
                     .on_hover_text(source_text(&r.path));
                 ui.push_id((incumbent, self.gesture_epoch), |ui| {
@@ -3941,11 +4058,11 @@ impl App {
                 request.serial,
             )))
             .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 if dialog_heading(ui, lang.text("請選擇格式", "Choose source format")) {
                     result = Some(None);
                     return;
                 }
-                ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
                 ui.add(work_label(self.ws.work_path(&request.path)))
                     .on_hover_text(source_text(&request.path));
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
@@ -3969,6 +4086,7 @@ impl App {
             let original = d.calculate().ok();
             let mut changed = false;
             egui::Modal::new(Id::unique("number-dialog")).show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 480.));
                 if dialog_heading(
                     ui,
                     if d.range {
@@ -3982,16 +4100,18 @@ impl App {
                 }
                 let before = (d.radix, d.mode, d.span);
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
-                    ui.radio_value(&mut d.radix, Radix::Dec, "DEC");
+                    radio_value(ui, &mut d.radix, Radix::Hex, "HEX");
+                    radio_value(ui, &mut d.radix, Radix::Dec, "DEC");
                 });
                 ui.horizontal(|ui| {
-                    ui.radio_value(
+                    radio_value(
+                        ui,
                         &mut d.mode,
                         AddressMode::Display,
                         lang.text("顯示位址", "Display address"),
                     );
-                    ui.radio_value(
+                    radio_value(
+                        ui,
                         &mut d.mode,
                         AddressMode::Byte,
                         lang.text("位元組位址", "Byte address"),
@@ -3999,12 +4119,18 @@ impl App {
                 });
                 if d.range {
                     ui.horizontal(|ui| {
-                        ui.radio_value(
+                        radio_value(
+                            ui,
                             &mut d.span,
                             SpanMode::End,
                             lang.text("結束位址（含）", "End address (inclusive)"),
                         );
-                        ui.radio_value(&mut d.span, SpanMode::Length, lang.text("長度", "Length"));
+                        radio_value(
+                            ui,
+                            &mut d.span,
+                            SpanMode::Length,
+                            lang.text("長度", "Length"),
+                        );
                     });
                 }
                 if before != (d.radix, d.mode, d.span) {
@@ -4605,7 +4731,7 @@ impl App {
                 egui::Modal::new(Id::unique("exit-error")).show(&ctx, |ui| {
                     let screen = ctx.content_rect();
                     ui.set_width((screen.width() - 32.0).clamp(1.0, 560.0));
-                    ui.heading(lang.text("工作錯誤", "Work error"));
+                    title_band(ui, lang.text("工作錯誤", "Work error"), false);
                     egui::ScrollArea::vertical()
                         .max_height((screen.height() * 0.45).clamp(1.0, 220.0))
                         .show(ui, |ui| {

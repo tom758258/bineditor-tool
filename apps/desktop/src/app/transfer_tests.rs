@@ -1240,8 +1240,10 @@ fn selection_export_resident_snapshot_identifies_source() {
             )
             .is_some()
         );
-        assert!(find_text(&shown, "Source file: resident.bin").is_some());
-        assert!(find_text(&shown, "Destination file: resident.bin").is_none());
+        assert!(status_texts(&shown)
+            .windows(2)
+            .any(|w| w[0].0 == "Source file" && w[1].0 == "resident.bin"));
+        assert!(find_text(&shown, "Destination file").is_none());
         assert!(!destination.exists());
         h.click(if confirm {
             "Confirm this version"

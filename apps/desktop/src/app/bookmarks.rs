@@ -265,14 +265,22 @@ impl App {
                 ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 430.));
                 match &confirm {
                     Confirm::Remove(byte, name) => {
-                        ui.heading(l.text("移除具名書籤？", "Remove named bookmark?"));
+                        title_band(
+                            ui,
+                            l.text("移除具名書籤？", "Remove named bookmark?"),
+                            false,
+                        );
                         ui.label(format!(
                             "{} · {name}",
                             position_label(t.position.unit, *byte, l)
                         ));
                     }
                     Confirm::Clear(list) => {
-                        ui.heading(l.text("清空本檔書籤？", "Clear this file's bookmarks?"));
+                        title_band(
+                            ui,
+                            l.text("清空本檔書籤？", "Clear this file's bookmarks?"),
+                            false,
+                        );
                         ui.label(format!("{} {}", list.len(), l.text("筆", "marks")));
                     }
                 }

@@ -335,7 +335,7 @@ impl Bookmarks {
             return true;
         }
         egui::Modal::new(egui::Id::unique("bookmarks-exit")).show(ctx, |ui| {
-            ui.heading(l.text("書籤尚未保存", "Bookmarks not saved"));
+            crate::app::title_band(ui, l.text("書籤尚未保存", "Bookmarks not saved"), false);
             self.warning(ui, l);
             if (self.locked() || self.failed)
                 && ui

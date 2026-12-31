@@ -108,7 +108,7 @@ impl App {
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .radio(!t.calculator.fixed, l.text("全檔", "Whole file"))
+                                .add(radio(!t.calculator.fixed, l.text("全檔", "Whole file")))
                                 .clicked()
                                 && t.calculator.fixed
                             {
@@ -117,10 +117,10 @@ impl App {
                             ui.push_id((t.position.selection_revision(), selection), |ui| {
                                 ui.add_enabled_ui(selection.is_some(), |ui| {
                                     if ui
-                                        .radio(
+                                        .add(radio(
                                             t.calculator.fixed,
                                             l.text("固定選區", "Fixed selection"),
-                                        )
+                                        ))
                                         .clicked()
                                         && !t.calculator.fixed
                                     {
@@ -165,7 +165,7 @@ impl App {
                                 (Checksum::Sum16, "Checksum16"),
                                 (Checksum::Sum32, "Checksum32"),
                             ] {
-                                if ui.radio_value(&mut calc.method, m, name).changed() {
+                                if radio_value(ui, &mut calc.method, m, name).changed() {
                                     calc.reset();
                                 }
                             }
@@ -257,7 +257,7 @@ impl App {
         egui::Modal::new(Id::unique(("checksum-wait", self.gesture_epoch, current))).show(
             ctx,
             |ui| {
-                ui.heading(title(l));
+                title_band(ui, title(l), false);
                 if let Some(t) = self.ws.active_tab() {
                     ui.label(t.source_label().get(l));
                 }

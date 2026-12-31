@@ -1,4 +1,4 @@
-use super::{Radix, model, unit_options};
+use super::{Radix, check_box, model, radio_value, unit_options};
 use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
 use bineditor_tool_core::{
@@ -410,7 +410,6 @@ impl NewDialog {
         let mut move_focus = false;
         let old_radix = self.radix;
         let old_value = model::parse(&self.size, old_radix).ok();
-        ui.heading(lang.text("新增 BIN", "New BIN"));
         ui.label(super::memory_notice(lang));
         let before = (self.inclusive_end, self.unit, self.radix);
         let mut input_changed = false;
@@ -419,20 +418,22 @@ impl NewDialog {
             .show(ui, |ui| {
                 let mut fields = |ui: &mut egui::Ui, d: &mut Self| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.radio_value(
+                        radio_value(
+                            ui,
                             &mut d.inclusive_end,
                             false,
                             lang.text("大小（位元組）", "Size (Bytes)"),
                         );
-                        ui.radio_value(
+                        radio_value(
+                            ui,
                             &mut d.inclusive_end,
                             true,
                             lang.text("最後一個位址", "Last address"),
                         );
                     });
                     ui.horizontal(|ui| {
-                        ui.radio_value(&mut d.radix, Radix::Dec, "DEC");
-                        ui.radio_value(&mut d.radix, Radix::Hex, "HEX");
+                        radio_value(ui, &mut d.radix, Radix::Dec, "DEC");
+                        radio_value(ui, &mut d.radix, Radix::Hex, "HEX");
                         egui::ComboBox::from_id_salt("new-unit")
                             .selected_text(
                                 unit_options(lang)
@@ -780,10 +781,10 @@ impl PatternDialog {
             }
         });
         if self.params.kind == EditKind::Insert {
-            ui.checkbox(
+            ui.add(check_box(
                 &mut self.params.append,
                 lang.text("檔尾追加", "Append at EOF"),
-            );
+            ));
         } else {
             self.params.append = false;
         }
@@ -806,17 +807,20 @@ impl PatternDialog {
         let mut move_focus = false;
         if self.params.kind != EditKind::Fill {
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(
+                radio_value(
+                    ui,
                     &mut self.params.amount,
                     Amount::Once,
                     lang.text("一次", "Once"),
                 );
-                ui.radio_value(
+                radio_value(
+                    ui,
                     &mut self.params.amount,
                     Amount::Groups,
                     lang.text("組數", "Groups"),
                 );
-                ui.radio_value(
+                radio_value(
+                    ui,
                     &mut self.params.amount,
                     Amount::Bytes,
                     lang.text("總位元組數", "Total Bytes"),
@@ -857,8 +861,8 @@ impl PatternDialog {
                 let before_radix_value =
                     model::parse(&self.params.quantity, self.params.radix).ok();
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.params.radix, Radix::Dec, "DEC");
-                    ui.radio_value(&mut self.params.radix, Radix::Hex, "HEX");
+                    radio_value(ui, &mut self.params.radix, Radix::Dec, "DEC");
+                    radio_value(ui, &mut self.params.radix, Radix::Hex, "HEX");
                 });
                 if old_radix != self.params.radix
                     && let Some(v) = before_radix_value
@@ -1102,11 +1106,13 @@ impl PatternDialog {
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
         let mut move_focus = false;
-        ui.heading(if self.sequence {
-            lang.text("序列寫入", "Sequence write")
-        } else {
-            lang.text("重複寫入", "Repeat write")
-        });
+        if self.inline {
+            ui.heading(if self.sequence {
+                lang.text("序列寫入", "Sequence write")
+            } else {
+                lang.text("重複寫入", "Repeat write")
+            });
+        }
         let available = ui.available_width();
         // Keep the bottom confirmation and actions visible even when the
         // two excerpts fill the scroll area, a retry adds an error, or the
@@ -1177,7 +1183,7 @@ impl PatternDialog {
         if outside > 0 {
             ui.add_enabled(
                 !ws.field_submit_blocked,
-                egui::Checkbox::new(
+                check_box(
                     &mut self.confirmed,
                     tr!(
                         lang,

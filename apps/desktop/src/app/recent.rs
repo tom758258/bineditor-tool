@@ -283,6 +283,7 @@ impl App {
                     let mut yes = false;
                     let mut back = escape;
                     egui::Modal::new(Id::unique("recent-clear")).show(ctx, |ui| {
+                        super::title_band(ui, lang.text("最近開啟", "Recent files"), false);
                         ui.label(lang.text(
                             "只清除最近清單，不刪除原檔或書籤。",
                             "Clear recent files only, not original files or bookmarks.",
