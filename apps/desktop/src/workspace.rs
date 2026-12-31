@@ -1667,6 +1667,13 @@ impl Workspace {
         }
         Ok(t)
     }
+    pub fn bit_group(&self, target: EditTarget, byte: u64) -> Option<(u64, Vec<u8>)> {
+        self.target_tab(target)
+            .ok()?
+            .doc
+            .as_ref()?
+            .editable_group(byte, target.unit)
+    }
     pub fn toggle_mode(&mut self) -> bool {
         if self.edit_blocked() {
             return false;

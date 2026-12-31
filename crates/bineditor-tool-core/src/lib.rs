@@ -213,3 +213,60 @@ pub use document::{
 };
 pub use intel_hex::{StartAddress, StartAddresses, StartRecord};
 pub use source::{FileIdentity, SourceInfo};
+
+/// An explicit choice stays attached to a physical byte, regardless of display order.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct BitChanges {
+    mask: u8,
+    value: u8,
+}
+impl BitChanges {
+    pub fn get(self, bit: u8) -> Option<bool> {
+        let flag = 1u8.checked_shl(bit.into())?;
+        (self.mask & flag != 0).then_some(self.value & flag != 0)
+    }
+    pub fn set(&mut self, bit: u8, choice: Option<bool>) {
+        let Some(flag) = 1u8.checked_shl(bit.into()) else {
+            return;
+        };
+        self.mask &= !flag;
+        self.value &= !flag;
+        if let Some(one) = choice {
+            self.mask |= flag;
+            if one {
+                self.value |= flag;
+            }
+        }
+    }
+    pub fn apply(self, original: u8) -> u8 {
+        (original & !self.mask) | self.value
+    }
+}
+impl Document {
+    /// Unlike a selection, the displayed unit must exist in its entirety.
+    pub fn editable_group(&self, byte: u64, unit: AddressUnit) -> Option<(u64, Vec<u8>)> {
+        let start = unit.group_start(unit.display_address(byte).address).ok()?;
+        let end = start.checked_add(unit.bytes())?;
+        let bytes = (start..end)
+            .map(|at| self.editable_byte(at))
+            .collect::<Option<Vec<_>>>()?;
+        Some((start, bytes))
+    }
+}
+#[test]
+fn absolute_bit_groups_require_all_bytes() {
+    let d = Document::new_bin(7, &[0xff]).unwrap();
+    assert_eq!(
+        d.editable_group(5, AddressUnit::TwoBytes),
+        Some((4, vec![255; 2]))
+    );
+    for byte in [4, 6, u64::MAX] {
+        assert!(d.editable_group(byte, AddressUnit::FourBytes).is_none());
+    }
+    let mut c = BitChanges::default();
+    c.set(7, Some(false));
+    c.set(0, Some(true));
+    assert_eq!(c.apply(128), 1);
+    c.set(7, None);
+    assert_eq!(c.apply(128), 129);
+}

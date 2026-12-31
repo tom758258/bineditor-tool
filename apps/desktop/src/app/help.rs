@@ -1178,6 +1178,8 @@ impl App {
             Some(if number.range { "range" } else { "jump" })
         } else if self.new_dialog.is_some() {
             Some("new")
+        } else if self.bits.is_some() {
+            Some("bits")
         } else if self.pattern_dialog.is_some() {
             Some("sequence")
         } else if self.size_dialog.is_some() {

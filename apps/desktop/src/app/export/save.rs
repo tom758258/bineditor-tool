@@ -18,10 +18,15 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
             ),
         ));
     }
-    ui.add(check_box(
+    details::option(
+        ui,
         &mut k.verify,
         l.text("寫入後驗證", "Verify after writing"),
-    ));
+        l.text(
+            "替換前再次讀取並核對輸出內容。",
+            "Reread and check output before replacement.",
+        ),
+    );
 }
 
 impl Draft {
@@ -78,6 +83,7 @@ impl App {
                     );
                 }
             }
+            self.export.collapsed = false;
             self.export.draft = Some(d);
         }
         self.export.save = Some((k, mode, operation_id()));
@@ -96,22 +102,48 @@ impl App {
             );
         }
         let ready = self.ws.output.saves.ready.as_ref();
-        let (mut k, mode, serial) = if let Some(p) = ready {
-            (
-                p.key,
-                if p.to.is_some() {
-                    Mode::Copy
-                } else {
-                    Mode::Normal
-                },
-                p.serial,
-            )
-        } else if let Some(v) = self.export.save {
-            v
-        } else {
+        let Some((mut k, mode, serial)) = self
+            .export
+            .save
+            .or_else(|| ready.map(|p| (p.key, Mode::Normal, p.serial)))
+        else {
             return false;
         };
-        if !self.ws.valid_save(k) {
+        let copy = mode == Mode::Copy;
+        let busy = copy && self.ws.planning_copy(k);
+        if copy && k.draft.is_some() && !busy && ready.is_none() {
+            if let Some(generation) = self.ws.output.saves.failed_draft.take()
+                && k.draft.is_some_and(|(id, _)| id == generation)
+                && let Some(d) = &mut self.export.draft
+                && d.serial == generation
+                && self.ws.valid_save(k)
+            {
+                // Keep the fields, never the previous request or its authority.
+                k.draft = None;
+                d.serial = operation_id();
+                self.export.collapsed = false;
+                self.export.save = Some((k, mode, serial));
+            } else {
+                self.export.save = None;
+                self.export.draft = None;
+                return false;
+            }
+        }
+        let tab = self.ws.tabs.iter().find(|t| k.matches(t));
+        if !self.ws.valid_save(k)
+            || ready.is_some_and(|p| {
+                p.key != k
+                    || k.draft.is_some_and(|(generation, _)| {
+                        self.export.draft.as_ref().is_none_or(|d| {
+                            generation != d.serial
+                                || d.path() != p.to
+                                || d.save_target(tab.unwrap().position.bounds.len())
+                                    != Some(k.target)
+                        })
+                    })
+            })
+        {
+            self.ws.cancel_copy_plan(k);
             self.export.save = None;
             self.export.draft = None;
             self.ws.output.saves.ready = None;
@@ -120,8 +152,23 @@ impl App {
                 .record_failure(msg!("原頁已變，請重新儲存", "Page changed. Save again"));
             return true;
         }
-        let t = self.ws.tabs.iter().find(|t| k.matches(t)).unwrap();
+        let t = tab.unwrap();
         let named = t.path.is_some();
+        let impact = ready.is_some_and(|p| {
+            let v = p.plan.preview();
+            !matches!(v.effect, bineditor_tool_core::output::Effect::Compatible)
+                || v.filled > 0
+                || v.omitted_starts > 0
+                || v.confirm_unchanged_starts
+                || p.waited
+                || !named
+                    && p.to.as_deref().is_some_and(|to| {
+                        self.ws.bookmarks.first_save_note(k.id, to, true).is_some()
+                    })
+        });
+        let automatic = copy && ready.is_some() && !impact && matches!(k.draft, Some((_, true)));
+        let mut preview = false;
+        let was_verify = k.verify;
         let mut back = esc;
         let mut submit = false;
         let mut pick = None;
@@ -138,9 +185,8 @@ impl App {
         egui::Modal::new(Id::unique((
             "save",
             serial,
-            k,
+            k.id,
             mode,
-            ready.is_some(),
             self.gesture_epoch,
         )))
         .show(ctx, |ui| {
@@ -156,27 +202,27 @@ impl App {
                 back = true;
                 return;
             }
-            egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical().id_salt((ready.map(|p|p.serial),self.export.collapsed))
                 .max_height(form_height(ui))
                 .show(ui, |ui| {
                     if let Some(path) = &t.path {
-                        path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                        details::source(ui, l, if copy {l.text("來源檔案", "Source file")}else{l.text("儲存至原件","Save to original")}, path);
                     } else {
                         ui.strong(tr!(
                             l, "來源檔案：{}", "Source file: {}", t.source_label().get(l)
                         ));
                     }
-                    if let Some(p) = ready {
+                    if let Some(p) = ready.filter(|_| !copy || !self.export.collapsed) {
                         ui.separator();
-                        let destination_label = if p.to.is_some() {
-                            l.text("另存為", "Save as")
-                        } else {
-                            l.text("儲存至原件", "Save to original")
-                        };
-                        path_summary(ui, l, destination_label, p.to.as_ref().or(t.path.as_ref()).unwrap());
-                        ui.separator();
+                        if !copy && let Some(path)=&p.to {
+                            path_summary(ui, l, l.text("另存為", "Save as"),path);
+                            ui.separator();
+                        }
+                        if p.waited {
+                            ui.strong(l.text("等待已結束，請再次確認儲存目的與內容","After waiting, confirm the destination and contents again"));
+                        }
                         preview_summary(ui, l, p.plan.preview());
-                        if p.to.is_some() {
+                        if !copy && p.to.is_some() {
                             ui.label(l.text("儲存後：切換至新檔；若目的檔已存在，須另行確認覆寫。", "After saving: switch to the new file; if the destination exists, confirm replacement separately."));
                         }
                         use bineditor_tool_core::output::Effect;
@@ -210,7 +256,9 @@ impl App {
                         };
                         ui.label(tr!(l, "寫入後驗證：{}", "Verify after writing: {}", on_off(k.verify)));
                         ui.label(tr!(l, "原檔備份：{}", "Original backup: {}", backup));
-                    } else {
+                    }
+                    if ready.is_none() || copy {
+                        if busy { ui.disable(); }
                         if mode == Mode::Original {
                             ui.label(l.text(
                                 "這是原檔，改用一般儲存並重新檢查？",
@@ -218,7 +266,7 @@ impl App {
                             ));
                         }
                         if let Some(d) = &mut self.export.draft {
-                            if folder_picker(ui, l, d.dir.as_deref()) {
+                            if folder_picker(ui, l, d.dir.as_deref(),true) {
                                 pick = Some(d.serial)
                             }
                             ui.label(l.text(
@@ -227,16 +275,17 @@ impl App {
                             ));
                             // A single-line editor releases focus on Enter. Keep its
                             // original owner until the entire draft has been validated.
-                            let mut field = |ui: &mut egui::Ui, value: &mut String| {
-                                let response = output_field(ui, value);
+                            let mut field = |ui: &mut egui::Ui, field_name:&str,value: &mut String| {
+                                let response = ui.add(egui::TextEdit::singleline(value).id(Id::unique(("save-field", serial, field_name))).desired_width(f32::INFINITY));
+                                if response.changed() || response.gained_focus() {response.scroll_to_me(None);}
                                 if pressed && owner == Some(response.id) {
                                     field_enter = Some(response.id);
                                 }
                                 response.changed()
                             };
-                            changed = field(ui, &mut d.name);
+                            changed = field(ui, "name", &mut d.name);
                             let span = t.position.bounds.len();
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label(l.text("輸出格式", "Output format"));
                                 changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
                                 changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
@@ -246,12 +295,12 @@ impl App {
                                     "起始 Byte 位址（十六進位，留空保留原址，BIN 從 0）",
                                     "Start byte (hex). Blank keeps addresses, BIN starts at 0",
                                 ));
-                                changed |= field(ui, &mut d.offset);
+                                changed |= field(ui, "offset", &mut d.offset);
                             } else if !d.hex && t.format == Format::IntelHex && span != 0 {
                                 ui.label(
                                     l.text("中間空缺填值（00–FF）", "Fill internal gaps (00–FF)"),
                                 );
-                                changed |= field(ui, &mut d.fill);
+                                changed |= field(ui, "fill", &mut d.fill);
                             }
                             target = d.save_target(span);
                             if target.is_none() {
@@ -268,9 +317,7 @@ impl App {
                                 d.serial = operation_id()
                             }
                             to = d.path();
-                            if let Some(p) = &to {
-                                path_summary(ui, l, l.text("另存為", "Save as"), p);
-                            } else {
+                            if to.is_none() {
                                 ui.label(l.text(
                                     "請選資料夾並填寫有效檔名",
                                     "Choose a folder and enter a valid name",
@@ -280,37 +327,49 @@ impl App {
                         ui.separator();
                         options(ui, l, &mut k, named && mode != Mode::Copy);
                     }
+                    changed |= was_verify != k.verify;
+                    if copy { ui.label(l.text("儲存後會切換至新檔", "Switch to the new file after saving")); }
                 });
             dialog_actions(ui, |ui| {
-                if ready.is_some() {
+                if busy {
+                    ui.label(l.text("規劃中或等待工作完成", "Planning or waiting for another job"));
+                } else if copy {
+                    let enabled = to.is_some() && target.is_some() && !changed;
+                    let generation = (self.export.draft.as_ref().unwrap().serial, ready.map(|p| p.serial));
+                    ui.push_id(generation, |ui| {
+                        submit = ui.add_enabled(enabled, egui::Button::new(l.text("儲存", "Save"))).clicked();
+                        let label = if ready.is_some() && !self.export.collapsed {
+                            l.text("收合預覽", "Hide preview")
+                        } else {
+                            l.text("預覽", "Preview")
+                        };
+                        let action = ui.add_enabled(enabled, egui::Button::new(label));
+                        if let Some(id) = field_enter {
+                            submit = false;
+                            if enter && enabled {
+                                action.request_focus()
+                            } else {
+                                ui.memory_mut(|m| m.request_focus(id))
+                            }
+                        } else {
+                            preview = action.clicked()
+                        }
+                    });
+                } else if ready.is_some() {
                     submit = ui.button(l.text("確認儲存", "Confirm save")).clicked();
                 } else {
-                    let action = ui
-                        .push_id(self.export.draft.as_ref().map(|d| d.serial), |ui| {
-                            ui.add_enabled(
-                                mode != Mode::Copy || to.is_some() && target.is_some(),
-                                egui::Button::new(if mode == Mode::Copy {
-                                    l.text("預覽儲存", "Preview save")
-                                } else {
-                                    l.text("開始儲存", "Start save")
-                                }),
-                            )
-                        })
-                        .inner;
-                    if let Some(id) = field_enter {
-                        if enter && action.enabled() && !changed {
-                            action.request_focus();
-                        } else {
-                            ui.memory_mut(|m| m.request_focus(id));
-                        }
-                    } else {
-                        submit = action.clicked();
-                    }
+                    submit = ui.button(l.text("開始儲存", "Start save")).clicked();
                 }
-                back |= ui.button(l.text("返回", "Back")).clicked();
+                back |= ui.button(if copy { l.text("取消", "Cancel") } else { l.text("返回", "Back") }).clicked();
             });
         });
+        if changed {
+            self.ws.output.saves.ready = None;
+            k.draft = None;
+            self.export.collapsed = false;
+        }
         if back {
+            self.ws.cancel_copy_plan(k);
             self.export.save = None;
             self.export.draft = None;
             self.ws.output.saves.ready = None;
@@ -326,28 +385,27 @@ impl App {
                     draft.and_then(|d| d.dir.clone()),
                 ],
             )
-        } else if submit && !changed && can_confirm {
-            self.export.save = None;
-            self.export.draft = None;
-            if let Some(p) = self.ws.output.saves.ready.take() {
-                self.ws.send_save(p, ctx)
+        } else if !busy && !changed && (automatic || (submit || preview) && can_confirm) {
+            if copy && self.ws.output.saves.ready.is_none() {
+                k.target = target.unwrap();
+                k.draft = Some((self.export.draft.as_ref().unwrap().serial, submit));
+                self.export.save = Some((k, mode, serial));
+                self.ws.plan_save(k, to, ctx);
+            } else if preview && !automatic {
+                self.export.collapsed = !self.export.collapsed;
             } else {
-                if let Some(target) = target {
-                    k.target = target;
+                self.export.save = None;
+                self.export.draft = None;
+                if let Some(p) = self.ws.output.saves.ready.take() {
+                    self.ws.send_save(p, ctx)
+                } else {
+                    self.begin_save(k, Mode::Normal, ctx)
                 }
-                self.begin_or_plan(k, to, mode, ctx)
             }
-        } else if ready.is_none() {
+        } else if self.export.save.is_some() {
             self.export.save = Some((k, mode, serial))
         }
-        self.export.return_focus = back || submit;
+        self.export.return_focus = back || submit || automatic;
         true
-    }
-    fn begin_or_plan(&mut self, k: Save, to: Option<PathBuf>, mode: Mode, ctx: &egui::Context) {
-        if mode == Mode::Copy {
-            self.ws.plan_save(k, to, ctx)
-        } else {
-            self.begin_save(k, Mode::Normal, ctx)
-        }
     }
 }

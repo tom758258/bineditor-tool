@@ -17,6 +17,8 @@ with global limits. Use Ctrl+S to save changes in the original format. See the [
 
 ## Saving and changes on disk
 
+Right-click a HEX or ASCII cell and choose **Edit bits…** to change one address unit with a single Undo. Save As supports direct saving or an optional preview. Click two tabs then press Ctrl+M to prefill A and B. Confirmed differences have a red background.
+
 Use **Ctrl+Shift+S** to save a copy and make it the current file. Choose BIN or Intel HEX explicitly, review gap filling or a new HEX start address, then confirm. Conversion or relocation resets this tab’s position and history. **File → Save options for this file** offers one backup generation and verification. When closing, choose Save, Discard or Cancel for each unsaved file.
 
 Returning to the window, a file tab or a comparison checks the named sources
@@ -67,7 +69,7 @@ At exit, any remaining unsaved state still requires a decision. Retry a failed w
 
 ## Data inspector and C arrays
 
-Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to little endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
+Choose **View → Data inspector** in an editable, read-only or comparison tab. The right panel shows unsigned 8-, 16- and 32-bit values at the cursor in decimal and hexadecimal. It starts closed on first use and resets to Little Endian at every launch. Byte order affects interpretation only. Tabs share these settings for the session.
 
 Choose **Tools → Copy as C array** or use the grid context menu. Check the source, range and total, then press **Copy** to send the entire selection. Gaps or more than 1 MiB of raw data prevent copying. Use export (Ctrl+E) instead. Ctrl+C still copies HEX. HEX copy and paste each allow 4 MiB.
 

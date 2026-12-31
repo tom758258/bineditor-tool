@@ -18,6 +18,7 @@ pub(super) fn label(l: Lang) -> &'static str {
 pub(super) struct Panel {
     pub(super) return_focus: bool,
     pub(super) save: Option<(Save, save::Mode, u64)>,
+    collapsed: bool,
     confirm: Option<u64>,
     draft: Option<Draft>,
     folder: Option<(u64, JoinHandle<Option<PathBuf>>)>,
@@ -120,10 +121,14 @@ fn output_field(ui: &mut egui::Ui, name: &mut String) -> egui::Response {
     response
 }
 
-fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>) -> bool {
+fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>, saving: bool) -> bool {
     let pick = ui
         .horizontal_wrapped(|ui| {
-            ui.label(l.text("資料夾", "Folder"));
+            ui.label(if saving {
+                l.text("儲存位置", "Save location")
+            } else {
+                l.text("資料夾", "Folder")
+            });
             if dir.is_none() {
                 ui.weak(l.text("尚未選擇", "Not selected"));
             }
@@ -131,7 +136,8 @@ fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>) -> bool {
         })
         .inner;
     if let Some(path) = dir {
-        folder_text(ui, path);
+        ui.label(details::compact(path));
+        details::location(ui, l, path);
     }
     pick
 }
@@ -357,6 +363,9 @@ impl App {
                 .is_some_and(|w| w.monitor.lock().unwrap().prompt.is_some())
     }
     pub(super) fn leave_output(&mut self) -> bool {
+        if let Some((k, _, _)) = self.export.save {
+            self.ws.cancel_copy_plan(k)
+        }
         self.export.save = None;
         self.ws.output.saves.ready = None;
         self.ws.output.saves.follow = None;
@@ -382,6 +391,11 @@ impl App {
                         d.dir = Some(dir);
                         d.picked = true;
                         d.serial = operation_id();
+                        if let Some((k, _, _)) = &mut self.export.save {
+                            k.draft = None;
+                        }
+                        self.export.collapsed = false;
+                        self.ws.output.saves.ready = None;
                         self.ws.output.ready = None;
                     }
                 }
@@ -701,7 +715,7 @@ impl App {
                     }
                     if let Some(t) = d.key.and_then(|k| self.ws.export_tab(k)) {
                         if let Some(path) = &t.path {
-                            path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                            details::source(ui, l, l.text("來源檔案", "Source file"), path);
                         } else {
                             ui.strong(tr!(
                                 l,
@@ -718,7 +732,7 @@ impl App {
                             ));
                         }
                     }
-                    pick = folder_picker(ui, l, d.dir.as_deref());
+                    pick = folder_picker(ui, l, d.dir.as_deref(), false);
                     ui.label(if rescue {
                         l.text("檔名", "File name")
                     } else {
@@ -761,13 +775,7 @@ impl App {
                             ))
                             .changed();
                     }
-                    if let Some(p) = d.path() {
-                        if !rescue {
-                            path_summary(ui, l, l.text("匯出至", "Export to"), &p);
-                        } else {
-                            ui.add(egui::Label::new(egui::RichText::new(&d.name).strong()).wrap());
-                        }
-                    } else {
+                    if d.path().is_none() {
                         ui.label(l.text(
                             "請選資料夾並輸入單一檔名",
                             "Choose a folder and enter one file name",
@@ -1117,5 +1125,11 @@ impl Panel {
     }
     pub(super) fn choose(&mut self, p: PathBuf) {
         self.draft.as_mut().unwrap().dir = Some(p)
+    }
+}
+#[cfg(test)]
+impl Panel {
+    pub(super) fn destination(&self) -> Option<PathBuf> {
+        self.draft.as_ref()?.path()
     }
 }

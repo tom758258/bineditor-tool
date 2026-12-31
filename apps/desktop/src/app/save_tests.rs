@@ -7,12 +7,12 @@ fn save_copy(h: &mut EditUi) {
         },
         None,
     );
-    wait_reload_button(h, "Preview save");
+    wait_reload_button(h, "Preview");
 }
 fn confirm_copy(h: &mut EditUi) {
-    h.click("Preview save");
-    wait_reload_button(h, "Confirm save");
-    h.click("Confirm save");
+    h.click("Preview");
+    wait_reload_button(h, "Hide preview");
+    h.click("Save");
 }
 fn save_options(h: &mut EditUi) {
     h.click("File");
@@ -32,13 +32,13 @@ fn save_frames_copy_protected_and_original() {
     assert!(h.app.ws.overwrite(0, 3, 0));
     let src = h.temp.0.join("src.bin");
     let dst = h.temp.0.join("src-copy.bin");
-    std::fs::write(&dst, [9]).unwrap();
+    std::fs::write(&dst, [7, 8]).unwrap();
     save_copy(&mut h);
     confirm_copy(&mut h);
     wait_reload_button(&mut h, "Confirm this version");
     h.click("Back");
     settle_save(&mut h);
-    assert_eq!(std::fs::read(&dst).unwrap(), [9]);
+    assert_eq!(std::fs::read(&dst).unwrap(), [7, 8]);
     assert!(h.tab().modified());
     save_copy(&mut h);
     h.app.export.filename("other.bin");
@@ -350,7 +350,7 @@ fn save_frames_unnamed_close_and_external_copy() {
             wait_reload_button(&mut h, "Save As");
             h.click("Save As")
         }
-        wait_reload_button(&mut h, "Preview save");
+        wait_reload_button(&mut h, "Preview");
         let mut raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
             ..Default::default()
@@ -455,8 +455,8 @@ fn save_frames_half_digit_and_stale_preview() {
     h.typing(Key::C, "c");
     assert_eq!(h.tab().cell(0), Cell::Data(0xbc));
     save_copy(&mut h);
-    h.click("Preview save");
-    wait_reload_button(&mut h, "Confirm save");
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
     h.app.ws.switch(b);
     h.app.ws.switch(a);
     h.frame(vec![]);
@@ -478,7 +478,7 @@ fn save_frames_history_after_buttons_and_return() {
     h.key(Key::Z, EditUi::ctrl(), None);
     assert!(h.tab().modified());
     save_copy(&mut h);
-    h.click("Back");
+    h.click("Cancel");
     h.key(Key::Y, EditUi::ctrl(), None);
     assert!(!h.tab().modified());
     save_copy(&mut h);
@@ -522,11 +522,11 @@ fn save_frames_filename_enter_moves_then_previews() {
     assert!(h.ctx.memory(|m| m.focused().is_some()));
     h.frame(vec![enter(true, true)]);
     h.frame(vec![enter(false, false)]);
-    assert!(find_text(&h.frame(vec![]), "Preview save").is_some());
+    assert!(find_text(&h.frame(vec![]), "Preview").is_some());
     h.key(Key::Enter, Modifiers::NONE, None);
-    wait_reload_button(&mut h, "Confirm save");
+    wait_reload_button(&mut h, "Hide preview");
     assert!(!dest.exists());
-    h.click("Back");
+    h.click("Cancel");
     assert!(!dest.exists());
     h.key(Key::Z, EditUi::ctrl(), None);
     assert!(!h.tab().modified());
@@ -582,7 +582,7 @@ fn save_frames_relocate_and_fill() {
         save_copy(&mut h);
         h.app.export.filename("move.hex");
         h.app.export.mapping("FFFFFFFD", "FF");
-        h.click("Preview save");
+        h.click("Preview");
         assert!(h.app.ws.output.running.is_none());
         h.app.export.mapping("0", "FF");
         confirm_copy(&mut h);
@@ -607,7 +607,7 @@ fn save_frames_relocate_and_fill() {
     assert!(!h.tab().modified());
     h.click("File");
     h.click("Save in another format");
-    wait_reload_button(&mut h, "Preview save");
+    wait_reload_button(&mut h, "Preview");
     h.click("BIN");
     h.app.export.mapping("", "00");
     confirm_copy(&mut h);
@@ -645,9 +645,9 @@ fn save_frames_convert_background_and_preserve_pair() {
     let pos = find_text(&h.frame(vec![]), "● t.bin").unwrap();
     comparison_context_right(&mut h, pos);
     h.click("Save this tab as");
-    wait_reload_button(&mut h, "Preview save");
+    wait_reload_button(&mut h, "Preview");
     h.click("Intel HEX");
-    wait_reload_button(&mut h, "Preview save");
+    wait_reload_button(&mut h, "Preview");
     confirm_copy(&mut h);
     settle_save(&mut h);
     assert_eq!(h.tab().id, b);
@@ -736,9 +736,9 @@ fn save_frames_mapping_enter_keeps_invalid_input_and_previews_once() {
         hold(&mut h);
         assert!(h.ctx.memory(|m| m.focused().is_some_and(|id| id != field)));
         h.key(Key::Enter, Modifiers::NONE, None);
-        wait_reload_button(&mut h, "Confirm save");
+        wait_reload_button(&mut h, "Hide preview");
         assert!(!dest.exists());
-        h.click("Confirm save");
+        h.click("Save");
         settle_save(&mut h);
         let bytes = std::fs::read(dest).unwrap();
         if format == "BIN" {
@@ -774,13 +774,13 @@ fn save_frames_readable_summary_and_safe_return() {
         save_copy(&mut h);
         h.app.export.choose(folder.clone());
         h.app.export.filename(filename);
-        h.click("Preview save");
-        wait_reload_button(&mut h, "Confirm save");
+        h.click("Preview");
+        wait_reload_button(&mut h, "Hide preview");
         let preview = h.frame(vec![]);
         for name in [
             "Source file",
             "sample.bin",
-            "Save as",
+            "Save location",
             filename,
             "Output format and size: BIN · 1874 Bytes",
             "Original backup: Not applicable; Save As leaves the original untouched",
@@ -799,15 +799,24 @@ fn save_frames_readable_summary_and_safe_return() {
         }
         assert!(!preview.shapes.iter().any(|s| has_hex_details(&s.shape)));
         let rows = status_texts(&preview);
-        for (role, file, dir) in [
-            ("Source file", "sample.bin", &h.temp.0),
-            ("Save as", filename, &folder),
-        ] {
-            let at = rows.iter().rposition(|(s, _, _)| s == role).unwrap();
-            assert_eq!(rows[at + 1].0, file);
-            assert_eq!(rows[at + 2].0, "Folder");
-            assert_eq!(rows[at + 3].0.replace('\n', ""), source_text(dir));
-            assert!((rows[at + 1].1.left() - rows[at + 3].1.left()).abs() < 1.);
+        assert!(rows.iter().any(|(s, _, _)| s == &details::compact(&folder)));
+        assert_eq!(
+            h.app.export.destination().as_ref(),
+            Some(&folder.join(filename))
+        );
+        h.click("Location");
+        for _ in 0..10 {
+            h.frame(vec![]);
+        }
+        assert!(
+            status_texts(&h.frame(vec![]))
+                .iter()
+                .any(|(s, _, _)| s == &source_text(&h.temp.0.join("sample.bin"))
+                    || s == &source_text(&folder))
+        );
+        h.click("Location");
+        for _ in 0..10 {
+            h.frame(vec![]);
         }
         assert!(find_text(&preview, "Details").is_some());
         h.click("Details");
@@ -817,11 +826,11 @@ fn save_frames_readable_summary_and_safe_return() {
         h.click("Details");
         h.screen = egui::vec2(680., 440.);
         let narrow = h.frame(vec![]);
-        for name in ["Confirm save", "Back", "×"] {
+        for name in ["Save", "Cancel", "×"] {
             let point = find_text(&narrow, name).expect(name);
             assert!(egui::Rect::from_min_size(Pos2::ZERO, h.screen).contains(point));
         }
-        h.click(if confirm { "Confirm save" } else { "Back" });
+        h.click(if confirm { "Save" } else { "Cancel" });
         if !confirm {
             assert!(!folder.join(filename).exists());
             h.screen = egui::vec2(1000., 700.);
@@ -846,8 +855,8 @@ fn save_frames_sparse_conversion_summary_shows_nonzero_effects() {
     h.click("BIN");
     h.app.export.filename("filled.bin");
     h.app.export.mapping("", "FF");
-    h.click("Preview save");
-    wait_reload_button(&mut h, "Confirm save");
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
     let preview = h.frame(vec![]);
     for name in [
         "Output format and size: BIN · 3 Bytes",
@@ -858,7 +867,7 @@ fn save_frames_sparse_conversion_summary_shows_nonzero_effects() {
     ] {
         assert!(find_text(&preview, name).is_some(), "missing {name}");
     }
-    h.click("Confirm save");
+    h.click("Save");
     settle_save(&mut h);
     assert_eq!(
         std::fs::read(h.temp.0.join("filled.bin")).unwrap(),
@@ -892,7 +901,24 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
     assert!(area.bottom() - inspect.y < 40.);
     status_click(&mut h, inspect);
     assert!(h.app.output_modal());
-    h.app.export.choose(h.temp.0.clone());
+    let dir = h
+        .temp
+        .0
+        .join("long parent directory for inspection")
+        .join("test")
+        .join("output");
+    std::fs::create_dir_all(&dir).unwrap();
+    h.app.export.choose(dir.clone());
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let summary = details::compact(&dir);
+    assert!(summary.contains('…') && summary.ends_with("output"));
+    assert!(status_readable(&h.frame(vec![]), &summary).is_some());
+    h.click("Location");
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
     for name in ["", "bad/name"] {
         h.app.export.filename(name);
         for _ in 0..3 {
@@ -900,7 +926,7 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
         }
         let out = h.frame(vec![]);
         assert!(status_texts(&out).iter().any(|(text, rect, clip)| {
-            text.replace('\n', "") == source_text(&h.temp.0) && clip.intersects(*rect)
+            text.replace('\n', "") == source_text(&dir) && clip.intersects(*rect)
         }));
         h.click("Inspect only");
         assert!(h.app.output_modal() && !h.app.ws.busy());
@@ -911,5 +937,230 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
     }
     h.click("Inspect only");
     wait_for_source_data(&mut h, |h| !h.app.ws.busy() && !h.app.output_modal());
-    assert!(!h.temp.0.join("missing.bin").exists());
+    assert!(!dir.join("missing.bin").exists());
+}
+
+#[test]
+fn save_frames_direct_and_collapsed_preview() {
+    for preview in [false, true] {
+        let mut h = EditUi::new();
+        h.open("source.bin", &[1, 2], false);
+        assert!(h.app.ws.overwrite(0, 3, 0));
+        let dest = h.temp.0.join("source-copy.bin");
+        save_copy(&mut h);
+        h.click("Verify after writing");
+        if preview {
+            h.click("Preview");
+            wait_reload_button(&mut h, "Hide preview");
+            h.click("Hide preview");
+            assert!(!dest.exists() && h.tab().modified());
+        }
+        h.click("Save");
+        settle_save(&mut h);
+        settle_save(&mut h);
+        assert_eq!(std::fs::read(&dest).unwrap(), [3, 2]);
+        assert_eq!(h.tab().path.as_ref(), Some(&dest));
+        h.key(Key::Z, EditUi::ctrl(), None);
+        assert!(h.tab().modified());
+        h.key(Key::S, EditUi::ctrl(), None);
+        settle_save(&mut h);
+        assert_eq!(std::fs::read(dest).unwrap(), [1, 2]);
+        assert_eq!(std::fs::read(h.temp.0.join("source.bin")).unwrap(), [1, 2]);
+    }
+}
+#[test]
+fn save_frames_direct_conversion_and_late_cancel() {
+    let mut h = EditUi::new();
+    h.open(
+        "gap.hex",
+        b":0100100011DE\n:0100120033BA\n:00000001FF\n",
+        false,
+    );
+    let dest = h.temp.0.join("new.bin");
+    for cancel in [true, false] {
+        save_copy(&mut h);
+        h.click("BIN");
+        h.app.export.filename("new.bin");
+        h.app.export.mapping("", "AA");
+        h.click("Save");
+        wait_reload_button(&mut h, "Hide preview");
+        assert!(find_text(&h.frame(vec![]), "Fill 1 gap Bytes with AA").is_some());
+        assert!(!dest.exists());
+        if cancel {
+            h.click("Cancel");
+            assert!(!dest.exists());
+        } else {
+            h.click("Save");
+            settle_save(&mut h);
+            assert_eq!(std::fs::read(&dest).unwrap(), [0x11, 0xaa, 0x33]);
+        }
+    }
+    save_copy(&mut h);
+    h.click("Save");
+    h.key(Key::Escape, Modifiers::NONE, None);
+    settle_save(&mut h);
+    assert!(!h.temp.0.join("new-copy.bin").exists());
+}
+
+#[test]
+fn save_frames_location_and_hint_do_not_grant_consent() {
+    let mut h = EditUi::new();
+    h.open("firmware.bin", &[1, 2], false);
+    h.app.ws.test_clipboard(Some("KEEP"), false);
+    save_copy(&mut h);
+    let dir = h
+        .temp
+        .0
+        .join("測試版 資料")
+        .join("case ".repeat(8))
+        .join("輸出");
+    h.app.export.choose(dir.clone());
+    h.click("?");
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.key(Key::Escape, Modifiers::NONE, None);
+    assert!(h.app.export.save.is_some());
+    let point = *find_texts(&h.frame(vec![]), "Location").last().unwrap();
+    status_click(&mut h, point);
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    let path = source_text(&dir);
+    h.click(&path);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.time += 0.04;
+    let mut out = h.ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+            time: Some(h.time),
+            focused: true,
+            events: vec![egui::Event::Copy],
+            ..Default::default()
+        },
+        |ui| {
+            h.app.frame(ui);
+            h.app.send_text_output(ui.ctx());
+        },
+    );
+    out.textures_delta.clear();
+    settle_save(&mut h);
+    assert_eq!(h.app.ws.clipboard_text(), Some(path));
+    assert_eq!(
+        h.app.export.destination(),
+        Some(dir.join("firmware-copy.bin"))
+    );
+    h.click("Cancel");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn save_frames_edit_after_preview_invalidates_destination_and_options() {
+    let mut h = EditUi::new();
+    h.open("draft.bin", &[1, 2], false);
+    assert!(h.app.ws.overwrite(0, 3, 0));
+    save_copy(&mut h);
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
+    h.click("draft-copy.bin");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("other".into())]);
+    h.frame(vec![egui::Event::Text(".bin".into())]);
+    assert!(h.app.ws.output.saves.ready.is_none());
+    assert_eq!(h.app.export.destination(), Some(h.temp.0.join("other.bin")));
+    h.click("Preview");
+    wait_reload_button(&mut h, "Hide preview");
+    for _ in 0..4 {
+        h.frame(vec![
+            egui::Event::PointerMoved(h.screen.to_pos2() * 0.5),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -160.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
+    assert!(
+        status_texts(&h.frame(vec![]))
+            .iter()
+            .any(|(s, r, c)| s == "Verify after writing" && c.contains_rect(*r))
+    );
+    h.click("Verify after writing");
+    assert!(h.app.ws.output.saves.ready.is_none());
+    h.click("Cancel");
+    assert!(h.tab().modified());
+    for name in ["other.bin", "draft-copy.bin"] {
+        assert!(!h.temp.0.join(name).exists());
+    }
+}
+
+fn retry_missing_save_folder(action: &str) {
+    let mut h = EditUi::new();
+    h.open("one.bin", &[1, 2], false);
+    assert!(h.app.ws.overwrite(0, 3, 0));
+    save_copy(&mut h);
+    let dir = h.temp.0.join("drop");
+    std::fs::create_dir(&dir).unwrap();
+    h.app.export.choose(dir.clone());
+    h.app.export.filename("custom.bin");
+    std::fs::remove_dir(&dir).unwrap();
+    h.click(action);
+    settle_save(&mut h);
+    assert!(h.app.ws.failure.is_some() && h.tab().modified());
+    assert_eq!(std::fs::read(h.temp.0.join("one.bin")).unwrap(), [1, 2]);
+    assert!(!dir.exists());
+    assert_eq!(h.app.export.destination(), Some(dir.join("custom.bin")));
+    assert!(h.app.ws.output.saves.ready.is_none());
+    h.app.export.choose(h.temp.0.clone());
+    let file = h.temp.0.join("custom.bin");
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(!file.exists() && !h.app.ws.busy());
+    h.click("Save");
+    settle_save(&mut h);
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(file).unwrap(), [3, 2]);
+    assert_eq!(std::fs::read(h.temp.0.join("one.bin")).unwrap(), [1, 2]);
+}
+#[test]
+fn missing_folder_preview_keeps_draft() {
+    retry_missing_save_folder("Preview");
+}
+#[test]
+fn missing_folder_save_keeps_draft() {
+    retry_missing_save_folder("Save");
+}
+
+#[test]
+fn missing_folder_stops_close_without_losing_unnamed_draft() {
+    let mut h = EditUi::new();
+    h.app
+        .ws
+        .new_bin(2, vec![7, 2], AddressUnit::Byte, &h.ctx)
+        .unwrap();
+    settle_save(&mut h);
+    h.app.ws.request_close(Close::All);
+    wait_reload_button(&mut h, "Save file");
+    h.click("Save file");
+    wait_reload_button(&mut h, "Preview");
+    let dir = h.temp.0.join("missing");
+    h.app.export.choose(dir.clone());
+    h.app.export.filename("custom.bin");
+    h.click("Save");
+    settle_save(&mut h);
+    assert!(h.app.ws.failure.is_some());
+    assert!(!h.app.ws.closing() && h.app.ws.discard_prompt.is_none());
+    assert_eq!(h.app.export.destination(), Some(dir.join("custom.bin")));
+    assert!(h.tab().modified());
+    h.app.export.choose(h.temp.0.clone());
+    h.frame(vec![]);
+    h.click("Save");
+    settle_save(&mut h);
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(h.temp.0.join("custom.bin")).unwrap(), [7, 2]);
+    assert!(!h.tab().modified() && !h.app.ws.closing());
 }

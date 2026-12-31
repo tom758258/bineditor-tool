@@ -1561,7 +1561,32 @@ fn paint(
             if is_ascii && !l.ascii {
                 continue;
             }
-            if selected {
+            let (fill, ink) = if v.dark_mode {
+                (Color32::from_rgb(123, 27, 48), Color32::WHITE)
+            } else {
+                (
+                    Color32::from_rgb(255, 194, 209),
+                    Color32::from_rgb(103, 0, 25),
+                )
+            };
+            if marked {
+                data.rect_filled(area, 0., fill);
+                if selected {
+                    data.rect_stroke(
+                        area.shrink(1.),
+                        0.,
+                        Stroke::new(
+                            1.5,
+                            if v.dark_mode {
+                                Color32::LIGHT_BLUE
+                            } else {
+                                Color32::DARK_BLUE
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                }
+            } else if selected {
                 data.rect_filled(area, 1., sel);
             }
             if options.lines {
@@ -1581,7 +1606,9 @@ fn paint(
                 Align2::CENTER_CENTER,
                 glyph(value, is_ascii),
                 font.clone(),
-                if matches!(value, Cell::Data(_)) {
+                if marked {
+                    ink
+                } else if matches!(value, Cell::Data(_)) {
                     text
                 } else {
                     weak
@@ -1689,6 +1716,50 @@ mod tests {
         v.set_bounds([r(0, 0), r(0, 0)]);
         assert!(v.union_bounds().is_empty());
         assert_eq!(v.cursor, None);
+    }
+    #[test]
+    fn difference_fills_cover_hex_and_ascii_on_both_sides() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            let mut view = CompareView::new([r(0, 80); 2]);
+            view.cursor = Some(0x25);
+            view.hits[0] = Some(r(0x25, 0x26));
+            let mut grid = CompareGrid::default();
+            ctx.set_visuals(if dark {
+                egui::Visuals::dark()
+            } else {
+                egui::Visuals::light()
+            });
+            view.choose_selection(Selection::single(0x25));
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1700., 700.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    grid.draw(
+                        Lang::En,
+                        ui,
+                        &mut view,
+                        |side, b| {
+                            Cell::Data(if side == 1 && matches!(b, 0x25 | 0x28 | 0x29) {
+                                0xbf
+                            } else {
+                                0xb7
+                            })
+                        },
+                        true,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let fill = if dark {
+                Color32::from_rgb(123, 27, 48)
+            } else {
+                Color32::from_rgb(255, 194, 209)
+            };
+            assert_eq!(out.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Rect(rect) if rect.fill==fill && s.clip_rect.contains(rect.rect.center()))).count(),12);
+        }
     }
     #[test]
     fn compare_marks_only_definite_values() {

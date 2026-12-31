@@ -9,6 +9,8 @@ pub(crate) struct Save {
     pub target: out::Target,
     pub verify: bool,
     pub backup: bool,
+    // Draft generation and explicit write request, carried through the queue.
+    pub draft: Option<(u64, bool)>,
 }
 impl Save {
     pub fn matches(self, t: &Tab) -> bool {
@@ -20,6 +22,7 @@ pub(crate) struct Prepared {
     pub key: Save,
     pub to: Option<PathBuf>,
     pub plan: out::Plan,
+    pub waited: bool,
     pub serial: u64,
 }
 pub(super) struct Saved {
@@ -32,6 +35,7 @@ pub(super) struct Saved {
 #[derive(Default)]
 pub(crate) struct Saves {
     pub ready: Option<Prepared>,
+    pub failed_draft: Option<u64>,
     pub batch: Batch,
     pub follow: Option<(Save, Route)>,
     route: Option<Route>,
@@ -56,6 +60,35 @@ impl Workspace {
     }
     pub fn valid_save(&self, k: Save) -> bool {
         self.tab_revision == k.activation && self.tabs.iter().any(|t| k.matches(t) && t.can_edit())
+    }
+    pub fn planning_copy(&self, k: Save) -> bool {
+        k.draft.is_some()
+            && (self
+                .output
+                .running
+                .as_ref()
+                .is_some_and(|w| w.preview && w.save == Some(k))
+                || matches!(&self.queued,Some(Waiting{action:Action::Save(key,_),..}) if *key==k))
+    }
+    pub fn cancel_copy_plan(&mut self, k: Save) {
+        if !self.planning_copy(k) {
+            return;
+        }
+        if let Some(w) = &self.output.running
+            && w.save == Some(k)
+            && w.preview
+        {
+            w.cancel()
+        }
+        if let Some(Waiting {
+            action: Action::Save(key, _),
+            serial,
+            ..
+        }) = &self.queued
+            && *key == k
+        {
+            self.withdraw(*serial)
+        }
     }
     pub fn plan_save(&mut self, k: Save, to: Option<PathBuf>, ctx: &egui::Context) {
         self.break_group();
@@ -143,6 +176,7 @@ impl Workspace {
                     key: k,
                     to,
                     plan,
+                    waited,
                     serial: s.id,
                 }),
                 waited,
@@ -251,6 +285,7 @@ impl Workspace {
                 && let Some(t) = self.tabs.iter_mut().find(|t| k.matches(t))
             {
                 let k = Save {
+                    draft: None,
                     activation: self.tab_revision,
                     ..k
                 };
@@ -576,6 +611,7 @@ impl Save {
                 Format::IntelHex => out::Target::IntelHex(None),
             },
             verify,
+            draft: None,
             backup: backup && t.path.is_some(),
         }
     }

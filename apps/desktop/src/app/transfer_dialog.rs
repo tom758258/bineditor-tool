@@ -540,7 +540,7 @@ impl TransferDialog {
         let lang = ws.lang;
         let mut changed = false;
         if let Some(path) = &self.path {
-            super::export::path_summary(ui, lang, lang.text("來源檔案", "Source file"), path);
+            super::details::source(ui, lang, lang.text("來源檔案", "Source file"), path);
             ui.label(lang.text(
                 "磁碟版本，不含分頁未儲存的修改",
                 "Disk version, excludes unsaved tab edits",

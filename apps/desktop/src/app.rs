@@ -9,7 +9,9 @@ use bineditor_tool_core::{
     AddressUnit, ByteRange, EditMode, EditOperation, Format, FormatChoice, HISTORY_BYTES,
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
+mod bits;
 mod checksum;
+mod details;
 mod edit_dialog;
 mod external_notice;
 mod help;
@@ -398,6 +400,7 @@ enum Command {
     Copy,
     Array,
     Paste,
+    Bits,
     Close(Close),
     Cycle(bool),
     Jump,
@@ -608,6 +611,8 @@ pub(crate) struct App {
     keyboard_anchor: Option<egui::Pos2>,
     context_select_all: Option<(DocumentId, u64)>,
     export_context: Option<crate::workspace::export::Key>,
+    bits: Option<bits::Editor>,
+    bit_hit: Option<bits::Hit>,
     array_context: Option<(DocumentId, u64, u64, u64)>,
     // A toolbar Undo press that already canceled a HEX draft through the
     // normal pointer/focus rules. Its eventual click must not undo history.
@@ -743,12 +748,15 @@ impl App {
             keyboard_anchor: None,
             context_select_all: None,
             export_context: None,
+            bits: None,
+            bit_hit: None,
             array_context: None,
             undo_draft_press: None,
         }
     }
     fn modal(&self) -> bool {
-        self.help.front_open()
+        self.bits.is_some()
+            || self.help.front_open()
             || self.external_prompt.is_some()
             || self.preferences.draft.is_some()
             || self.bookmarks_ui.open()
@@ -1009,6 +1017,7 @@ impl App {
             Command::Append => self.open_pattern(EditKind::Insert, false, true, String::new()),
             Command::Delete => self.open_size(true),
             Command::Resize => self.open_size(false),
+            Command::Bits => self.open_bits(),
             Command::Array => self.ws.prepare_array(ctx),
             Command::Copy => {
                 self.ws.copy(ctx);
@@ -1665,6 +1674,7 @@ impl App {
                     ui.separator();
                     for (label, c) in [
                         (paste(lang), Command::Paste),
+                        (lang.text("位元編輯…", "Edit bits…"), Command::Bits),
                         (
                             lang.text("重複寫入 (Ctrl+R)", "Repeat write (Ctrl+R)"),
                             Command::Repeat(EditKind::Overwrite),
@@ -3132,6 +3142,9 @@ impl App {
         }
         if let Some(id) = select {
             self.select_help_page(id);
+            if self.ws.active == Some(id) {
+                self.remember_click(id);
+            }
         }
         if let Some(id) = close {
             self.execute(Command::Close(Close::Page(id)), ui.ctx())
@@ -3534,16 +3547,15 @@ impl App {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
         // Esc belongs first to the uppermost dropdown, not its owning dialog.
-        let popup_escape = escape_pressed
-            && (self.new_dialog.is_some()
-                || self.pattern_dialog.is_some()
-                || self.transfer.is_some()
-                || self.size_dialog.is_some())
-            && egui::Popup::is_any_open(ctx);
+        let popup_escape = escape_pressed && egui::Popup::is_any_open(ctx);
         if popup_escape {
             egui::Popup::close_all(ctx);
         }
         let escape = escape_pressed && !popup_escape;
+        if self.bits.is_some() {
+            self.bit_dialog(ctx, escape);
+            return;
+        }
         if self.bookmark_dialog(ctx, escape) {
             return;
         }
@@ -4071,8 +4083,12 @@ impl App {
                     result = Some(None);
                     return;
                 }
-                ui.add(work_label(self.ws.work_path(&request.path)))
-                    .on_hover_text(source_text(&request.path));
+                details::source(
+                    ui,
+                    lang,
+                    lang.text("來源檔案", "Source file"),
+                    &request.path,
+                );
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
@@ -4718,6 +4734,9 @@ impl App {
                 if let Some(mut d) = self.transfer.take() {
                     d.cancel(&mut self.ws);
                 }
+                if let Some(work) = self.bits.take().and_then(|d| d.pending) {
+                    self.ws.cancel_preview(work)
+                }
                 self.number = None;
                 self.new_dialog = None;
                 if let Some(mut d) = self.pattern_dialog.take() {
@@ -5079,6 +5098,7 @@ impl App {
                     .then_some(response.rect.center())
                     .or(self.grid.context_anchor);
                 if requested.is_some() || response.secondary_clicked() {
+                    self.bit_hit = self.capture_hit();
                     self.export_context = key;
                     self.array_context = Some(context);
                     self.bookmarks_ui.context = self.bookmark_target();
@@ -5526,7 +5546,7 @@ mod tests {
             );
         h.frame(vec![]);
         assert!(find_text(&h.frame(vec![]), "13330   0x3412").is_some());
-        h.click("Big endian");
+        h.click("Big Endian");
         assert!(find_text(&h.frame(vec![]), "4660   0x1234").is_some());
         h.click("Tools");
         h.click("Copy as C array");
@@ -5614,7 +5634,7 @@ mod tests {
                 Some("const unsigned char data[] = {0x12, 0x34};")
             );
         }
-        h.click("Big endian");
+        h.click("Big Endian");
         assert!(find_text(&h.frame(vec![]), "305419896   0x12345678").is_some());
     }
 
@@ -6846,6 +6866,8 @@ mod tests {
                             .is_some_and(|layer| layer.order == egui::Order::Foreground)
                     })
                     .or_else(|| find_text(&out, label))
+            } else if self.app.export.save.is_some() && label == "Save" {
+                find_texts(&out, label).last().copied()
             } else {
                 find_text(&out, label)
             }
@@ -6925,7 +6947,7 @@ mod tests {
             }
             panic!("preview labels not reachable by scrolling: {remaining:?}");
         }
-        fn right_click(&mut self, label: &str) {
+        fn open_context(&mut self, label: &str) {
             let out = self.frame(vec![]);
             let pos = find_text(&out, label).unwrap_or_else(|| panic!("label not found: {label}"));
             self.frame(vec![
@@ -6944,6 +6966,9 @@ mod tests {
                 modifiers: Modifiers::NONE,
             }]);
             assert!(egui::Popup::is_any_open(&self.ctx));
+        }
+        fn right_click(&mut self, label: &str) {
+            self.open_context(label);
             self.key(Key::Escape, Modifiers::NONE, None);
             self.frame(vec![]);
             assert!(!egui::Popup::is_any_open(&self.ctx));
@@ -6962,6 +6987,7 @@ mod tests {
             self.key(key, Modifiers::NONE, Some(text));
         }
     }
+    include!("app/bit_tests.rs");
     include!("app/save_tests.rs");
     include!("app/phase3b_tests.rs");
     include!("app/phase3c_tests.rs");
@@ -6970,6 +6996,57 @@ mod tests {
     include!("app/transfer_tests.rs");
     include!("app/language_tests.rs");
     include!("app/settings_tests.rs");
+    #[test]
+    fn comparison_defaults_exclude_invalid_second_document() {
+        let mut h = EditUi::new();
+        let a = h.open("first.bin", &[1], true);
+        let b = h.open("second.bin", &[2], false);
+        h.click("first.bin");
+        h.click("second.bin");
+        h.app
+            .ws
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == a)
+            .unwrap()
+            .invalid = true;
+        h.key(Key::M, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app.open_pair(Some(b));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app
+            .ws
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == a)
+            .unwrap()
+            .invalid = false;
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), Some(a)]);
+    }
+    #[test]
+    fn comparison_defaults_follow_distinct_tab_clicks() {
+        let mut h = EditUi::new();
+        let a = h.open("first.bin", &[1], false);
+        let b = h.open("second.bin", &[2], true);
+        let c = h.open("third.bin", &[3], false);
+        for name in ["first.bin", "third.bin", "third.bin"] {
+            h.click(name);
+        }
+        h.key(Key::M, EditUi::ctrl(), None);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(a), Some(c)]);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.app.open_pair(Some(b));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app.open_pair(Some(c));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(c), Some(a)]);
+        h.app.ws.switch(b);
+        h.app.open_pair(None);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+    }
     #[test]
     fn actual_comparison_pair_readonly_keys_and_return() {
         let mut h = EditUi::new();
@@ -7998,7 +8075,7 @@ mod tests {
         h.open("read-only.bin", &[0x12, 0x34, 0x56, 0x78], true);
         h.click("View");
         h.click("Data inspector");
-        h.click("Big endian");
+        h.click("Big Endian");
         h.key(Key::F1, Modifiers::NONE, None);
         assert!(
             h.app.help.front_open(),

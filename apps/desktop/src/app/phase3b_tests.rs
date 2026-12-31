@@ -950,6 +950,9 @@ fn r3_inline_apply_escape_and_new_dropdown_escape() {
     h.frame(vec![]);
     h.key(Key::N, EditUi::ctrl(), None);
     h.frame(vec![]);
+    assert!(find_text(&h.frame(vec![]),"1 Byte").is_none());
+    h.click("Last address");
+    h.frame(vec![]);
     h.click("1 Byte");
     h.frame(vec![]);
     assert!(egui::Popup::is_any_open(&h.ctx));
