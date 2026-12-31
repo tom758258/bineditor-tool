@@ -70,6 +70,8 @@ struct Block {
     kind: Kind,
     image: Option<&'static str>,
     anchor: Option<String>,
+    cells: Vec<Range<usize>>,
+    header: bool,
 }
 impl Block {
     fn push(&mut self, text: &str, style: Style) {
@@ -120,6 +122,8 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
                 let mut block = Block::default();
                 let mut style = Style::default();
                 let mut image = None;
+                let mut list = Vec::<Option<u64>>::new();
+                let mut cell_start = 0;
                 let flush = |blocks: &mut Vec<Block>, block: &mut Block| {
                     if !block.text.trim().is_empty() || block.image.is_some() {
                         blocks.push(std::mem::take(block));
@@ -162,16 +166,30 @@ fn chapters(lang: Lang) -> &'static [Chapter] {
                         Event::Start(Tag::TableHead | Tag::TableRow) => {
                             flush(&mut blocks, &mut block);
                             block.kind = Kind::Table;
+                            block.header = matches!(event, Event::Start(Tag::TableHead));
                         }
                         Event::Start(Tag::TableCell) => {
-                            if !block.text.is_empty() {
-                                block.push("  |  ", style);
+                            if !block.cells.is_empty() {
+                                block.push(" ", style);
                             }
+                            cell_start = block.text.len();
                             block.kind = Kind::Table;
+                        }
+                        Event::End(TagEnd::TableCell) => {
+                            block.cells.push(cell_start..block.text.len());
+                        }
+                        Event::Start(Tag::List(start)) => list.push(start),
+                        Event::End(TagEnd::List(_)) => {
+                            list.pop();
                         }
                         Event::Start(Tag::Item) => {
                             flush(&mut blocks, &mut block);
-                            block.push("• ", style);
+                            if let Some(Some(number)) = list.last_mut() {
+                                block.push(&format!("{number}. "), style);
+                                *number += 1;
+                            } else {
+                                block.push("• ", style);
+                            }
                         }
                         Event::Start(Tag::Strong) => style.strong = true,
                         Event::Start(Tag::Emphasis) => style.emph = true,
@@ -459,6 +477,158 @@ impl Reader {
             });
         }
     }
+    fn text_job(
+        &self,
+        ui: &egui::Ui,
+        b: &Block,
+        loc: Location,
+        range: Range<usize>,
+    ) -> egui::text::LayoutJob {
+        let mut job = egui::text::LayoutJob::default();
+        let font = if matches!(b.kind, Kind::Heading) {
+            egui::TextStyle::Heading.resolve(ui.style())
+        } else if matches!(b.kind, Kind::Code) {
+            egui::TextStyle::Monospace.resolve(ui.style())
+        } else {
+            egui::TextStyle::Body.resolve(ui.style())
+        };
+        for run in &b.runs {
+            let mut at = run.range.start.max(range.start);
+            let end = run.range.end.min(range.end);
+            while at < end {
+                let hit =
+                    self.matches.iter().enumerate().find(|(_, h)| {
+                        h.location == loc && h.range.start <= at && at < h.range.end
+                    });
+                let next = hit
+                    .map_or_else(
+                        || {
+                            self.matches
+                                .iter()
+                                .filter(|h| h.location == loc && h.range.start > at)
+                                .map(|h| h.range.start)
+                                .min()
+                                .unwrap_or(end)
+                        },
+                        |(_, h)| h.range.end,
+                    )
+                    .min(end);
+                let mut format = egui::TextFormat::simple(
+                    font.clone(),
+                    if ui.visuals().dark_mode {
+                        egui::Color32::WHITE
+                    } else {
+                        ui.visuals().text_color()
+                    },
+                );
+                if run.style.code {
+                    format.font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                }
+                if run.style.strong || b.header {
+                    format.font_id.size += 1.;
+                }
+                format.italics = run.style.emph;
+                if let Some((n, _)) = hit {
+                    format.background = if ui.visuals().dark_mode {
+                        if n == self.selected {
+                            egui::Color32::from_rgb(126, 78, 4)
+                        } else {
+                            egui::Color32::from_rgb(73, 59, 23)
+                        }
+                    } else if n == self.selected {
+                        egui::Color32::from_rgb(255, 194, 65)
+                    } else {
+                        egui::Color32::from_rgb(220, 211, 134)
+                    };
+                    if !ui.visuals().dark_mode {
+                        format.color = egui::Color32::BLACK;
+                    }
+                }
+                job.append(&b.text[at..next], 0., format);
+                at = next;
+            }
+        }
+        job
+    }
+
+    fn draw_block(&self, ui: &mut egui::Ui, b: &Block, loc: Location) -> egui::Response {
+        if !b.cells.is_empty() {
+            // All rows of a table use the same column proportions. Keep a row
+            // together as one search/scroll target and wrap each cell separately.
+            let n = b.cells.len();
+            let width = ui.available_width().max(1.);
+            let dark = ui.visuals().dark_mode;
+            let fill = if b.header {
+                if dark {
+                    egui::Color32::from_gray(48)
+                } else {
+                    egui::Color32::from_gray(215)
+                }
+            } else if dark {
+                egui::Color32::from_gray(27)
+            } else {
+                egui::Color32::from_gray(247)
+            };
+            let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(stroke)
+                .inner_margin(egui::Margin::same(5))
+                .show(ui, |ui| {
+                    let available =
+                        (width - 12. - (n - 1) as f32 * ui.spacing().item_spacing.x).max(n as f32);
+                    ui.horizontal_top(|ui| {
+                        for (i, range) in b.cells.iter().enumerate() {
+                            let ratio = if n == 3 {
+                                [0.30, 0.36, 0.34][i]
+                            } else {
+                                1. / n as f32
+                            };
+                            let w = available * ratio;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(w, 0.),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| {
+                                    ui.set_width(w);
+                                    ui.set_max_width(w);
+                                    let label = |ui: &mut egui::Ui| {
+                                        ui.add(
+                                            egui::Label::new(self.text_job(
+                                                ui,
+                                                b,
+                                                loc,
+                                                range.clone(),
+                                            ))
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                    };
+                                    if loc.chapter == "shortcuts" && i == 0 && !b.header {
+                                        egui::Frame::new()
+                                            .fill(if dark {
+                                                egui::Color32::from_gray(52)
+                                            } else {
+                                                egui::Color32::from_gray(229)
+                                            })
+                                            .stroke(stroke)
+                                            .corner_radius(3)
+                                            .inner_margin(egui::Margin::symmetric(4, 2))
+                                            .show(ui, label);
+                                    } else {
+                                        label(ui);
+                                    }
+                                },
+                            );
+                        }
+                    });
+                })
+                .response
+        } else {
+            let job = self.text_job(ui, b, loc, 0..b.text.len());
+            ui.add(egui::Label::new(job).selectable(true).wrap())
+        }
+    }
+
     fn body(
         &mut self,
         ui: &mut egui::Ui,
@@ -468,9 +638,15 @@ impl Reader {
         chapter_only: bool,
     ) {
         self.language(lang);
+        if ui.visuals().dark_mode {
+            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+            ui.visuals_mut().widgets.noninteractive.fg_stroke.color = egui::Color32::WHITE;
+        }
+        let toc_before = self.toc;
         if !chapter_only {
             self.controls(ui, lang, search);
         }
+        let reveal_toc = !toc_before && self.toc || self.jump.is_some();
         let wide = ui.available_width() >= 680.;
         let mut go = None;
         ui.horizontal_top(|ui| {
@@ -485,13 +661,25 @@ impl Reader {
                                 ui.set_width(210.);
                             }
                             for chapter in chapters(lang) {
-                                if ui
-                                    .selectable_label(
-                                        self.location.chapter == chapter.id,
-                                        &chapter.title,
-                                    )
-                                    .clicked()
-                                {
+                                if let Some(group) = match chapter.id {
+                                    "quick-start" => {
+                                        Some(lang.text("第一次使用", "Getting started"))
+                                    }
+                                    "navigate" => Some(lang.text("常用操作", "Common operations")),
+                                    "settings" => {
+                                        Some(lang.text("查表與設定", "Reference and settings"))
+                                    }
+                                    _ => None,
+                                } {
+                                    ui.add_space(8.);
+                                    ui.strong(group);
+                                }
+                                let selected = self.location.chapter == chapter.id;
+                                let item = ui.selectable_label(selected, &chapter.title);
+                                if selected && reveal_toc {
+                                    item.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if item.clicked() {
                                     go = Some(chapter.id);
                                 }
                             }
@@ -507,13 +695,16 @@ impl Reader {
             let requested = self.jump.take();
             let mut visible = None;
             egui::ScrollArea::vertical()
-                .id_salt("manual-body")
+                .id_salt(("manual-body", self.location.chapter))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_width(ui.available_width());
+                        // Keep reading paragraphs and tables at a comfortable
+                        // width even on the default 1920-point window.
+                        ui.set_width(ui.available_width().min(920.));
+                        ui.set_max_width(ui.available_width().min(920.));
                         for c in chapters(lang) {
-                            if chapter_only && c.id != self.location.chapter {
+                            if c.id != self.location.chapter {
                                 continue;
                             }
                             for (index, b) in c.blocks.iter().enumerate() {
@@ -521,72 +712,7 @@ impl Reader {
                                     chapter: c.id,
                                     block: index,
                                 };
-                                let mut job = egui::text::LayoutJob::default();
-                                let font = if matches!(b.kind, Kind::Heading) {
-                                    egui::TextStyle::Heading.resolve(ui.style())
-                                } else if matches!(b.kind, Kind::Code | Kind::Table) {
-                                    egui::TextStyle::Monospace.resolve(ui.style())
-                                } else {
-                                    egui::TextStyle::Body.resolve(ui.style())
-                                };
-                                for run in &b.runs {
-                                    let mut at = run.range.start;
-                                    while at < run.range.end {
-                                        let hit = self.matches.iter().enumerate().find(|(_, h)| {
-                                            h.location == loc
-                                                && h.range.start <= at
-                                                && at < h.range.end
-                                        });
-                                        let next = hit
-                                            .map_or_else(
-                                                || {
-                                                    self.matches
-                                                        .iter()
-                                                        .filter(|h| {
-                                                            h.location == loc && h.range.start > at
-                                                        })
-                                                        .map(|h| h.range.start)
-                                                        .min()
-                                                        .unwrap_or(run.range.end)
-                                                },
-                                                |(_, h)| h.range.end,
-                                            )
-                                            .min(run.range.end);
-                                        let mut format = egui::TextFormat::simple(
-                                            font.clone(),
-                                            ui.visuals().text_color(),
-                                        );
-                                        if run.style.code {
-                                            format.font_id =
-                                                egui::TextStyle::Monospace.resolve(ui.style());
-                                        }
-                                        if run.style.strong {
-                                            format.font_id.size += 1.;
-                                        }
-                                        format.italics = run.style.emph;
-                                        if let Some((n, _)) = hit {
-                                            format.background = if n == self.selected {
-                                                egui::Color32::from_rgb(255, 194, 65)
-                                            } else {
-                                                egui::Color32::from_rgb(220, 211, 134)
-                                            };
-                                            format.color = egui::Color32::BLACK;
-                                        }
-                                        job.append(&b.text[at..next], 0., format);
-                                        at = next;
-                                    }
-                                }
-                                let row = |ui: &mut egui::Ui| {
-                                    ui.add(egui::Label::new(job).selectable(true).wrap())
-                                };
-                                let r = if matches!(b.kind, Kind::Code | Kind::Table) {
-                                    egui::ScrollArea::horizontal()
-                                        .id_salt((loc.chapter, loc.block))
-                                        .show(ui, row)
-                                        .inner
-                                } else {
-                                    row(ui)
-                                };
+                                let r = self.draw_block(ui, b, loc);
                                 if visible.is_none()
                                     && r.rect.bottom() >= ui.clip_rect().top()
                                     && r.rect.top() <= ui.clip_rect().bottom()
@@ -1203,13 +1329,25 @@ impl App {
         let esc = self.fresh_escape(ctx) && !egui::Popup::is_any_open(ctx);
         let screen = ctx.content_rect();
         egui::Modal::new(Id::unique("help-foreground")).show(ctx, |ui| {
-            ui.set_width((screen.width() - 42.).clamp(200., 860.));
+            ui.set_width((screen.width() - 42.).clamp(
+                200.,
+                if front.kind == FrontKind::About {
+                    520.
+                } else {
+                    860.
+                },
+            ));
+            if matches!(front.kind, FrontKind::Context(_)) && ui.visuals().dark_mode {
+                ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+            }
             ui.horizontal(|ui| {
                 ui.heading(match front.kind {
                     FrontKind::About => lang.text("關於 BinEditor Tool", "About BinEditor Tool"),
                     _ => lang.text("情境說明", "Contextual Help"),
                 });
-                dismiss |= ui.small_button("×").clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    dismiss |= ui.small_button("×").clicked();
+                });
             });
             match front.kind {
                 FrontKind::Context(topic) => {
@@ -1243,37 +1381,39 @@ impl App {
                     }
                 }
                 FrontKind::About => {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(lang.text("複製版本資訊", "Copy version information"))
-                            .clicked()
-                        {
-                            ui.ctx().copy_text(version_info(self));
-                        }
-                        if ui
-                            .button(if front.expanded {
-                                lang.text("返回關於", "Back to About")
-                            } else {
-                                lang.text("檢視授權", "View licenses")
-                            })
-                            .clicked()
-                        {
-                            front.expanded = !front.expanded;
-                        }
-                    });
                     egui::ScrollArea::vertical()
                         .id_salt(("about-content", front.expanded))
-                        .max_height((screen.height() - 210.).max(70.))
+                        .max_height((screen.height() - 145.).max(80.))
                         .show(ui, |ui| {
                             if !front.expanded {
                                 ui.horizontal_wrapped(|ui| {
-                                    self.help.textures.draw(ui, "about", 96.);
-                                    ui.add(
-                                        egui::Label::new(version_info(self))
-                                            .selectable(true)
-                                            .wrap(),
-                                    );
+                                    self.help.textures.draw(ui, "about", 80.);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("BinEditor Tool")
+                                                .strong()
+                                                .size(22.),
+                                        );
+                                        ui.label(format!(
+                                            "{} {}",
+                                            lang.text("版本", "Version"),
+                                            env!("CARGO_PKG_VERSION")
+                                        ));
+                                    });
                                 });
+                                ui.separator();
+                                egui::Grid::new("about-fields")
+                                    .num_columns(2)
+                                    .min_col_width(125.)
+                                    .max_col_width(340.)
+                                    .spacing([18., 5.])
+                                    .show(ui, |ui| {
+                                        for (label, value) in version_fields(self) {
+                                            ui.strong(label);
+                                            ui.add(egui::Label::new(value).wrap().selectable(true));
+                                            ui.end_row();
+                                        }
+                                    });
                             } else {
                                 ui.label(concat!(
                                     "image ",
@@ -1305,6 +1445,24 @@ impl App {
                                 }
                             }
                         });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button(lang.text("複製版本資訊", "Copy version information"))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(version_info(self));
+                        }
+                        if ui
+                            .button(if front.expanded {
+                                lang.text("返回關於", "Back to About")
+                            } else {
+                                lang.text("檢視授權", "View licenses")
+                            })
+                            .clicked()
+                        {
+                            front.expanded = !front.expanded;
+                        }
+                    });
                 }
             }
             if let Some(error) = &self.ws.failure {
@@ -1315,13 +1473,6 @@ impl App {
                         ui.colored_label(ui.visuals().error_fg_color, error.get(lang));
                     });
             }
-            dismiss |= ui
-                .button(if front.kind == FrontKind::About {
-                    lang.text("關閉", "Close")
-                } else {
-                    lang.text("回到操作", "Return to operation")
-                })
-                .clicked();
         });
         if esc && front.kind == FrontKind::About && front.expanded {
             front.expanded = false;
@@ -1342,45 +1493,150 @@ impl App {
         }
     }
 }
-fn version_info(app: &App) -> String {
+fn version_fields(app: &App) -> Vec<(&'static str, String)> {
     let lang = app.ws.lang;
     let missing = lang.text("無法取得", "Unavailable");
-    let value = |v: &'static str| if v.is_empty() { missing } else { v };
-    format!(
-        "BinEditor Tool {}\n{}: {} / {}\nRust: {}\negui: {}\neframe: {}\n{}: {}\n{}: {}\n{}: {}",
-        env!("CARGO_PKG_VERSION"),
-        lang.text("系統環境", "Platform"),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        value(env!("BINEDITOR_RUST")),
-        value(env!("BINEDITOR_EGUI")),
-        value(env!("BINEDITOR_EFRAME")),
-        lang.text("設定模式", "Settings mode"),
-        app.layout.mode(lang),
-        lang.text("語言", "Language"),
-        {
-            let language = if lang == Lang::En {
-                "English"
-            } else {
-                "繁體中文"
-            };
+    let value = |v: &'static str| if v.is_empty() { missing } else { v }.to_owned();
+    let language = if lang == Lang::En {
+        "English"
+    } else {
+        "繁體中文"
+    };
+    vec![
+        (
+            lang.text("系統環境", "Platform"),
+            format!("{} / {}", std::env::consts::OS, std::env::consts::ARCH),
+        ),
+        ("Rust", value(env!("BINEDITOR_RUST"))),
+        ("egui", value(env!("BINEDITOR_EGUI"))),
+        ("eframe", value(env!("BINEDITOR_EFRAME"))),
+        (
+            lang.text("設定模式", "Settings mode"),
+            app.layout.mode(lang).to_owned(),
+        ),
+        (
+            lang.text("語言", "Language"),
             match app.preference {
                 Preference::System => format!("{} ({language})", lang.text("跟隨系統", "System")),
                 Preference::Fixed(_) => language.to_owned(),
+            },
+        ),
+        (
+            lang.text("主題", "Theme"),
+            match app.theme {
+                ThemePreference::System => lang.text("跟隨系統", "System"),
+                ThemePreference::Light => lang.text("淺色", "Light"),
+                ThemePreference::Dark => lang.text("深色", "Dark"),
             }
-        },
-        lang.text("主題", "Theme"),
-        match app.theme {
-            ThemePreference::System => lang.text("跟隨系統", "System"),
-            ThemePreference::Light => lang.text("淺色", "Light"),
-            ThemePreference::Dark => lang.text("深色", "Dark"),
-        }
-    )
+            .to_owned(),
+        ),
+    ]
+}
+fn version_info(app: &App) -> String {
+    let mut text = concat!("BinEditor Tool ", env!("CARGO_PKG_VERSION")).to_owned();
+    for (label, value) in version_fields(app) {
+        text.push_str(&format!("\n{label}: {value}"));
+    }
+    text
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_structured_tables_and_dark_highlight_keep_cell_text_white() {
+        for lang in [Lang::En, Lang::Zh] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            ctx.set_visuals(egui::Visuals::dark());
+            let chapter = chapters(lang).iter().find(|c| c.id == "checksum").unwrap();
+            let (index, row) = chapter
+                .blocks
+                .iter()
+                .enumerate()
+                .find(|(_, b)| b.header && b.text.contains("CRC-16/MODBUS"))
+                .unwrap();
+            assert_eq!(row.cells.len(), 3);
+            assert!(chapter.blocks.iter().any(|b| b.text.starts_with("1. ")));
+            let shortcuts = chapters(lang).iter().find(|c| c.id == "shortcuts").unwrap();
+            assert_eq!(shortcuts.blocks.iter().filter(|b| b.header).count(), 6);
+            assert_eq!(
+                shortcuts
+                    .blocks
+                    .iter()
+                    .filter(|b| b.cells.len() == 3 && !b.header)
+                    .count(),
+                42
+            );
+            let mut reader = Reader {
+                query: "CRC-16/MODBUS".into(),
+                ..Default::default()
+            };
+            reader.find(lang, true);
+            let loc = Location {
+                chapter: chapter.id,
+                block: index,
+            };
+            reader.selected = reader
+                .matches
+                .iter()
+                .position(|h| h.location == loc)
+                .unwrap();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680., 440.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(620.);
+                    let r = reader.draw_block(ui, row, loc);
+                    assert!(r.rect.width() <= 621.);
+                },
+            );
+            out.textures_delta.clear();
+            let texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.text(),
+                        t.galley.rect.translate(t.pos.to_vec2()),
+                        s.clip_rect,
+                    )),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let a = texts
+                .iter()
+                .find(|(s, _, _)| *s == "CRC-16/MODBUS")
+                .unwrap()
+                .1;
+            let b = texts
+                .iter()
+                .find(|(s, _, _)| *s == "CRC-32/ISO-HDLC")
+                .unwrap()
+                .1;
+            assert!(a.right() < b.left());
+            let mut job = ctx.run_ui(Default::default(), |ui| {
+                let job = reader.text_job(ui, row, loc, row.cells[1].clone());
+                assert!(
+                    job.sections
+                        .iter()
+                        .all(|s| s.format.color == egui::Color32::WHITE)
+                );
+                assert!(
+                    job.sections
+                        .iter()
+                        .any(|s| s.format.background == egui::Color32::from_rgb(126, 78, 4))
+                );
+            });
+            job.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn help_reader_has_aligned_visible_chapters_and_search_wrap() {
@@ -1432,8 +1688,8 @@ mod tests {
                 "range",
                 "navigate",
                 "op-range",
-                &["Ctrl+Shift+G", "inclusive end", "nonzero length"],
-                &["Ctrl+Shift+G", "含尾終點", "非零長度"],
+                &["Ctrl+Shift+G", "end address (inclusive)", "nonzero length"],
+                &["Ctrl+Shift+G", "結束位址（含）", "非零長度"],
             ),
             (
                 "sequence",

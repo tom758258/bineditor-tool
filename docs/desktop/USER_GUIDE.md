@@ -5,7 +5,15 @@
 <a id="quick-start"></a>
 ## Quick start
 
-Open or create a document from File, then select Bytes in the grid. Edits stay in memory until a confirmed save. F1 opens Help for the active context; a foreground operation gets a summary and can expand or return without losing valid input. The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches. About displays the Cargo product version, language preference and environment information without inspecting Git status.
+Use a disposable sample for your first operation. Edits stay in memory until a confirmed save.
+
+1. Open or create a document from File.
+2. Select a byte in the HEX grid. Type two hexadecimal digits to edit.
+3. Press Ctrl+Z to undo, or use File → Save As to keep the original file.
+
+F1 opens Help for the active context. A foreground operation gets a summary; expand or return without losing valid input.
+
+The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches. About displays the product version, language preference and environment information.
 
 <a id="open"></a>
 ## Open and switch files
@@ -55,7 +63,7 @@ below each HEX row. If height is still insufficient, ASCII remains alongside HEX
 
 <a id="op-range"></a>
 
-- Ctrl+Shift+G: select range. Choose inclusive end or nonzero length in the
+- Ctrl+Shift+G: select range. Choose end address (inclusive) or nonzero length in the
   selected unit. Display group ranges clip only existing edge groups.
   Switching a precise Byte selection to whole groups shows both ranges and
   requires confirmation if expanded.
@@ -127,7 +135,7 @@ A shifted last-address overflow identifies the actual address that would exceed 
 The fixed status area keeps the complete selection summary and cursor, format,
 mode and save state visible above work messages. The summary uses the full
 width and wraps on narrow windows; only long work messages scroll. Cancel,
-Dismiss, Retry read and Withdraw remain in the action row, without changing
+Dismiss message, Retry read and Cancel queued request remain in the action row, without changing
 the visible data grid.
 After clearing, explicitly append at the prior first address; an original
 EOF-only file appends from zero. Undo/Redo restore bounds, gaps and anchor.
@@ -267,7 +275,7 @@ written. Grid cut is unavailable. Discarding edits on close loses them.
 Select a real Byte or range, then press Delete while the grid is focused,
 choose Edit → Delete range, or use the editable grid context menu. This only
 opens a preview. The initial range uses exact Byte offsets, regardless of
-display grouping or selection direction. Set the start and inclusive end or
+display grouping or selection direction. Set the start and end address (inclusive) or
 the start and positive length, in DEC or HEX. Deleting moves the remaining
 tail forward; review the removed values, the new join or EOF, the shift,
 retained prefix and history payload. Deleting beyond the original selection
@@ -296,11 +304,10 @@ are unavailable on an empty file. No source bytes are changed on disk.
 <a id="find"></a>
 ## Find HEX
 
-Press **Ctrl+F** or use **Search → Find HEX**, the toolbar or the grid context menu.
-Enter complete HEX bytes such as `35 46 F7` or `3546f7`. Spaces, tabs and newlines can
-separate bytes. **F3** searches forward and **Shift+F3** backward, starting at the
-cursor without wrapping. Choose **Use current selection** to require a complete
-match inside that range. Choose **List all** and click a row to go to a match.
+1. Press **Ctrl+F** or use **Search → Find HEX**, the toolbar or the grid context menu.
+2. Enter complete HEX bytes such as `35 46 F7` or `3546f7`. Spaces, tabs and newlines can separate bytes.
+3. **F3** searches forward and **Shift+F3** backward, starting at the cursor without wrapping.
+4. Choose **Use current selection** to require a complete match inside that range. Choose **List all** and click a row to go to a match.
 
 Search includes unsaved edits and works on read-only documents. Gaps never match
 FF. Searching leaves data, history, files and the clipboard unchanged. Closing
@@ -412,10 +419,25 @@ Open **Tools → CRC / Checksum** on a source tab, including a read-only or unti
 
 BIN starts at offset zero. Intel HEX spans the lowest through highest defined address. The calculation includes unsaved edits and visits each defined byte once in ascending address order. It skips gaps, including those at the ends of a fixed range, and excludes record text and metadata. The counted and skipped byte totals add up to the span. Empty files and ranges containing only gaps have no result. A single defined 00 gives a valid Checksum8 of `0x00`.
 
-| Method | Bits | Poly | Init | RefIn / RefOut | XorOut | ASCII `123456789` |
-|---|---:|---|---|---|---|---|
-| CRC-16/MODBUS | 16 | 0x8005 | 0xFFFF | true / true | 0x0000 | `0x4B37` |
-| CRC-32/ISO-HDLC | 32 | 0x04C11DB7 | 0xFFFFFFFF | true / true | 0xFFFFFFFF | `0xCBF43926` |
+### First checksum: nine-byte practice
+
+Create a practice document rather than opening real firmware.
+
+1. Choose File → New and set the size to 9 Bytes.
+2. Open sequence write (Enter), enter `31 32 33 34 35 36 37 38 39`, then overwrite all 9 Bytes.
+3. Choose Tools → CRC / Checksum, select Whole file and CRC-32/ISO-HDLC, then Calculate.
+4. Expect `0xCBF43926`, 9 Bytes counted and 0 skipped. If different, check the nine input bytes and method. Do not include a newline.
+
+### CRC parameters (reference)
+
+| Parameter | CRC-16/MODBUS | CRC-32/ISO-HDLC |
+| --- | --- | --- |
+| Bits | 16 | 32 |
+| Poly | 0x8005 | 0x04C11DB7 |
+| Init | 0xFFFF | 0xFFFFFFFF |
+| RefIn / RefOut | true / true | true / true |
+| XorOut | 0x0000 | 0xFFFFFFFF |
+| ASCII `123456789` | `0x4B37` | `0xCBF43926` |
 
 The example uses nine bytes without a newline. MODBUS displays the numeric value in normal order. Checksum8, Checksum16 and Checksum32 sum unsigned bytes and keep the low 8, 16 or 32 bits. For `FF 02`, the results are `0x01`, `0x0101` and `0x00000101`. **Copy result** sends just the displayed hexadecimal value, including leading zeros. Calculation leaves the document and clipboard unchanged.
 
@@ -497,7 +519,7 @@ An unchanged original needs no rewrite. If another program changed the file,
 save a copy to keep both versions. Review the version before explicitly replacing
 it, recreating a missing file or reloading. Reload discards the tab’s history.
 If the result is uncertain, recheck it before trying again. For a completed write
-with adoption pending, **File → Retry adoption only** checks the saved file
+with adoption pending, **File → Recheck file and update tab** checks the saved file
 without writing again.
 
 <a id="op-unsaved-close"></a>
@@ -519,7 +541,7 @@ Switching sides in the dialog keeps only the folder and verification choice. It 
 3. Optionally enable verification for this export. Preview the size, addresses and gap counts. Waiting for another job never sends the export automatically. Confirm the preview and answer any previous-snapshot and overwrite questions separately. Choose a different file from every open source.
 4. Watch the result before closing. For a long export, use **Cancel output job** in the status bar. The floating window shows details. Once commit begins, wait for the result. A warning can mean output already exists. If the result is unknown, recheck from File before retrying. Even exporting all bytes leaves your path, history and unsaved edits unchanged. No backup is created.
 
-Reopen the destination or choose **File → Inspect interrupted output** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
+Reopen the destination or choose **File → Check for leftover temporary files** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
 
 <a id="external-change"></a>
 ## Changes on disk
@@ -550,18 +572,18 @@ inserting one Byte at the start of a long file may need to wait. Review the
 input and submit it again yourself when the busy job finishes.
 
 When opening another file, choose **Wait then open**, **Cancel current then open**
-when available, or **Return**. Opening, searching, comparing, calculating checksums, saving and exporting share one waiting slot. **Withdraw** removes just
+when available, or **Return**. Opening, searching, comparing, calculating checksums, saving and exporting share one waiting slot. **Cancel queued request** removes just
 that request. A format question keeps its place until answered. If the selected
 file changes or disappears while waiting, select it again. Moving to another
 tab or editing there keeps the new file from taking focus.
 
-For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Withdraw** to see the full path.
+For files with the same name, check the folders shown in the progress and waiting rows. Hover over either row or **Cancel queued request** to see the full path.
 If a path cannot be shown as Unicode, look for a quoted path with escapes such as `\xFE`. A literal leading quote is escaped too.
 
 After 300 ms, check the operation, source, stage and elapsed time above the
 status summary or in the operation window. A percentage applies to the current
 stage. Sparse edits show **Working** when no Byte total is available.
-If a new error arrives while you hold **Dismiss**, review the list and click again.
+If a new error arrives while you hold **Dismiss message**, review the list and click again.
 Choosing **Return** at the close prompt lets a pending copy finish if its source and selection are still valid.
 
 **Cancel** takes effect before commit and cleanup must finish before
@@ -620,7 +642,7 @@ Set the default new-file fill, gap fill, backup and verification in View → Set
 <a id="configuration"></a>
 ## Personal and portable modes
 
-**View** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
+**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
 
 | Mode | State file |
 | --- | --- |
@@ -637,6 +659,8 @@ Window changes are combined after about one second; deliberate recent-list chang
 <a id="shortcuts"></a>
 ## Keyboard shortcuts
 
+### Files and tabs
+
 | Key | Action | Context |
 | --- | --- | --- |
 | Ctrl+O | Open file | Workspace |
@@ -648,36 +672,61 @@ Window changes are combined after about one second; deliberate recent-list chang
 | Ctrl+Shift+S | Save As | Editable file |
 | Ctrl+E | Export selection | Document / comparison |
 | Ctrl+I | Import | Editable file |
+
+### Editing and history
+
+| Key | Action | Context |
+| --- | --- | --- |
 | Ctrl+C | Copy text or HEX | Focused field or grid |
 | Ctrl+V | Paste text or HEX | Focused field or editable grid |
 | Ctrl+Z | Undo | Editable grid or text field |
 | Ctrl+Y | Redo | Editable grid or text field |
 | Ctrl+Shift+Z | Redo | Editable grid or text field |
-| Ctrl+G | Go to | Document / comparison |
-| Ctrl+Shift+G | Select range | Document / comparison |
-| Ctrl+A | Select all | Focused field or grid |
 | Ctrl+R | Repeat write | Editable document |
-| Ctrl+F | Find HEX or manual text | Active page |
-| F3 | Next match | Active page |
-| Shift+F3 | Previous match | Active page |
-| Ctrl+H | Replace HEX | Editable document |
-| Ctrl+M | Choose comparison | Workspace outside Help |
-| F7 | Next difference | Comparison |
-| Shift+F7 | Previous difference | Comparison |
-| Ctrl+F2 | Toggle bookmark | Document grid |
-| F2 | Next bookmark | Document grid |
-| Shift+F2 | Previous bookmark | Document grid |
-| Shift+F10 | Context menu | Focused grid |
-| Ctrl+, | Settings | Workspace |
-| F1 | Contextual Help | Active context |
 | Insert | Toggle overwrite/insert | Editable HEX grid |
 | Enter | Enter HEX sequence | Editable HEX grid |
 | Delete | Delete selection | Editable HEX grid |
 | Backspace | Cancel half-byte input | Focused grid |
-| Esc | Cancel topmost interaction or collapse selection | Focused context |
-| Menu | Context menu | Focused grid |
+
+### Navigation and selection
+
+| Key | Action | Context |
+| --- | --- | --- |
+| Ctrl+G | Go to | Document / comparison |
+| Ctrl+Shift+G | Select range | Document / comparison |
+| Ctrl+A | Select all | Focused field or grid |
 | Left / Right / Up / Down | Move cursor | Focused grid |
 | Shift+Left / Right / Up / Down | Extend selection | Focused grid |
 | Home / End | Move to row boundary | Focused grid |
 | Ctrl+Home / Ctrl+End | Move to first/last Byte | Focused grid |
 | PageUp / PageDown | Move by page | Focused grid |
+
+### Find and replace
+
+| Key | Action | Context |
+| --- | --- | --- |
+| Ctrl+F | Find HEX or manual text | Active page |
+| F3 | Next match | Active page |
+| Shift+F3 | Previous match | Active page |
+| Ctrl+H | Replace HEX | Editable document |
+
+### Comparison and bookmarks
+
+| Key | Action | Context |
+| --- | --- | --- |
+| Ctrl+M | Choose comparison | Workspace outside Help |
+| F7 | Next difference | Comparison |
+| Shift+F7 | Previous difference | Comparison |
+| Ctrl+F2 | Add / remove bookmark | Document grid |
+| F2 | Next bookmark | Document grid |
+| Shift+F2 | Previous bookmark | Document grid |
+
+### Interface and context
+
+| Key | Action | Context |
+| --- | --- | --- |
+| Shift+F10 | Context menu | Focused grid |
+| Ctrl+, | Settings | Workspace |
+| F1 | Contextual Help | Active context |
+| Esc | Cancel topmost interaction or collapse selection | Focused context |
+| Menu | Context menu | Focused grid |

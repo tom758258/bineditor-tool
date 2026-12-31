@@ -300,7 +300,8 @@ fn phase3b_context_edit_targets_same_reverse_selection_but_readonly_has_no_write
     let x = rect.left() + width * 10. + 12. + 6. * (cell + 3.) + cell / 2.;
     phase3b_context_at(&mut h, egui::pos2(x, rect.top() + 23. + 12.));
     let out = h.frame(vec![]);
-    assert!(find_text(&out, "Repeat write").is_none());
+    // Toolbar now uses the same wording; only menu-painted text counts.
+    assert!(!status_texts(&out).iter().any(|(label, _, _)| label == "Repeat write"));
     assert!(find_text(&out, "Fill selection").is_none());
     h.key(Key::Escape, Modifiers::NONE, None);
     assert_eq!(
@@ -311,7 +312,8 @@ fn phase3b_context_edit_targets_same_reverse_selection_but_readonly_has_no_write
     let readonly = h.open("context-readonly.bin", &[0, 1, 2, 3, 4], true);
     phase3b_context_open(&mut h, "02");
     let out = h.frame(vec![]);
-    assert!(find_text(&out, "Repeat write").is_none());
+    // Toolbar now uses the same wording; only menu-painted text counts.
+    assert!(!status_texts(&out).iter().any(|(label, _, _)| label == "Repeat write"));
     assert!(find_text(&out, "Fill selection").is_none());
     h.key(Key::Escape, Modifiers::NONE, None);
     h.key(Key::R, EditUi::ctrl(), None);
@@ -1202,14 +1204,14 @@ fn status_gestures_bind_to_one_open_wait_read_and_retry() {
     let name = std::path::Path::new("other").join("same.bin");
     assert!(status_readable(&out, &format!("One waiting · {}", name.display())).is_some());
     assert!(status_readable(&out, &format!("Opening · {}", h.temp.0.file_name().unwrap().to_string_lossy())).is_some());
-    let pos = r3_press(&mut h, "Withdraw");
+    let pos = r3_press(&mut h, "Cancel queued request");
     let old = h.app.ws.queued.as_ref().unwrap().serial;
     h.app.ws.withdraw(old);
     h.app.ws.launch_open(request(), &h.ctx);
     h.frame(vec![]);
     h.frame(vec![r3_release(pos)]);
     assert!(h.app.ws.queued.is_some());
-    h.click("Withdraw");
+    h.click("Cancel queued request");
     assert!(h.app.ws.queued.is_none());
     let pos = r3_press(&mut h, "Cancel");
     h.frame_with_focus(vec![], false);
@@ -1255,7 +1257,7 @@ fn dismiss_gesture_cannot_clear_an_unseen_arrival() {
     h.screen = egui::vec2(680., 440.);
     h.open("test.bin", &[0], false);
     h.app.ws.record_failure("original".into());
-    let pos = r3_press(&mut h, "Dismiss");
+    let pos = r3_press(&mut h, "Dismiss message");
     let new = "未讀 repeated error\n".repeat(40);
     h.app.ws.unseen_transfer_failure(new.clone().into());
     h.frame(vec![r3_release(pos)]);
@@ -1267,14 +1269,14 @@ fn dismiss_gesture_cannot_clear_an_unseen_arrival() {
     release.send(()).unwrap();
     phase3b_wait(&mut h, |h| !h.app.ws.busy());
     h.app.ws.set_language(Lang::Zh);
-    let pos = r3_press(&mut h, "清除");
+    let pos = r3_press(&mut h, "清除訊息");
     h.frame_with_focus(vec![], false);
     h.frame(vec![r3_release(pos)]);
     assert!(h.app.ws.failure.is_some());
-    h.click("清除");
+    h.click("清除訊息");
     assert!(h.app.ws.failure.is_none());
     h.app.ws.unseen_transfer_failure("same".into());
-    let pos = r3_press(&mut h, "清除");
+    let pos = r3_press(&mut h, "清除訊息");
     h.app.ws.unseen_transfer_failure("same".into());
     h.frame(vec![r3_release(pos)]);
     assert_eq!(

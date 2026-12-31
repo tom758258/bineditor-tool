@@ -707,8 +707,8 @@ impl TransferDialog {
         ));
         ui.label(tr!(
             lang,
-            "歷史 {} {} · 淘汰 {}",
-            "History {} {} · Removed {}",
+            "歷史 {} {} · 將移除舊操作紀錄 {} 筆",
+            "History {} {} · Will remove {} history entries",
             p.history_bytes,
             lang.bytes(p.history_bytes),
             self.evictions
@@ -832,7 +832,7 @@ impl TransferDialog {
             );
         }
         let mut action = DialogAction::Keep;
-        ui.horizontal_wrapped(|ui| {
+        super::dialog_actions(ui, |ui| {
             let enabled = allow
                 && !ws.field_submit_blocked
                 && !ime

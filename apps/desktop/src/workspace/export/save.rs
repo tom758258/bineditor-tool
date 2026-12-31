@@ -328,8 +328,8 @@ impl Workspace {
             disk::Adoption::Pending { reason, retry } => {
                 t.pending_save = Some((k, r, retry, save_as));
                 self.unseen_transfer_failure(msg!(
-                    "已寫入，待接納 · {path} · {reason:?}",
-                    "Written, adoption pending · {path} · {reason:?}"
+                    "已寫入檔案，分頁尚未更新（不會再次寫入） · {path} · {reason:?}",
+                    "File written, tab not updated yet (will not write again) · {path} · {reason:?}"
                 ));
                 return false;
             }

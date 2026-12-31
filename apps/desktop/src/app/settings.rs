@@ -241,7 +241,7 @@ impl App {
                                     }
                                     _ => {
                                         ui.horizontal_wrapped(|ui| {
-                                            setting_label(ui, lang.text("新增填值", "New file fill"));
+                                            setting_label(ui, lang.text("新檔初始填值", "Initial fill for new files"));
                                             ui.add(egui::TextEdit::singleline(&mut draft.new_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
@@ -277,7 +277,7 @@ impl App {
                     let (target, label) = if !matches!(draft.interface_size, 12 | 14 | 16 | 18) {
                         (0, lang.text("介面字級無效", "Invalid interface font size"))
                     } else if crate::layout::preferences::fill_byte(&draft.new_fill).is_none() {
-                        (3, lang.text("檔案預設：新增填值必須為兩位十六進位數", "File defaults: New file fill requires two hex digits"))
+                        (3, lang.text("檔案預設：新檔初始填值必須為兩位十六進位數", "File defaults: Initial fill for new files requires two hex digits"))
                     } else if crate::layout::preferences::fill_byte(&draft.gap_fill).is_none() {
                         (3, lang.text("檔案預設：空缺填值必須為兩位十六進位數", "File defaults: Gap fill requires two hex digits"))
                     } else {

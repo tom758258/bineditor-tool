@@ -66,3 +66,7 @@ Desktop directly links [egui/eframe](Egui-MIT.txt) and the additional direct
 [desktop component notices](Desktop-direct.txt); actual component versions
 are available from the offline About window.
 桌面程式直接使用的 egui／eframe 與其他元件授權聲明可在上列檔案及離線關於視窗查閱。
+
+Menu wording and the updated manual add 忽、性、勿、產、練、習 from the same
+Noto Sans CJK TC Regular 2.004 source and quadratic conversion under OFL.
+選單及手冊補入上述字元，沿用既有字型來源與授權。

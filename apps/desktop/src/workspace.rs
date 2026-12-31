@@ -1967,8 +1967,8 @@ impl Workspace {
                 };
                 self.success(msg!(
                     lang,
-                    "{} · {} 筆 · {} Bytes · 淘汰 {}",
-                    "{} · {} matches · {} Bytes · Removed {}",
+                    "{} · {} 筆 · {} Bytes · 已移除舊操作紀錄 {} 筆",
+                    "{} · {} matches · {} Bytes · Removed {} history entries",
                     kind.get(lang),
                     s.hits,
                     s.written,
@@ -1987,8 +1987,8 @@ impl Workspace {
                 };
                 self.success(msg!(
                     lang,
-                    "{} · 寫入 {written} 位元組 · 淘汰 {}",
-                    "{} · Written {written} B · Removed {}",
+                    "{} · 寫入 {written} 位元組 · 已移除舊操作紀錄 {} 筆",
+                    "{} · Written {written} B · Removed {} history entries",
                     status.get(lang),
                     result.evicted
                 ));
@@ -1997,10 +1997,13 @@ impl Workspace {
             let tail = t.tail_stop && matches!(placement, Placement::Typed(_));
             match (result.evicted > 0, tail) {
                 (true, true) => self.success(msg!(
-                    "歷史已淘汰 · 檔尾",
-                    "Older history removed · End of file"
+                    "已移除較早的操作紀錄 · 檔尾",
+                    "Removed older history entries · End of file"
                 )),
-                (true, false) => self.success(msg!("歷史已淘汰", "Older history removed")),
+                (true, false) => self.success(msg!(
+                    "已移除較早的操作紀錄",
+                    "Removed older history entries"
+                )),
                 (false, true) => self.success(msg!("檔尾", "End of file")),
                 (false, false) if !matches!(placement, Placement::Typed(_)) => {
                     if result.changed {
@@ -2698,7 +2701,10 @@ impl Workspace {
                                 lang.error(&e)
                             ),
                             ReplaceFailure::UnequalLength => {
-                                msg!("長度不同", "Patterns must be equal length")
+                                msg!(
+                                    "搜尋與取代的位元組數必須相同",
+                                    "Find and replace patterns must have the same byte count"
+                                )
                             }
                             ReplaceFailure::Edit(e) => Message::error(&e),
                         };
@@ -6196,7 +6202,7 @@ pub(crate) mod tests {
         assert!(w.active_tab().unwrap().tail_stop);
         assert_eq!(w.active_tab().unwrap().cell(n as u64), Cell::Data(1));
         let notice = w.notice.as_ref().map(|m| m.get(Lang::En)).unwrap();
-        assert!(notice.contains("Older history removed") && notice.contains("End of file"));
+        assert!(notice.contains("Removed older history entries") && notice.contains("End of file"));
         assert_eq!(w.dirty_names(Close::All), vec![Message::from("eof.bin")]);
         assert_eq!(fs::read(path).unwrap(), vec![0; n + 1]);
     }

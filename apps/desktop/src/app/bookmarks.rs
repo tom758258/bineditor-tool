@@ -55,7 +55,10 @@ fn cursor(t: &crate::workspace::Tab) -> Option<u64> {
 pub(super) fn commands(l: Lang) -> [(&'static str, Action); 4] {
     [
         (
-            l.text("切換目前書籤 (Ctrl+F2)", "Toggle bookmark (Ctrl+F2)"),
+            l.text(
+                "新增／移除書籤 (Ctrl+F2)",
+                "Add / remove bookmark (Ctrl+F2)",
+            ),
             Action::Toggle,
         ),
         (
@@ -304,7 +307,10 @@ impl App {
             .filter(|&b| matches!(t.status_cell(b), Cell::Data(_) | Cell::Gap));
         egui::Modal::new(Id::unique(("bookmark-manager", d.target))).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 520.));
-            ui.heading(l.text("管理書籤", "Manage bookmarks"));
+            if dialog_heading(ui, l.text("管理書籤", "Manage bookmarks")) {
+                done = true;
+                return;
+            }
             let source = t.source_label();
             ui.add(egui::Label::new(source.get(l)).truncate())
                 .on_hover_text(source.get(l));
@@ -322,7 +328,9 @@ impl App {
                 if ui
                     .add_enabled(
                         cur.is_some() && name.is_some(),
-                        egui::Button::new(l.text("新增／改名目前位置", "Add / rename current")),
+                        egui::Button::new(
+                            l.text("新增或改名游標處的書籤", "Add or rename bookmark at cursor"),
+                        ),
                     )
                     .clicked()
                 {
@@ -331,7 +339,7 @@ impl App {
                 if ui
                     .add_enabled(
                         d.selected.is_some() && name.is_some(),
-                        egui::Button::new(l.text("改名", "Rename")),
+                        egui::Button::new(l.text("重新命名所選書籤", "Rename selected bookmark")),
                     )
                     .clicked()
                 {
@@ -388,7 +396,9 @@ impl App {
                 if ui
                     .add_enabled(
                         !marks.is_empty(),
-                        egui::Button::new(l.text("清空本檔…", "Clear this file…")),
+                        egui::Button::new(
+                            l.text("清空本檔書籤…", "Clear bookmarks for this file…"),
+                        ),
                     )
                     .clicked()
                 {

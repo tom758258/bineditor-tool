@@ -417,7 +417,7 @@ fn transfer_exit_keeps_only_clipped_errors_until_seen_or_dismissed() {
         let out = h.frame(vec![]);
         assert!(status_readable_line(&out, "failed").is_some());
         if dismiss {
-            h.click("Dismiss");
+            h.click("Dismiss message");
         }
         h.app.ws.request_close(Close::Exit);
         assert_eq!(

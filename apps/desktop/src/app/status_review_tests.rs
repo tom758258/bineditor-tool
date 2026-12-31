@@ -108,7 +108,7 @@ fn sparse_status_direct_shift_error_visible_and_dismissible() {
         );
         let out = h.frame(vec![]);
         for (label, rect, clip) in status_texts(&out).iter().filter(|(s, _, _)| {
-            s.contains("Shift") || s.contains("Dismiss") || s.contains("Following addresses")
+            s.contains("Shift") || s.contains("Dismiss message") || s.contains("Following addresses")
         }) {
             println!("{label:?} text={rect:?} clip={clip:?}");
         }
@@ -138,7 +138,7 @@ fn sparse_status_direct_shift_error_visible_and_dismissible() {
             "current byte address clipped"
         );
         status_summary_visible(&mut h, HIGH_SUMMARY);
-        let p = status_readable(&out, "Dismiss").expect("dismiss clipped");
+        let p = status_readable(&out, "Dismiss message").expect("dismiss clipped");
         status_click(&mut h, p);
         assert!(h.app.ws.failure.is_none());
         assert!(status_readable(&h.frame(vec![]), "Shifted last address").is_none());
@@ -315,7 +315,7 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
     ).into());
     let out = h.frame(vec![]);
     assert!(status_readable(&out, "Cancel").is_some());
-    assert!(status_readable(&out, "Dismiss").is_some());
+    assert!(status_readable(&out, "Dismiss message").is_some());
     assert!(status_readable(&out, "Reading").is_some());
     status_summary_visible(
         &mut h,
@@ -343,7 +343,7 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
         for _ in 0..4 {
             let out = h.frame(vec![]);
             assert_eq!(h.tab().visible_rows, rows);
-            assert!(status_readable(&out, "Dismiss").is_some());
+            assert!(status_readable(&out, "Dismiss message").is_some());
             assert!(status_readable(&out, "Cancel").is_some());
             assert!(!cancelled(), "layout caused unrelated read demand");
             assert!(status_readable(&out, "0x1 (1) address · 0x1 (1) Byte").is_some());
@@ -359,7 +359,7 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
     }
     assert!(last, "last line of long failure not reachable");
     let out = h.frame(vec![]);
-    status_click(&mut h, status_readable(&out, "Dismiss").unwrap());
+    status_click(&mut h, status_readable(&out, "Dismiss message").unwrap());
     assert!(h.app.ws.failure.is_none());
     assert_eq!(h.tab().visible_rows, rows);
     assert!(!cancelled());
@@ -395,9 +395,9 @@ fn sparse_status_long_error_and_progress_actions_remain_reachable() {
     // operation must leave all corresponding controls reachable.
     h.app.ws.record_failure("queued-open primary error".into());
     let out = h.frame(vec![]);
-    let withdraw = status_readable(&out, "Withdraw").unwrap();
+    let withdraw = status_readable(&out, "Cancel queued request").unwrap();
     let cancel = status_readable(&out, "Cancel").unwrap();
-    assert!(status_readable(&out, "Dismiss").is_some());
+    assert!(status_readable(&out, "Dismiss message").is_some());
     status_click(&mut h, withdraw);
     assert!(h.app.ws.queued.is_none());
     assert!(h.app.ws.opening());
@@ -485,7 +485,7 @@ fn sparse_status_summary_exact_counts_without_scrolling() {
         );
         let out = h.frame(vec![]);
         assert!(status_readable(&out, "synthetic selection summary and message").is_some());
-        status_click(&mut h, status_readable(&out, "Dismiss").unwrap());
+        status_click(&mut h, status_readable(&out, "Dismiss message").unwrap());
         assert_eq!(h.tab().visible_rows, rows);
         assert_eq!(find_text(&h.frame(vec![]), "Address").unwrap().y, grid_y);
         for (unit, range, count) in [
@@ -549,7 +549,7 @@ fn status_summary_sparse_large_span_empty_and_read_only() {
         assert!(status_readable(&out, "edge limit status error").is_some());
         assert!(status_readable(&out, "0x100000000 (4294967296) addresses").is_some());
         assert!(status_readable(&out, "Ctrl+S").is_some());
-        status_click(&mut h, status_readable(&out, "Dismiss").unwrap());
+        status_click(&mut h, status_readable(&out, "Dismiss message").unwrap());
         h.open("empty.hex", b":00000001FF\n", false);
         status_summary_visible(
             &mut h,

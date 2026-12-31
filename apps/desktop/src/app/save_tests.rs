@@ -487,7 +487,7 @@ fn save_frames_relocate_and_fill() {
     assert!(h.tab().modified());
     h.key(Key::Z, EditUi::ctrl(), None);
     assert!(!h.tab().modified());
-    for answer in ["Back", "Keep execution addresses"] {
+    for answer in ["Back", "Keep original execution start addresses"] {
         save_copy(&mut h);
         h.app.export.filename("move.hex");
         h.app.export.mapping("FFFFFFFD", "FF");
@@ -495,7 +495,7 @@ fn save_frames_relocate_and_fill() {
         assert!(h.app.ws.output.running.is_none());
         h.app.export.mapping("0", "FF");
         confirm_copy(&mut h);
-        wait_reload_button(&mut h, "Keep execution addresses");
+        wait_reload_button(&mut h, "Keep original execution start addresses");
         h.click(answer);
         settle_save(&mut h);
         if answer == "Back" {
