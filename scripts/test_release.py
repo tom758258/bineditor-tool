@@ -1,5 +1,6 @@
 """Direct package boundary checks with small synthetic PE, ZIP and ELF fixtures."""
 import json
+import os
 from pathlib import Path
 import sys
 import struct
@@ -241,6 +242,264 @@ class AppImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Existing"):
                 linux.release(self.root, False)
         self.assertEqual(image.read_bytes(), b"changed")
+
+
+class DesktopBuildTests(unittest.TestCase):
+    def setUp(self):
+        import release_acceptance as acceptance
+        self.flow = acceptance
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.root = self.work / "repo"
+        self.root.mkdir()
+        for name in ("Cargo.lock", "Cargo.toml"):
+            (self.root / name).write_bytes((release.ROOT / name).read_bytes())
+        self.sha = "a" * 40
+        self.calls = []
+        self.host = "windows-x64"
+        self.fail_at = None
+        self.environment = dict(BUILD_MODE="release-acceptance", BUILD_PLATFORM=self.host,
+                                GITHUB_RUN_ID="101", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=self.sha,
+                                GITHUB_STEP_SUMMARY=str(self.work / "summary"),
+                                GITHUB_OUTPUT=str(self.work / "outputs"), RUNNER_TEMP=str(self.work))
+        self.report = self.work / "acceptance-101-1/report.json"
+        for context in (patch.object(acceptance, "ROOT", self.root),
+                        patch.object(acceptance, "source_commit", return_value=self.sha),
+                        patch.object(acceptance, "tool_versions", return_value={}),
+                        patch.object(acceptance, "execute", side_effect=self.command),
+                        patch.object(acceptance.release_smoke, "desktop_available", return_value=False)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def command(self, cmd, root, env):
+        self.calls.append(" ".join(cmd))
+        if cmd[1] == self.fail_at:
+            raise ValueError("private failure detail")
+        if cmd[1:] != ["scripts/release_package.py"]:
+            return
+        dest = root / release.RELEASE
+        dest.mkdir()
+        prefix = "bineditor-tool-" + release.workspace_version(root)
+        if self.environment["BUILD_PLATFORM"] == self.host:
+            self.package = dest / (prefix + "-windows-x64.zip")
+            with zipfile.ZipFile(self.package, "w") as z:
+                z.writestr(prefix + "/" + release.EXE, b"synthetic")
+        else:
+            self.package = dest / (prefix + "-linux-x86_64.AppImage")
+            self.package.write_bytes(b"synthetic")
+        self.checksum(self.package)
+
+    def checksum(self, path):
+        sha = release.digest(path.read_bytes())
+        (path.parent / "checksums.txt").write_bytes(f"{sha}  {path.name}\n".encode())
+        return sha
+
+    def invoke(self, *args):
+        host = "win32" if self.environment["BUILD_PLATFORM"] == self.host else "linux"
+        with patch.dict(os.environ, self.environment), patch.object(sys, "platform", host), \
+                patch.object(sys, "argv", ["release_acceptance.py", *args]):
+            self.flow.main()
+
+    def load_outputs(self):
+        values = dict(line.split("=", 1) for line in (self.work / "outputs").read_text().splitlines())
+        self.environment.update(REPORT_SHA=values["report_sha"], PRODUCT_SHA=values.get("sha256", ""))
+        return values
+
+    def test_build_only(self):
+        self.environment["BUILD_MODE"] = "build"
+        self.invoke()
+        self.assertEqual(self.calls, ["python scripts/build_desktop.py", "python scripts/release_package.py",
+                                      "python scripts/release_package.py --verify"])
+        self.assertFalse(self.report.exists())
+        self.environment["PRODUCT_SHA"] = self.checksum(self.package)
+        self.invoke("--check-upload")
+        self.package.write_bytes(b"swapped")
+        self.checksum(self.package)
+        with self.assertRaises(ValueError):
+            self.invoke("--check-upload")
+
+    def test_acceptance_identity_and_no_desktop(self):
+        self.invoke()
+        self.assertEqual([cmd.split()[1] for cmd in self.calls],
+                         ["scripts/check_help.py", "-m", "fmt", "clippy", "test", "build",
+                          "scripts/build_desktop.py", "scripts/release_package.py", "scripts/release_package.py"])
+        report = json.loads(self.report.read_bytes())
+        self.assertEqual(report["windows"]["desktop"], "BLOCKED: no desktop")
+        self.assertEqual(report["manual"], "NOT RUN")
+        self.load_outputs()
+        self.invoke("--check-upload")
+        report["commit"] = "b" * 40
+        self.report.write_text(json.dumps(report))
+        with self.assertRaises(ValueError):
+            self.invoke("--check-upload")
+
+    def test_incomplete_or_changed_evidence(self):
+        self.invoke()
+        self.load_outputs()
+        self.invoke("--check-report")
+        self.environment["GITHUB_SHA"] = "c" * 40
+        with self.assertRaises(ValueError):
+            self.invoke("--check-report")
+        self.environment["GITHUB_SHA"] = self.sha
+        summary = self.report.with_name("summary.md")
+        summary.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            self.invoke("--check-report")
+        with self.assertRaises(ValueError):
+            self.invoke("--check-upload")
+        summary.unlink()
+        with self.assertRaises(ValueError):
+            self.invoke("--check-report")
+
+    def test_late_package_change_is_a_failed_report(self):
+        record = self.flow.record
+
+        def replace_after_write(folder, contents):
+            record(folder, contents)
+            self.package.write_bytes(b"late")
+            self.checksum(self.package)
+
+        with patch.object(self.flow, "record", side_effect=replace_after_write):
+            with self.assertRaises(ValueError):
+                self.invoke()
+        self.assertNotIn("product", self.load_outputs())
+        self.invoke("--check-report")
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["status"], "FAIL")
+        self.assertNotEqual(saved["stage"], "verified")
+        self.assertNotIn("可下載", (self.work / "summary").read_text(encoding="utf-8"))
+
+    def test_report_replaced_before_output(self):
+        record = self.flow.record
+
+        def change_summary(folder, contents):
+            record(folder, contents)
+            (folder / "summary.md").write_bytes(b"other")
+
+        with patch.object(self.flow, "record", side_effect=change_summary):
+            with self.assertRaises(ValueError):
+                self.invoke()
+        self.assertFalse((self.work / "outputs").exists())
+
+    def test_failed_command_and_unwritable_summary(self):
+        self.fail_at = "test"
+        (self.work / "summary").mkdir()
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.assertNotIn("product", self.load_outputs())
+        self.invoke("--check-report")
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["failure"], "ValueError")
+        self.assertIn("summary_failure", saved)
+        self.assertEqual(saved["status"], "FAIL")
+
+    def test_unconfirmed_window_survives_process_cleanup_failure(self):
+        smoke = self.flow.release_smoke
+        with patch.object(smoke, "desktop_available", return_value=True), \
+                patch.object(smoke.subprocess, "Popen") as start, \
+                patch.object(smoke, "time") as clock:
+            clock.monotonic.side_effect = [0, 31]
+            start.return_value.poll.return_value = None
+            start.return_value.kill.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                self.invoke()
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["windows"]["desktop"], "FAIL: window unconfirmed")
+        self.assertEqual(saved["cleanup_errors"], ["PermissionError"])
+        self.assertNotIn("product", self.load_outputs())
+
+    def test_observation_and_cleanup_errors(self):
+        smoke = self.flow.release_smoke
+
+        class LockedDirectory(tempfile.TemporaryDirectory):
+            def __exit__(self, *args):
+                super().__exit__(*args)
+                raise OSError("private directory")
+
+        with patch.object(tempfile, "TemporaryDirectory", LockedDirectory), \
+                patch.object(smoke, "desktop_available", return_value=True), \
+                patch.object(smoke.subprocess, "Popen") as start, \
+                patch.object(smoke, "request_close", side_effect=TimeoutError("private")):
+            process = start.return_value
+            process.poll.return_value = None
+            process.kill.side_effect = PermissionError("private")
+            with self.assertRaises(TimeoutError):
+                self.invoke()
+            self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["failure"], "TimeoutError")
+        self.assertEqual(saved["cleanup_errors"], ["PermissionError", "OSError"])
+        self.assertNotIn("private", self.report.read_text())
+        self.assertNotIn("product", self.load_outputs())
+
+    def test_linux_build_only(self):
+        self.environment.update(BUILD_PLATFORM="linux-x64", BUILD_MODE="build")
+        self.invoke()
+        self.assertEqual(self.calls, ["python3 scripts/build_desktop.py",
+                                     "python3 scripts/release_package.py",
+                                     "python3 scripts/release_package.py --verify"])
+        self.assertFalse(self.report.exists())
+        self.assertIn("本次不提供 AppImage", (self.work / "summary").read_text(encoding="utf-8"))
+
+    def test_linux_routes(self):
+        self.environment["BUILD_PLATFORM"] = "linux-x64"
+        self.invoke()
+        self.assertEqual(len(self.calls), 9)
+        self.assertEqual(set(json.loads(self.report.read_bytes())["windows"]), {"mount", "extract"})
+        self.assertIn("本次不提供 AppImage", self.report.with_name("summary.md").read_text(encoding="utf-8"))
+
+    def test_candidate_changed_during_observation(self):
+        def swap(copy, sha, states):
+            self.assertNotIn(self.root, copy.parents)
+            copy.write_bytes(b"other")
+            self.checksum(copy)
+            states["desktop"] = "PASS"
+        with patch.object(self.flow.release_smoke, "check", side_effect=swap):
+            with self.assertRaises(ValueError):
+                self.invoke()
+        self.assertEqual(json.loads(self.report.read_bytes())["status"], "FAIL")
+
+    def test_failures_stop_without_product_output(self):
+        for i, (step, count) in enumerate([("test", 5), ("scripts/release_package.py", 8)]):
+            self.calls.clear()
+            self.environment["GITHUB_RUN_ATTEMPT"] = str(i + 1)
+            self.fail_at = step
+            with self.assertRaises(ValueError):
+                self.invoke()
+            self.assertEqual(len(self.calls), count)
+            report = self.work / f"acceptance-101-{i+1}/report.json"
+            self.assertNotIn("private failure detail", report.read_text())
+            self.assertEqual(json.loads(report.read_bytes())["status"], "FAIL")
+            self.assertNotIn("product=", (self.work / "outputs").read_text())
+
+    def test_unknown_mode_and_wrong_source(self):
+        self.environment["BUILD_MODE"] = "other"
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.environment.update(BUILD_MODE="build", GITHUB_SHA="b" * 40)
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.environment.update(GITHUB_SHA=self.sha)
+        (self.root / "release").mkdir()
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.assertFalse(self.calls)
+
+    def test_observation_needs_window_and_normal_exit(self):
+        smoke = self.flow.release_smoke
+        for i, (early, code, expected) in enumerate([(None, 0, "PASS"), (None, 1, "FAIL"), (0, 0, "FAIL")]):
+            folder = self.work / f"測試 {i}"
+            with patch.object(smoke.subprocess, "Popen") as start, \
+                    patch.object(smoke, "request_close", return_value=True):
+                start.return_value.poll.return_value = early
+                start.return_value.wait.return_value = code
+                results = {}
+                smoke.observe(self.work / "editor", folder, "desktop", results)
+                self.assertTrue(results["desktop"].startswith(expected))
+                options = start.call_args.kwargs
+                self.assertEqual(options["cwd"].parent, folder)
+                self.assertEqual(Path(options["env"]["APPDATA"]).parent, folder)
 
 if __name__ == "__main__":
     unittest.main()

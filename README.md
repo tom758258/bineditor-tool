@@ -103,6 +103,29 @@ controls and OS details may still use the operating system language.
 
 Use Help → User manual (F1), Keyboard shortcuts or About. Offline Help is embedded. About reports the Cargo product version and effective language preference, without Git revision or working-tree status.
 
+## Manual desktop builds
+
+In GitHub Actions, choose **Build Windows Desktop** or **Build Linux Desktop**, select **Run workflow**, then select the branch. Both workflows use its exact commit. Ordinary CI does not create downloads.
+
+| Mode | What runs |
+| --- | --- |
+| `build` (default) | One native Release build, packaging and verification. |
+| `release-acceptance` | Help, packaging tests, formatting, Clippy, tests and a development build, then one Release build and package. The workflow verifies that very file before and after an isolated window check. Select this mode directly. |
+
+On a successful Windows run, download `bineditor-tool-windows-x64-<short-sha>` or `bineditor-tool-release-acceptance-windows-x64-<short-sha>`. Extract GitHub's outer archive. In PowerShell, verify the **inner** product ZIP against the adjacent checksum before extracting it.
+
+```powershell
+$zip = 'bineditor-tool-0.1.0-windows-x64.zip'
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+if ((Get-Content -Raw checksums.txt) -cne "$hash  $zip`n") { throw 'Checksum mismatch' }
+```
+
+Use the actual version in the filename. Open `BinEditor Tool.exe` in the extracted product folder. Keep this ZIP, the full commit, run ID and SHA-256 together for manual testing. A missing desktop can leave the window check blocked even with a verified ZIP. A launch failure or unexplained exit stops delivery. Check the final run result before using any download.
+
+Linux is optional. Both modes verify the AppImage on the runner. **No AppImage is uploaded.** The default mode leaves a summary only. For personal use, follow the local instructions below.
+
+On either platform, acceptance records are separate under `bineditor-tool-acceptance-evidence-<platform>-<short-sha>-<run>-<attempt>` (`report.json` and `summary.md`). Signed-in readers of this public repository can download uploaded artifacts for 30 days. A green job does not establish native editing, file dialog, settings or graphics compatibility. Record manual results against the same file without rebuilding.
+
 ## Linux x86_64 AppImage
 
 Keep the AppImage and its matching `checksums.txt` together, separate from the Windows ZIP checksum. Check SHA-256 in that folder before allowing execution. You can also grant execute permission and open the file in your file manager.
