@@ -82,6 +82,41 @@ def synthetic_pe(ico, version=(0, 1, 0), machine=0x8664, subsystem=2):
     return bytes(data + rsrc)
 
 
+class WindowsRuntimeTests(unittest.TestCase):
+    def test_system_runtime_and_external_dependencies(self):
+        import build_desktop as build
+        system = (b"  Image has the following dependencies:\r\n\r\n    KERNEL32.dll\r\n"
+                  b"    ucrtbase.dll\r\n    api-ms-win-crt-runtime-l1-1-0.dll\r\n")
+        exe = Path("build folder/editor.exe")
+        with patch.object(build.subprocess, "check_output", return_value=system) as inspect:
+            build.check_windows_runtime(exe)
+            inspect.assert_called_once_with(["dumpbin", "/NOLOGO", "/DEPENDENTS", str(exe)])
+        for name in ("VCRUNTIME140.dll", "vCrUnTiMe140_1.DLL", "MSVCP140_ATOMIC_WAIT.dll",
+                     "msvcp140.dll", "CONCRT140.dll"):
+            with self.subTest(name=name), patch.object(
+                    build.subprocess, "check_output", return_value=system + b"    " + name.encode()):
+                with self.assertRaises(ValueError) as error:
+                    build.check_windows_runtime(exe)
+                self.assertIn(name, str(error.exception))
+
+    def test_unavailable_dependencies_stop_before_staging(self):
+        import build_desktop as build
+        for result in (FileNotFoundError(), build.subprocess.CalledProcessError(1, "dumpbin"),
+                       b"", b"Dump of file editor.exe\n  Summary", b"  VCRUNTIME140.dll"):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(build, "ROOT", Path(folder)), patch.object(build, "os") as host, \
+                    patch.object(build.sys, "platform", "win32"), patch.object(build.platform, "machine", return_value="AMD64"), \
+                    patch.object(build, "workspace_version"), patch.object(build, "source_commit"), \
+                    patch.object(build.subprocess, "run"), patch.object(build, "build_receipt") as receipt, \
+                    patch.object(build.subprocess, "check_output", side_effect=[f"host: {build.TARGET}", result]):
+                host.name = "nt"
+                host.path.lexists.return_value = False
+                with self.assertRaisesRegex(ValueError, "dumpbin|Visual C"):
+                    build.main()
+                receipt.assert_not_called()
+                self.assertFalse((build.ROOT / build.STAGED).exists())
+
+
 class ReleaseTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()

@@ -142,7 +142,11 @@ python3 scripts/release_package.py --verify
 
 ## Windows 免安裝版
 
-在 Windows x64（MSVC／Windows SDK、Rust stable、Python 3.11 以上）從乾淨的已提交版本執行：
+在有可用桌面及相容顯示驅動程式的 Windows 10／11 x64 上，完整解壓縮 ZIP，雙擊 `bineditor-tool-<版本>/BinEditor Tool.exe`。保留同層的 LICENSE、THIRD_PARTY_NOTICES.txt 和 licenses/。不需另裝 Visual C++ 執行階段、WebView2 或開發工具。
+
+正式版不開啟主控台。程式收到圖示、視窗、圖形或編輯器初始化錯誤時，會以 Windows 對話框說明失敗環節與建議操作。若 Windows 在載入前阻擋程式或程序直接崩潰，可能沒有提示。
+
+**自行建置**需要 Windows x64、MSVC、Windows SDK、Rust stable 和 Python 3.11 以上。從 x64 開發人員命令提示字元，在乾淨的已提交版本執行下列指令。建置會靜態連結 VCRuntime，使用系統 UCRT。若 `dumpbin /DEPENDENTS` 無法列出 EXE 的相依項目或仍列出需另裝的 VC 執行階段，建置會停止。Debug 保留主控台。
 
 ```powershell
 python scripts/build_desktop.py
@@ -151,7 +155,7 @@ python scripts/release_package.py --verify
 ```
 
 建置產物位於 `dist/windows-x64/`；封裝後的 `release/bineditor-tool-<版本>-windows-x64.zip` 及同層 `checksums.txt` 分別是免安裝包與 SHA-256。
-解壓至專案外，開啟 `bineditor-tool-<版本>/BinEditor Tool.exe`。保留同層 LICENSE、第三方聲明與 licenses/。使用者不需要開發套件，但需有 Windows x64 Microsoft Visual C++ 執行階段；缺少時請安裝系統支援的執行階段。正式版不會額外開啟命令列，Debug 保留主控台診斷。
+
 一般模式為預設。在 EXE 旁自行添加空白 `local-config.flag` 並重新啟動即可使用獨立設定模式。免安裝 ZIP 不包含新舊旗標或使用者設定。請先保留既有建置／封裝輸出，再執行下一次建置。日常 CI 成功不代表 Windows 原生桌面已驗收。
 
 ## 開發

@@ -154,7 +154,11 @@ Keep `dist/linux-x86_64/` and `dist/linux-appimage.json` for local verification.
 
 ## Windows portable ZIP
 
-On Windows x64 (MSVC/Windows SDK, Rust stable and Python 3.11 or newer), build from a clean committed revision:
+On Windows 10 or 11 x64 with a working desktop and compatible graphics driver, extract the entire ZIP and double-click `bineditor-tool-<version>/BinEditor Tool.exe`. Keep LICENSE, THIRD_PARTY_NOTICES.txt and licenses/ beside it. You do not need to install the Visual C++ runtime, WebView2 or development tools.
+
+The Release app opens without a console. If the app receives an icon, window, graphics or editor initialization error, a Windows dialog identifies the stage and suggests what to try. There may be no dialog if Windows blocks loading or the process crashes.
+
+**Building from source** requires Windows x64, MSVC, the Windows SDK, Rust stable and Python 3.11 or newer. Run these commands from an x64 developer prompt in a clean committed checkout. The build links VCRuntime statically and uses the system UCRT. It stops if `dumpbin /DEPENDENTS` cannot list the EXE dependencies or still lists an external VC runtime. Debug retains its console.
 
 ```powershell
 python scripts/build_desktop.py
@@ -163,7 +167,7 @@ python scripts/release_package.py --verify
 ```
 
 Build output is staged in `dist/windows-x64/`. The resulting package `release/bineditor-tool-<version>-windows-x64.zip` and adjacent `checksums.txt` provide the installer-free ZIP and its SHA-256.
-Extract outside the project and open `bineditor-tool-<version>/BinEditor Tool.exe`. Keep LICENSE, THIRD_PARTY_NOTICES.txt and licenses/ beside it. No development tools are needed for use. The Windows x64 Microsoft Visual C++ runtime is required; use the supported system runtime if it is missing. The Release executable uses the Windows GUI subsystem; Debug retains the console for diagnostics.
+
 Standard mode is the default. Add an empty `local-config.flag` next to the EXE and restart to use Local settings mode. The installer-free ZIP does not include either flag or a user configuration. Move existing build/package output before another build. Ordinary CI does not establish native Windows desktop acceptance.
 
 ## Development

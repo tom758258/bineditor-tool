@@ -575,6 +575,7 @@ pub(crate) struct App {
     search: search::Panel,
     comparison_ui: compare::Panel,
     system_language: Lang,
+    error_language: std::rc::Rc<std::cell::Cell<Lang>>,
     preference: Preference,
     recent_ui: recent::Panel,
     bookmarks_ui: bookmarks::Panel,
@@ -619,7 +620,11 @@ struct StatusRow {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, layout: crate::layout::Layout) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        layout: crate::layout::Layout,
+        error_language: std::rc::Rc<std::cell::Cell<Lang>>,
+    ) -> Self {
         let ctx = &cc.egui_ctx;
         configure_fonts(ctx);
         for (theme, bg, panel, accent, selected) in [
@@ -665,11 +670,13 @@ impl App {
         }
         app.ws.bookmarks = crate::layout::bookmarks::Bookmarks::load(layout.root.clone());
         app.layout = layout;
-        app.system_language = Lang::detect(sys_locale::get_locale().as_deref());
+        app.system_language = error_language.get();
+        app.error_language = error_language;
         let effective = app.preferences.applied.clone();
         app.preference = effective.language;
         app.ws
             .set_language(effective.language.resolve(app.system_language));
+        app.error_language.set(app.ws.lang);
         app.theme = effective.theme;
         #[cfg(target_os = "linux")]
         app.system_theme
@@ -704,6 +711,7 @@ impl App {
             comparison_ui: Default::default(),
             ws: Workspace::default(),
             system_language: Lang::En,
+            error_language: Default::default(),
             preference: Preference::System,
             recent_ui: Default::default(),
             bookmarks_ui: Default::default(),
@@ -4601,6 +4609,7 @@ impl App {
             self.preference = effective.language;
             self.ws
                 .set_language(effective.language.resolve(self.system_language));
+            self.error_language.set(self.ws.lang);
             self.theme = effective.theme;
             self.view = effective.grid.clone();
             self.view.data_size = effective.data_size;

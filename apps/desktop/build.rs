@@ -89,6 +89,8 @@ END
 }
 
 fn main() {
+    #[cfg(all(windows, target_env = "msvc"))]
+    static_vcruntime::metabuild();
     #[cfg(windows)]
     windows_resources();
     let root = Path::new("../..");
