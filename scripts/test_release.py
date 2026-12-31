@@ -1,6 +1,7 @@
-"""Direct package boundary checks with small synthetic PE/ZIP fixtures."""
+"""Direct package boundary checks with small synthetic PE, ZIP and ELF fixtures."""
 import json
 from pathlib import Path
+import sys
 import struct
 import tempfile
 import unittest
@@ -168,6 +169,78 @@ class ReleaseTests(unittest.TestCase):
         (self.root/"Cargo.toml").write_text('[workspace.package]\nversion = "0.2.0"\n')
         with self.assertRaisesRegex(ValueError, "versions differ"):
             release.package(self.root)
+
+
+@unittest.skipUnless(sys.platform == "linux", "Linux file modes and links")
+class AppImageTests(unittest.TestCase):
+    def setUp(self):
+        import linux_package as linux
+        self.linux = linux
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.exe = self.root / linux.BIN
+        self.exe.parent.mkdir(parents=True)
+        header = bytearray(64)
+        header[:7] = b"\x7fELF\x02\x01\x01"
+        header[16:20] = b"\x03\0\x3e\0"
+        self.exe.write_bytes(header)
+        self.exe.chmod(0o755)
+        self.files = {linux.DOC / "LICENSE": b"license",
+                      Path(linux.LINKS[linux.DESKTOP]): b"entry",
+                      Path(linux.LINKS[linux.ICON]): b"icon"}
+        for path, data in self.files.items():
+            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.root / path).write_bytes(data)
+        for link, target in linux.LINKS.items():
+            (self.root / link).symlink_to(target)
+
+    def test_manifest_and_links(self):
+        check = self.linux.check_dir
+        self.assertEqual(check(self.root, self.files), release.digest(self.exe.read_bytes()))
+        for name in self.files:
+            path = self.root / name
+            path.unlink()
+            with self.assertRaises(ValueError):
+                check(self.root, self.files)
+            path.write_bytes(self.files[name])
+        for name in ["portable.flag", "local-config.flag", "settings.json", "input.bin"]:
+            (self.root / name).touch()
+            with self.assertRaises(ValueError):
+                check(self.root, self.files)
+            (self.root / name).unlink()
+        (self.root / "AppRun").unlink()
+        (self.root / "AppRun").symlink_to("/usr/bin/false")
+        with self.assertRaises(ValueError):
+            check(self.root, self.files)
+
+    def test_platform_and_permissions(self):
+        data = self.exe.read_bytes()
+        for wrong in [data[:10], data.replace(b"\x3e\0", b"\xb7\0")]:
+            with self.assertRaises(ValueError):
+                self.linux.validate_elf(self.exe, wrong)
+        self.exe.chmod(0o644)
+        with self.assertRaises(ValueError):
+            self.linux.validate_elf(self.exe, data)
+
+    def test_changed_image_with_new_checksum_and_existing_output(self):
+        linux = self.linux
+        folder = self.root / release.RELEASE
+        folder.mkdir()
+        (self.root / linux.STAGED).mkdir(parents=True)
+        (self.root / linux.STAGED / "build.json").write_bytes(b"{}")
+        (self.root / "dist/linux-appimage.json").write_text('{"build":"old","sha256":"old"}')
+        image = folder / "bineditor-tool-0.1.0-linux-x86_64.AppImage"
+        image.write_bytes(b"changed")
+        checksum = folder / "checksums.txt"
+        checksum.write_text(f"{release.digest(image.read_bytes())}  {image.name}\n")
+        with patch.object(linux, "staged", return_value=("0.1.0", self.exe)), \
+                patch.object(linux, "resources", return_value=self.files):
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                linux.release(self.root, True)
+            with self.assertRaisesRegex(ValueError, "Existing"):
+                linux.release(self.root, False)
+        self.assertEqual(image.read_bytes(), b"changed")
 
 if __name__ == "__main__":
     unittest.main()

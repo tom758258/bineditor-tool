@@ -7,6 +7,8 @@
 
 Extract the Windows portable ZIP and open BinEditor Tool.exe inside its folder. Keep the license files. About, licenses and contextual Help keep the covered view visible without accepting background input.
 
+On Linux, verify checksums.txt, allow execution and open the downloaded AppImage. A graphical desktop is required. Without FUSE, use APPIMAGE_EXTRACT_AND_RUN=1 for temporary extraction.
+
 Use a disposable sample for your first operation. Edits stay in memory until a confirmed save.
 
 1. Open or create a document from File.
@@ -798,7 +800,7 @@ In **Editor**, choose 16 or 32 Bytes per row and grid lines following the addres
 <a id="configuration"></a>
 ## Standard and local settings modes
 
-**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. **Standard mode** is the default and uses the system user directory. To use **Local settings mode**, place an empty `local-config.flag` file beside the executable before launch. On Linux AppImage, place it beside the external image identified by `$APPIMAGE`. Remove the new flag and restart to return to Standard mode. Changing the working directory has no effect.
+**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. **Standard mode** is the default and uses the system user directory. To use **Local settings mode**, place an empty `local-config.flag` file beside the executable before launch. On Linux AppImage, place it beside the downloaded AppImage, even when using temporary extraction. Remove the new flag and restart to return to Standard mode. Changing the working directory has no effect.
 
 Local settings mode displays **Local settings** at the right of the main menu bar when space permits. Hover for a description; it is not a mode switch. Both modes can always be checked in About.
 
