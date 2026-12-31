@@ -207,7 +207,8 @@ fn grid(
         if yes(r.get("hidden")) {
             out.hidden_rows.insert(row);
         }
-        if let Some(s) = r.get("s") {
+        let row_style = r.get("s").filter(|_| yes(r.get("customFormat")));
+        if let Some(s) = row_style {
             let style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0;
             for (_, slot) in out
                 .cells
@@ -234,7 +235,7 @@ fn grid(
             };
             let s = n
                 .get("s")
-                .or_else(|| r.get("s"))
+                .or(row_style)
                 .or_else(|| columns.get(&col).copied())
                 .unwrap_or("0");
             *slot = Arc::new(

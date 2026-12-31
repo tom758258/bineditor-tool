@@ -423,16 +423,37 @@ fn sparse_blanks_inherit_column_then_row_defaults() {
             r#"<cols><col min="2" max="2" style="1"/></cols><sheetData>
  <row r="1"><c r="B1"/></row>
  <row r="3" s="1" customFormat="1"><c r="A3" s="0"/></row>
- <row r="4" s="0" customFormat="1"/></sheetData>"#,
+ <row r="4" s="0" customFormat="true"/>
+ <row r="5" s="1"><c r="A5"><v>19</v></c></row>
+ <row r="6" s="1" customFormat="false"><c r="A6"/></row>
+ <row r="7" s="0" customFormat="0"><c r="B7"/></row>
+ <row r="8" s="0" customFormat="false"><c r="C8" s="1"/></row></sheetData>"#,
         ),
-        Rect::new(1, 1, 4, 3).unwrap(),
+        Rect::new(1, 1, 8, 3).unwrap(),
     );
-    for pos in [p(1, 2), p(2, 2), p(3, 2), p(3, 3)] {
+    for pos in [
+        p(1, 2),
+        p(2, 2),
+        p(3, 2),
+        p(3, 3),
+        p(7, 2),
+        p(8, 2),
+        p(8, 3),
+    ] {
         let c = s.cell(pos).unwrap();
         assert_eq!(c.style.background, Color::Rgb(0x808080), "{pos:?}");
         assert_eq!(c.value, Stored::Blank);
     }
-    for pos in [p(2, 1), p(3, 1), p(4, 2)] {
+    assert_eq!(s.cell(p(5, 1)).unwrap().value, Stored::Number("19".into()));
+    for pos in [
+        p(2, 1),
+        p(3, 1),
+        p(4, 2),
+        p(5, 1),
+        p(5, 3),
+        p(6, 1),
+        p(6, 3),
+    ] {
         assert_eq!(s.cell(pos).unwrap().style.background, Color::None);
     }
 }
