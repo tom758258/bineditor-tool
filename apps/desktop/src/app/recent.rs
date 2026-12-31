@@ -252,7 +252,8 @@ impl App {
                                         }
                                         ui.add(egui::Label::new(label(entry, &list, lang)).wrap())
                                             .on_hover_text(display_path(&entry.path));
-                                    })
+                                    });
+                                    details::location(ui, lang, &entry.path);
                                 });
                             }
                         });

@@ -10,6 +10,7 @@ use bineditor_tool_core::{
     HISTORY_STEPS, OpenOptions, Permission, Stage,
 };
 mod checksum;
+mod details;
 mod edit_dialog;
 mod external_notice;
 mod help;
@@ -3534,12 +3535,7 @@ impl App {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
         // Esc belongs first to the uppermost dropdown, not its owning dialog.
-        let popup_escape = escape_pressed
-            && (self.new_dialog.is_some()
-                || self.pattern_dialog.is_some()
-                || self.transfer.is_some()
-                || self.size_dialog.is_some())
-            && egui::Popup::is_any_open(ctx);
+        let popup_escape = escape_pressed && egui::Popup::is_any_open(ctx);
         if popup_escape {
             egui::Popup::close_all(ctx);
         }
@@ -4071,8 +4067,12 @@ impl App {
                     result = Some(None);
                     return;
                 }
-                ui.add(work_label(self.ws.work_path(&request.path)))
-                    .on_hover_text(source_text(&request.path));
+                details::source(
+                    ui,
+                    lang,
+                    lang.text("來源檔案", "Source file"),
+                    &request.path,
+                );
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
@@ -5526,7 +5526,7 @@ mod tests {
             );
         h.frame(vec![]);
         assert!(find_text(&h.frame(vec![]), "13330   0x3412").is_some());
-        h.click("Big endian");
+        h.click("Big Endian");
         assert!(find_text(&h.frame(vec![]), "4660   0x1234").is_some());
         h.click("Tools");
         h.click("Copy as C array");
@@ -5614,7 +5614,7 @@ mod tests {
                 Some("const unsigned char data[] = {0x12, 0x34};")
             );
         }
-        h.click("Big endian");
+        h.click("Big Endian");
         assert!(find_text(&h.frame(vec![]), "305419896   0x12345678").is_some());
     }
 
@@ -7998,7 +7998,7 @@ mod tests {
         h.open("read-only.bin", &[0x12, 0x34, 0x56, 0x78], true);
         h.click("View");
         h.click("Data inspector");
-        h.click("Big endian");
+        h.click("Big Endian");
         h.key(Key::F1, Modifiers::NONE, None);
         assert!(
             h.app.help.front_open(),

@@ -30,7 +30,10 @@ fn sample(bytes: &[u8], l: Lang) -> String {
 impl App {
     fn source_line(&self, ui: &mut egui::Ui, id: DocumentId) {
         if let Some(t) = self.ws.tabs.iter().find(|t| t.id == id) {
-            ui.label(t.source_label().get(self.ws.lang));
+            ui.strong(t.name().get(self.ws.lang));
+            if let Some(path) = &t.path {
+                details::location(ui, self.ws.lang, path);
+            }
         }
     }
 
@@ -50,10 +53,7 @@ impl App {
                 self.inspecting = false;
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.big_endian, false, l.text("小端", "Little endian"));
-            ui.selectable_value(&mut self.big_endian, true, l.text("大端", "Big endian"));
-        });
+        details::order(ui, l, &mut self.big_endian);
         ui.separator();
         let mut cells = [Cell::Outside; 4];
         if let Some(c) = self.ws.comparison().filter(|_| self.ws.comparison_active()) {

@@ -258,12 +258,9 @@ impl App {
                                             ui.label("00–FF");
                                         });
                                         ui.label(lang.text("匯入或輸出 BIN 需要補洞時使用", "Used when import or BIN output fills gaps."));
-                                        ui.add(check_box(&mut draft.backup, lang.text("覆寫原檔時在同一資料夾保留一代 .bak", "Keep one .bak beside the original when replacing it")));
-                                        ui.add(check_box(&mut draft.verify, lang.text("寫入後驗證", "Verify after writing")));
-                                        ui.add(check_box(&mut draft.record_recent, lang.text("記錄最近開啟的檔案", "Record recent files")));
-                                        ui.label(lang.text("最多保留 10 筆完整路徑。停用後保留原清單，可另行清空。", "Keep up to 10 full paths. Disabling retains the list; you can clear it separately."));
-                                        ui.label(lang.text("必要備份失敗會停止覆寫。", "If a required backup fails, replacement stops."));
-                                        ui.label(lang.text("寫入後驗證於替換前再次讀取，需額外時間。只改本次可用本次儲存選項。", "Verification rereads the candidate before replacement and takes extra time. Use Save options for this operation only."));
+                                        details::option(ui,&mut draft.backup,lang.text("覆寫原檔時保留一代 .bak","Keep one .bak when replacing the original"),lang.text("備份放在原檔旁。備份失敗時會停止覆寫。","Backup is beside the original. Failure stops replacement."));
+details::option(ui,&mut draft.verify,lang.text("寫入後驗證","Verify after writing"),lang.text("替換原檔前會再讀取並核對輸出內容，需多一點時間。","Rereading the output before replacement takes extra time."));
+details::option(ui,&mut draft.record_recent,lang.text("記錄最近開啟的檔案","Record recent files"),lang.text("最多保留 10 筆完整路徑。停用後保留原清單，可另行清空。","Keep up to 10 full paths. Disabling retains the list. Clear it separately."));
                                     }
                                 });
                             });

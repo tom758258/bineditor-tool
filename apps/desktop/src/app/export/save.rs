@@ -18,10 +18,15 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
             ),
         ));
     }
-    ui.add(check_box(
+    details::option(
+        ui,
         &mut k.verify,
         l.text("寫入後驗證", "Verify after writing"),
-    ));
+        l.text(
+            "替換前再次讀取並核對輸出內容。",
+            "Reread and check output before replacement.",
+        ),
+    );
 }
 
 impl Draft {
@@ -160,7 +165,7 @@ impl App {
                 .max_height(form_height(ui))
                 .show(ui, |ui| {
                     if let Some(path) = &t.path {
-                        path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                        details::source(ui, l, l.text("來源檔案", "Source file"), path);
                     } else {
                         ui.strong(tr!(
                             l, "來源檔案：{}", "Source file: {}", t.source_label().get(l)
@@ -268,9 +273,7 @@ impl App {
                                 d.serial = operation_id()
                             }
                             to = d.path();
-                            if let Some(p) = &to {
-                                path_summary(ui, l, l.text("另存為", "Save as"), p);
-                            } else {
+                            if to.is_none() {
                                 ui.label(l.text(
                                     "請選資料夾並填寫有效檔名",
                                     "Choose a folder and enter a valid name",

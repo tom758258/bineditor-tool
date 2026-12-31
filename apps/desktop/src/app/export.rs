@@ -131,7 +131,8 @@ fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>) -> bool {
         })
         .inner;
     if let Some(path) = dir {
-        folder_text(ui, path);
+        ui.label(details::compact(path));
+        details::location(ui, l, path);
     }
     pick
 }
@@ -701,7 +702,7 @@ impl App {
                     }
                     if let Some(t) = d.key.and_then(|k| self.ws.export_tab(k)) {
                         if let Some(path) = &t.path {
-                            path_summary(ui, l, l.text("來源檔案", "Source file"), path);
+                            details::source(ui, l, l.text("來源檔案", "Source file"), path);
                         } else {
                             ui.strong(tr!(
                                 l,
@@ -761,13 +762,7 @@ impl App {
                             ))
                             .changed();
                     }
-                    if let Some(p) = d.path() {
-                        if !rescue {
-                            path_summary(ui, l, l.text("匯出至", "Export to"), &p);
-                        } else {
-                            ui.add(egui::Label::new(egui::RichText::new(&d.name).strong()).wrap());
-                        }
-                    } else {
+                    if d.path().is_none() {
                         ui.label(l.text(
                             "請選資料夾並輸入單一檔名",
                             "Choose a folder and enter one file name",
