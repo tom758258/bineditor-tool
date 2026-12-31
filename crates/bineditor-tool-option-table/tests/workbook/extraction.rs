@@ -248,6 +248,75 @@ fn struck_bits_hold_dependent_rules_and_cached_address_needs_a_base() {
 }
 
 #[test]
+fn manual_values_only_claim_baselines_for_original_sources() {
+    let tmp = Temp::new();
+    let src = tmp.path("beacon.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Notes")
+        + "<row/><row/>"
+        + &row("0x31|[0]|Beacon|1|Original")
+        + &row("0x31|[0]|Beacon|1|Original|")
+        + r#"<row><c r="F6" t="str"><v>Shared</v></c></row>"#
+        + &row("0x31|[0]|Beacon|1|Original");
+    fs::write(&src, x(&xml, "F6:F7")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    for (n, expected, note) in [
+        (2, 0, None),
+        (3, 0, None),
+        (4, 4, None),
+        (5, 5, Some("")),
+        (7, 5, Some("Shared")),
+    ] {
+        let area = Area {
+            sheet: 0,
+            header: Some(1),
+            range: workbook::Rect::new(n, 1, n, 6).unwrap(),
+        };
+        let mut columns = inspect(&book, area, &|_| false).unwrap().suggested;
+        let Role::Custom(notes) = &mut columns[5].role else {
+            unreachable!()
+        };
+        notes.selected = true;
+        let mut selected = Input::new(area, columns, space());
+        if n <= 3 {
+            let (bit, rule) = if n == 3 {
+                ("[2:0]", "01x")
+            } else {
+                ("[0]", "1")
+            };
+            for (col, text) in [(1, "0x31"), (2, bit), (3, "Beacon"), (4, rule)] {
+                selected.corrections.insert(p(n, col), text.into());
+            }
+        }
+        selected.corrections.insert(p(n, 5), "On".into());
+        selected.corrections.insert(p(n, 6), "Manual note".into());
+        let req = Request::new("Pier", vec![selected]);
+        let mut draft = preview(&book, &req, &|_| false).unwrap();
+        if n == 3 {
+            let id = draft.table().reviews[0].id.clone();
+            draft.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+        }
+        let t = draft.finish(&book, &req, |_| true, &|_| false).unwrap();
+        let option = &t.features[0].options[0];
+        assert_eq!(option.name, "On");
+        assert_eq!(option.extra[&t.fields[0].id], "Manual note");
+        assert_eq!(t.baselines.len(), expected);
+        let original = t
+            .baselines
+            .iter()
+            .find(|b| matches!(b.column, Column::Extra(_)));
+        assert_eq!(
+            original.map(|b| &b.value),
+            note.map(|s| SourceValue::Text(s.into())).as_ref()
+        );
+        if n >= 4 {
+            assert!(t.baselines.iter().any(|b| b.target == option.id
+                && b.column == Column::Name
+                && b.value == SourceValue::Text("Original".into())));
+        }
+    }
+}
+
+#[test]
 fn unselected_text_cannot_cross_a_merge_or_a_batch() {
     let tmp = Temp::new();
     let src = tmp.path("extra.xlsx");

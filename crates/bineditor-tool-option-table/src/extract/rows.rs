@@ -26,6 +26,7 @@ fn range(r: Rect) -> String {
 struct FieldValue {
     text: String,
     evidence: Vec<usize>,
+    baseline_source: Option<usize>,
     covered: bool,
     inherited: bool,
     numeric: bool,
@@ -38,11 +39,6 @@ impl FieldValue {
     }
     fn links(&self) -> impl Iterator<Item = String> + '_ {
         self.evidence.iter().map(|i| format!("e{i}"))
-    }
-    fn value(&self, t: &Table) -> SourceValue {
-        self.evidence
-            .first()
-            .map_or(SourceValue::Missing, |&i| t.evidence[i].stored.clone())
     }
 }
 #[derive(Default)]
@@ -173,10 +169,17 @@ impl Reader<'_> {
         // Never borrow the other half of a pair from the start of a merge.
         // A horizontal merge can originate in an unselected custom column.
         let same_field = start.col == p.col && !self.input.excluded_rows.contains(&start.row);
-        let actual = if same_field && !self.input.corrections.contains_key(&p) {
+        let origin = if same_field {
             source_position(p, start, own, Some(role))
         } else {
             p
+        };
+        // Editing a covered blank changes its current value but not the
+        // original source of a field inherited from a vertical merge.
+        let actual = if self.input.corrections.contains_key(&p) {
+            p
+        } else {
+            origin
         };
         let inherit = actual != p;
         let c = self.selection.cell(actual).unwrap();
@@ -234,6 +237,7 @@ impl Reader<'_> {
             inherited: inherit,
             issue,
             evidence: vec![],
+            baseline_source: None,
         };
         v.evidence.push(self.record(actual, critical)?);
         if v.covered && !matches!(role, Role::Value | Role::Option) {
@@ -247,6 +251,12 @@ impl Reader<'_> {
         if edit.is_some() && matches!(role, Role::Bit | Role::Address | Role::Name) {
             v.covered = false;
             v.inherited |= confirmed;
+        }
+        // Keep evidence for manual entries, but only a stored value (including
+        // empty text) or a formula can establish source ownership.
+        let original = self.selection.cell(origin).unwrap();
+        if v.issue.is_none() && (original.formula || original.value != Stored::Blank) {
+            v.baseline_source = Some(self.record(origin, critical)?);
         }
         Ok(v)
     }
@@ -315,12 +325,12 @@ impl Reader<'_> {
         }
         let mut rows = vec![];
         for (column, v) in values {
-            if v.issue.is_some() || !v.present() {
+            let Some(source) = v.baseline_source else {
                 continue;
-            }
+            };
             self.out.charge(
                 384 + f.segments.len() * 512
-                    + match &self.out.table.evidence[v.evidence[0]].stored {
+                    + match &self.out.table.evidence[source].stored {
                         SourceValue::Text(s) | SourceValue::Number(s) | SourceValue::Error(s) => {
                             s.len()
                         }
@@ -332,7 +342,7 @@ impl Reader<'_> {
                 batch: self.batch.clone(),
                 target: c.map_or(&f.id, |c| &c.id).clone(),
                 column,
-                value: v.value(&self.out.table),
+                value: self.out.table.evidence[source].stored.clone(),
                 key: Key {
                     segments: f.segments.clone(),
                     rule: c.map(|x| x.rule.clone()),
