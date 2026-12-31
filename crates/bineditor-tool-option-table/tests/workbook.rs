@@ -74,7 +74,7 @@ fn with_strings(body: &str, strings: &str) -> Vec<u8> {
         (
             "data/style.xml",
             &format!(
-                r#"<styleSheet xmlns="{x}"><numFmts><numFmt numFmtId="165" formatCode="0.0%"/><numFmt numFmtId="166" formatCode="0000"/></numFmts><fonts><font><strike/><color indexed="23"/></font></fonts><fills><fill><patternFill patternType="solid"><fgColor theme="1" tint="0.5"/></patternFill></fill></fills><cellXfs><xf/><xf fillId="0" fontId="0" numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"#
+                r#"<styleSheet xmlns="{x}"><numFmts><numFmt numFmtId="165" formatCode="0.0%"/><numFmt numFmtId="166" formatCode="0000"/></numFmts><fonts><font><strike/><color indexed="23"/></font><font><color rgb="FF114477"/></font></fonts><fills><fill><patternFill patternType="solid"><fgColor theme="1" tint="0.5"/></patternFill></fill></fills><cellXfs><xf fontId="1"/><xf fillId="0" fontId="0" numFmtId="165"/><xf numFmtId="166"/></cellXfs></styleSheet>"#
             ),
         ),
         (
@@ -427,9 +427,12 @@ fn sparse_blanks_inherit_column_then_row_defaults() {
  <row r="5" s="1"><c r="A5"><v>19</v></c></row>
  <row r="6" s="1" customFormat="false"><c r="A6"/></row>
  <row r="7" s="0" customFormat="0"><c r="B7"/></row>
- <row r="8" s="0" customFormat="false"><c r="C8" s="1"/></row></sheetData>"#,
+ <row r="8" s="0" customFormat="false"><c r="C8" s="1"/></row>
+ <row r="9" customFormat="1"><c r="B9"><v>0.375</v></c></row>
+ <row r="10" customFormat="true"><c r="B10"/></row>
+ <row r="11" customFormat="1"/></sheetData><mergeCells><mergeCell ref="B11:B12"/></mergeCells>"#,
         ),
-        Rect::new(1, 1, 8, 3).unwrap(),
+        Rect::new(1, 1, 12, 3).unwrap(),
     );
     for pos in [
         p(1, 2),
@@ -444,6 +447,18 @@ fn sparse_blanks_inherit_column_then_row_defaults() {
         assert_eq!(c.style.background, Color::Rgb(0x808080), "{pos:?}");
         assert_eq!(c.value, Stored::Blank);
     }
+    // An enabled row without s uses the workbook's actual format 0.
+    let zero = s.cell(p(3, 1)).unwrap().style;
+    assert_eq!(zero.foreground, Color::Rgb(0x114477));
+    for pos in [p(2, 1), p(9, 2), p(10, 2), p(11, 2)] {
+        let c = s.cell(pos).unwrap();
+        assert_eq!(c.style, zero, "{pos:?}");
+        assert_eq!(c.display, Display::Stored);
+    }
+    assert_eq!(
+        s.cell(p(9, 2)).unwrap().value,
+        Stored::Number("0.375".into())
+    );
     assert_eq!(s.cell(p(5, 1)).unwrap().value, Stored::Number("19".into()));
     for pos in [
         p(2, 1),

@@ -184,14 +184,18 @@ fn grid(
             }
         }
     }
-    // Sparse positions have no c element. Initialize just the selection and
-    // merge anchors in precedence order: column, row, then explicit cell.
-    if !columns.is_empty() {
-        for (p, slot) in &mut out.cells {
-            w.check(Stage::Cells)?;
-            if let Some(s) = columns.get(&p.col) {
-                Arc::make_mut(slot).style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0;
-            }
+    // Sparse positions and merge anchors start with the same column or
+    // workbook default as explicit cells. Index zero can carry formatting.
+    let column_style = |col: u32| columns.get(&col).copied().unwrap_or("0");
+    let blank = Arc::new(Cell {
+        style: styles.lookup(0).0,
+        ..Cell::default()
+    });
+    for (p, slot) in &mut out.cells {
+        w.check(Stage::Cells)?;
+        match column_style(p.col) {
+            "0" => *slot = blank.clone(),
+            s => Arc::make_mut(slot).style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0,
         }
     }
     let mut row = 0u32;
@@ -207,7 +211,8 @@ fn grid(
         if yes(r.get("hidden")) {
             out.hidden_rows.insert(row);
         }
-        let row_style = r.get("s").filter(|_| yes(r.get("customFormat")));
+        // CT_Row defaults customFormat to false and s to zero independently.
+        let row_style = yes(r.get("customFormat")).then(|| r.get("s").unwrap_or("0"));
         if let Some(s) = row_style {
             let style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0;
             for (_, slot) in out
@@ -236,8 +241,7 @@ fn grid(
             let s = n
                 .get("s")
                 .or(row_style)
-                .or_else(|| columns.get(&col).copied())
-                .unwrap_or("0");
+                .unwrap_or_else(|| column_style(col));
             *slot = Arc::new(
                 cell(n, s, styles, strings, w).map_err(|e| if e == Xml { Value(p) } else { e })?,
             );
