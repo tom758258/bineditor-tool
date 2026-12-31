@@ -77,6 +77,20 @@ fn display(c: &Cell) -> &str {
     }
 }
 
+// Only vertical merges supply missing fields. Value and Option always
+// describe the physical row, even when the other half of the pair is blank.
+fn source_position(p: Position, start: Position, own: &Cell, role: Option<&Role>) -> Position {
+    if p.col == start.col
+        && !own.formula
+        && own.value == Stored::Blank
+        && !matches!(role, Some(Role::Value | Role::Option))
+    {
+        start
+    } else {
+        p
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Area {
     pub sheet: usize,

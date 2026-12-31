@@ -169,15 +169,16 @@ impl Reader<'_> {
         };
         let start = self.selection.merged(p).map_or(p, |r| r.first);
         let own = self.selection.cell(p).unwrap();
-        let has_value =
-            own.formula || own.value != Stored::Blank || self.input.corrections.contains_key(&p);
         let critical = !matches!(role, Role::Custom(_) | Role::Description);
         // Never borrow the other half of a pair from the start of a merge.
         // A horizontal merge can originate in an unselected custom column.
         let same_field = start.col == p.col && !self.input.excluded_rows.contains(&start.row);
-        let inherit =
-            same_field && start != p && !has_value && !matches!(role, Role::Value | Role::Option);
-        let actual = if inherit { start } else { p };
+        let actual = if same_field && !self.input.corrections.contains_key(&p) {
+            source_position(p, start, own, Some(role))
+        } else {
+            p
+        };
+        let inherit = actual != p;
         let c = self.selection.cell(actual).unwrap();
         let edit = self.input.corrections.get(&actual);
         if c.value == Stored::Blank && !c.formula && edit.is_none() {
@@ -488,7 +489,7 @@ impl Reader<'_> {
         } else {
             let radix = self.assignment(Role::Value).radix.clone();
             if r.value.text.contains('/') {
-                if let Some(pairs) = parse::pairs(&r.value.text, &r.option.text) {
+                if let Some(pairs) = parse::pairs(&r.value.text, &r.option.text)? {
                     for (v, name) in pairs {
                         self.option(f, r, v, name, &radix, Some("slash"))?;
                     }
@@ -598,7 +599,9 @@ impl Reader<'_> {
         let mut features: Vec<Feature> = vec![];
         let mut paired = BTreeMap::new();
         let mut current: Option<usize> = None;
-        let mut carry: Option<String> = None;
+        let mut carry = None;
+        let mut segment_source = None;
+        let mut reported_conflict = None;
         let mut pairing = false;
         let mut applied = 0;
         let mut start = 0;
@@ -626,8 +629,10 @@ impl Reader<'_> {
             }
             let pair = self.input.pairings.get(&row);
             let addr = self.assignment(Role::Address);
-            let address = if r.address.present() {
-                carry = if r.address.issue.is_none() {
+            // Keep the origin even when the cached value or radix is unknown.
+            // Two unresolved cells are not proof of the same address.
+            if let Some(&origin) = r.address.evidence.first() {
+                let parsed = if r.address.issue.is_none() {
                     parse::address(
                         &r.address.text,
                         r.address.address_base.as_ref().unwrap_or(&addr.radix),
@@ -635,18 +640,20 @@ impl Reader<'_> {
                 } else {
                     None
                 };
-                carry.clone()
-            } else if addr.blank == Blank::CarryWithinBlock {
-                carry.clone()
-            } else {
-                None
-            };
+                carry = Some((origin, parsed));
+            } else if addr.blank != Blank::CarryWithinBlock {
+                carry = None;
+            }
+            let source = carry.as_ref().map(|(origin, _)| *origin);
+            let address = carry.as_ref().and_then(|(_, value)| value.clone());
             let mut why = None;
             let new_bit = r.bit.present() && !r.bit.inherited && !r.bit.covered;
             let new_name = r.name.present() && !r.name.inherited && !r.name.covered;
             if current.is_none() || new_bit || new_name || pair.is_some() {
                 let (mut f, baselines) = self.begin(row, &r, address, pair)?;
                 start = row;
+                segment_source = source;
+                reported_conflict = None;
                 pairing = pair.is_some();
                 let idx = if let Some(pair) = pair {
                     applied += 1;
@@ -681,20 +688,23 @@ impl Reader<'_> {
                 current = Some(idx);
             } else if let Some(idx) = current {
                 let f = &mut features[idx];
-                if r.bit.covered
-                    || r.name.covered
-                    || r.address.covered
-                    || (r.address.present()
-                        && !r.address.inherited
-                        && f.segments.last().unwrap().address != address)
-                {
-                    self.review(
-                        &f.id,
-                        Column::Mapping,
-                        "covered-mapping",
-                        r.mapping_links(),
-                        None,
-                    )?;
+                let covered = r.bit.covered || r.name.covered || r.address.covered;
+                let conflict = source.is_some()
+                    && (address != f.segments.last().unwrap().address
+                        || (address.is_none() && source != segment_source));
+                if covered || conflict {
+                    // One mapping issue per conflicting source, but every
+                    // affected option needs its own review.
+                    if covered || reported_conflict != source {
+                        let mut links = r.mapping_links();
+                        if !r.address.present()
+                            && let Some(origin) = source
+                        {
+                            links.push(self.out.table.evidence[origin].id.clone());
+                        }
+                        self.review(&f.id, Column::Mapping, "covered-mapping", links, None)?;
+                        reported_conflict = source;
+                    }
                     f.segments.last_mut().unwrap().target_bits = None;
                     why = Some("mapping-conflict");
                 } else if !r.bit.inherited

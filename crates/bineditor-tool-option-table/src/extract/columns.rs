@@ -177,6 +177,40 @@ pub enum Gray {
     Unknown,
 }
 
+fn sample_position(
+    data: &Selection,
+    col: u32,
+    role: Option<&Role>,
+    cancel: Cancel,
+) -> Result<Option<Position>> {
+    for row in data.area.first.row..=data.area.last.row {
+        if row.is_multiple_of(128) {
+            poll(Step::Columns, cancel)?;
+        }
+        let p = Position { row, col };
+        // A merge that starts inside the range is visited in row order.
+        // Only the first row can need an earlier, out-of-range sample.
+        let actual = if row == data.area.first.row {
+            let start = data.merged(p).map_or(p, |m| m.first);
+            source_position(
+                p,
+                start,
+                data.cell(p).ok_or(Failure::Invalid("cell"))?,
+                role,
+            )
+        } else {
+            p
+        };
+        if data
+            .cell(actual)
+            .is_some_and(|c| c.formula || c.value != Stored::Blank)
+        {
+            return Ok(Some(actual));
+        }
+    }
+    Ok(None)
+}
+
 pub fn inspect(book: &Workbook, area: Area, cancel: Cancel) -> Result<Inspection> {
     let (a, b) = (area.range.first, area.range.last);
     Rect::new(a.row, a.col, b.row, b.col)?;
@@ -204,25 +238,13 @@ pub fn inspect(book: &Workbook, area: Area, cancel: Cancel) -> Result<Inspection
     let mut columns = Vec::new();
     for (col, header) in (a.col..=b.col).zip(headers) {
         poll(Step::Columns, cancel)?;
-        let mut sample = None;
-        for row in a.row..=b.row {
-            if row.is_multiple_of(128) {
-                poll(Step::Columns, cancel)?;
-            }
-            let p = Position { row, col };
-            if data
-                .cell(p)
-                .is_some_and(|c| c.formula || c.value != Stored::Blank)
-            {
-                sample = Some(p);
-                break;
-            }
-        }
+        let role = header_role(&header);
+        let sample = sample_position(&data, col, role.as_ref(), cancel)?;
         columns.push(ColumnPreview {
             col,
             offset: col - a.col,
             hidden: data.hidden_columns.contains(&col),
-            role: header_role(&header),
+            role,
             sample_mismatch: false,
             header,
             sample,
@@ -345,7 +367,14 @@ impl Inspection {
             let status = match matches.as_slice() {
                 [] => MatchStatus::Missing,
                 [c] => {
-                    let sample = c.sample.and_then(|p| self.data.cell(p));
+                    // An explicitly mapped header (e.g. Data as Value) can
+                    // have a different merge policy from the suggested role.
+                    let position = if c.role.as_ref() == Some(&a.role) {
+                        c.sample
+                    } else {
+                        sample_position(&self.data, c.col, Some(&a.role), cancel)?
+                    };
+                    let sample = position.and_then(|p| self.data.cell(p));
                     if sample.is_some_and(|value| !compatible(a, value)) {
                         MatchStatus::SampleMismatch
                     } else if c.offset == a.offset {
@@ -397,10 +426,16 @@ impl Inspection {
             if !matches!(diff.status, MatchStatus::Matched | MatchStatus::Moved) {
                 return Err(Failure::Invalid("columns.review"));
             }
-            proposed.columns.push(Assignment {
-                offset: diff.candidates[0],
-                ..a.clone()
-            });
+            let mut assignment = a.clone();
+            assignment.offset = diff.candidates[0];
+            if assignment.header.trim().is_empty() {
+                let actual = self
+                    .columns
+                    .get(assignment.offset as usize)
+                    .ok_or(Failure::Invalid("column offset"))?;
+                assignment.header.clone_from(&actual.header);
+            }
+            proposed.columns.push(assignment);
         }
         if proposed.columns.len() + skip.len() != template.columns.len() {
             return Err(Failure::Invalid("skip"));

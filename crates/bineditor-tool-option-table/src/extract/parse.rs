@@ -129,20 +129,29 @@ pub(super) fn rule(raw: &str, radix: &Radix, width: u16, numeric: bool) -> Optio
     })
 }
 
-pub(super) fn pairs<'a>(value: &'a str, label: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
-    if !value.contains('/') || value.contains(['\r', '\n']) || label.contains(['\r', '\n']) {
-        return None;
+pub(super) fn pairs<'a>(
+    value: &'a str,
+    label: &'a str,
+) -> super::Result<Option<Vec<(&'a str, &'a str)>>> {
+    if !value.contains('/')
+        || value.contains(['\r', '\n'])
+        || label.contains(['\r', '\n'])
+        || value.matches('/').count() != label.matches('/').count()
+    {
+        return Ok(None);
     }
-    let mut labels = label.split('/');
     let mut out = Vec::new();
-    for token in value.split('/') {
-        let name = labels.next()?.trim();
-        if token.trim().is_empty() || name.is_empty() || out.len() >= 64 {
-            return None;
+    for (token, name) in value.split('/').zip(label.split('/')) {
+        let pair = (token.trim(), name.trim());
+        if pair.0.is_empty() || pair.1.is_empty() {
+            return Ok(None);
         }
-        out.push((token.trim(), name));
+        if out.len() == 64 {
+            return Err(super::Failure::Limit("slash pairs"));
+        }
+        out.push(pair);
     }
-    labels.next().is_none().then_some(out)
+    Ok(Some(out))
 }
 
 pub(super) fn data(line: &str) -> Option<(&str, &str)> {
@@ -195,10 +204,18 @@ mod tests {
         }
         assert_eq!(data("  01 -> 雲  層: A"), Some(("01", "雲  層: A")));
         assert_eq!(
-            pairs("0/1", "Fog/Sun"),
+            pairs("0/1", "Fog/Sun").unwrap(),
             Some(vec![("0", "Fog"), ("1", "Sun")])
         );
-        assert!(pairs("0/1", "Fog").is_none());
-        assert!(pairs("0/", "Fog/Sun").is_none());
+        assert!(pairs("0/1", "Fog").unwrap().is_none());
+        assert!(pairs("0/", "Fog/Sun").unwrap().is_none());
+        let max = ["1"; 64].join("/");
+        let over = format!("{max}/1");
+        assert_eq!(pairs(&max, &max).unwrap().unwrap().len(), 64);
+        assert!(pairs(&over, &max).unwrap().is_none());
+        assert_eq!(
+            pairs(&over, &over),
+            Err(crate::extract::Failure::Limit("slash pairs"))
+        );
     }
 }

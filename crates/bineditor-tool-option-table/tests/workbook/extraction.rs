@@ -173,6 +173,15 @@ fn moved_columns_require_review_and_patterns_require_adoption() {
     new.columns = info.review(&template, &[3], |_| true, &|_| false).unwrap();
     assert_eq!(template.columns[4].offset, 4);
     assert_eq!(new.columns[3].offset, 3);
+    // Missing hints use the role to locate both stationary and moved columns.
+    let mut hints = template.clone();
+    hints.columns[2].header.clear();
+    hints.columns[4].header.clear();
+    assert_eq!(
+        info.review(&hints, &[3], |_| true, &|_| false).unwrap(),
+        new.columns
+    );
+    assert!(hints.columns[4].header.is_empty());
     let req = Request::new("Arc", vec![new]);
     let mut view = preview(b, &req, &|_| false).unwrap();
     let f = &view.table().features[0];
@@ -266,6 +275,75 @@ fn unselected_text_cannot_cross_a_merge_or_a_batch() {
         "0019"
     );
     assert!(!serde_json::to_string(&t).unwrap().contains("never-export"));
+}
+
+#[test]
+fn template_samples_follow_the_selected_rows_source_cells() {
+    let tmp = Temp::new();
+    let src = tmp.path("clipped.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option")
+        + r#"<row><c t="str"><v>?</v></c><c t="str"><v>[?]</v></c><c><v>77</v></c>
+             <c><v>0</v></c><c t="str"><v>Sea</v></c></row>
+             <row><c r="E3" t="str"><v>Sky</v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut selected = input(&book);
+    let template = selected.template("Lights").unwrap();
+    selected.area.range.first.row = 3;
+    let scan = inspect(&book, selected.area, &|_| false).unwrap();
+    let changes = scan.compare(&template, &|_| false).unwrap();
+    for (i, change) in changes.iter().take(3).enumerate() {
+        assert_eq!(scan.columns[i].sample, Some(p(2, 1 + i as u32)));
+        assert_eq!(change.status, MatchStatus::SampleMismatch);
+    }
+    assert_eq!(scan.columns[3].sample, None);
+    assert_eq!(scan.columns[4].sample, Some(p(3, 5)));
+    assert!(scan.review(&template, &[], |_| true, &|_| false).is_err());
+}
+
+#[test]
+fn conflicting_address_cannot_authorize_later_options() {
+    let tmp = Temp::new();
+    let src = tmp.path("addresses.xlsx");
+    let different = r#"<c t="str"><v>0x32</v></c>"#;
+    for (first, next, merge) in [
+        ("0x31", different, "A3:A4"),
+        ("0x31", different, ""),
+        ("88", r#"<c t="str"><v>89</v></c>"#, "A3:A4"),
+        ("0x31", "<c><f>1+1</f></c>", "A3:A4"),
+        ("0x31", r#"<c t="e"><f>NA()</f><v>#N/A</v></c>"#, "A3:A4"),
+        ("88", "", "A2:A4"),
+    ] {
+        let xml = row("Address|Bit|Name|Value|Option")
+            + &row(&format!("{first}|[2:1]|Wind|00|Red"))
+            + &format!(
+                r#"<row>{next}<c r="D3" t="str"><v>01</v></c><c t="str"><v>Blue</v></c></row>
+               <row><c r="D4" t="str"><v>10</v></c><c t="str"><v>Green</v></c></row>"#
+            );
+        fs::write(&src, x(&xml, &format!("B2:B4 C2:C4 {merge}"))).unwrap();
+        let book = super::open(&src, Limits::default()).unwrap();
+        let mut area = input(&book);
+        area.columns[0].blank = Blank::CarryWithinBlock;
+        let t = output(&book, &Request::new("Sky", vec![area.clone()]));
+        if next.is_empty() {
+            // All three options share the same unresolved address.
+            assert!(!t.features[0].mapping_complete());
+            assert_eq!(t.features[0].options.len(), 3);
+            continue;
+        }
+        assert_eq!(t.features[0].options.len(), 1);
+        assert_eq!(t.features[0].options[0].name, "Red");
+        assert_eq!(
+            t.reviews
+                .iter()
+                .filter(|r| r.column == Column::NewOption && r.candidate.is_none())
+                .count(),
+            2
+        );
+        assert!(t.baselines.is_empty());
+        area.continuations.insert(4, 2);
+        assert!(preview(&book, &Request::new("Sky", vec![area]), &|_| false).is_err());
+    }
 }
 
 #[test]
