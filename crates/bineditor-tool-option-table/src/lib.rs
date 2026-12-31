@@ -1,6 +1,7 @@
-//! Self-contained, in-memory option definitions. Use [Codec] at the JSON boundary.
+//! Self-contained option definitions. Use [Codec] for JSON and [storage] for safe files.
 mod codec;
 mod model;
+pub mod storage;
 mod validate;
 pub use codec::*;
 pub use model::*;

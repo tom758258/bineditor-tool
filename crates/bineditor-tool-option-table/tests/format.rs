@@ -236,8 +236,7 @@ fn preview(old: &Value, k: Kind, cancel: &dyn Fn() -> bool) -> Result<(Document,
     };
     Ok((d, format!("0 → 1, {diff}, {counts}")))
 }
-#[test]
-fn conversion_preview() {
+fn old_examples() -> [Value; 2] {
     let mut old: Value = serde_json::from_str(ROUTES).unwrap();
     old["format_version"] = json!(0);
     let o = &mut old["features"][0]["options"][0];
@@ -249,6 +248,11 @@ fn conversion_preview() {
         c.as_object_mut().unwrap().remove("offset");
         c["position"] = json!(i + 1);
     }
+    [old, p]
+}
+#[test]
+fn conversion_preview() {
+    let [mut old, mut p] = old_examples();
     for (v, k) in [(&old, Kind::OptionTable), (&p, Kind::ParseTemplate)] {
         let before = v.to_string();
         assert_eq!(load(&before, k.clone()), Err(Error::InvalidVersion));
@@ -271,4 +275,71 @@ fn conversion_preview() {
     assert!(preview(&old, Kind::OptionTable, &|| false).is_err());
     p["columns"][4].as_object_mut().unwrap().remove("position");
     assert!(preview(&p, Kind::ParseTemplate, &|| false).is_err());
+}
+
+mod support;
+#[test]
+fn conversion_copy() {
+    use bineditor_tool_core::safe_output::{FileVersion, Progress, Reservations, Session, Stage};
+    use bineditor_tool_option_table::storage::{Binding, Status};
+    use std::fs;
+    let mut s = Session::default();
+    let r = Reservations::default();
+    for (kind, old) in [Kind::OptionTable, Kind::ParseTemplate]
+        .into_iter()
+        .zip(old_examples())
+    {
+        let tmp = support::Temp::new();
+        let src = tmp.path("old");
+        let to = tmp.path("new");
+        fs::write(&src, old.to_string()).unwrap();
+        let (bytes, v) = FileVersion::read(&src, Codec::default().bytes, &|| false).unwrap();
+        let (doc, _) = preview(
+            &serde_json::from_slice(&bytes).unwrap(),
+            kind.clone(),
+            &|| false,
+        )
+        .unwrap();
+        let mut b = Binding::new(kind.clone());
+        assert!(b.copy_preview(&doc, 1, &v, &src, &r).is_err());
+        let out = b
+            .copy_preview(&doc, 1, &v, &to, &r)
+            .unwrap()
+            .run(
+                &mut s,
+                &mut support::Watch(|p: Progress| {
+                    if p.stage == Stage::Ready {
+                        fs::write(&to, b"other").unwrap()
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(matches!(out.status, Status::NotSaved));
+        assert_eq!(fs::read(&to).unwrap(), b"other");
+        assert!(b.copy_preview(&doc, 1, &v, &to, &r).is_err());
+        fs::remove_file(&to).unwrap();
+        let out = b
+            .copy_preview(&doc, 1, &v, &to, &r)
+            .unwrap()
+            .run(&mut s, &mut ())
+            .unwrap();
+        assert!(matches!(out.status, Status::Saved));
+        assert_eq!(Binding::open(&to, kind, 1, &|| false).unwrap().0, doc);
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+        let stale = tmp.path("stale");
+        let out = b
+            .copy_preview(&doc, 2, &v, &stale, &r)
+            .unwrap()
+            .run(
+                &mut s,
+                &mut support::Watch(|p: Progress| {
+                    if p.stage == Stage::Ready {
+                        fs::write(&src, b"changed").unwrap()
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(matches!(out.status, Status::NotSaved) && !stale.exists());
+        assert_eq!(b.saved().unwrap().0.path(), to);
+    }
 }

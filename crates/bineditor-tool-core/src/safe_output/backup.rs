@@ -390,18 +390,7 @@ impl Session {
     ) -> Result<()> {
         let f = &ctx.folder;
         let path = log(&f.native);
-        let name = f
-            .native
-            .file_name()
-            .unwrap()
-            .as_encoded_bytes()
-            .to_ascii_lowercase();
-        if name.ends_with(b".bineditor-id.tmp")
-            || name.ends_with(b".bineditor-job.tmp")
-            || name.starts_with(b".bineditor-") && name.ends_with(b".tmp")
-        {
-            return Err(Problem::Protected);
-        }
+        ordinary_name(&f.native)?;
         auxiliary(f)?;
         self.available(ctx, &path, None)?;
         if stat(&log(&f.target))?.is_some() {

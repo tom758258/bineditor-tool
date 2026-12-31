@@ -85,6 +85,9 @@ pub(super) fn writable(p: &Path, s: &Stamp) -> Result<()> {
 }
 pub(super) fn scan(p: &Path, stage: Stage, w: &mut Work) -> Result<Option<Version>> {
     let Some(s) = stat(p)? else { return Ok(None) };
+    if s.len > w.scan_limit {
+        return Err(Problem::Space);
+    }
     let mut file = open(p, false, true)?;
     if Stamp::read(&file)? != s {
         return Err(Problem::Changed);
@@ -113,6 +116,7 @@ pub(super) fn scan(p: &Path, stage: Stage, w: &mut Work) -> Result<Option<Versio
     exact(p, Some(&s))?;
     Ok(Some(s.version(hash.finalize().into())))
 }
+#[derive(Clone)]
 pub(super) struct Protected {
     pub path: PathBuf,
     pub parent: Option<FileIdentity>,
@@ -242,4 +246,19 @@ pub(super) fn pin(p: &Path, id: FileIdentity) -> Result<File> {
         return Err(Problem::Changed);
     }
     Ok(file)
+}
+
+pub(super) fn ordinary_name(path: &Path) -> Result<()> {
+    let name = path
+        .file_name()
+        .ok_or(Problem::Unsafe)?
+        .as_encoded_bytes()
+        .to_ascii_lowercase();
+    if name.ends_with(b".bineditor-id.tmp")
+        || name.ends_with(b".bineditor-job.tmp")
+        || name.starts_with(b".bineditor-") && name.ends_with(b".tmp")
+    {
+        return Err(Problem::Protected);
+    }
+    Ok(())
 }
