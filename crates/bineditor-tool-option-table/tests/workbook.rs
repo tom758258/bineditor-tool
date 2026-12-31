@@ -36,14 +36,25 @@ fn xlsx(body: &str) -> Vec<u8> {
         r#"<si><r><rPr><color rgb="FFFF0000"/></rPr><t>Red</t></r><r><t>&amp;青</t></r></si>"#,
     )
 }
+const MAIN_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
 fn with_strings(body: &str, strings: &str) -> Vec<u8> {
+    with_types(
+        body,
+        strings,
+        &format!(r#"<Override PartName="/data/book.xml" ContentType="{MAIN_TYPE}"/>"#),
+    )
+}
+fn with_types(body: &str, strings: &str, types: &str) -> Vec<u8> {
     let x = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let p = "http://schemas.openxmlformats.org/package/2006/relationships";
     let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
     pack(&[
         (
             "[Content_Types].xml",
-            r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/data/book.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>"#,
+            &format!(
+                r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">{types}</Types>"#
+            ),
         ),
         (
             "_rels/.rels",
@@ -291,6 +302,47 @@ fn limits_and_cancellation() {
         sample(&b).unwrap();
     }
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn workbook_content_type_uses_override_then_extension() {
+    let t = Temp::new();
+    let path = t.path("source.xlsx");
+    let read = |types: &str| {
+        let bytes = with_types(X, "<si><t>Sample</t></si>", types);
+        fs::write(&path, &bytes).unwrap();
+        let result = open(&path, Limits::default()).and_then(|b| sample(&b));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        result.map(|s| s.cell(p(2, 4)).unwrap().value.clone())
+    };
+    let default = format!(r#"<Default Extension="XML" ContentType="{MAIN_TYPE}"/>"#);
+    let part = format!(r#"<Override PartName="/Data/BOOK.xml" ContentType="{MAIN_TYPE}"/>"#);
+    let generic = r#"<Default Extension="xml" ContentType="application/xml"/>"#;
+    let wrong = r#"<Override PartName="/data/book.xml" ContentType="application/xml"/>"#;
+    for types in [
+        default.clone(),
+        format!("{generic}{part}"),
+        format!("{part}{generic}"),
+    ] {
+        assert_eq!(read(&types), Ok(Stored::Text("Sample".into())));
+    }
+    assert_eq!(
+        read(&format!("{default}{wrong}")),
+        Err(Failure::Unsupported)
+    );
+    for types in [
+        format!("{part}{wrong}"),
+        format!("{generic}{default}"),
+        format!("{part}{part}"),
+    ] {
+        assert_eq!(read(&types), Err(Failure::Relationship));
+    }
+    assert_eq!(
+        read(&format!(
+            r#"{default}<Override PartName="/data/book.xml"/>"#
+        )),
+        Err(Failure::Xml)
+    );
 }
 
 #[test]

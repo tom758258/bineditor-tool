@@ -58,6 +58,44 @@ fn single<'a>(links: &'a BTreeMap<&str, (&str, String)>, kind: &str) -> Result<O
     }
     Ok(first)
 }
+// OPC uses separate, ASCII case-insensitive keys for parts and extensions.
+// Check the entire declaration list so duplicates never depend on document order.
+fn workbook_type(types: &Node, path: &str, w: &mut Work) -> Result<()> {
+    let mut overrides = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
+    for n in &types.children {
+        w.check(Stage::Sheets)?;
+        let (map, key) = match n.tag.as_str() {
+            "ct:Override" => (
+                &mut overrides,
+                n.need("PartName")?.strip_prefix('/').ok_or(Xml)?,
+            ),
+            "ct:Default" => (&mut defaults, n.need("Extension")?),
+            _ => continue,
+        };
+        let content = n.need("ContentType")?;
+        if key.is_empty() || content.is_empty() {
+            return Err(Xml);
+        }
+        w.charge(128 + key.len())?;
+        if map.insert(key.to_ascii_lowercase(), content).is_some() {
+            return Err(Relationship);
+        }
+    }
+    w.charge(path.len())?;
+    let part = path.to_ascii_lowercase();
+    let content = overrides.get(&part).or_else(|| {
+        let file = part.rsplit('/').next()?;
+        let (_, ext) = file.rsplit_once('.')?;
+        defaults.get(ext)
+    });
+    if content.copied()
+        != Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
+    {
+        return Err(Unsupported);
+    }
+    Ok(())
+}
 pub(super) fn load(
     zip: &mut Package,
     w: &mut Work,
@@ -67,17 +105,7 @@ pub(super) fn load(
     let root = zip.xml("_rels/.rels", "p:Relationships", w)?;
     let root_links = links(&root, "", w)?;
     let path = single(&root_links, "officeDocument")?.ok_or(Relationship)?;
-    let mut types = types
-        .all("ct:Override")
-        .filter(|n| n.get("PartName").and_then(|s| s.strip_prefix('/')) == Some(path));
-    if types.next().and_then(|n| n.get("ContentType"))
-        != Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml")
-    {
-        return Err(Unsupported);
-    }
-    if types.next().is_some() {
-        return Err(Relationship);
-    }
+    workbook_type(&types, path, w)?;
     let book = zip.xml(path, "x:workbook", w)?;
     let (base, file) = path.rsplit_once('/').unwrap_or(("", path));
     let rels = zip.xml(
