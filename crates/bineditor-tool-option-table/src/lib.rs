@@ -3,6 +3,7 @@ mod codec;
 mod model;
 pub mod storage;
 mod validate;
+pub mod workbook;
 pub use codec::*;
 pub use model::*;
 pub use validate::Decision;

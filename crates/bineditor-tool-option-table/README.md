@@ -2,7 +2,7 @@
 
 [繁體中文](README.zh-TW.md)
 
-This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It also supports safe file operations through Core. It has no spreadsheet, firmware or Desktop integration. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
+This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It also supports safe file operations through Core. It reads XLSX and ODS ranges locally. Firmware and Desktop integration are unavailable. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
 
 | Kind | Suggested suffix | Draft 2020-12 | Synthetic examples |
 | --- | --- | --- | --- |
@@ -44,3 +44,13 @@ Use one `storage::Binding` per document and share Core's `safe_output::Session` 
 - Cancel stale work with the request's cancellation handle. Once publication starts, wait for the result. Core stages and checks bytes in the destination directory. The library decodes and compares the temporary file and reopens the published path. An external writer can still act between the last check and native replacement.
 - Use `Outcome.status` for saved state and `disk` for diagnostics. Only `Saved` and `SavedWithCleanupWarning` advance the saved revision. Inspect cleanup and retained paths even on failure. For `Unknown` or `WrittenPending`, keep the report and edits. Use read-only `recheck` or save under a fresh name. A matching read does not resolve directory sync errors or remove recovery records.
 - Inspect only the requested target with `Session::inspect_bounded` and `storage::Candidate::inspect`. Only a complete, identified, validated output can be copied to an unused name. The original and journal stay in place. For a converted preview, `copy_preview` requires the source version from the same read and checks it again before publication. The production reader accepts version 1 only.
+
+## Read a workbook range
+
+Use `workbook::Workbook::open` with the workspace's shared output reservations. Keep the reservation while using the source. The library identifies the format by content and checks file identity and content again before delivery. Use `sheets()` in file order, including hidden sheets. For a sample or a full selection call `select(sheet_index, Rect::new(2, 1, 3, 9)?, cancel)`. Sheet indices start at zero. Rows and columns start at one and both endpoints are included (A2:I3). Pass a cancellation predicate that also rejects superseded requests. Check `version()` and call `verify` before reusing retained results. Reopen after a source change.
+
+`cell` returns the underlying value, even in a covered position. `merged` gives the original rectangle and `anchor` its first cell, possibly outside the selection. A formula can have a stale cached value, an explicit empty string or no result (Blank). Numbers retain their spelling. ODS paragraphs and stored values are independent. XLSX display reconstruction covers exact zero padding and simple percentages. Unknown colors, unsupported formats and unresolved styles need review. There is no formula evaluation, external fetch, workbook output, template application or conversion to a Table.
+
+The reader accepts UTF-8 XML in classic single-disk ZIP with stored or Deflate entries, transitional XLSX worksheets and ODS tables. It excludes encrypted files, XLS and ZIP64. The grid is limited to 1,048,576 rows by 16,384 columns. Per call the defaults allow 16 MiB of source, 2,048 entries, 32 MiB inflated, 256 KiB per XML event, depth 64 (maximum 96), 128 KiB per text, 65,536 shared strings, 8,192 style records, 4,096 merges and 65,536 selected positions including anchors. The 144 MiB charge ceiling includes two source reads, ZIP indexing, decompressed parts, XML nodes and results. Reduce the budget to leave space for existing documents. This is an estimate, not an RSS guarantee. XML parts are bounded before parsing, events checked after tokenization. Repeated ODS blanks advance coordinates without expanding the grid.
+
+Run `cargo test --locked -p bineditor-tool-option-table --test workbook` for synthetic comparisons, limits, cancellation and external changes.
