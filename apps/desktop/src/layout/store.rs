@@ -16,6 +16,7 @@ pub(super) enum Problem {
     Flag,
     Access,
     Changed,
+    VersionConflict,
     Newer,
     Preserve,
     Write,
@@ -43,8 +44,8 @@ pub(super) fn location(
         exe.ok_or(Location)?
     };
     let parent = file.parent().filter(|p| p.is_absolute()).ok_or(Location)?;
-    match fs::symlink_metadata(parent.join("portable.flag")) {
-        Ok(m) if m.is_file() => return Ok((Mode::Portable, parent.join("config"))),
+    match fs::symlink_metadata(parent.join("local-config.flag")) {
+        Ok(m) if m.is_file() => return Ok((Mode::LocalSettings, parent.join("config"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(Flag),
     }
@@ -54,7 +55,7 @@ pub(super) fn location(
     } else {
         absolute("XDG_CONFIG_HOME").or_else(|| absolute("HOME").map(|p| p.join(".config")))
     };
-    Ok((Mode::Personal, root.ok_or(Location)?.join("bineditor-tool")))
+    Ok((Mode::Standard, root.ok_or(Location)?.join("bineditor-tool")))
 }
 
 #[derive(PartialEq, Debug)]
@@ -245,6 +246,9 @@ fn decode<T: Stored>(image: &Option<Image>) -> Result<Data<T>> {
 pub(super) trait Stored: Default + Clone {
     const MAIN: &'static str;
     const BACKUP: &'static str;
+    // Only state persistence handles a verified main/backup mismatch as a
+    // quiet session conflict. Other stores retain their existing error.
+    const VERSION_CONFLICT: Problem = Changed;
     fn allowed(key: &str) -> bool;
     fn valid_root(_fields: &serde_json::Map<String, serde_json::Value>) -> bool {
         true
@@ -262,6 +266,7 @@ pub(super) trait Stored: Default + Clone {
 impl Stored for State {
     const MAIN: &'static str = MAIN;
     const BACKUP: &'static str = BACKUP;
+    const VERSION_CONFLICT: Problem = VersionConflict;
     fn allowed(key: &str) -> bool {
         KEYS.contains(&key)
             || matches!(
@@ -466,7 +471,7 @@ impl<T: Stored> Store<T> {
             let now = read(&self.root.join(name))?;
             if &now != expected {
                 decode::<T>(&now)?;
-                return Err(Changed);
+                return Err(T::VERSION_CONFLICT);
             }
         }
         Ok(())
@@ -516,6 +521,11 @@ impl<T: Stored> Store<T> {
     ) -> Result<Image> {
         self.guard(stage)?;
         self.verify()?;
+        #[cfg(test)]
+        if stage == Replace {
+            // Simulate a confirmed version mismatch at final publication.
+            self.guard(VersionConflict)?;
+        }
         if read(&tmp.path)?.is_none_or(|i| i.id != tmp.id || i.bytes != bytes) {
             return Err(Changed);
         }
@@ -545,6 +555,7 @@ impl<T: Stored> Store<T> {
         }
         let tmp = self.stage(&bytes, "tmp")?;
         let current = decode::<T>(&self.main)?;
+        let mut backup_published = false;
         if let Some(old) = &self.main {
             match current {
                 Data::Broken => {
@@ -563,11 +574,24 @@ impl<T: Stored> Store<T> {
                     }
                     let backup = self.stage(&old.bytes, "tmp")?;
                     self.backup = Some(self.publish(backup, T::BACKUP, &old.bytes, Backup)?);
+                    backup_published = true;
                 }
                 _ => {}
             }
         }
-        self.main = Some(self.publish(tmp, T::MAIN, &bytes, Replace)?);
+        self.main = Some(
+            self.publish(tmp, T::MAIN, &bytes, Replace)
+                .map_err(|error| {
+                    // A verified conflict found only after this write published the
+                    // backup is not a purely rejected automatic save. Keep the
+                    // original visible failure for partial publication.
+                    if backup_published && error == VersionConflict {
+                        Changed
+                    } else {
+                        error
+                    }
+                })?,
+        );
         self.sync_directory()
     }
     fn sync_directory(&self) -> Result<()> {

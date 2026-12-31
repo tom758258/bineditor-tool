@@ -106,12 +106,27 @@ class ReleaseTests(unittest.TestCase):
         (self.stage / "build.json").write_text(json.dumps(self.receipt))
 
     def test_exact_archive_and_checksum(self):
+        self.root.joinpath("config").mkdir()
+        local_files = {
+            "local-config.flag": b"",
+            "portable.flag": b"",
+            "config/settings.json": b"{}",
+            "config/state.json": b"{}",
+            "config/bookmarks.json": b"{}",
+        }
+        for name, data in local_files.items():
+            self.root.joinpath(name).write_bytes(data)
         path = release.package(self.root)
         self.assertEqual(path.name, "bineditor-tool-0.1.0-windows-x64.zip")
         self.assertEqual(path, release.verify_candidate(self.root))
         with zipfile.ZipFile(path) as z:
-            self.assertIn("bineditor-tool-0.1.0/BinEditor Tool.exe", z.namelist())
-            self.assertEqual(len(z.namelist()), 3 + len(release.LICENSE_FILES))
+            prefix = "bineditor-tool-0.1.0/"
+            expected = {prefix + name for name in (release.EXE, "LICENSE", release.NOTICE.name)}
+            expected.update(prefix + "licenses/" + name for name in release.LICENSE_FILES)
+            self.assertEqual(set(z.namelist()), expected)
+            self.assertEqual(len(z.namelist()), len(expected))
+        for name, data in local_files.items():
+            self.assertEqual(self.root.joinpath(name).read_bytes(), data)
 
     def test_wrong_platform_version_or_icon(self):
         for data in [synthetic_pe(self.ico, machine=0x14c),

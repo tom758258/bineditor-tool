@@ -36,7 +36,9 @@ Thumbs.db
 Local/
 /data/
 
-# Developer runs in portable mode at the repository root
+# Developer runs with local settings at the repository root
+/local-config.flag
+# Retain ignored status for the unsupported legacy flag.
 /portable.flag
 /config/settings.json*
 /config/state.json*

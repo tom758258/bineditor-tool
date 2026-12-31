@@ -50,7 +50,7 @@ the empty workspace. Restarting does not restore documents.
 
 ### Manage the recent list
 
-**View → Settings → File defaults → Record recent files** is enabled initially. Turning it off retains and pauses updates to the list; re-enabling does not backfill. Manage recent files removes individual items immediately or clears the whole list after confirmation. Full paths live in the active `state.json`; clear is not secure erasure of backups or previous picker directories. Recovering from a backup restores window state with an empty recent list. Failed state saves affect the current session only and exiting without saving can show the earlier list on restart.
+**View → Settings → File defaults → Record recent files** is enabled initially. Turning it off retains and pauses updates to the list; re-enabling does not backfill. Manage recent files removes individual items immediately or clears the whole list after confirmation. Full paths live in the active `state.json`; clear is not secure erasure of backups or previous picker directories. Recovering from a backup restores window state with an empty recent list. If automatic recording cannot save because the state file has changed on disk, a one-time status message appears; the opened document is unaffected. If removing an entry or clearing the list cannot be saved, a warning explains that old entries may reappear on restart.
 
 ### Open by dragging a file
 
@@ -567,7 +567,7 @@ The grid mark and bottom summary identify the bookmark; when hover is enabled, t
 
 ### Where marks are saved
 
-Bookmarks are stored by the accepted full path independently of recent files and preferences in bookmarks.json and its one-generation .bak under the current personal/portable configuration location.
+Bookmarks are stored by the accepted full path independently of recent files and preferences in bookmarks.json and its one-generation .bak under the current standard or local settings location.
 
 An unnamed document's marks are session-only. On the first compatible save, they transfer only when the destination has no marks; conversion, relocation or an existing destination group does not transfer them. Save As for an already named document always uses the destination's own group after successful adoption; selection export does not change groups. If bookmark storage is unavailable, the firmware result remains separate and the application reports the bookmark save limitation.
 
@@ -765,7 +765,7 @@ Use **View → Toolbar** to hide or show it; the selection is remembered.
 The main menu and shortcuts remain available when the toolbar is hidden,
 including **View → Address unit** for the active document. Settings and
 window layout are stored separately in `settings.json` and `state.json`
-in the active personal or portable configuration directory. If settings
+in the active standard or local settings directory. If settings
 cannot be saved, the window reports the error; where safe, **Use for this
 session** applies values without claiming a persistent save. Native picker
 controls and OS details may still use the operating system language.
@@ -796,15 +796,21 @@ Use complete two-digit HEX values. Newly opened operations capture applied defau
 In **Editor**, choose 16 or 32 Bytes per row and grid lines following the address unit or each Byte. Dark-mode data uses white text. The sequence panel uses the bottom region when space is sufficient, otherwise floats with the same draft.
 
 <a id="configuration"></a>
-## Personal and portable modes
+## Standard and local settings modes
 
-**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. For portable use, place an empty `portable.flag` beside the executable before launch. On Linux AppImage, put it beside the external image identified by `$APPIMAGE`. Remove it and restart to return to personal mode. The two locations keep separate files. Changing the working directory has no effect.
+**Help → About BinEditor Tool → Settings mode** shows the mode selected at startup. **Standard mode** is the default and uses the system user directory. To use **Local settings mode**, place an empty `local-config.flag` file beside the executable before launch. On Linux AppImage, place it beside the external image identified by `$APPIMAGE`. Remove the new flag and restart to return to Standard mode. Changing the working directory has no effect.
+
+Local settings mode displays **Local settings** at the right of the main menu bar when space permits. Hover for a description; it is not a mode switch. Both modes can always be checked in About.
+
+Only the new flag enables this mode. The old `portable.flag` and an existing `config/` directory do not enable Local settings mode by themselves. Existing files are not moved or deleted; when using the same `config/` directory, its settings are read as before. If the flag is a directory or cannot be verified, the application reports the setting location problem, displays Session only in About and does not silently switch elsewhere.
+
+The two locations keep separate `settings.json`, `state.json` and `bookmarks.json` files and backups. Multiple instances using the same location still share those files.
 
 | Mode | State file |
 | --- | --- |
-| Windows personal | `%APPDATA%\bineditor-tool\state.json` |
-| Linux personal | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
-| Portable | `config/state.json` beside the executable or external image |
+| Windows — Standard mode | `%APPDATA%\bineditor-tool\state.json` |
+| Linux — Standard mode | `$XDG_CONFIG_HOME/bineditor-tool/state.json`, or `$HOME/.config/bineditor-tool/state.json` if XDG_CONFIG_HOME is missing, empty or relative |
+| Local settings mode | `config/state.json` beside the executable or external image |
 
 ### Restore window layout
 
@@ -816,7 +822,11 @@ Open, Save As (including first save), file import and selection export each reme
 
 ### Saving settings and recovery
 
-Window changes are combined after about one second; deliberate recent-list changes are saved promptly. All pending state is flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically. On exit, retry a failed state write or leave without saving window state and recent files. Neither choice repeats a document save.
+Window changes are combined after about one second; deliberate recent-list changes are saved promptly. All pending state is flushed on exit. A valid previous state can be recovered from `state.json.bak`, independent of document backup options. A damaged original is kept as `state.json.damaged-…` before rebuilding. A newer version, external replacement or unsafe location can block saving for this session. Check the warning and folder permissions. The editor never switches folders automatically.
+
+If another instance has already updated the primary or backup state file, the editor protects that version and will not overwrite it. Automatic updates continue in this session with a one-time status message about the affected recent files or window state. Opening a document is not blocked by this state conflict. If an explicit recent-file removal or confirmed clear cannot be saved, you are warned that the change applies only to the current list and old entries may reappear after restart.
+
+At exit, any remaining unsaved state still requires a decision. Retry a failed write when retry is available, or leave without saving the affected window state and recent files. Neither choice repeats a document save.
 
 <a id="shortcuts"></a>
 ## Keyboard shortcuts

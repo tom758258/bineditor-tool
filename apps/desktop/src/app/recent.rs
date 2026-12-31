@@ -101,13 +101,20 @@ impl App {
         self.recent_ui
             .removed
             .insert(path.clone(), crate::workspace::operation_id());
+        let before = self.layout.state.recent.len();
         self.layout.state.recent.retain(|e| e.path != path);
+        if self.layout.state.recent.len() != before {
+            self.layout.recent_removed(ctx);
+        }
         ctx.request_repaint();
     }
     fn clear_recent(&mut self, ctx: &egui::Context) {
         self.recent_ui.cleared = crate::workspace::operation_id();
         self.recent_ui.removed.clear();
-        self.layout.state.recent.clear();
+        if !self.layout.state.recent.is_empty() {
+            self.layout.state.recent.clear();
+            self.layout.recent_removed(ctx);
+        }
         ctx.request_repaint();
     }
     pub(super) fn open_path(&mut self, path: PathBuf, entry: Option<Recent>, ctx: &egui::Context) {
@@ -221,6 +228,7 @@ impl App {
         let lang = self.ws.lang;
         if self.recent_ui.managing {
             let list = self.layout.state.recent.clone();
+            let had_warning = self.layout.has_recent_warning();
             let mut remove = None;
             let mut open = true;
             egui::Window::new(lang.text("管理最近清單", "Manage recent files"))
@@ -229,8 +237,12 @@ impl App {
                 .default_width(520.)
                 .max_width((ctx.content_rect().width() - 40.).max(180.))
                 .show(ctx, |ui| {
+                    self.layout.recent_warning(ui, lang);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 160.).max(80.))
+                        .max_height(
+                            (ctx.content_rect().height() - if had_warning { 240. } else { 160. })
+                                .max(50.),
+                        )
                         .show(ui, |ui| {
                             for entry in &list {
                                 ui.push_id(&entry.path, |ui| {
@@ -290,6 +302,15 @@ impl App {
             }
             if !self.recent_ui.managing {
                 self.recent_ui.confirm = None;
+            } else if had_warning
+                && self.recent_ui.confirm.is_none()
+                && list == self.layout.state.recent
+                && !ctx.will_discard()
+            {
+                // Only clear the outside warning after the manager has
+                // actually presented it, not in an earlier removal frame
+                // or while a separate confirmation covers it.
+                self.layout.recent_warning_presented();
             }
             return;
         }
@@ -394,6 +415,244 @@ mod tests {
         let mut app = App::empty(&ctx);
         app.layout = crate::layout::Layout::isolated(temp.0.join("state"));
         (app, ctx, temp)
+    }
+    fn screen(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1060., 640.),
+                )),
+                events,
+                focused: true,
+                ..Default::default()
+            },
+            |ui| app.frame(ui),
+        );
+        out.textures_delta.clear();
+        out
+    }
+    fn painted_text(out: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, clip: egui::Rect, label: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let rect = t.galley.rect.translate(t.pos.to_vec2());
+                    (t.galley.text() == label && clip.expand(0.5).contains_rect(rect))
+                        .then_some(rect.center())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| visit(s, clip, label)),
+                _ => None,
+            }
+        }
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|s| visit(&s.shape, s.clip_rect, label))
+    }
+    fn settled_screen(app: &mut App, ctx: &egui::Context) -> egui::FullOutput {
+        // A newly opened egui area performs an initial sizing pass and fades
+        // in. Advance controlled frames before asserting its visible controls.
+        for _ in 0..4 {
+            screen(app, ctx, vec![]);
+        }
+        screen(app, ctx, vec![])
+    }
+    fn recent_click(app: &mut App, ctx: &egui::Context, label: &str) {
+        let point = painted_text(&settled_screen(app, ctx), label)
+            .unwrap_or_else(|| panic!("missing visible control {label}"));
+        let press = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        screen(
+            app,
+            ctx,
+            vec![egui::Event::PointerMoved(point), press(true)],
+        );
+        screen(app, ctx, vec![press(false)]);
+    }
+    fn flush_state(app: &mut App, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.layout.state_saved_for_test() {
+            app.layout.flush_before_exit(ctx);
+            screen(app, ctx, vec![]);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    fn external_recent_writer(root: PathBuf, path: PathBuf) {
+        let ctx = egui::Context::default();
+        let mut writer = crate::layout::Layout::isolated(root);
+        writer.state.recent.push(Recent {
+            path,
+            format: Format::Binary,
+            read_only: false,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !writer.closing {
+            ctx.run_ui(Default::default(), |ui| writer.finish(ui.ctx(), Lang::En))
+                .textures_delta
+                .clear();
+            writer.assert_test_save_ok();
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn recent_shared_state_conflict_keeps_drops_and_explicit_removal_visible() {
+        let (mut app, ctx, temp) = fixture();
+        let root = temp.0.join("state");
+        let original = temp.0.join("original.bin");
+        let target = temp.0.join("dropped.bin");
+        let other = temp.0.join("other.bin");
+        let competing = temp.0.join("competing.bin");
+        for (path, bytes) in [
+            (&original, [0x11, 0x22]),
+            (&target, [0x33, 0x44]),
+            (&other, [0x55, 0x66]),
+            (&competing, [0x77, 0x88]),
+        ] {
+            std::fs::write(path, bytes).unwrap();
+        }
+        app.open_path(original.clone(), None, &ctx);
+        settle(&mut app, &ctx);
+        flush_state(&mut app, &ctx);
+        let id = app.ws.active.unwrap();
+        assert!(app.ws.overwrite(0, 0xaa, 1));
+        let history = app.ws.history_summary();
+        external_recent_writer(root.clone(), competing);
+        let before =
+            ["state.json", "state.json.bak"].map(|name| std::fs::read(root.join(name)).unwrap());
+
+        run(&mut app, &ctx, dropped(&target, vec![]));
+        settle(&mut app, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let notice = "Recent files could not be saved. You can continue using this session.";
+        while app.layout.status_notice(Lang::En).is_none() {
+            screen(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(app.layout.status_notice(Lang::En), Some(notice));
+        assert_eq!(app.ws.tabs.len(), 2);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x33));
+        let out = screen(&mut app, &ctx, vec![]);
+        assert!(painted_text(&out, notice).is_some());
+        assert!(painted_text(&out, "Window state").is_none());
+        assert!(painted_text(&out, "33").is_some());
+        assert!(!app.modal());
+
+        // Subsequent operations are legal and do not reopen an automatic
+        // warning or overwrite the other instance's main/backup.
+        app.open_path(other.clone(), None, &ctx);
+        settle(&mut app, &ctx);
+        app.layout.state.width = 1100.;
+        let out = screen(&mut app, &ctx, vec![]);
+        assert_eq!(app.ws.tabs.len(), 3);
+        assert_eq!(app.ws.active_tab().unwrap().cell(0), Cell::Data(0x55));
+        assert_eq!(app.layout.status_notice(Lang::En), Some(notice));
+        assert!(painted_text(&out, "Window state").is_none());
+        assert_eq!(
+            app.ws.tabs.iter().find(|t| t.id == id).unwrap().cell(0),
+            Cell::Data(0xaa)
+        );
+        assert_eq!(app.ws.history_summary().steps, history.steps);
+        assert_eq!(app.ws.history_summary().bytes, history.bytes);
+        recent_click(&mut app, &ctx, "● original.bin");
+        assert_eq!(app.ws.active, Some(id));
+        assert_eq!(app.ws.history_summary(), history);
+        assert_eq!(std::fs::read(&original).unwrap(), [0x11, 0x22]);
+        assert_eq!(
+            ["state.json", "state.json.bak"].map(|name| std::fs::read(root.join(name)).unwrap()),
+            before
+        );
+
+        // An explicit removal is distinct from the previously reported
+        // conflict: its warning is visible in the management window.
+        app.recent_ui.managing = true;
+        let length = app.layout.state.recent.len();
+        recent_click(&mut app, &ctx, "Remove");
+        assert_eq!(app.layout.state.recent.len(), length - 1);
+        let explicit =
+            "Only this session's list was updated. Restarting may show the previous list.";
+        let out = settled_screen(&mut app, &ctx);
+        assert!(app.layout.has_recent_warning());
+        assert!(painted_text(&out, explicit).is_some());
+        recent_click(&mut app, &ctx, "Return");
+        let out = screen(&mut app, &ctx, vec![]);
+        assert!(!app.recent_ui.managing);
+        assert!(painted_text(&out, "Window state").is_none());
+        assert_eq!(
+            ["state.json", "state.json.bak"].map(|name| std::fs::read(root.join(name)).unwrap()),
+            before
+        );
+    }
+    #[test]
+    fn recent_clear_failure_after_manager_closed_is_visible_once() {
+        let (mut app, ctx, temp) = fixture();
+        let root = temp.0.join("state");
+        let original = temp.0.join("original.bin");
+        let extra = temp.0.join("extra.bin");
+        let competing = temp.0.join("competing.bin");
+        for path in [&original, &extra, &competing] {
+            std::fs::write(path, [1, 2]).unwrap();
+        }
+        app.open_path(original.clone(), None, &ctx);
+        settle(&mut app, &ctx);
+        flush_state(&mut app, &ctx);
+        app.layout.state.recent.push(Recent {
+            path: extra.clone(),
+            format: Format::Binary,
+            read_only: false,
+        });
+        let earlier = app.layout.state.recent.clone();
+        let release = app.layout.hold_state_writer_for_test();
+        app.recent_ui.managing = true;
+        recent_click(&mut app, &ctx, "Clear all…");
+        assert!(app.recent_ui.confirm.is_some());
+        screen(&mut app, &ctx, key(Key::Escape, Modifiers::NONE));
+        assert!(app.recent_ui.managing && app.recent_ui.confirm.is_none());
+        assert_eq!(app.layout.state.recent, earlier);
+        assert!(!app.layout.has_recent_warning());
+        recent_click(&mut app, &ctx, "Clear all…");
+        recent_click(&mut app, &ctx, "Clear all");
+        assert!(app.layout.state.recent.is_empty());
+        recent_click(&mut app, &ctx, "Return");
+        assert!(!app.recent_ui.managing);
+        external_recent_writer(root.clone(), competing);
+        let before =
+            ["state.json", "state.json.bak"].map(|name| std::fs::read(root.join(name)).unwrap());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !app.layout.has_recent_warning() {
+            screen(&mut app, &ctx, vec![]);
+            assert!(Instant::now() < deadline);
+        }
+        let explicit =
+            "Only this session's list was updated. Restarting may show the previous list.";
+        let out = settled_screen(&mut app, &ctx);
+        assert!(painted_text(&out, explicit).is_some());
+        assert!(
+            app.layout.status_notice(Lang::En).is_none(),
+            "one current warning, not also a general status"
+        );
+        recent_click(&mut app, &ctx, "OK");
+        let out = screen(&mut app, &ctx, vec![]);
+        assert!(painted_text(&out, explicit).is_none());
+        assert!(app.layout.state.recent.is_empty());
+        assert_eq!(std::fs::read(original).unwrap(), [1, 2]);
+        assert_eq!(std::fs::read(extra).unwrap(), [1, 2]);
+        assert_eq!(
+            ["state.json", "state.json.bak"].map(|name| std::fs::read(root.join(name)).unwrap()),
+            before
+        );
+        assert!(
+            !crate::layout::Layout::isolated(root)
+                .state
+                .recent
+                .is_empty()
+        );
     }
     #[test]
     fn recent_order_and_restart_reopen_explicit_format() {

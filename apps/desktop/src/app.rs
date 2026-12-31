@@ -2460,6 +2460,37 @@ impl App {
                             }
                         }
                     });
+                // Let all seven menus claim their space before adding the
+                // read-only indicator. It never changes mode or wraps the bar.
+                if self.layout.is_local_settings() {
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let color = ui.visuals().text_color();
+                    let remaining = ui.available_width();
+                    for label in [
+                        lang.text("獨立設定", "Local settings"),
+                        lang.text("獨立", "Local"),
+                    ] {
+                        let text = ui.painter().layout_no_wrap(label.into(), font.clone(), color);
+                        let size = text.size() + egui::vec2(10., 0.);
+                        if remaining < size.x {
+                            continue;
+                        }
+                        let right = ui.available_rect_before_wrap().right();
+                        let (_, space) = ui.allocate_space(egui::vec2(remaining, size.y));
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(right - size.x, space.center().y - size.y / 2.),
+                            size,
+                        );
+                        ui.painter().rect_filled(rect, 3., ui.visuals().faint_bg_color);
+                        ui.painter().galley(rect.center() - text.size() / 2., text, color);
+                        ui.interact(rect, ui.scope_id().with("local-settings-label"), egui::Sense::hover())
+                            .on_hover_text(lang.text(
+                                "設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。",
+                                "Settings, recent files and bookmarks are stored in the config folder next to the application.",
+                            ));
+                        break;
+                    }
+                }
                 // Clicking any title releases grid focus later in this frame.
                 // Moving between titles opens a sibling by hover, so keep the
                 // original owner for the entire menu bar interaction.
@@ -3081,8 +3112,18 @@ impl App {
                     tab: None,
                 },
             ));
-        } else if let Some(notice) = &self.ws.notice {
-            ui.label(notice.get(lang));
+        } else {
+            // A settings-store conflict is a low-priority notice, never
+            // a document error or an acknowledgement of one. Keep it ahead
+            // of routine success messages so a short viewport still shows it.
+            if self.ws.active_tab().is_none_or(|t| t.error.is_none())
+                && let Some(notice) = self.layout.status_notice(lang)
+            {
+                ui.label(notice);
+            }
+            if let Some(notice) = &self.ws.notice {
+                ui.label(notice.get(lang));
+            }
         }
         if let Some(t) = self.ws.active_tab()
             && let Some(e) = &t.error
@@ -4591,8 +4632,12 @@ impl App {
             }
             return;
         }
-        self.layout
-            .update(&ctx, lang, std::mem::take(&mut self.ws.bad_dir));
+        self.layout.update(
+            &ctx,
+            lang,
+            std::mem::take(&mut self.ws.bad_dir),
+            self.recent_ui.managing,
+        );
         self.ws.bookmarks.update(&ctx, lang);
         let focused = ctx.input(|i| i.focused);
         if focused && !self.was_focused {
@@ -5271,7 +5316,7 @@ mod tests {
         assert!(
             !status_texts(&h.frame(vec![]))
                 .iter()
-                .any(|(text, _, _)| text == "Personal mode" || text == "Portable mode")
+                .any(|(text, _, _)| text == "Standard mode" || text == "Local settings mode")
         );
         h.key(Key::Escape, Modifiers::NONE, None);
         h.key(Key::N, EditUi::ctrl(), None);
@@ -7186,6 +7231,299 @@ mod tests {
         assert!(!h.app.ws.comparison_active());
         assert_eq!(h.app.ws.tabs.len(), 2);
     }
+    #[test]
+    fn local_settings_roots_isolate_recent_preferences_and_bookmarks() {
+        use crate::layout::{Layout, bookmarks::Bookmarks, preferences::Settings};
+        let temp = crate::workspace::tests::Temp::new();
+        let exe = temp.0.join("BinEditor Tool.exe");
+        let flag = temp.0.join("local-config.flag");
+        let shared = temp.0.join("shared.bin");
+        let standard_only = temp.0.join("standard.bin");
+        let local_only = temp.0.join("local.bin");
+        for p in [&shared, &standard_only, &local_only] {
+            std::fs::write(p, [0x12, 0x34]).unwrap();
+        }
+        let fresh = || {
+            let mut h = EditUi::new();
+            let layout = Layout::load_from(Some(exe.clone()), |k| {
+                matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| temp.0.join("user"))
+            });
+            h.app.ws.state_root = layout.root.clone();
+            h.app.preferences = Settings::load(layout.root.clone());
+            h.app.ws.bookmarks = Bookmarks::load(layout.root.clone());
+            h.app.layout = layout;
+            h
+        };
+        let open = |h: &mut EditUi, path: &std::path::Path| {
+            h.app.open_path(path.to_owned(), None, &h.ctx);
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                h.frame(vec![]);
+                if h.app
+                    .ws
+                    .active_tab()
+                    .is_some_and(|t| t.path.as_deref() == Some(path))
+                    && h.app
+                        .layout
+                        .state
+                        .recent
+                        .first()
+                        .is_some_and(|e| e.path == path)
+                {
+                    return;
+                }
+                assert!(std::time::Instant::now() < until, "open not accepted");
+                std::thread::yield_now();
+            }
+        };
+        let finish = |h: &mut EditUi| {
+            h.app.ws.exit_ready = true;
+            let until = std::time::Instant::now() + Duration::from_secs(8);
+            while !h.app.layout.closing {
+                h.frame(vec![]);
+                assert!(
+                    std::time::Instant::now() < until,
+                    "configuration did not finish"
+                );
+                std::thread::yield_now();
+            }
+            h.app.layout.assert_test_save_ok();
+        };
+        let mut standard_snapshot = None;
+        for (local, size, name, extra) in [
+            (false, 14, "standard mark", &standard_only),
+            (true, 20, "local mark", &local_only),
+        ] {
+            if local {
+                std::fs::write(&flag, []).unwrap();
+            }
+            let mut h = fresh();
+            assert_eq!(h.app.layout.is_local_settings(), local);
+            assert!(h.app.ws.tabs.is_empty());
+            assert!(h.app.layout.state.recent.is_empty());
+            h.app.preferences.open().manual_size = size;
+            h.app.preferences.apply(true, &h.ctx);
+            settings_wait(&mut h);
+            assert_eq!(h.app.preferences.applied.manual_size, size);
+            open(&mut h, extra);
+            open(&mut h, &shared);
+            let id = h.app.ws.active.unwrap();
+            h.app
+                .ws
+                .bookmarks
+                .set(id, Some(&shared), 1, Some(name.into()));
+            assert_eq!(h.tab().cell(1), Cell::Data(0x34));
+            finish(&mut h);
+            let root = h.app.layout.root.clone().unwrap();
+            let files = ["settings.json", "state.json", "bookmarks.json"];
+            let read = files.map(|f| std::fs::read(root.join(f)).unwrap());
+            assert!(
+                read.iter()
+                    .all(|v| serde_json::from_slice::<serde_json::Value>(v).is_ok())
+            );
+            if !local {
+                standard_snapshot = Some(read);
+            } else {
+                let other = temp.0.join("user/bineditor-tool");
+                assert_eq!(
+                    standard_snapshot.as_ref().unwrap(),
+                    &files.map(|f| std::fs::read(other.join(f)).unwrap())
+                );
+            }
+            let mut reopened = fresh();
+            assert!(reopened.app.ws.tabs.is_empty());
+            assert_eq!(reopened.app.preferences.applied.manual_size, size);
+            assert_eq!(
+                reopened
+                    .app
+                    .layout
+                    .state
+                    .recent
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect::<Vec<_>>(),
+                [shared.clone(), extra.clone()]
+            );
+            open(&mut reopened, &shared);
+            let id = reopened.app.ws.active.unwrap();
+            assert_eq!(
+                reopened
+                    .app
+                    .ws
+                    .bookmarks
+                    .marks(id, Some(&shared))
+                    .unwrap()
+                    .get(&1)
+                    .unwrap(),
+                name
+            );
+            finish(&mut reopened);
+        }
+        std::fs::remove_file(&flag).unwrap();
+        let standard = fresh();
+        assert_eq!(standard.app.preferences.applied.manual_size, 14);
+        assert_eq!(standard.app.layout.state.recent[1].path, standard_only);
+        assert_eq!(
+            standard
+                .app
+                .ws
+                .bookmarks
+                .marks(0, Some(&shared))
+                .unwrap()
+                .get(&1)
+                .unwrap(),
+            "standard mark"
+        );
+        assert_eq!(std::fs::read(&shared).unwrap(), [0x12, 0x34]);
+    }
+
+    #[test]
+    fn local_settings_badge_is_noninteractive_and_keeps_all_menus() {
+        let mut h = EditUi::new();
+        let base = h.temp.0.join("program");
+        std::fs::create_dir(&base).unwrap();
+        let flag = base.join("local-config.flag");
+        let install = |h: &mut EditUi| {
+            h.app.layout =
+                crate::layout::Layout::load_from(Some(base.join("BinEditor Tool.exe")), |k| {
+                    matches!(k, "APPDATA" | "XDG_CONFIG_HOME").then(|| base.join("user"))
+                });
+        };
+        for (lang, theme, width, size) in [
+            (Lang::Zh, ThemePreference::Light, 1060., 14),
+            (Lang::En, ThemePreference::Dark, 680., 18),
+        ] {
+            h.screen = egui::vec2(width, 440.);
+            h.app.preferences.applied.language = Preference::Fixed(lang);
+            h.app.preferences.applied.theme = theme;
+            h.app.preferences.applied.interface_size = size;
+            let labels = [
+                lang.text("檔案", "File"),
+                lang.text("編輯", "Edit"),
+                lang.text("搜尋", "Search"),
+                lang.text("比較", "Compare"),
+                lang.text("工具", "Tools"),
+                lang.text("檢視", "View"),
+                lang.text("說明", "Help"),
+            ];
+            let menu_rects = |out: &egui::FullOutput| {
+                let texts = status_texts(out);
+                labels.map(|label| {
+                    texts
+                        .iter()
+                        .find(|(text, r, clip)| {
+                            text == label && r.top() < 40. && clip.contains_rect(*r)
+                        })
+                        .unwrap_or_else(|| panic!("missing menu {label}"))
+                        .1
+                })
+            };
+            install(&mut h);
+            h.frame(vec![]);
+            let standard = h.frame(vec![]);
+            let before = menu_rects(&standard);
+            let badge = lang.text("獨立設定", "Local settings");
+            assert!(find_text(&standard, badge).is_none());
+            assert!(!h.app.layout.is_local_settings());
+            assert_eq!(
+                h.app.layout.mode(lang),
+                lang.text("一般模式", "Standard mode")
+            );
+            h.click(lang.text("說明", "Help"));
+            h.click(lang.text("關於 BinEditor Tool", "About BinEditor Tool"));
+            assert!(find_text(&h.frame(vec![]), lang.text("一般模式", "Standard mode")).is_some());
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+
+            std::fs::write(&flag, []).unwrap();
+            install(&mut h);
+            h.frame(vec![]);
+            let local = h.frame(vec![]);
+            let menus = menu_rects(&local);
+            assert_eq!(before, menus, "badge must not move any menu");
+            let full_badge =
+                find_text(&local, badge).or_else(|| find_text(&local, lang.text("獨立", "Local")));
+            if let Some(pos) = full_badge {
+                assert!(pos.x > menus.last().unwrap().right());
+                assert!(pos.x > width * 0.75);
+                h.frame(vec![egui::Event::PointerMoved(pos)]);
+                let tooltip = lang.text(
+                    "設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。",
+                    "Settings, recent files and bookmarks are stored in the config folder next to the application.",
+                );
+                let mut shown = false;
+                for _ in 0..50 {
+                    let out = h.frame(vec![]);
+                    let text = status_texts(&out)
+                        .into_iter()
+                        .map(|(s, _, _)| s)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if text.contains(tooltip) {
+                        shown = true;
+                        break;
+                    }
+                }
+                assert!(shown, "badge tooltip missing");
+                status_click(&mut h, pos);
+                assert!(h.app.layout.is_local_settings());
+                assert!(!h.app.modal());
+            } else {
+                assert_eq!(width, 680., "normal window must show full badge");
+            }
+            h.app.layout.state.toolbar = false;
+            let hidden = h.frame(vec![]);
+            assert_eq!(menu_rects(&hidden), menus);
+            assert_eq!(
+                find_text(&hidden, badge).is_some(),
+                find_text(&local, badge).is_some()
+            );
+            h.app.ws.test_clipboard(None, false);
+            h.click(lang.text("說明", "Help"));
+            h.click(lang.text("關於 BinEditor Tool", "About BinEditor Tool"));
+            h.frame(vec![]);
+            let expected = lang.text("獨立設定模式", "Local settings mode");
+            let about = h.frame(vec![]);
+            assert!(find_text(&about, expected).is_some());
+            let copy = lang.text("複製版本資訊", "Copy version information");
+            let pos = find_text(&about, copy).unwrap();
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                comparison_gesture_button(pos, true),
+            ]);
+            h.time += 0.04;
+            let mut out = h.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, h.screen)),
+                    time: Some(h.time),
+                    focused: true,
+                    events: vec![comparison_gesture_button(pos, false)],
+                    ..Default::default()
+                },
+                |ui| {
+                    h.app.frame(ui);
+                    h.app.send_text_output(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+            comparison_gesture_idle(&mut h);
+            let text = h.app.ws.clipboard_text().unwrap();
+            assert!(text.contains(expected));
+            assert!(!text.contains(base.to_string_lossy().as_ref()));
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+            h.app.ws.exit_ready = true;
+            let until = std::time::Instant::now() + Duration::from_secs(6);
+            while !h.app.layout.closing {
+                h.frame(vec![]);
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            h.app.ws.exit_ready = false;
+            std::fs::remove_file(&flag).unwrap();
+        }
+    }
+
     #[test]
     fn help_context_returns_to_actual_comparison_caret_and_about_copy_is_private() {
         let (mut h, _, _) = comparison_gesture_pair(3);
@@ -10160,6 +10498,7 @@ mod tests {
                 .chain([edit_dialog::hex_shift_warning(lang), "後段位址 +1 / Following addresses +1", "Operation length", "No movement", "Shifted last address"])
                 .chain(unit_options(lang).map(|(_, text)|text))
                 .chain(theme_options(lang).map(|(_, text)|text))
+                .chain(["一般模式 獨立設定模式 獨立設定 無法確認獨立設定旗標 設定、最近開啟紀錄與書籤存放在程式旁的 config 資料夾。 最近開啟紀錄未能保存，本次仍可正常使用。 視窗配置與使用紀錄的變更僅本次有效。 只更新本次清單，重新啟動後可能再次顯示舊紀錄。"])
                 .chain(["取代 HEX 收起取代 搜尋格式 取代格式 搜尋與取代的位元組數必須相同 請先定位一筆 預覽全部取代 全部取代 段數 內容相同 省略 目前記憶體內容 首尾跨度 取代失敗 固定選區 全檔 格線插入 本次等長覆寫，後段位址不移動 位址範圍、空缺與起始記錄不變", "結果已更新，請重新選頁 搜尋已變更，請重新搜尋 找到，未定位 記錄 大量修改 寫入剪貼簿 復原或重做 匯入或貼上 語言 跟隨系統 繁體中文 僅本次使用，重新啟動後跟隨系統 開啟選項 選擇檔案 測試 甲目錄 乙目錄 讀取範圍 錯誤 無效 終點 長度 等候 核對 撤回 無法取得 ／—·…×～"]) {
                 assert!(f.has_glyphs(&ui,label),"{label}");
             }

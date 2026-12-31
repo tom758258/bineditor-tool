@@ -632,9 +632,9 @@ mod tests {
     fn state_and_settings_modes_and_protection_are_independent() {
         use super::super::State;
         let temp = Temp::new();
-        let personal = temp.0.join("personal");
-        let portable = temp.0.join("portable");
-        let mut state = super::super::store::Store::<State>::load(personal.clone())
+        let standard = temp.0.join("standard");
+        let local = temp.0.join("local");
+        let mut state = super::super::store::Store::<State>::load(standard.clone())
             .0
             .unwrap();
         let chosen = State {
@@ -643,31 +643,31 @@ mod tests {
             ..Default::default()
         };
         state.save(&chosen).unwrap();
-        let mut prefs = Settings::load(Some(personal.clone()));
+        let mut prefs = Settings::load(Some(standard.clone()));
         let ctx = egui::Context::default();
         prefs.open().data_size = 20;
         prefs.apply(true, &ctx);
         finish(&mut prefs, &ctx);
-        assert_eq!(Settings::load(Some(portable.clone())).applied.data_size, 14);
-        let mut separate = Settings::load(Some(portable.clone()));
+        assert_eq!(Settings::load(Some(local.clone())).applied.data_size, 14);
+        let mut separate = Settings::load(Some(local.clone()));
         separate.open().data_size = 12;
         separate.apply(true, &ctx);
         finish(&mut separate, &ctx);
-        assert_eq!(Settings::load(Some(personal.clone())).applied.data_size, 20);
-        assert_eq!(Settings::load(Some(portable)).applied.data_size, 12);
-        let loaded = super::super::store::Store::<State>::load(personal.clone()).1;
+        assert_eq!(Settings::load(Some(standard.clone())).applied.data_size, 20);
+        assert_eq!(Settings::load(Some(local)).applied.data_size, 12);
+        let loaded = super::super::store::Store::<State>::load(standard.clone()).1;
         assert_eq!(loaded.settings_category, 2);
         assert!(!loaded.toolbar);
         let future = br#"{"schema_version":999,"unrecognized":{"deeper":true}}"#;
-        fs::write(personal.join("state.json"), future).unwrap();
-        let mut next = Settings::load(Some(personal.clone()));
+        fs::write(standard.join("state.json"), future).unwrap();
+        let mut next = Settings::load(Some(standard.clone()));
         next.open().data_size = 16;
         next.apply(true, &ctx);
         finish(&mut next, &ctx);
-        assert_eq!(fs::read(personal.join("state.json")).unwrap(), future);
-        assert_eq!(Settings::load(Some(personal.clone())).applied.data_size, 16);
+        assert_eq!(fs::read(standard.join("state.json")).unwrap(), future);
+        assert_eq!(Settings::load(Some(standard.clone())).applied.data_size, 16);
         assert!(
-            super::super::store::Store::<State>::load(personal)
+            super::super::store::Store::<State>::load(standard)
                 .0
                 .is_none()
         );
