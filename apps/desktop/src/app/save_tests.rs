@@ -901,7 +901,24 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
     assert!(area.bottom() - inspect.y < 40.);
     status_click(&mut h, inspect);
     assert!(h.app.output_modal());
-    h.app.export.choose(h.temp.0.clone());
+    let dir = h
+        .temp
+        .0
+        .join("long parent directory for inspection")
+        .join("test")
+        .join("output");
+    std::fs::create_dir_all(&dir).unwrap();
+    h.app.export.choose(dir.clone());
+    for _ in 0..4 {
+        h.frame(vec![]);
+    }
+    let summary = details::compact(&dir);
+    assert!(summary.contains('…') && summary.ends_with("output"));
+    assert!(status_readable(&h.frame(vec![]), &summary).is_some());
+    h.click("Location");
+    for _ in 0..10 {
+        h.frame(vec![]);
+    }
     for name in ["", "bad/name"] {
         h.app.export.filename(name);
         for _ in 0..3 {
@@ -909,7 +926,7 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
         }
         let out = h.frame(vec![]);
         assert!(status_texts(&out).iter().any(|(text, rect, clip)| {
-            text.replace('\n', "") == source_text(&h.temp.0) && clip.intersects(*rect)
+            text.replace('\n', "") == source_text(&dir) && clip.intersects(*rect)
         }));
         h.click("Inspect only");
         assert!(h.app.output_modal() && !h.app.ws.busy());
@@ -920,7 +937,7 @@ fn inspection_form_fits_content_and_rejects_invalid_names() {
     }
     h.click("Inspect only");
     wait_for_source_data(&mut h, |h| !h.app.ws.busy() && !h.app.output_modal());
-    assert!(!h.temp.0.join("missing.bin").exists());
+    assert!(!dir.join("missing.bin").exists());
 }
 
 #[test]
