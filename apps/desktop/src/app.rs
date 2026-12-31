@@ -2014,10 +2014,12 @@ impl App {
             } {
             tr!(
                 lang,
-                "取代 · {} 筆 · {} Bytes · {details}",
-                "Replace · {} matches · {} Bytes · {details}",
+                "取代 · {} {} · {} {} · {details}",
+                "Replace · {} {} · {} {} · {details}",
                 r.hits,
-                r.written
+                lang.match_unit(r.hits),
+                r.written,
+                lang.bytes(r.written)
             )
         } else {
             details

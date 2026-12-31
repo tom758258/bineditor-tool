@@ -932,15 +932,24 @@ impl PatternDialog {
                     "Choose groups. Length is not rounded automatically.",
                 ));
                 ui.horizontal_wrapped(|ui| {
+                    let display = |v| {
+                        if radix == Radix::Hex {
+                            format!("0x{v:X}")
+                        } else {
+                            number(v, radix)
+                        }
+                    };
                     for (g, n) in [(lower, lower_bytes), (lower + 1, upper_bytes)] {
                         if ui
                             .add_enabled(
                                 g > 0 && n <= EDIT_LIMIT,
                                 egui::Button::new(tr!(
                                     lang,
-                                    "{g} {} = {n} {}",
-                                    "{g} {} = {n} {}",
+                                    "{} {} = {} {}",
+                                    "{} {} = {} {}",
+                                    display(g),
                                     lang.text("組", if g == 1 { "group" } else { "groups" }),
+                                    display(n),
                                     lang.bytes(n)
                                 )),
                             )

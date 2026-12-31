@@ -420,7 +420,11 @@ impl App {
                     } else if !ready {
                         ui.label(l.text("正在檢查來源…", "Checking source…"));
                     } else if s.stale {
-                        ui.label(l.text("固定範圍已失效，請再按「固定目前選區」", "Range expired. Click Use current selection again."));
+                        ui.label(if t.position.selection.is_some() {
+                            l.text("固定範圍已失效，請再按「固定目前選區」", "Range expired. Click Use current selection again.")
+                        } else {
+                            l.text("固定範圍已失效，請改選全檔，或建立選區後重新取得。", "Range expired. Choose Whole file or create a selection first, then click Use current selection.")
+                        });
                     } else if r.is_empty() {
                         ui.label("0 Bytes");
                     } else {

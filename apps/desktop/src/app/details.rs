@@ -39,11 +39,25 @@ pub(super) fn field(ui: &mut egui::Ui, label: &str, text: &str) {
     });
 }
 
-pub(super) fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str) {
+pub(super) fn option(ui: &mut egui::Ui, value: &mut bool, label: &str, text: &str) -> bool {
     ui.horizontal_wrapped(|ui| {
-        ui.add(check_box(value, label));
+        let changed = ui.add(check_box(value, label)).changed();
         hint(ui, text);
-    });
+        changed
+    })
+    .inner
+}
+
+pub(super) fn verify_option(ui: &mut egui::Ui, l: Lang, verify: &mut bool) -> bool {
+    option(
+        ui,
+        verify,
+        l.text("寫入後驗證", "Verify after writing"),
+        l.text(
+            "在輸出檔案就位前再讀取並核對暫存內容，需多一點時間。",
+            "Reread and check the temporary output before moving it into place. This takes extra time.",
+        ),
+    )
 }
 
 pub(super) fn order(ui: &mut egui::Ui, l: Lang, big: &mut bool) {

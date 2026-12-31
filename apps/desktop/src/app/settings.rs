@@ -275,10 +275,6 @@ impl App {
                                     _ => {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("新檔初始填值", "Initial fill for new files"));
-                                            details::hint(ui, lang.text(
-                                                "20 是 ASCII 空白字元。",
-                                                "20 is the ASCII space character.",
-                                            ));
                                             ui.add(egui::TextEdit::singleline(&mut draft.new_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
@@ -294,7 +290,7 @@ impl App {
                                         });
                                         ui.label(lang.text("匯入或輸出 BIN 需要補洞時使用", "Used when import or BIN output fills gaps."));
                                         details::option(ui,&mut draft.backup,lang.text("覆寫原檔時保留一代 .bak","Keep one .bak when replacing the original"),lang.text("備份放在原檔旁。備份失敗時會停止覆寫。","Backup is beside the original. Failure stops replacement."));
-details::option(ui,&mut draft.verify,lang.text("寫入後驗證","Verify after writing"),lang.text("替換原檔前會再讀取並核對輸出內容，需多一點時間。","Rereading the output before replacement takes extra time."));
+                                        details::verify_option(ui, lang, &mut draft.verify);
 details::option(ui,&mut draft.record_recent,lang.text("記錄最近開啟的檔案","Record recent files"),lang.text("最多保留 10 筆完整路徑。停用後保留原清單，可另行清空。","Keep up to 10 full paths. Disabling retains the list. Clear it separately."));
                                     }
                                 });

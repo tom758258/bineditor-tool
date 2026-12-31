@@ -18,15 +18,7 @@ pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: b
             ),
         ));
     }
-    details::option(
-        ui,
-        &mut k.verify,
-        l.text("寫入後驗證", "Verify after writing"),
-        l.text(
-            "替換前再次讀取並核對輸出內容。",
-            "Reread and check output before replacement.",
-        ),
-    );
+    details::verify_option(ui, l, &mut k.verify);
 }
 
 impl Draft {

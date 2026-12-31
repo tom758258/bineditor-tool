@@ -732,7 +732,13 @@ impl App {
                             ));
                         }
                     }
-                    if rescue {details::field(ui,l.text("請指定原目的資料夾與檔名","Choose the original destination folder and name"),l.text("識別紀錄用於核對暫存輸出與原目的檔。","The record identifies staged output and its intended destination."));}
+                    if inspect {
+                        details::field(ui,
+                            l.text("請指定原目的資料夾與檔名。主檔不存在時仍可檢查。", "Choose the original folder and file name, even if the destination file is missing."),
+                            l.text("識別紀錄用於核對暫存輸出與原目的檔。", "The record identifies staged output and its intended destination."));
+                    } else if rescue {
+                        ui.label(l.text("請指定未使用的新檔案路徑，不可使用原目的地。內容將原樣複製，不會修復。", "Choose an unused path other than the original destination. Bytes are copied as-is, without repairs."));
+                    }
                     pick = folder_picker(ui, l, d.dir.as_deref(), false);
                     ui.label(if rescue {
                         l.text("檔名", "File name")
@@ -771,12 +777,7 @@ impl App {
                                 focus = owner;
                             }
                         }
-                        changed |= ui
-                            .add(check_box(
-                                &mut d.verify,
-                                l.text("寫入後驗證", "Verify after writing"),
-                            ))
-                            .changed();
+                        changed |= details::verify_option(ui, l, &mut d.verify);
                     }
                     if d.path().is_none() {
                         ui.label(l.text(

@@ -78,7 +78,7 @@ impl App {
             .collapsible(false)
             .default_width(390.)
             .max_width((screen.width() - 40.).max(180.))
-            .resizable(false)
+            .resizable([true, false])
             .show(ctx, |ui| {
                 let contents = |ui: &mut egui::Ui| {
                     let source = t.source_label();
@@ -213,8 +213,10 @@ impl App {
                         close = ui.button(l.text("關閉", "Close")).clicked();
                     });
                 };
+                // A horizontal drag also records the current height. Let the scroll area
+                // grow past that height when parameters or a result appear.
+                ui.set_max_height((screen.height() - 100.).max(100.));
                 egui::ScrollArea::vertical()
-                    .max_height((screen.height() - 100.).max(100.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| ui.push_id(key, contents))
             });

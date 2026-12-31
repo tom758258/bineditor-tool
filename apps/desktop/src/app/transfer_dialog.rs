@@ -641,6 +641,11 @@ for (choice, label) in formats(lang) {
                         lang.text("填補來源空缺", "Fill source gaps"),
                     ))
                     .changed();
+            } else {
+                ui.label(lang.text(
+                    "按完整跨度插入，來源空缺必須填補。",
+                    "Insertion uses the full span and fills all source gaps.",
+                ));
             }
             if self.fill_gaps || self.mode == EditMode::Insert {
                 ui.label(lang.text("空缺填值 (00–FF)", "Gap fill (00–FF)"));

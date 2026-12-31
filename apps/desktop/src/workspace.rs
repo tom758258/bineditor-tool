@@ -1978,11 +1978,13 @@ impl Workspace {
                 };
                 self.success(msg!(
                     lang,
-                    "{} · {} 筆 · {} Bytes · 已移除舊操作紀錄 {} 筆",
-                    "{} · {} matches · {} Bytes · Removed {} history entries",
+                    "{} · {} {} · {} {} · 已移除舊操作紀錄 {} 筆",
+                    "{} · {} {} · {} {} · History entries removed: {}",
                     kind.get(lang),
                     s.hits,
+                    lang.match_unit(s.hits),
                     s.written,
+                    lang.bytes(s.written),
                     result.evicted
                 ));
                 return;
@@ -2725,9 +2727,12 @@ impl Workspace {
                     Ok(_) if !current && !self.valid_replace_intent(target, intent, generation) => {
                     }
                     Ok(ReplaceOutcome::NoMatches) => self.success(msg!("找不到", "No matches")),
-                    Ok(ReplaceOutcome::SameValue(n)) => {
-                        self.success(msg!("共 {n} 筆，內容相同", "{n} matches, no change"))
-                    }
+                    Ok(ReplaceOutcome::SameValue(n)) => self.success(msg!(
+                        lang,
+                        "共 {n} {}，內容相同",
+                        "{n} {}, no change",
+                        lang.match_unit(n)
+                    )),
                     Ok(ReplaceOutcome::Ready(plan)) if current => {
                         let result = match self.tabs.iter_mut().find(|t| {
                             t.id == target.id && t.can_edit() && t.version == target.version
