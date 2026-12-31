@@ -168,9 +168,22 @@ impl<'a> Index<'a> {
         poll(self.cancel)?;
         check(s.len() <= 128 && named(s) && self.ids.insert(s), "id")
     }
-    fn extra(&self, extra: &Extra, level: Level) -> Result<()> {
+    fn allows_field(&self, id: &str, level: &Level, selected: Option<&HashSet<&str>>) -> bool {
+        self.fields.get(id) == Some(&level) && selected.is_none_or(|fields| fields.contains(id))
+    }
+    fn extra(&self, extra: &Extra, level: Level, batch: Option<&str>) -> Result<()> {
+        // Only proposed additions belong to a source batch. Current values may be manual.
+        let selected = match batch {
+            Some(id) => Some(
+                self.batches
+                    .get(id)
+                    .ok_or(Error::Invalid("reviews.batch"))?,
+            ),
+            None => None,
+        };
         for key in extra.keys() {
-            check(self.fields.get(key.as_str()) == Some(&&level), "extra")?;
+            poll(self.cancel)?;
+            check(self.allows_field(key, &level, selected), "extra")?;
         }
         Ok(())
     }
@@ -250,7 +263,7 @@ impl<'a> Index<'a> {
         self.id(&c.id)?;
         check(named(&c.name), "options.name")?;
         self.links(&c.evidence, batch)?;
-        self.extra(&c.extra, Level::Option)?;
+        self.extra(&c.extra, Level::Option, batch)?;
         c.rule.validate(usize::from(
             f.width.ok_or(Error::Invalid("features.width"))?,
         ))
@@ -268,7 +281,7 @@ impl<'a> Index<'a> {
             "features.width",
         )?;
         self.links(&f.evidence, batch)?;
-        self.extra(&f.extra, Level::Feature)?;
+        self.extra(&f.extra, Level::Feature, batch)?;
         self.mapping(&f.segments, f.width.map(usize::from), unresolved, used)?;
         let mut exact = HashSet::new();
         let mut patterns: Vec<&Rule> = vec![];
@@ -304,9 +317,7 @@ impl<'a> Index<'a> {
         check(
             match col {
                 Column::Name | Column::Description => true,
-                Column::Extra(id) => {
-                    self.fields.get(id.as_str()) == Some(&level) && selected.contains(id.as_str())
-                }
+                Column::Extra(id) => self.allows_field(id, level, Some(selected)),
                 Column::Mapping | Column::NewOption => *level == Level::Feature,
                 Column::Rule => *level == Level::Option,
                 Column::NewFeature => false,

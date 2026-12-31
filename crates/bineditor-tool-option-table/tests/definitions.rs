@@ -125,6 +125,67 @@ fn covered_cells() {
     assert_eq!(conflict, before);
 }
 
+#[test]
+fn additions_use_their_own_batch_fields() {
+    for (new_feature, level) in [
+        (false, Level::Option),
+        (true, Level::Feature),
+        (true, Level::Option),
+    ] {
+        let mut t = routes();
+        let mut feature = t.features[0].clone();
+        feature.id = "another".into();
+        feature.segments[0].source_bits = vec![5];
+        let review = &mut t.reviews[0];
+        let Some(Candidate::Option(mut choice)) = review.candidate.take() else {
+            panic!()
+        };
+        let extra = if level == Level::Feature {
+            &mut feature.extra
+        } else {
+            &mut choice.extra
+        };
+        extra.insert("notes".into(), "selected text".into());
+        review.candidate = Some(if new_feature {
+            review.target = None;
+            review.column = Column::NewFeature;
+            feature.options = vec![choice];
+            Candidate::Feature(feature)
+        } else {
+            Candidate::Option(choice)
+        });
+        t.fields.push(Field {
+            id: "notes".into(),
+            title: "Notes".into(),
+            level: level.clone(),
+        });
+        let mut other = t.batches[0].clone();
+        other.id = "other".into();
+        other.selected_fields.push("notes".into());
+        let reject_unselected = |draft: &Table| {
+            rejects(draft.clone());
+            assert_eq!(
+                draft.resolve("covered", Decision::Adopt, &|| false),
+                Err(Error::Invalid("extra"))
+            );
+        };
+        reject_unselected(&t);
+        t.batches.push(other);
+        reject_unselected(&t);
+        t.batches.pop();
+        t.batches[0].selected_fields.push("notes".into());
+        let t = reopen(t);
+        let adopted = reopen(t.resolve("covered", Decision::Adopt, &|| false).unwrap());
+        let f = adopted.features.last().unwrap();
+        let extra = if level == Level::Feature {
+            &f.extra
+        } else {
+            &f.options.last().unwrap().extra
+        };
+        assert_eq!(extra["notes"], "selected text");
+    }
+}
+
 fn revised() -> Table {
     let mut t = routes();
     let f = &mut t.features[0];
