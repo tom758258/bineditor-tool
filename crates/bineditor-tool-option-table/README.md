@@ -2,7 +2,7 @@
 
 [繁體中文](README.zh-TW.md)
 
-This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It has no file, spreadsheet, firmware or Desktop access. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
+This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It also supports safe file operations through Core. It has no spreadsheet, firmware or Desktop integration. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
 
 | Kind | Suggested suffix | Draft 2020-12 | Synthetic examples |
 | --- | --- | --- | --- |
@@ -35,3 +35,12 @@ assert_eq!(draft, copy);
 Offsets count from zero at the first selected column, including hidden columns. Assign address, bit, name, value and option once each. Description is optional. Custom columns carry title, level and selection. Radix, display or stored source and blank handling belong to each assignment. Only addresses can carry within a block.
 
 Default limits are 8 MiB of JSON, 250,000 values including containers, depth 32 counting the root, and 128 KiB per decoded string or key. These independent bounds limit input, many small allocations, recursion and large text. Wildcard checks have a separate budget of 33,554,432 bit comparisons charged by rule width to bound quadratic work. No value space is enumerated. These limits do not predict process memory. Supply a cancellation predicate for token scans, output and semantic checks.
+
+## Saving and recovery
+
+Use one `storage::Binding` per document and share Core's `safe_output::Session` across the workspace. Register all other open, incoming and protected paths in `Reservations`. Stop if any reservation fails. Hold these reservations through the operation. Assign each edit a unique revision and keep the snapshot immutable. Compare the current revision with `modified` after completion.
+
+- Use `Binding::new` or `Binding::open`, then `prepare` and `run`. File reads use the default codec limits. `Destination::New` requires absence. `Current` requires the exact loaded version. `Replace` requires explicit approval of a compatible destination. For every template overwrite compare the previous and proposed columns and rules in the confirmation callback. Declining or dropping a request writes nothing.
+- Cancel stale work with the request's cancellation handle. Once publication starts, wait for the result. Core stages and checks bytes in the destination directory. The library decodes and compares the temporary file and reopens the published path. An external writer can still act between the last check and native replacement.
+- Use `Outcome.status` for saved state and `disk` for diagnostics. Only `Saved` and `SavedWithCleanupWarning` advance the saved revision. Inspect cleanup and retained paths even on failure. For `Unknown` or `WrittenPending`, keep the report and edits. Use read-only `recheck` or save under a fresh name. A matching read does not resolve directory sync errors or remove recovery records.
+- Inspect only the requested target with `Session::inspect_bounded` and `storage::Candidate::inspect`. Only a complete, identified, validated output can be copied to an unused name. The original and journal stay in place. For a converted preview, `copy_preview` requires the source version from the same read and checks it again before publication. The production reader accepts version 1 only.

@@ -23,6 +23,8 @@ use std::{
 mod adoption;
 pub use adoption::{Adoption, Handoff, PendingSave, SaveResult, SaveWork};
 mod backup;
+mod bytes;
+pub use bytes::{ByteRequest, FileVersion, OutputProof};
 mod files;
 mod recovery;
 pub use backup::Backup;
@@ -216,7 +218,7 @@ impl Cancellation {
 pub struct Session {
     frozen: Vec<Pending>,
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Reservations(Vec<Protected>);
 impl Reservations {
     pub fn reserve(&mut self, path: &Path) -> io::Result<()> {
@@ -238,6 +240,7 @@ struct Work<'a> {
     observer: &'a mut dyn Observer,
     ticket: Ticket,
     report: Report,
+    scan_limit: u64,
     adopt: bool,
     model: Option<crate::document::SavedModel>,
 }
@@ -639,6 +642,35 @@ impl Candidate {
         }
         exact(&self.path, Some(&v.stamp))
     }
+    fn seal(
+        &mut self,
+        ctx: &Context,
+        length: u64,
+        digest: [u8; 32],
+        w: &mut Work,
+    ) -> Result<Version> {
+        let f = self.file.as_mut().unwrap();
+        w.step(Stage::Flush, length, length)?;
+        f.flush()?;
+        if let Some(old) = &ctx.old {
+            os::protect(f, old.stamp.mode)?
+        }
+        w.step(Stage::Sync, length, length)?;
+        f.sync_all()?;
+        let stamp = Stamp::read(f)?;
+        if stamp.id != self.id || stamp.len != length || stamp.links != 1 {
+            return Err(Problem::Changed);
+        }
+        w.report.stage = Stage::Close;
+        os::close(self.file.take().unwrap())?;
+        let current = stat(&self.path)?.ok_or(Problem::Changed)?;
+        if current.id != self.id || current.len != length || current.mode != stamp.mode {
+            return Err(Problem::Changed);
+        }
+        let v = current.version(digest);
+        self.check(ctx, &v)?;
+        Ok(v)
+    }
     fn generate(
         &mut self,
         ctx: &Context,
@@ -659,25 +691,7 @@ impl Candidate {
         if sink.count != length {
             return Err(Problem::Changed);
         }
-        w.step(Stage::Flush, length, length)?;
-        f.flush()?;
-        if let Some(old) = &ctx.old {
-            os::protect(f, old.stamp.mode)?
-        }
-        w.step(Stage::Sync, length, length)?;
-        f.sync_all()?;
-        let stamp = Stamp::read(f)?;
-        if stamp.id != self.id || stamp.len != length || stamp.links != 1 {
-            return Err(Problem::Changed);
-        }
-        w.report.stage = Stage::Close;
-        os::close(self.file.take().unwrap())?;
-        let current = stat(&self.path)?.ok_or(Problem::Changed)?;
-        if current.id != self.id || current.len != length || current.mode != stamp.mode {
-            return Err(Problem::Changed);
-        }
-        let v = current.version(digest);
-        self.check(ctx, &v)?;
+        let v = self.seal(ctx, length, digest, w)?;
         if let Some(job) = verify {
             let mut f = open(&self.path, false, true)?;
             if Stamp::read(&f)? != v.stamp {
@@ -777,6 +791,14 @@ impl Session {
     /// Inspect only. Clearing a freeze never replays a write or asserts what
     /// happened while disconnected. Retained files are left for recovery.
     pub fn recheck(&mut self, path: &Path, observer: &mut dyn Observer) -> Result<Evidence> {
+        self.recheck_bounded(path, observer, u64::MAX)
+    }
+    pub fn recheck_bounded(
+        &mut self,
+        path: &Path,
+        observer: &mut dyn Observer,
+        limit: u64,
+    ) -> Result<Evidence> {
         let f = Folder::new(path)?;
         let i = self
             .frozen
@@ -785,6 +807,7 @@ impl Session {
             .ok_or(Problem::InvalidIntent)?;
         let pending = &self.frozen[i];
         let mut w = Work::new(observer, Ticket::default(), f.native.clone());
+        w.scan_limit = limit;
         let e = pending.inspect(&f, &mut w);
         // A matching target alone cannot clear a multi-file transaction.
         if e.errors.is_empty()
@@ -978,6 +1001,7 @@ impl<'a> Work<'a> {
         Work {
             observer,
             ticket,
+            scan_limit: u64::MAX,
             adopt: false,
             model: None,
             report: Report {

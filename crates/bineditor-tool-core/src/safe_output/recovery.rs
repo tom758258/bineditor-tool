@@ -297,6 +297,35 @@ impl Recovery {
         }
         Ok((f, j))
     }
+    fn protected(f: &Folder, j: &Journal) -> Vec<Protected> {
+        let mut own = vec![];
+        for p in [
+            f.native.clone(),
+            j.path.clone(),
+            suffix(&f.native, ".bak"),
+            suffix(&f.native, ".bak.bineditor-id.tmp"),
+        ]
+        .into_iter()
+        .chain(ROLES.map(|role| j.name(role)))
+        {
+            own.push(Protected::new(&p, None, Some(f.id)));
+        }
+        own
+    }
+
+    /// Hold the journal lock across a validated copy and protect every related name.
+    pub fn guard_copy(
+        &self,
+        reserved: &mut Reservations,
+        limit: u64,
+    ) -> Result<impl Fn() -> Result<()> + use<>> {
+        let mut observer = ();
+        let mut w = Work::new(&mut observer, Ticket::default(), self.target.clone());
+        w.scan_limit = limit;
+        let (f, j) = self.acquire(&mut w)?;
+        reserved.0.extend(Self::protected(&f, &j));
+        Ok(move || j.check(&f))
+    }
     fn item(&self, r: Role) -> Result<&Remnant> {
         self.items
             .iter()
@@ -356,17 +385,19 @@ fn check_links(f: &Folder, r: Role, v: &Version) -> Result<()> {
 impl Session {
     /// Probe only the specified target. An error leaves the job untouched.
     pub fn inspect_recovery(&self, target: &Path) -> Result<Option<Recovery>> {
+        self.inspect_bounded(target, u64::MAX)
+    }
+
+    pub fn inspect_bounded(&self, target: &Path, limit: u64) -> Result<Option<Recovery>> {
         let f = Folder::new(target)?;
         if stat(&log(&f.target))?.is_none() {
             return Ok(None);
         }
         let j = Journal::load(&f)?;
-        Recovery::read(
-            &f,
-            &j,
-            &mut Work::new(&mut (), Ticket::default(), f.native.clone()),
-        )
-        .map(Some)
+        let mut observer = ();
+        let mut w = Work::new(&mut observer, Ticket::default(), f.native.clone());
+        w.scan_limit = limit;
+        Recovery::read(&f, &j, &mut w).map(Some)
     }
 }
 
@@ -406,18 +437,7 @@ impl Session {
             if stat(&folder.target)?.is_some() {
                 return Err(Problem::Protected);
             }
-            let mut own = vec![];
-            for p in [
-                f.native.clone(),
-                j.path.clone(),
-                suffix(&f.native, ".bak"),
-                suffix(&f.native, ".bak.bineditor-id.tmp"),
-            ]
-            .into_iter()
-            .chain(ROLES.map(|role| j.name(role)))
-            {
-                own.push(Protected::new(&p, None, Some(f.id)));
-            }
+            let own = Recovery::protected(&f, &j);
             let ctx = Context {
                 folder,
                 reserved,

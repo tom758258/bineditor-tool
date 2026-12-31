@@ -282,6 +282,7 @@ dependencies = [
 name = "bineditor-tool-option-table"
 version = "0.1.0"
 dependencies = [
+ "bineditor-tool-core",
  "serde",
  "serde_json",
 ]

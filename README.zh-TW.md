@@ -165,7 +165,7 @@ python scripts/release_package.py --verify
 | 元件 | 職責 |
 | --- | --- |
 | [Core](crates/bineditor-tool-core) | 獨立 Rust 位址運算、BIN／Intel HEX 讀取、記憶體編輯、歷史及唯讀比較，不依賴 GUI。 |
-| [Option Table](crates/bineditor-tool-option-table/README.zh-TW.md) | 獨立 Rust 函式庫，在記憶體驗證定義表與解析模板 JSON，尚未接入 Desktop。 |
+| [Option Table](crates/bineditor-tool-option-table/README.zh-TW.md) | 驗證定義表與解析模板 JSON，透過 Core 檔案交易儲存及復原，尚未接入 Desktop。 |
 | [Desktop](apps/desktop) | 以 WGPU 渲染的 egui／eframe 原生視窗，呼叫 Core。 |
 
 三套件共用一個 Cargo 工作區、版本與根鎖檔。
