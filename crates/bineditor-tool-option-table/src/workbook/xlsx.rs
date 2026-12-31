@@ -184,6 +184,16 @@ fn grid(
             }
         }
     }
+    // Sparse positions have no c element. Initialize just the selection and
+    // merge anchors in precedence order: column, row, then explicit cell.
+    if !columns.is_empty() {
+        for (p, slot) in &mut out.cells {
+            w.check(Stage::Cells)?;
+            if let Some(s) = columns.get(&p.col) {
+                Arc::make_mut(slot).style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0;
+            }
+        }
+    }
     let mut row = 0u32;
     for r in sheet.one("x:sheetData")?.all("x:row") {
         w.check(Stage::Cells)?;
@@ -196,6 +206,16 @@ fn grid(
         row = next;
         if yes(r.get("hidden")) {
             out.hidden_rows.insert(row);
+        }
+        if let Some(s) = r.get("s") {
+            let style = styles.lookup(s.parse().map_err(|_| InvalidStyle)?).0;
+            for (_, slot) in out
+                .cells
+                .range_mut(Position { row, col: 1 }..=Position { row, col: COLS })
+            {
+                w.check(Stage::Cells)?;
+                Arc::make_mut(slot).style = style;
+            }
         }
         let mut col = 0;
         for n in r.all("x:c") {
@@ -260,9 +280,10 @@ fn cell(n: &Node, s: &str, styles: &Styles, strings: &[&Node], w: &mut Work) -> 
                 };
                 bound(text.len() + part.len(), w.limits.text, "text")?;
                 w.charge(part.len() * 4 + 128)?;
-                text.push_str(part);
+                let part = decode_text(part)?;
+                text.push_str(&part);
                 fragments.push(Fragment {
-                    text: part.clone(),
+                    text: part,
                     style: font,
                 });
             }
@@ -290,4 +311,41 @@ fn cell(n: &Node, s: &str, styles: &Styles, strings: &[&Node], w: &mut Work) -> 
         style,
         fragments,
     })
+}
+
+// SpreadsheetML escapes encode UTF-16 units. Consume each token exactly once:
+// _x005F_x0041_ denotes the literal _x0041_, not the character A.
+fn decode_text(mut input: &str) -> Result<String> {
+    fn unit(s: &str) -> Option<u16> {
+        let hex = s.strip_prefix("_x")?.get(..5)?.strip_suffix('_')?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u16::from_str_radix(hex, 16).ok()
+    }
+    let mut out = String::with_capacity(input.len());
+    while let Some(i) = input.find("_x") {
+        out.push_str(&input[..i]);
+        input = &input[i..];
+        let Some(first) = unit(input) else {
+            out.push('_');
+            input = &input[1..];
+            continue;
+        };
+        input = &input[7..];
+        if (0xd800..=0xdbff).contains(&first) {
+            let second = unit(input).ok_or(Xml)?;
+            out.push(
+                char::decode_utf16([first, second])
+                    .next()
+                    .unwrap()
+                    .map_err(|_| Xml)?,
+            );
+            input = &input[7..];
+        } else {
+            out.push(char::from_u32(first.into()).ok_or(Xml)?);
+        }
+    }
+    out.push_str(input);
+    Ok(out)
 }

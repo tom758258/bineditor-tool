@@ -1,6 +1,6 @@
 use super::*;
 
-type Styles<'a> = BTreeMap<&'a str, &'a Node>;
+type Styles<'a> = BTreeMap<(&'a str, &'a str), &'a Node>;
 pub(super) fn load(
     zip: &mut Package,
     w: &mut Work,
@@ -38,7 +38,10 @@ pub(super) fn load(
         {
             for style in section.all("s:style") {
                 w.style()?;
-                index.insert(style.need("s:name")?, style);
+                index.insert(
+                    (style.get("s:family").unwrap_or(""), style.need("s:name")?),
+                    style,
+                );
             }
         }
     }
@@ -46,12 +49,12 @@ pub(super) fn load(
     let mut sheets = vec![];
     for t in book.all("t:table") {
         w.check(Stage::Sheets)?;
-        let hidden = t.get("t:display") == Some("false")
-            || t.get("t:style-name")
-                .and_then(|k| index.get(k))
-                .and_then(|s| s.child("s:table-properties"))
-                .and_then(|p| p.get("t:display"))
-                == Some("false");
+        let hidden = off(t)
+            || chain(t.get("t:style-name"), "table", &index)
+                .unwrap_or_default()
+                .iter()
+                .find_map(|s| s.child("s:table-properties")?.get("t:display"))
+                .is_some_and(|v| matches!(v, "false" | "0"));
         sheets.push(Sheet {
             name: t.need("t:name")?.into(),
             hidden,
@@ -64,18 +67,28 @@ pub(super) fn load(
     Ok(sheets)
 }
 
-fn style<'a>(mut name: Option<&'a str>, styles: &Styles<'a>, base: Style) -> Style {
-    let mut chain = vec![];
+// Parent names stay in the originating family. Accept unqualified styles
+// from minimal producers only when no family-specific definition exists.
+fn chain<'a>(
+    mut name: Option<&'a str>,
+    family: &str,
+    styles: &Styles<'a>,
+) -> Option<Vec<&'a Node>> {
+    let mut chain = Vec::new();
     while let Some(k) = name {
-        let Some(n) = styles.get(k) else {
-            return Style::unknown();
-        };
+        let &n = styles.get(&(family, k)).or_else(|| styles.get(&("", k)))?;
         if chain.len() == 32 {
-            return Style::unknown();
+            return None;
         }
         chain.push(n);
         name = n.get("s:parent-style-name");
     }
+    Some(chain)
+}
+fn style(name: Option<&str>, family: &str, styles: &Styles, base: Style) -> Style {
+    let Some(chain) = chain(name, family, styles) else {
+        return Style::unknown();
+    };
     let mut result = base;
     for s in chain.into_iter().rev() {
         if let Some(bg) = s
@@ -107,7 +120,12 @@ fn paragraph(
     text: &mut String,
     w: &mut Work,
 ) -> Result<()> {
-    let current = style(n.get("text:style-name"), styles, base);
+    let family = if n.tag == "text:p" {
+        "paragraph"
+    } else {
+        "text"
+    };
+    let current = style(n.get("text:style-name"), family, styles, base);
     for c in &n.children {
         w.check(Stage::Cells)?;
         let s = match c.tag.as_str() {
@@ -136,7 +154,12 @@ fn paragraph(
     Ok(())
 }
 fn cell(n: &Node, styles: &Styles, default: Option<&str>, w: &mut Work) -> Result<Cell> {
-    let style = style(n.get("t:style-name").or(default), styles, Style::default());
+    let style = style(
+        n.get("t:style-name").or(default),
+        "table-cell",
+        styles,
+        Style::default(),
+    );
     let formula = n.get("t:formula").is_some();
     let mut fragments = vec![];
     let mut text = String::new();
@@ -201,39 +224,43 @@ fn end(start: u32, count: u32, max: u32) -> Result<u32> {
         .filter(|v| *v <= max)
         .ok_or(Range)
 }
-fn hidden(n: &Node) -> bool {
-    matches!(n.get("t:visibility"), Some("collapse" | "filter"))
+fn off(n: &Node) -> bool {
+    matches!(n.get("t:display"), Some("false" | "0"))
 }
-fn collect<'a>(n: &'a Node, items: &mut Vec<&'a Node>) {
+fn collect<'a>(n: &'a Node, ancestor_hidden: bool, items: &mut Vec<(&'a Node, bool)>) {
     for c in &n.children {
         match c.tag.as_str() {
-            "t:table-row" | "t:table-column" => items.push(c),
+            "t:table-row" | "t:table-column" => items.push((
+                c,
+                ancestor_hidden || matches!(c.get("t:visibility"), Some("collapse" | "filter")),
+            )),
+            "t:table-row-group" | "t:table-column-group" => {
+                collect(c, ancestor_hidden || off(c), items)
+            }
             "t:table-header-rows"
             | "t:table-header-columns"
-            | "t:table-row-group"
-            | "t:table-column-group"
             | "t:table-rows"
-            | "t:table-columns" => collect(c, items),
+            | "t:table-columns" => collect(c, ancestor_hidden, items),
             _ => (),
         }
     }
 }
 fn grid(table: &Node, styles: &Styles, out: &mut Selection, w: &mut Work) -> Result<()> {
     let mut items = vec![];
-    collect(table, &mut items);
+    collect(table, false, &mut items);
     let (mut row, mut column) = (1, 1);
     let mut columns = vec![];
     let mut blocks = vec![];
-    for n in items {
+    for (n, hidden) in items {
         w.check(Stage::Cells)?;
         if n.tag == "t:table-column" {
             let last = end(column, n.count("t:number-columns-repeated")?, COLS)?;
-            columns.push((column, last, n));
+            columns.push((column, last, n, hidden));
             column = last + 1;
             continue;
         }
         let bottom = end(row, n.count("t:number-rows-repeated")?, ROWS)?;
-        if hidden(n) {
+        if hidden {
             out.hidden_rows
                 .extend(row.max(out.area.first.row)..=bottom.min(out.area.last.row))
         }
@@ -256,16 +283,16 @@ fn grid(table: &Node, styles: &Styles, out: &mut Selection, w: &mut Work) -> Res
                     }
                 }
             }
-            blocks.push((Rect::new(row, col, bottom, right)?, c, n));
+            blocks.push((Rect::new(row, col, bottom, right)?, c, n, hidden));
             col = right + 1;
         }
         row = bottom + 1;
     }
     let needed: BTreeSet<_> = out.cells.keys().map(|p| p.col).collect();
     let mut defaults = BTreeMap::new();
-    for (first, last, n) in columns {
+    for (first, last, n, hidden) in columns {
         for &col in needed.range(first..=last) {
-            if hidden(n) {
+            if hidden {
                 out.hidden_columns.insert(col);
             }
             if let Some(k) = n.get("t:default-cell-style-name") {
@@ -275,7 +302,7 @@ fn grid(table: &Node, styles: &Styles, out: &mut Selection, w: &mut Work) -> Res
     }
     // Walk only requested rows, including anchors discovered outside the rectangle.
     let rows: BTreeSet<_> = out.cells.keys().map(|p| p.row).collect();
-    for (r, n, parent) in blocks {
+    for (r, n, parent, hidden) in blocks {
         w.check(Stage::Cells)?;
         w.usage.skipped +=
             u64::from(r.last.row - r.first.row + 1) * u64::from(r.last.col - r.first.col + 1);
@@ -285,7 +312,7 @@ fn grid(table: &Node, styles: &Styles, out: &mut Selection, w: &mut Work) -> Res
         let mut cached = BTreeMap::new();
         for &row in rows.range(r.first.row..=r.last.row) {
             w.check(Stage::Cells)?;
-            if hidden(parent) {
+            if hidden {
                 out.hidden_rows.insert(row);
             }
             for (p, v) in out.cells.range_mut(

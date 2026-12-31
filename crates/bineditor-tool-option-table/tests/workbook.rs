@@ -31,6 +31,12 @@ const X: &str = r#"<cols><col min="2" max="2" hidden="1"/></cols><sheetData>
 <row r="3"><c r="A3" t="str"><f/><v/></c><c r="B3"><f t="shared" si="0"/></c><c r="C3"><v>900719925474099312345</v></c></row>
 </sheetData><mergeCells><mergeCell ref="A1:A2"/></mergeCells>"#;
 fn xlsx(body: &str) -> Vec<u8> {
+    with_strings(
+        body,
+        r#"<si><r><rPr><color rgb="FFFF0000"/></rPr><t>Red</t></r><r><t>&amp;青</t></r></si>"#,
+    )
+}
+fn with_strings(body: &str, strings: &str) -> Vec<u8> {
     let x = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let p = "http://schemas.openxmlformats.org/package/2006/relationships";
     let r = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
@@ -59,9 +65,7 @@ fn xlsx(body: &str) -> Vec<u8> {
         ),
         (
             "data/text.xml",
-            &format!(
-                r#"<sst xmlns="{x}"><si><r><rPr><color rgb="FFFF0000"/></rPr><t>Red</t></r><r><t>&amp;青</t></r></si></sst>"#
-            ),
+            &format!(r#"<sst xmlns="{x}">{strings}</sst>"#),
         ),
         (
             "data/theme.xml",
@@ -97,6 +101,12 @@ const O: &str = r##"<t:table-column/><t:table-column t:visibility="collapse"/>
 <t:table-row><t:table-cell t:formula="of:=" o:value-type="string" o:string-value=""/><t:table-cell t:formula="of:=1"><v:p>1</v:p></t:table-cell><t:table-cell o:value-type="float" o:value="900719925474099312345"/></t:table-row>
 <t:table-row t:number-rows-repeated="1048573"><t:table-cell t:number-columns-repeated="16384"/></t:table-row>"##;
 fn ods(body: &str) -> Vec<u8> {
+    ods_styles(
+        body,
+        r##"<s:style s:name="child" s:parent-style-name="base"/><s:style s:name="base"><s:table-cell-properties f:background-color="#888888"/></s:style><s:style s:name="cut"><s:text-properties s:text-line-through-style="solid"/></s:style>"##,
+    )
+}
+fn ods_styles(body: &str, styles: &str) -> Vec<u8> {
     let ns = "urn:oasis:names:tc:opendocument:xmlns";
     pack(&[
         ("mimetype", "application/vnd.oasis.opendocument.spreadsheet"),
@@ -104,8 +114,10 @@ fn ods(body: &str) -> Vec<u8> {
             "content.xml",
             &format!(
                 r##"<o:document-content xmlns:o="{ns}:office:1.0" xmlns:t="{ns}:table:1.0" xmlns:v="{ns}:text:1.0" xmlns:s="{ns}:style:1.0" xmlns:f="{ns}:xsl-fo-compatible:1.0" xmlns:calc="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0">
-<o:automatic-styles><s:style s:name="child" s:parent-style-name="base"/><s:style s:name="base"><s:table-cell-properties f:background-color="#888888"/></s:style><s:style s:name="cut"><s:text-properties s:text-line-through-style="solid"/></s:style></o:automatic-styles>
-<o:body><o:spreadsheet><t:table t:name="星">{body}</t:table><t:table t:name="Other" t:display="false"><t:table-row><t:table-cell o:value-type="boolean" o:boolean-value="true"/></t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"##
+<o:automatic-styles>{styles}
+<s:style s:name="off" s:family="table"><s:table-properties t:display="false"/></s:style>
+<s:style s:name="off" s:family="text"/></o:automatic-styles>
+<o:body><o:spreadsheet><t:table t:name="星">{body}</t:table><t:table t:name="Other" t:style-name="off"><t:table-row><t:table-cell o:value-type="boolean" o:boolean-value="true"/></t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"##
             ),
         ),
     ])
@@ -359,4 +371,106 @@ fn late_changes_never_publish_a_selection() {
     fs::remove_file(&path).unwrap();
     assert_eq!(sample(&b).unwrap_err(), Failure::Io);
     assert!(!path.exists());
+}
+
+fn read_region(bytes: Vec<u8>, area: Rect) -> Selection {
+    let dir = Temp::new();
+    let path = dir.path("sample");
+    fs::write(&path, &bytes).unwrap();
+    let s = open(&path, Limits::default())
+        .unwrap()
+        .select(0, area, &|_| false)
+        .unwrap();
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    s
+}
+
+#[test]
+fn spreadsheet_text_decodes_once_per_fragment() {
+    let plain = "<t>左_x000D_右_x005F_x0041_</t>";
+    let rich = "<r><rPr><strike/></rPr><t>左_x005F_x000D_右</t></r><r><t>_x0041_</t></r>";
+    let strings = format!("<si>{plain}</si><si>{rich}</si>");
+    let sheet = format!(
+        r#"<sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="inlineStr"><is>{plain}</is></c><c t="inlineStr"><is>{rich}</is></c></row></sheetData>"#
+    );
+    let s = read_region(
+        with_strings(&sheet, &strings),
+        Rect::new(1, 1, 1, 4).unwrap(),
+    );
+    for col in 1..=4 {
+        let c = s.cell(p(1, col)).unwrap();
+        let expected = if col % 2 == 1 {
+            "左\r右_x0041_"
+        } else {
+            assert_eq!(c.fragments[0].style.strike, Some(true));
+            "左_x000D_右A"
+        };
+        assert_eq!(c.value, Stored::Text(expected.into()));
+        assert_eq!(
+            c.fragments
+                .iter()
+                .map(|f| f.text.as_str())
+                .collect::<String>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn sparse_blanks_inherit_column_then_row_defaults() {
+    let s = read_region(
+        xlsx(
+            r#"<cols><col min="2" max="2" style="1"/></cols><sheetData>
+ <row r="1"><c r="B1"/></row>
+ <row r="3" s="1" customFormat="1"><c r="A3" s="0"/></row>
+ <row r="4" s="0" customFormat="1"/></sheetData>"#,
+        ),
+        Rect::new(1, 1, 4, 3).unwrap(),
+    );
+    for pos in [p(1, 2), p(2, 2), p(3, 2), p(3, 3)] {
+        let c = s.cell(pos).unwrap();
+        assert_eq!(c.style.background, Color::Rgb(0x808080), "{pos:?}");
+        assert_eq!(c.value, Stored::Blank);
+    }
+    for pos in [p(2, 1), p(3, 1), p(4, 2)] {
+        assert_eq!(s.cell(pos).unwrap().style.background, Color::None);
+    }
+}
+
+#[test]
+fn ods_styles_are_scoped_to_their_family() {
+    let cell = r##"<s:style s:name="base" s:family="table-cell"><s:table-cell-properties f:background-color="#888888"/></s:style><s:style s:name="same" s:family="table-cell" s:parent-style-name="base"/>"##;
+    let text = r##"<s:style s:family="text" s:name="same"><s:text-properties s:text-line-through-style="solid" f:color="#888888"/></s:style><s:style s:family="paragraph" s:name="same"><s:text-properties f:color="#FF0000"/></s:style>"##;
+    for styles in [format!("{cell}{text}"), format!("{text}{cell}")] {
+        let s = read_region(
+            ods_styles(
+                r#"<t:table-row><t:table-cell t:style-name="same"><v:p v:style-name="same">[<v:span v:style-name="same">4:</v:span>2]</v:p></t:table-cell></t:table-row>"#,
+                &styles,
+            ),
+            Rect::new(1, 1, 1, 1).unwrap(),
+        );
+        let c = s.cell(p(1, 1)).unwrap();
+        assert_eq!(c.style.background, Color::Rgb(0x888888));
+        assert_eq!(c.style.strike, None);
+        assert_eq!(c.fragments[0].style.foreground, Color::Rgb(0xff0000));
+        assert_eq!(c.fragments[1].style.foreground, Color::Rgb(0x888888));
+        assert_eq!(c.fragments[1].style.strike, Some(true));
+        assert_eq!(c.fragments[2].style.strike, None);
+    }
+}
+
+#[test]
+fn ods_group_visibility_keeps_positions() {
+    let data = ods(
+        r#"<t:table-column-group t:display="false"><t:table-column/></t:table-column-group><t:table-column/>
+ <t:table-row/><t:table-row-group t:display="false"><t:table-row-group t:display="true"><t:table-row t:number-rows-repeated="2"><t:table-cell><v:p>_x000D_</v:p></t:table-cell></t:table-row></t:table-row-group></t:table-row-group>
+ <t:table-row/><t:table-row t:visibility="filter"/>"#,
+    );
+    let s = read_region(data, Rect::new(1, 1, 5, 2).unwrap());
+    assert_eq!(s.hidden_columns, [1].into());
+    assert_eq!(s.hidden_rows, [2, 3, 5].into());
+    assert_eq!(
+        s.cell(p(3, 1)).unwrap().value,
+        Stored::Text("_x000D_".into())
+    );
 }
