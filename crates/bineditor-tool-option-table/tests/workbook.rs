@@ -345,7 +345,8 @@ fn late_changes_never_publish_a_selection() {
     changed[12] ^= 1;
     let once = std::cell::Cell::new(false);
     let r = b.select(0, Rect::new(2, 1, 3, 9).unwrap(), &|s| {
-        if s == Stage::Verify && !once.replace(true) {
+        // Change the source between reads. Windows denies writes while Core verifies it.
+        if s == Stage::Cells && !once.replace(true) {
             fs::write(&path, &changed).unwrap()
         }
         false
