@@ -82,6 +82,7 @@ fn language_menu_round_trip_and_escape() {
             choose_language(&mut h, label);
             assert_eq!(h.app.preference, Preference::Fixed(lang));
             assert_eq!(h.app.ws.lang, lang);
+            assert_eq!(h.app.error_language.get(), lang);
             let out = h.frame(vec![]);
             assert_eq!(find_text(&out, "New BIN").is_some(), lang == Lang::En);
             assert_eq!(find_text(&out, "新增 BIN").is_some(), lang == Lang::Zh);

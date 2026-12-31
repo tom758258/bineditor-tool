@@ -5,7 +5,9 @@
 <a id="quick-start"></a>
 ## Quick start
 
-Extract the Windows portable ZIP and open BinEditor Tool.exe inside its folder. Keep the license files. About, licenses and contextual Help keep the covered view visible without accepting background input.
+On Windows 10 or 11 x64, extract the entire ZIP and double-click BinEditor Tool.exe in its folder. Keep the license files. If an error dialog appears, follow its advice to check the extracted files, desktop or display driver.
+
+About, licenses and contextual Help keep the covered view visible without accepting background input.
 
 On Linux, verify checksums.txt, allow execution and open the downloaded AppImage. A graphical desktop is required. Without FUSE, use APPIMAGE_EXTRACT_AND_RUN=1 for temporary extraction.
 

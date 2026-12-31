@@ -5,7 +5,9 @@
 <a id="quick-start"></a>
 ## 快速入門
 
-將 Windows ZIP 檔展開後開啟資料夾內的 BinEditor Tool.exe，保留授權檔。關於、授權及情境說明開啟時，背景只供查看，不接受輸入。
+在 Windows 10／11 x64 上完整解壓縮 ZIP，雙擊資料夾內的 BinEditor Tool.exe，保留授權檔。若出現錯誤提示，請依提示檢查解壓縮內容、桌面或顯示驅動程式。
+
+關於、授權及情境說明開啟時，背景只供查看，不接受輸入。
 
 Linux 請核對 checksums.txt，允許執行下載的 AppImage 後開啟。需要圖形桌面，缺少 FUSE 時可使用 APPIMAGE_EXTRACT_AND_RUN=1 暫時解壓執行。
 
