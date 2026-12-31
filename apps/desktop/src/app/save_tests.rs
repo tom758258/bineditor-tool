@@ -1096,3 +1096,71 @@ fn save_frames_edit_after_preview_invalidates_destination_and_options() {
         assert!(!h.temp.0.join(name).exists());
     }
 }
+
+fn retry_missing_save_folder(action: &str) {
+    let mut h = EditUi::new();
+    h.open("one.bin", &[1, 2], false);
+    assert!(h.app.ws.overwrite(0, 3, 0));
+    save_copy(&mut h);
+    let dir = h.temp.0.join("drop");
+    std::fs::create_dir(&dir).unwrap();
+    h.app.export.choose(dir.clone());
+    h.app.export.filename("custom.bin");
+    std::fs::remove_dir(&dir).unwrap();
+    h.click(action);
+    settle_save(&mut h);
+    assert!(h.app.ws.failure.is_some() && h.tab().modified());
+    assert_eq!(std::fs::read(h.temp.0.join("one.bin")).unwrap(), [1, 2]);
+    assert!(!dir.exists());
+    assert_eq!(h.app.export.destination(), Some(dir.join("custom.bin")));
+    assert!(h.app.ws.output.saves.ready.is_none());
+    h.app.export.choose(h.temp.0.clone());
+    let file = h.temp.0.join("custom.bin");
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    assert!(!file.exists() && !h.app.ws.busy());
+    h.click("Save");
+    settle_save(&mut h);
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(file).unwrap(), [3, 2]);
+    assert_eq!(std::fs::read(h.temp.0.join("one.bin")).unwrap(), [1, 2]);
+}
+#[test]
+fn missing_folder_preview_keeps_draft() {
+    retry_missing_save_folder("Preview");
+}
+#[test]
+fn missing_folder_save_keeps_draft() {
+    retry_missing_save_folder("Save");
+}
+
+#[test]
+fn missing_folder_stops_close_without_losing_unnamed_draft() {
+    let mut h = EditUi::new();
+    h.app
+        .ws
+        .new_bin(2, vec![7, 2], AddressUnit::Byte, &h.ctx)
+        .unwrap();
+    settle_save(&mut h);
+    h.app.ws.request_close(Close::All);
+    wait_reload_button(&mut h, "Save file");
+    h.click("Save file");
+    wait_reload_button(&mut h, "Preview");
+    let dir = h.temp.0.join("missing");
+    h.app.export.choose(dir.clone());
+    h.app.export.filename("custom.bin");
+    h.click("Save");
+    settle_save(&mut h);
+    assert!(h.app.ws.failure.is_some());
+    assert!(!h.app.ws.closing() && h.app.ws.discard_prompt.is_none());
+    assert_eq!(h.app.export.destination(), Some(dir.join("custom.bin")));
+    assert!(h.tab().modified());
+    h.app.export.choose(h.temp.0.clone());
+    h.frame(vec![]);
+    h.click("Save");
+    settle_save(&mut h);
+    settle_save(&mut h);
+    assert_eq!(std::fs::read(h.temp.0.join("custom.bin")).unwrap(), [7, 2]);
+    assert!(!h.tab().modified() && !h.app.ws.closing());
+}

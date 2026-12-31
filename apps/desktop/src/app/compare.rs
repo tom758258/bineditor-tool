@@ -329,6 +329,19 @@ impl App {
             |path| recent::distinct(path, self.ws.tabs.iter().filter_map(|t| t.path.as_deref())),
         )
     }
+    fn other_for_pair(&self, first: Option<DocumentId>) -> Option<DocumentId> {
+        let [a, b] = self.ws.tabs.as_slice() else {
+            return None;
+        };
+        if a.invalid || b.invalid {
+            return None;
+        }
+        match first? {
+            id if id == a.id => Some(b.id),
+            id if id == b.id => Some(a.id),
+            _ => None,
+        }
+    }
     pub(super) fn open_pair(&mut self, preselected: Option<DocumentId>) {
         let old = self
             .ws
@@ -341,8 +354,8 @@ impl App {
                 .or(self
                     .ws
                     .active
-                    .filter(|id| self.ws.tabs.iter().any(|t| t.id == *id)))
-                .or_else(|| self.ws.tabs.first().map(|t| t.id));
+                    .filter(|id| self.ws.tabs.iter().any(|t| t.id == *id && !t.invalid)))
+                .or_else(|| self.ws.tabs.iter().find(|t| !t.invalid).map(|t| t.id));
             let clicks = self.comparison_ui.clicks.map(|entry| {
                 entry.and_then(|(id, core)| {
                     self.ws
@@ -363,12 +376,7 @@ impl App {
             {
                 (a, clicks.into_iter().find(|id| *id != a).flatten())
             } else {
-                let b = if self.ws.tabs.len() == 2 {
-                    self.ws.tabs.iter().find(|t| Some(t.id) != a).map(|t| t.id)
-                } else {
-                    None
-                };
-                (a, b)
+                (a, self.other_for_pair(a))
             };
             ([a, b], ["0".into(), "0".into()])
         };
@@ -416,15 +424,15 @@ impl App {
             }
         }
         if d.ids[0].is_none() {
-            d.ids[0] = self.ws.tabs.first().map(|t| t.id)
-        }
-        if self.ws.tabs.len() == 2 && d.ids[1].is_none() {
-            d.ids[1] = self
+            d.ids[0] = self
                 .ws
                 .tabs
                 .iter()
-                .find(|t| Some(t.id) != d.ids[0])
-                .map(|t| t.id);
+                .find(|t| !t.invalid && Some(t.id) != d.ids[1])
+                .map(|t| t.id)
+        }
+        if d.ids[1].is_none() {
+            d.ids[1] = self.other_for_pair(d.ids[0]);
         }
         if original_ids != d.ids {
             d.edit_epoch = d.edit_epoch.wrapping_add(1);

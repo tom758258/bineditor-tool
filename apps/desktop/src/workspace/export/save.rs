@@ -35,6 +35,7 @@ pub(super) struct Saved {
 #[derive(Default)]
 pub(crate) struct Saves {
     pub ready: Option<Prepared>,
+    pub failed_draft: Option<u64>,
     pub batch: Batch,
     pub follow: Option<(Save, Route)>,
     route: Option<Route>,

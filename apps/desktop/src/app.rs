@@ -6997,6 +6997,37 @@ mod tests {
     include!("app/language_tests.rs");
     include!("app/settings_tests.rs");
     #[test]
+    fn comparison_defaults_exclude_invalid_second_document() {
+        let mut h = EditUi::new();
+        let a = h.open("first.bin", &[1], true);
+        let b = h.open("second.bin", &[2], false);
+        h.click("first.bin");
+        h.click("second.bin");
+        h.app
+            .ws
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == a)
+            .unwrap()
+            .invalid = true;
+        h.key(Key::M, EditUi::ctrl(), None);
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app.open_pair(Some(b));
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), None]);
+        h.app
+            .ws
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == a)
+            .unwrap()
+            .invalid = false;
+        h.frame(vec![]);
+        assert_eq!(h.app.comparison_ui.chosen(), [Some(b), Some(a)]);
+    }
+    #[test]
     fn comparison_defaults_follow_distinct_tab_clicks() {
         let mut h = EditUi::new();
         let a = h.open("first.bin", &[1], false);

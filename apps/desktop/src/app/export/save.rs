@@ -112,10 +112,22 @@ impl App {
         let copy = mode == Mode::Copy;
         let busy = copy && self.ws.planning_copy(k);
         if copy && k.draft.is_some() && !busy && ready.is_none() {
-            // The job failed, was withdrawn or found recovery files.
-            self.export.save = None;
-            self.export.draft = None;
-            return false;
+            if let Some(generation) = self.ws.output.saves.failed_draft.take()
+                && k.draft.is_some_and(|(id, _)| id == generation)
+                && let Some(d) = &mut self.export.draft
+                && d.serial == generation
+                && self.ws.valid_save(k)
+            {
+                // Keep the fields, never the previous request or its authority.
+                k.draft = None;
+                d.serial = operation_id();
+                self.export.collapsed = false;
+                self.export.save = Some((k, mode, serial));
+            } else {
+                self.export.save = None;
+                self.export.draft = None;
+                return false;
+            }
         }
         let tab = self.ws.tabs.iter().find(|t| k.matches(t));
         if !self.ws.valid_save(k)

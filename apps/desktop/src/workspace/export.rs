@@ -775,7 +775,24 @@ impl Workspace {
                     "Worker failed. Outcome unknown, writes disabled"
                 ))
             }
-            Ok(Err(e)) => self.unseen_transfer_failure(problem(&w.path, &e)),
+            Ok(Err(e)) => {
+                // Only a failed planning attempt can return an editable draft.
+                if w.preview
+                    && !cancelled
+                    && matches!(
+                        e,
+                        disk::Problem::Io(_)
+                            | disk::Problem::Unsafe
+                            | disk::Problem::Plan(out::Problem::Core(_))
+                    )
+                    && let Some(k) = w.save
+                    && let Some((generation, _)) = k.draft
+                    && self.valid_save(k)
+                {
+                    self.output.saves.failed_draft = Some(generation);
+                }
+                self.unseen_transfer_failure(problem(&w.path, &e))
+            }
             Ok(Ok(Done::Error(e, _))) => self.unseen_transfer_failure(e),
             Ok(Ok(Done::Preview(s, p))) => {
                 if !cancelled && self.current_export(s.key) {
