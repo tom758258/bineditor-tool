@@ -1,0 +1,313 @@
+use super::{Temp, ods, p, xlsx};
+use bineditor_tool_core::safe_output::{Reservations, Session};
+use bineditor_tool_option_table::{
+    extract::*,
+    storage::{Binding, Destination, Status as Saved},
+    workbook::{Limits, Workbook},
+    *,
+};
+use std::fs;
+
+fn space() -> Space {
+    Space {
+        id: "stage".into(),
+        unit: "byte".into(),
+        valid_bits: 8,
+    }
+}
+fn row(values: &str) -> String {
+    let mut out = String::from("<row>");
+    for s in values.split('|') {
+        out.push_str(&format!(r#"<c t="str"><v>{s}</v></c>"#));
+    }
+    out + "</row>"
+}
+fn x(rows: &str, merges: &str) -> Vec<u8> {
+    let mut body = format!("<sheetData>{rows}</sheetData><mergeCells>");
+    for range in merges.split_whitespace() {
+        body.push_str(&format!(r#"<mergeCell ref="{range}"/>"#))
+    }
+    xlsx(&(body + "</mergeCells>"))
+}
+fn output(b: &Workbook, req: &Request) -> Table {
+    preview(b, req, &|_| false)
+        .unwrap()
+        .finish(b, req, |_| true, &|_| false)
+        .unwrap()
+}
+fn input(b: &Workbook) -> Input {
+    let found = suggest(b, &|_| false).unwrap();
+    let [s] = &found[..] else { panic!("{found:?}") };
+    let inspect = inspect(b, s.area, &|_| false).unwrap();
+    Input::new(s.area, inspect.suggested, space())
+}
+
+#[test]
+fn covered_pair_is_one_decision_and_survives_independent_reopen() {
+    let tmp = Temp::new();
+    let src = tmp.path("測 試.xlsx");
+    let header = row("Address|Bit|Name|Value|Option|Code");
+    let arc = row("0x8C3D|4|ARC_ROUTE|1|North arc|private-marker");
+    let other = r#"<row><c r="D3"><v>0</v></c><c t="str"><v>South arc</v></c></row>"#;
+    let data = x(&(header + &arc + other), "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3");
+    fs::write(&src, &data).unwrap();
+    let mut protected = Reservations::default();
+    let book = Workbook::open(&src, Limits::default(), &mut protected, &|_| false).unwrap();
+    let req = Request::new("Lights", vec![input(&book)]);
+    let mut session = Session::default();
+    for (n, decision) in [None, Some(Decision::Adopt), Some(Decision::SourceOnly)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut draft = preview(&book, &req, &|_| false).unwrap();
+        assert_eq!(draft.summary().pending, 1);
+        let review = &draft.table().reviews[0];
+        assert_eq!(review.evidence.len(), 2);
+        let id = review.id.clone();
+        if let Some(d) = decision {
+            draft.resolve(&id, d, &|_| false).unwrap()
+        }
+        let mut t = draft.finish(&book, &req, |_| true, &|_| false).unwrap();
+        t.features[0].options[0].name = "北側弧線".into();
+        let doc = Document::Table(Box::new(t));
+        let path = tmp.path(&format!("copy{n}"));
+        let mut binding = Binding::new(Kind::OptionTable);
+        let result = binding
+            .prepare(&doc, 1, Destination::New(&path), &protected, |_| false)
+            .unwrap()
+            .run(&mut session, &mut ())
+            .unwrap();
+        assert!(matches!(result.status, Saved::Saved));
+        assert!(!binding.modified(1));
+        assert!(!fs::read_to_string(path).unwrap().contains("private-marker"));
+    }
+    assert_eq!(fs::read(&src).unwrap(), data);
+    drop(book);
+    fs::rename(&src, tmp.path("moved")).unwrap();
+    for (n, (options, pending)) in [(1, 1), (2, 0), (1, 0)].into_iter().enumerate() {
+        let (Document::Table(t), _) = Binding::open(
+            &tmp.path(&format!("copy{n}")),
+            Kind::OptionTable,
+            1,
+            &|| false,
+        )
+        .unwrap() else {
+            unreachable!()
+        };
+        let f = &t.features[0];
+        assert_eq!(f.options.len(), options);
+        assert_eq!(
+            t.reviews
+                .iter()
+                .filter(|r| r.status == Status::Pending)
+                .count(),
+            pending
+        );
+        assert_eq!(f.options[0].name, "北側弧線");
+        assert!(t.baselines.iter().any(
+            |x| x.target == f.options[0].id && x.value == SourceValue::Text("North arc".into())
+        ));
+        assert!(
+            t.evidence
+                .iter()
+                .any(|x| x.cell == "E3" && x.display == "South arc")
+        );
+        if n == 1 {
+            assert_eq!(f.options[1].name, "South arc");
+            assert!(
+                t.baselines
+                    .iter()
+                    .any(|x| x.target == f.options[1].id && x.column == Column::Rule)
+            );
+        }
+        if n == 2 {
+            assert!(t.reviews[0].candidate.is_none())
+        }
+    }
+}
+#[test]
+fn moved_columns_require_review_and_patterns_require_adoption() {
+    let tmp = Temp::new();
+    let mut res = Reservations::default();
+    let mut books = vec![];
+    for (i, code) in ["Code|", ""].into_iter().enumerate() {
+        let head = row(&format!(
+            "Address|Bit|Name|{code}Value|Option|Description|Notes"
+        ));
+        let coral = row(&format!(
+            "0x8CE7|[5:3]|VENUE|{}000|Coral|West|Deck A",
+            if i == 0 { "0019|" } else { "" }
+        ));
+        let mut xml = head + &coral;
+        let col = if i == 0 { "E" } else { "D" };
+        for (n, values) in [
+            "001|Amber|East|Deck B",
+            "01x|Lilac|Sky|Deck C",
+            "1xx|Jade|Sea|Deck D",
+        ]
+        .iter()
+        .enumerate()
+        {
+            xml.push_str(&row(values).replacen("<c ", &format!(r#"<c r="{col}{}" "#, n + 3), 1));
+        }
+        let path = tmp.path(&i.to_string());
+        fs::write(&path, x(&xml, "A2:A5 B2:B5 C2:C5")).unwrap();
+        books.push(Workbook::open(&path, Limits::default(), &mut res, &|_| false).unwrap());
+    }
+    let mut old = input(&books[0]);
+    for c in &mut old.columns {
+        if let Role::Custom(k) = &mut c.role {
+            k.selected = true;
+            if k.title == "Code" {
+                k.level = Level::Feature
+            }
+        }
+    }
+    let template = old.template("Original").unwrap();
+    let first = output(&books[0], &Request::new("Arc", vec![old]));
+    assert_eq!(first.features[0].extra.values().next().unwrap(), "0019");
+    let b = &books[1];
+    let mut new = input(b);
+    let info = inspect(b, new.area, &|_| false).unwrap();
+    assert!(info.review(&template, &[3], |_| false, &|_| false).is_err());
+    new.columns = info.review(&template, &[3], |_| true, &|_| false).unwrap();
+    assert_eq!(template.columns[4].offset, 4);
+    assert_eq!(new.columns[3].offset, 3);
+    let req = Request::new("Arc", vec![new]);
+    let mut view = preview(b, &req, &|_| false).unwrap();
+    let f = &view.table().features[0];
+    assert_eq!(f.options.len(), 2);
+    assert_eq!(f.options[1].extra.values().next().unwrap(), "Deck B");
+    assert_eq!(view.summary().pending, 2);
+    let id = view.table().reviews[0].id.clone();
+    assert!(view.conflicts(&id, &|_| false).unwrap().is_empty());
+    view.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let adopted = view.finish(b, &req, |_| true, &|_| false).unwrap();
+    assert_eq!(adopted.features[0].options[2].rule.bits, "01x");
+    assert_eq!(adopted.reviews.len(), 1);
+}
+#[test]
+fn struck_bits_hold_dependent_rules_and_cached_address_needs_a_base() {
+    let dir = Temp::new();
+    let path = dir.path("修訂.ods");
+    let header = ["Address", "Bit", "Name", "Value", "Option"]
+        .map(|s| format!(r#"<t:table-cell o:value-type="string"><v:p>{s}</v:p></t:table-cell>"#))
+        .join("");
+    let bytes = ods(&format!(
+        r#"<t:table-row>{header}</t:table-row>
+    <t:table-row><t:table-cell t:number-rows-spanned="2" t:formula="of:=88" o:value-type="float" o:value="88"><v:p>$ 88</v:p></t:table-cell>
+    <t:table-cell t:number-rows-spanned="2" o:value-type="string"><v:p>[<v:span v:style-name="cut">4:</v:span>2]</v:p></t:table-cell>
+    <t:table-cell t:number-rows-spanned="2" o:value-type="string"><v:p>Echo</v:p></t:table-cell>
+    <t:table-cell o:value-type="string"><v:p>0</v:p></t:table-cell><t:table-cell o:value-type="string"><v:p>Low</v:p></t:table-cell></t:table-row>
+    <t:table-row><t:covered-table-cell t:number-columns-repeated="3"/><t:table-cell o:value-type="string"><v:p>1</v:p></t:table-cell><t:table-cell o:value-type="string"><v:p>High</v:p></t:table-cell></t:table-row>"#
+    ));
+    fs::write(&path, &bytes).unwrap();
+    let b = super::open(&path, Limits::default()).unwrap();
+    let mut req = Request::new("Sky", vec![input(&b)]);
+    let view = preview(&b, &req, &|_| false).unwrap();
+    assert_eq!(view.formulas().len(), 1);
+    assert_eq!(
+        view.summary(),
+        Summary {
+            pending: 3,
+            affected_features: 1,
+            incomplete_mappings: 1
+        }
+    );
+    let t = view.finish(&b, &req, |_| true, &|_| false).unwrap();
+    assert_eq!(t.features[0].width, None);
+    assert!(t.features[0].options.is_empty());
+    assert!(
+        t.evidence
+            .iter()
+            .any(|e| e.runs.iter().any(|r| r.strike && r.text == "4:"))
+    );
+    req.inputs[0].corrections.insert(p(2, 2), "[2]".into());
+    for (radix, source, want) in [
+        (Radix::Auto, Source::Display, None),
+        (Radix::Hex, Source::Display, Some("0x88")),
+        (Radix::Decimal, Source::Stored, Some("0x58")),
+    ] {
+        req.inputs[0].columns[0].radix = radix;
+        req.inputs[0].columns[0].source = source;
+        let t = output(&b, &req);
+        assert_eq!(t.features[0].segments[0].address.as_deref(), want);
+        assert_eq!(t.features[0].options.len(), 2);
+        assert_eq!(t.baselines.is_empty(), want.is_none());
+    }
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn unselected_text_cannot_cross_a_merge_or_a_batch() {
+    let tmp = Temp::new();
+    let src = tmp.path("extra.xlsx");
+    let head = row("Address|Bit|Name|Value|Option|Code|Description");
+    let data = x(
+        &(head + &row("0x51|0|Wind|1|Blue|never-export") + &row("0x52|0|Sky|1|Grey|0019")),
+        "F2:G2",
+    );
+    fs::write(&src, data).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut a = input(&book);
+    let mut b = a.clone();
+    a.area.range.last.row = 2;
+    b.area.range.first.row = 3;
+    let Role::Custom(code) = &mut b.columns[5].role else {
+        unreachable!()
+    };
+    code.selected = true;
+    let t = output(&book, &Request::new("Views", vec![a, b]));
+    assert!(t.batches[0].selected_fields.is_empty());
+    assert_eq!(t.batches[1].selected_fields.len(), 1);
+    assert!(t.features[0].options[0].description.is_empty());
+    assert_eq!(
+        t.features[1].options[0].extra.values().next().unwrap(),
+        "0019"
+    );
+    assert!(!serde_json::to_string(&t).unwrap().contains("never-export"));
+}
+
+#[test]
+fn delivery_checks_the_request_and_source_after_confirmation() {
+    let tmp = Temp::new();
+    let src = tmp.path("review.xlsx");
+    let make = |label: &str| {
+        x(
+            &(row("Address|Bit|Name|Value|Option") + &row(&format!("0x10|3|Sky|1|{label}"))),
+            "",
+        )
+    };
+    fs::write(&src, make("North")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut req = Request::new("Sky", vec![input(&book)]);
+    let get = |r: &Request| preview(&book, r, &|_| false).unwrap();
+    let old = get(&req);
+    req.revision += 1;
+    assert!(matches!(
+        old.finish(&book, &req, |_| panic!(), &|_| false),
+        Err(extract::Failure::Stale)
+    ));
+    for step in [Step::Columns, Step::Group, Step::Rules, Step::Validate] {
+        assert!(matches!(
+            preview(&book, &req, &|s| s == step),
+            Err(extract::Failure::Cancelled)
+        ));
+    }
+    assert!(matches!(
+        get(&req).finish(&book, &req, |_| true, &|s| s == Step::Deliver),
+        Err(extract::Failure::Cancelled)
+    ));
+    let changed = make("South");
+    let result = get(&req).finish(
+        &book,
+        &req,
+        |_| {
+            fs::write(&src, &changed).unwrap();
+            true
+        },
+        &|_| false,
+    );
+    assert!(matches!(result, Err(extract::Failure::Stale)));
+    assert_eq!(fs::read(&src).unwrap(), changed);
+}

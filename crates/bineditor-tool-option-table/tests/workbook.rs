@@ -562,3 +562,6 @@ fn ods_group_visibility_keeps_positions() {
         Stored::Text("_x000D_".into())
     );
 }
+
+#[path = "workbook/extraction.rs"]
+mod extraction;

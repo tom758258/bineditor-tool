@@ -177,7 +177,7 @@ Standard mode is the default. Add an empty `local-config.flag` next to the EXE a
 | Component | Responsibility |
 | --- | --- |
 | [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits, history and read-only comparison; no GUI dependencies. |
-| [Option Table](crates/bineditor-tool-option-table) | Reads XLSX and ODS ranges locally and validates, saves and recovers table and parse template JSON using Core file transactions. No Desktop integration. |
+| [Option Table](crates/bineditor-tool-option-table) | Suggests XLSX and ODS ranges, checks column mappings and extracts reviewable definitions. Validates, saves and recovers table and parse template JSON through Core. No Desktop integration. |
 | [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
 
 All three packages use one Cargo workspace, version and root lockfile.
