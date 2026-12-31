@@ -143,7 +143,7 @@ impl Rule {
             "options.rule",
         )
     }
-    fn intersects(&self, other: &Rule) -> bool {
+    pub(crate) fn intersects(&self, other: &Rule) -> bool {
         self.bits
             .bytes()
             .zip(other.bits.bytes())
