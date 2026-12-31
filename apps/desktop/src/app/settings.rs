@@ -119,6 +119,10 @@ impl App {
                                     0 => {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("語言", "Language"));
+                                            details::hint(ui, lang.text(
+                                                "系統語言為中文時使用繁體中文，其他使用英文。",
+                                                "System uses Traditional Chinese for Chinese locales and English otherwise.",
+                                            ));
                                             for (choice, label) in [
                                                 (
                                                     Preference::System,
@@ -138,6 +142,10 @@ impl App {
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("介面字級", "Interface font size"));
+                                            details::hint(ui, lang.text(
+                                                "調整選單和對話框，資料和手冊另設。",
+                                                "Changes menus and dialogs. Data and manual sizes are separate.",
+                                            ));
                                             for n in [12, 14, 16, 18] {
                                                 radio_value(ui,
                                                     &mut draft.interface_size,
@@ -148,6 +156,10 @@ impl App {
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("手冊字級", "Manual font size"));
+                                            details::hint(ui, lang.text(
+                                                "只調整手冊與情境說明。",
+                                                "Applies only to the manual and contextual help.",
+                                            ));
                                             for n in [14, 16, 18, 20] {
                                                 radio_value(ui, &mut draft.manual_size, n, n.to_string());
                                             }
@@ -156,6 +168,10 @@ impl App {
                                     1 => {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("資料字級", "Data font size"));
+                                            details::hint(ui, lang.text(
+                                                "只調整資料格的文字。",
+                                                "Changes grid text independently of the interface.",
+                                            ));
                                             for n in [12, 14, 16, 18, 20] {
                                                 radio_value(ui,
                                                     &mut draft.data_size,
@@ -179,6 +195,10 @@ impl App {
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("格線間隔", "Grid interval"));
+                                            details::hint(ui, lang.text(
+                                                "每位址 4 Bytes 時可每 4 Bytes 或每 Byte 分隔。",
+                                                "With 4 bytes per address, separate every 4 bytes or each byte.",
+                                            ));
                                             radio_value(ui,
                                                 &mut draft.grid.grid_per_byte,
                                                 false,
@@ -195,6 +215,10 @@ impl App {
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("每列位元組數", "Bytes per row"));
+                                            details::hint(ui, lang.text(
+                                                "只改變顯示排列，不修改資料。",
+                                                "Changes the layout without editing bytes.",
+                                            ));
                                             radio_value(ui,
                                                 &mut draft.grid.row_bytes,
                                                 16,
@@ -217,10 +241,16 @@ impl App {
                                         .into_iter()
                                         .zip(grid_labels(lang))
                                         {
-                                            ui.add(check_box(value, label));
+                                            if label==grid_labels(lang)[5] {
+                                                details::option(ui,value,label,lang.text("欄標顯示位址欄，位元組欄號標示組內的每個 Byte。","Headers show address columns. Byte numbers identify individual bytes within a group."));
+                                            }else{ui.add(check_box(value, label));}
                                         }
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("預設位址單位", "Default address unit"));
+                                            details::hint(ui, lang.text(
+                                                "用於新開文件，不改變已開文件的位址單位。",
+                                                "Applies to newly opened documents. Open tabs keep their units.",
+                                            ));
                                             for (u, label) in unit_options(lang) {
                                                 radio_value(ui, &mut draft.unit, u, label);
                                             }
@@ -240,20 +270,25 @@ impl App {
                                                 lang.text("上下排列", "Stacked"),
                                             );
                                         });
-                                        ui.add(check_box(
-                                            &mut draft.list,
-                                            lang.text("差異清單", "Difference list"),
-                                        ));
+                                        details::option(ui,&mut draft.list,lang.text("差異清單", "Difference list"),lang.text("比較時預設顯示清單，小視窗會依可用空間調整位置。","Show the list when comparing. Its placement adapts to available space."));
                                     }
                                     _ => {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("新檔初始填值", "Initial fill for new files"));
+                                            details::hint(ui, lang.text(
+                                                "20 是 ASCII 空白字元。",
+                                                "20 is the ASCII space character.",
+                                            ));
                                             ui.add(egui::TextEdit::singleline(&mut draft.new_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
                                         ui.label(lang.text("新增 BIN 的起始值（20 為空白字元）", "Initial value for new BIN files (20 is a space)."));
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("空缺填值", "Gap fill"));
+                                            details::hint(ui, lang.text(
+                                                "空缺沒有資料。填入 FF 會產生實際位元組。",
+                                                "Gaps have no data. Filling with FF creates real bytes.",
+                                            ));
                                             ui.add(egui::TextEdit::singleline(&mut draft.gap_fill).desired_width(60.));
                                             ui.label("00–FF");
                                         });
@@ -311,6 +346,7 @@ details::option(ui,&mut draft.record_recent,lang.text("記錄最近開啟的檔�
                         "Applied for this session only, not saved",
                     ));
                 }
+                ui.label(lang.text("還原只變更草稿，按套用或確定後才保存。","Reset changes the draft. Use Apply or OK to save."));
                 let valid_draft = draft.valid();
                 let mut reset_all = false;
                 let mut reset_buttons = |ui: &mut egui::Ui| {

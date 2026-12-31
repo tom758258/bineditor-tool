@@ -454,8 +454,13 @@ fn toolbar_document_actions_reject_stale_press_scope() {
     h.typing(Key::B, "b");
     // Both have Undo history and a selection; an action accidentally
     // delivered to B would be effective, not merely disabled.
-    for label in ["Undo", "Find HEX", "Go to", "Repeat write", "Overwrite", "1 Byte"] {
+    for label in ["Undo", "Find HEX", "Go to", "Repeat write", "Insert", "Overwrite", "1 Byte"] {
         h.app.ws.switch(a);
+        if label=="Overwrite" {
+            h.app.ws.switch(b);
+            h.app.ws.toggle_mode();
+            h.app.ws.switch(a);
+        }
         let pos = toolbar_point(&mut h, label);
         toolbar_pointer(&mut h, pos, true);
         h.key(Key::Tab, EditUi::ctrl(), None);
@@ -466,6 +471,10 @@ fn toolbar_document_actions_reject_stale_press_scope() {
         assert!(!h.app.search.open, "{label}");
         assert!(h.app.number.is_none(), "{label}");
         assert!(h.app.pattern_dialog.is_none(), "{label}");
+        if label=="Overwrite" {
+            assert_eq!(h.tab().mode,EditMode::Insert);
+            h.app.ws.toggle_mode();
+        }
         assert_eq!(h.tab().mode, EditMode::Overwrite, "{label}");
         assert_eq!(h.tab().position.unit, AddressUnit::Byte, "{label}");
         assert!(!egui::Popup::is_any_open(&h.ctx), "{label}");
@@ -1456,11 +1465,17 @@ fn sequence_quantity_controls_fit_and_editing_caret_survives_float() {
         for label in ["HEX pattern","Groups","Total Bytes"] {
             assert!(status_readable(&out,label).is_some(),"{width}: {label} must be visible without scrolling");
         }
+        let hint=*find_texts(&out,"?").last().unwrap();
+        status_click(&mut h,hint);
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert_eq!(h.app.pattern_dialog.as_ref().unwrap().ready_preview().unwrap().range.len(),3);
         h.click("Total Bytes");
         let out=h.frame(vec![]);
         let amount=status_readable(&out,"Total Bytes").unwrap();
         let position=status_texts(&out).into_iter().find_map(|(t,r,c)|{
-            (t=="1" && r.top()>amount.y && c.contains_rect(r)).then_some(r.center())
+            (t=="3" && r.left()>amount.x && (r.center().y-amount.y).abs()<12. && c.contains_rect(r)).then_some(r.center())
         }).expect("quantity input must be visible without scrolling");
         status_click(&mut h, position);
         h.key(Key::A, EditUi::ctrl(),None);

@@ -187,7 +187,14 @@ impl App {
                             l.text("總量", "Total"),
                             bytes.len()
                         ));
-                        ui.separator();
+                        details::field(
+                            ui,
+                            l.text("最多 1 MiB", "Maximum 1 MiB"),
+                            l.text(
+                                "依檔案順序輸出，例如 0x37, 0x84。",
+                                "Bytes are listed in file order, for example 0x37, 0x84.",
+                            ),
+                        );
                         ui.monospace(sample(bytes, l));
                     }
                     if preview.is_none() || checking {

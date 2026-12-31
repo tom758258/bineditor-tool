@@ -286,7 +286,7 @@ impl App {
                             changed = field(ui, "name", &mut d.name);
                             let span = t.position.bounds.len();
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(l.text("輸出格式", "Output format"));
+                                ui.label(l.text("輸出格式", "Output format")); details::output_hint(ui,l);
                                 changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
                                 changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
                             });

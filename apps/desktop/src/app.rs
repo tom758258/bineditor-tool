@@ -23,8 +23,8 @@ mod size_dialog;
 mod transfer_dialog;
 use crate::workspace::EditTarget;
 use transfer_dialog::TransferDialog;
-// Keep egui's original widget, ID, focus and label hit area. Only the icon
-// palette changes, and only while the individual option is painted.
+// Keep the option palette local. Both icon types use the same spacing
+// and a single keyboard and pointer target for the icon and label.
 fn option_style(ui: &mut egui::Ui, checked_box: bool, widget: impl egui::Widget) -> egui::Response {
     let old = ui.style().clone();
     let dark = ui.visuals().dark_mode;
@@ -44,6 +44,7 @@ fn option_style(ui: &mut egui::Ui, checked_box: bool, widget: impl egui::Widget)
         (&mut w.hovered, true),
         (&mut w.active, true),
     ] {
+        state.corner_radius = 3.into();
         state.bg_stroke = if active {
             egui::Stroke::new(2., focus)
         } else {
@@ -68,7 +69,55 @@ fn check_box<'a>(value: &'a mut bool, label: impl Into<String>) -> impl egui::Wi
 }
 
 fn radio<'a>(selected: bool, label: impl egui::IntoAtoms<'a> + 'a) -> impl egui::Widget + 'a {
-    move |ui: &mut egui::Ui| option_style(ui, false, egui::RadioButton::new(selected, label))
+    move |ui: &mut egui::Ui| {
+        option_style(ui, false, |ui: &mut egui::Ui| {
+            let icon = egui::IdSalt::new("radio_button_icon");
+            let mut atoms = label.into_atoms();
+            let height = ui.spacing().interact_size.y.max(ui.spacing().icon_width);
+            atoms.push_left(egui::Atom::custom(
+                icon,
+                egui::vec2(ui.spacing().icon_width, height),
+            ));
+            let text = atoms.text().map(String::from).unwrap_or_default();
+            let mut layout = egui::WidgetAtom::new(atoms)
+                .sense(egui::Sense::click())
+                .min_size(egui::Vec2::splat(height))
+                .allocate(ui);
+            layout.response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::RadioButton,
+                    ui.is_enabled(),
+                    selected,
+                    &text,
+                )
+            });
+            let style = *ui.style().interact(&layout.response);
+            layout.fallback_text_color = style.text_color();
+            let painted = layout.paint(ui);
+            if let Some(rect) = painted.rect(icon) {
+                let (inner, outer) = ui.spacing().icon_rectangles(rect);
+                ui.painter().rect(
+                    outer,
+                    3.,
+                    style.bg_fill,
+                    style.bg_stroke,
+                    egui::StrokeKind::Inside,
+                );
+                if selected {
+                    ui.painter().rect_filled(
+                        inner,
+                        1.,
+                        if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(118, 190, 255)
+                        } else {
+                            egui::Color32::from_rgb(24, 101, 200)
+                        },
+                    );
+                }
+            }
+            painted.response
+        })
+    }
 }
 
 fn radio_value<'a, T: PartialEq>(
@@ -77,9 +126,80 @@ fn radio_value<'a, T: PartialEq>(
     choice: T,
     label: impl egui::IntoAtoms<'a> + 'a,
 ) -> egui::Response {
-    option_style(ui, false, |ui: &mut egui::Ui| {
-        ui.radio_value(value, choice, label)
-    })
+    let mut r = ui.add(radio(*value == choice, label));
+    if r.clicked() && *value != choice {
+        *value = choice;
+        r.mark_changed();
+    }
+    r
+}
+
+fn segment(selected: bool, label: &str) -> impl egui::Widget + '_ {
+    move |ui: &mut egui::Ui| mode_segment(ui, selected, label, false)
+}
+
+fn mode_segment(ui: &mut egui::Ui, selected: bool, label: &str, insert: bool) -> egui::Response {
+    let mark = egui::IdSalt::new("selected");
+    let mut atoms = egui::IntoAtoms::into_atoms(egui::RichText::new(label).color(if selected {
+        egui::Color32::WHITE
+    } else {
+        ui.visuals().strong_text_color()
+    }));
+    atoms.push_left(egui::Atom::custom(mark, egui::vec2(11., 11.)));
+    let mut button = egui::Button::new(atoms)
+        .selected(selected)
+        .corner_radius(3)
+        .gap(3.);
+    if selected {
+        button = button.fill(if insert {
+            egui::Color32::from_rgb(178, 75, 0)
+        } else {
+            egui::Color32::from_rgb(24, 101, 200)
+        });
+    }
+    let out = button.atom_ui(ui);
+    if selected && let Some(rect) = out.rect(mark) {
+        let c = rect.center();
+        ui.painter().line(
+            vec![
+                c + egui::vec2(-5., 0.),
+                c + egui::vec2(-1., 4.),
+                c + egui::vec2(5., -4.),
+            ],
+            egui::Stroke::new(2., egui::Color32::WHITE),
+        );
+    }
+    let r = out.response;
+    if r.has_focus() || r.hovered() {
+        ui.painter().rect_stroke(
+            r.rect,
+            3.,
+            egui::Stroke::new(
+                if r.has_focus() { 2. } else { 1. },
+                if selected {
+                    egui::Color32::WHITE
+                } else {
+                    ui.visuals().strong_text_color()
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    r
+}
+
+fn segment_value<T: PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choice: T,
+    label: &str,
+) -> egui::Response {
+    let mut r = ui.add(segment(*value == choice, label));
+    if r.clicked() && *value != choice {
+        *value = choice;
+        r.mark_changed();
+    }
+    r
 }
 
 // Menu shortcuts are presentation only; commands and keyboard routing remain unchanged.
@@ -413,6 +533,7 @@ enum Command {
     Redo,
     New,
     ToggleMode,
+    SetMode(EditMode),
     Sequence,
     Repeat(EditKind),
     Append,
@@ -996,7 +1117,8 @@ impl App {
                 self.new_dialog = Some(dialog);
                 self.grid.reset();
             }
-            Command::ToggleMode => {
+            Command::SetMode(target) if self.ws.active_tab().is_none_or(|t| t.mode == target) => {}
+            Command::SetMode(_) | Command::ToggleMode => {
                 self.ws.toggle_mode();
                 self.focus_grid = true;
                 self.grid.reset();
@@ -2659,6 +2781,11 @@ impl App {
         });
         if self.layout.state.toolbar {
             ui.add_enabled_ui(enabled, |ui| {
+                if !comparing && ui.max_rect().width()<800. {
+                    ui.spacing_mut().item_spacing.x=2.;
+                    ui.spacing_mut().button_padding.x=2.;
+                    ui.spacing_mut().combo_width=70.;
+                }
                 if comparing
                     && ui.ctx().content_rect().height() <= 500.
                     && ui.max_rect().width() < 800.
@@ -2858,45 +2985,36 @@ impl App {
                     }
                     ui.separator();
                     if let Some(t) = self.ws.active_tab() {
-                        let label = if t.mode == EditMode::Insert {
-                            lang.text("插入", "Insert")
+                        if t.permission != Permission::Editable {
+                            ui.strong(lang.text("唯讀","Read-only")).on_hover_text(t.state_label(lang));
                         } else {
-                            lang.text("覆寫", "Overwrite")
-                        };
-                        // Both mode labels occupy the same width, including
-                        // fractional scaling near a toolbar wrap boundary.
-                        let font = egui::TextStyle::Button.resolve(ui.style());
-                        let width = ui.fonts_mut(|f| {
-                            [lang.text("覆寫", "Overwrite"), lang.text("插入", "Insert")]
-                                .iter()
-                                .map(|text| {
-                                    f.layout_no_wrap(
-                                        (*text).into(),
-                                        font.clone(),
-                                        egui::Color32::WHITE,
-                                    )
-                                    .size()
-                                    .x
-                                })
-                                .fold(0.0, f32::max)
-                        }) + 2.0 * ui.spacing().button_padding.x;
-                        let button = menu_button(label)
-                            .wrap_mode(egui::TextWrapMode::Extend)
-                            .min_size(egui::vec2(width, 0.0));
-                        if ui
-                            .push_id((command_scope, "mode"), |ui| {
-                                ui.add_enabled(editable, button)
-                            })
-                            .inner
-                            .on_hover_text("Insert")
-                            .on_disabled_hover_text(self.edit_disabled_hint(false))
-                            .clicked()
-                        {
-                            command = Some(Command::ToggleMode);
+                            ui.push_id((command_scope, "mode"), |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.;
+                                    for (target, label, tip) in [
+                                      (EditMode::Overwrite,lang.text("覆寫","Overwrite"),lang.text("覆寫原有資料，長度不變。","Overwrite without changing length.")),
+                                      (EditMode::Insert,lang.text("插入","Insert"),lang.text("插入後，後續資料向後移動。","Insert and shift following bytes forward."))
+                                    ]{
+                                        let r = ui.add_enabled(editable, |ui: &mut egui::Ui| {
+                                            mode_segment(ui, t.mode == target, label, target == EditMode::Insert)
+                                        });
+                                        if r.on_hover_text(format!("{tip} (Insert)"))
+                                            .on_disabled_hover_text(self.edit_disabled_hint(false))
+                                            .clicked() && t.mode != target
+                                        {
+                                            command = Some(Command::SetMode(target));
+                                        }
+                                    }
+                                });
+                            });
                         }
                     }
                     ui.separator();
                     if let Some(t) = self.ws.active_tab_mut() {
+                        details::hint(ui, lang.text(
+                            "顯示位址 × 每位址位元組數 = 該組起始 Byte 位址。",
+                            "Multiply the display address by the unit size to get the first byte address.",
+                        ));
                         egui::ComboBox::from_id_salt(("address-unit", command_scope))
                             .selected_text(
                                 unit_options(lang)
@@ -3955,6 +4073,7 @@ impl App {
                     return;
                 }
                 ui.horizontal(|ui| {
+                    details::format_hint(ui, lang);
                     for (format, label) in formats(lang) {
                         radio_value(ui, &mut opts.format, format, label);
                     }
@@ -4089,6 +4208,7 @@ impl App {
                     lang.text("來源檔案", "Source file"),
                     &request.path,
                 );
+                details::format_hint(ui, lang);
                 if ui.button(lang.text("BIN", "Binary")).clicked() {
                     result = Some(Some(Format::Binary))
                 }
@@ -4124,8 +4244,12 @@ impl App {
                 }
                 let before = (d.radix, d.mode, d.span);
                 ui.horizontal(|ui| {
-                    radio_value(ui, &mut d.radix, Radix::Hex, "HEX");
-                    radio_value(ui, &mut d.radix, Radix::Dec, "DEC");
+                    segment_value(ui, &mut d.radix, Radix::Hex, "HEX");
+                    segment_value(ui, &mut d.radix, Radix::Dec, "DEC");
+                    details::hint(ui, lang.text(
+                        "顯示位址 2 在每位址 4 Bytes 時從 Byte 8 開始。終點包含在範圍內，長度則計算單位數。",
+                        "With 4 bytes per address, display address 2 starts at byte 8. End includes the last address. Length counts units.",
+                    ));
                 });
                 ui.horizontal(|ui| {
                     radio_value(
@@ -6866,7 +6990,9 @@ mod tests {
                             .is_some_and(|layer| layer.order == egui::Order::Foreground)
                     })
                     .or_else(|| find_text(&out, label))
-            } else if self.app.export.save.is_some() && label == "Save" {
+            } else if (self.app.export.save.is_some() && matches!(label, "Save" | "?"))
+                || (self.app.pattern_dialog.is_some() && matches!(label, "Insert" | "Overwrite"))
+            {
                 find_texts(&out, label).last().copied()
             } else {
                 find_text(&out, label)

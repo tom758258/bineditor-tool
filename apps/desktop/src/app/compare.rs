@@ -518,6 +518,10 @@ impl App {
                     }
                 });
             }
+            details::hint(ui, lang.text(
+                "交換時基址會跟著來源。BIN 基址 1000 讓首 Byte 對齊 Intel HEX 絕對位址 0x1000。",
+                "Bases move with the sources on swap. BIN base 1000 aligns its first byte with Intel HEX address 0x1000.",
+            ));
             if ui.button(lang.text("交換 A / B", "Swap A / B")).clicked() {
                 d.ids.swap(0, 1);
                 d.bases.swap(0, 1);
@@ -1535,7 +1539,7 @@ impl App {
             let current = self.ws.compare_valid().then(|| c.shown_page()).flatten();
             let total = self.ws.compare_valid().then(|| c.result_total()).flatten();
             let list_title = |ui: &mut egui::Ui| {
-                ui.label(l.text("差異區段", "Difference ranges"));
+                details::field(ui,l.text("差異區段", "Difference ranges"),l.text("差異包含值或資料有無不同。F7 與 Shift+F7 跳至下一段或上一段。","Differences include unequal or missing bytes. F7 and Shift+F7 move between ranges."));
                 if let Some(total) = total {
                     let offset = current.map_or(0, |(o, _)| o);
                     ui.label(if total == 0 {
@@ -1926,11 +1930,15 @@ impl App {
                 let valid = !s.stale_scope && hex_pattern_length(&s.text).is_ok();
                 let selector_scope = (scope, s.gesture_revision());
                 ui.push_id(("search-scope", selector_scope), |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        details::hint(ui, l.text(
+                            "在作用側搜尋。BIN 比較位址為來源位址加基址，再按固定選區可更新範圍。",
+                            "Search the active side. BIN comparison addresses include the base. Choose Fixed selection again to refresh it.",
+                        ));
                         if ui
                             .add_enabled(
                                 can_query,
-                                radio(s.fixed.is_none(), l.text("全檔", "All bytes")),
+                                segment(s.fixed.is_none(), l.text("全檔", "All bytes")),
                             )
                             .clicked()
                         {
@@ -1942,8 +1950,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 can_query && target.is_some(),
-                                egui::Button::new(l.text("固定選區", "Fixed selection"))
-                                    .selected(s.fixed.is_some()),
+                                segment(s.fixed.is_some(),l.text("固定選區", "Fixed selection")),
                             )
                             .clicked()
                         {

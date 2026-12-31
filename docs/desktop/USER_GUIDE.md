@@ -17,6 +17,8 @@ Use a disposable sample for your first operation. Edits stay in memory until a c
 2. Select a byte in the HEX grid. Type two hexadecimal digits to edit.
 3. Press Ctrl+Z to undo, or use File → Save As to keep the original file.
 
+A check mark toggles an independent option. A solid square picks one option in a group. In a button row, the check marks the active mode. Hover over, focus or click **?** for a short example. Esc dismisses an open hint.
+
 F1 opens Help for the active context. A foreground operation gets a summary; expand or return without losing valid input.
 
 The Help menu opens the manual, shortcuts or About. The manual is a separate tab and never edits background data. Ctrl+F searches the current language; F3 / Shift+F3 cycles matches. About displays the product version, language preference and environment information.
@@ -136,8 +138,7 @@ underlines or Undo entry.
 
 ### Type one Byte
 
-Each editable tab has its own Overwrite / Insert typing mode. Toggle it with
-Insert or the mode control. Click one HEX cell, then type two 0–9/A–F digits:
+Each editable tab has its own Overwrite / Insert typing mode. Choose the target mode on the toolbar. Clicking the active mode keeps it selected. Insert and the Edit menu toggle modes. Click one HEX cell, then type two 0–9/A–F digits:
 the first is a draft and the second commits one actual Byte. Overwrite
 advances one Byte and stops after the last Byte until you reposition.
 Insertion places the new Byte before the cursor, shifts the original
@@ -184,7 +185,7 @@ With 2 bytes per address, byte `0x45` targets `0x44–0x45`. For `34 12` in Litt
 
 With multiple Bytes selected, typing an initial HEX digit opens the sequence
 entry without changing the data or selection. Enter in the data grid opens
-the sequence entry. Enter complete HEX Bytes (for example `3546f7` or
+the sequence entry. Start with one group. Groups and Total Bytes share DEC/HEX. The other field shows the conversion, or a dash for a partial group. Enter complete HEX Bytes (for example `3546f7` or
 `35 46 F7`, with whitespace/newlines between complete Bytes). A blank,
 half-Byte, invalid character or invalid length is not writable.
 Use the sequence controls, Edit menu, toolbar repeat entry, Ctrl+R or the
@@ -201,7 +202,7 @@ editable grid context menu to prepare the operation. Review the preview before c
   repetitions or an exact positive total Byte count. For example, 200 groups
   of `35 46 F7` write 600 Bytes; 302 Bytes write 100 groups then `35 46`.
   If changing the count mode would alter a length, choose the new length
-  explicitly rather than silently rounding it.
+  explicitly. For example, 7 Bytes of `37 84` end in `37`. Choose 3 groups (6 Bytes), 4 groups (8 Bytes), or keep 7 Bytes.
 - **Fill selection** uses overwrite only and repeats/truncates the pattern
   to exactly cover the existing selection, not the rest of the document.
 
@@ -218,7 +219,7 @@ Ctrl+A/Z/Y, copy, cut, paste and deletion apply to text, not the file.
 <a id="transfer"></a>
 ## Import a file or copy and paste HEX
 
-Choose **File → Import file** (Ctrl+I) on an editable BIN or Intel HEX tab.
+Import and paste default to overwrite independently of the grid mode. Choose **File → Import file** (Ctrl+I) on an editable BIN or Intel HEX tab.
 Select the external file and check its format. Auto recognizes only .bin and
 .hex, ignoring case. For other extensions choose Binary or Intel HEX.
 An invalid HEX file is rejected in full. Import uses the disk version even if
@@ -504,7 +505,7 @@ B is the active side in this example; F7 or Shift+F7 locates the next or previou
 <a id="checksum"></a>
 ## Whole-file and selection checksums
 
-Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Choose a method and press **Calculate**. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
+Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Select one method, expand **Parameters** to check it, then press **Calculate**. The window adjusts to the result and scrolls when space is limited. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
 
 ### Which Bytes are counted?
 

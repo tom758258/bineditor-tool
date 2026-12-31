@@ -78,10 +78,9 @@ impl App {
             .collapsible(false)
             .default_width(390.)
             .max_width((screen.width() - 40.).max(180.))
-            .max_height((screen.height() - 100.).max(100.))
-            .vscroll(true)
+            .resizable(false)
             .show(ctx, |ui| {
-                ui.push_id(key, |ui| {
+                let contents = |ui: &mut egui::Ui| {
                     let source = t.source_label();
                     ui.add(
                         egui::Label::new(egui::RichText::new(t.name().get(l)).strong()).truncate(),
@@ -103,11 +102,12 @@ impl App {
                         ui.label(warning);
                     }
                     ui.separator();
+                    details::field(ui,l.text("計算範圍","Range"),l.text("固定選區會保留當時的範圍。選區變更後可重新取得。","A fixed range keeps its original bounds. Capture again to use the new selection."));
                     let selection = t.position.selection.map(|s| s.range());
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             if ui
-                                .add(radio(!t.calculator.fixed, l.text("全檔", "Whole file")))
+                                .add(segment(!t.calculator.fixed, l.text("全檔", "Whole file")))
                                 .clicked()
                                 && t.calculator.fixed
                             {
@@ -116,7 +116,7 @@ impl App {
                             ui.push_id((t.position.selection_revision(), selection), |ui| {
                                 ui.add_enabled_ui(selection.is_some(), |ui| {
                                     if ui
-                                        .add(radio(
+                                        .add(segment(
                                             t.calculator.fixed,
                                             l.text("固定選區", "Fixed selection"),
                                         ))
@@ -154,6 +154,7 @@ impl App {
                         ui.label(l.text("請重新取得選區", "Capture a selection again"));
                     }
                     ui.separator();
+                    details::field(ui,l.text("計算方式","Method"),l.text("CRC 依參數計算。Checksum 加總位元組，只保留低 8、16 或 32 位元。","CRC uses the parameters below. Checksum keeps the low 8, 16 or 32 bits of the byte sum."));
                     let calc = &mut t.calculator;
                     ui.add_enabled_ui(enabled, |ui| {
                         ui.horizontal_wrapped(|ui| {
@@ -211,7 +212,11 @@ impl App {
                             .clicked();
                         close = ui.button(l.text("關閉", "Close")).clicked();
                     });
-                })
+                };
+                egui::ScrollArea::vertical()
+                    .max_height((screen.height() - 100.).max(100.))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.push_id(key, contents))
             });
         self.show_checksum = open && !close;
         let q = t.checksum_request();
