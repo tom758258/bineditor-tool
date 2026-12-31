@@ -301,6 +301,11 @@ class DesktopBuildTests(unittest.TestCase):
                 patch.object(sys, "argv", ["release_acceptance.py", *args]):
             self.flow.main()
 
+    def load_outputs(self):
+        values = dict(line.split("=", 1) for line in (self.work / "outputs").read_text().splitlines())
+        self.environment.update(REPORT_SHA=values["report_sha"], PRODUCT_SHA=values.get("sha256", ""))
+        return values
+
     def test_build_only(self):
         self.environment["BUILD_MODE"] = "build"
         self.invoke()
@@ -322,7 +327,7 @@ class DesktopBuildTests(unittest.TestCase):
         report = json.loads(self.report.read_bytes())
         self.assertEqual(report["windows"]["desktop"], "BLOCKED: no desktop")
         self.assertEqual(report["manual"], "NOT RUN")
-        self.environment["PRODUCT_SHA"] = report["product"]["sha256"]
+        self.load_outputs()
         self.invoke("--check-upload")
         report["commit"] = "b" * 40
         self.report.write_text(json.dumps(report))
@@ -331,15 +336,80 @@ class DesktopBuildTests(unittest.TestCase):
 
     def test_incomplete_or_changed_evidence(self):
         self.invoke()
-        self.environment["REPORT_SHA"] = self.flow.report_digest(self.report.parent)
+        self.load_outputs()
         self.invoke("--check-report")
+        self.environment["GITHUB_SHA"] = "c" * 40
+        with self.assertRaises(ValueError):
+            self.invoke("--check-report")
+        self.environment["GITHUB_SHA"] = self.sha
         summary = self.report.with_name("summary.md")
         summary.write_bytes(b"changed")
         with self.assertRaises(ValueError):
             self.invoke("--check-report")
+        with self.assertRaises(ValueError):
+            self.invoke("--check-upload")
         summary.unlink()
         with self.assertRaises(ValueError):
             self.invoke("--check-report")
+
+    def test_late_package_change_is_a_failed_report(self):
+        record = self.flow.record
+
+        def replace_after_write(folder, contents):
+            record(folder, contents)
+            self.package.write_bytes(b"late")
+            self.checksum(self.package)
+
+        with patch.object(self.flow, "record", side_effect=replace_after_write):
+            with self.assertRaises(ValueError):
+                self.invoke()
+        self.assertNotIn("product", self.load_outputs())
+        self.invoke("--check-report")
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["status"], "FAIL")
+        self.assertNotEqual(saved["stage"], "verified")
+        self.assertNotIn("可下載", (self.work / "summary").read_text(encoding="utf-8"))
+
+    def test_report_replaced_before_output(self):
+        record = self.flow.record
+
+        def change_summary(folder, contents):
+            record(folder, contents)
+            (folder / "summary.md").write_bytes(b"other")
+
+        with patch.object(self.flow, "record", side_effect=change_summary):
+            with self.assertRaises(ValueError):
+                self.invoke()
+        self.assertFalse((self.work / "outputs").exists())
+
+    def test_failed_command_and_unwritable_summary(self):
+        self.fail_at = "test"
+        (self.work / "summary").mkdir()
+        with self.assertRaises(ValueError):
+            self.invoke()
+        self.assertNotIn("product", self.load_outputs())
+        self.invoke("--check-report")
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["failure"], "ValueError")
+        self.assertIn("summary_failure", saved)
+        self.assertEqual(saved["status"], "FAIL")
+
+    def test_observation_and_cleanup_errors(self):
+        smoke = self.flow.release_smoke
+        with patch.object(smoke, "desktop_available", return_value=True), \
+                patch.object(smoke.subprocess, "Popen") as start, \
+                patch.object(smoke, "request_close", side_effect=TimeoutError("private")):
+            process = start.return_value
+            process.poll.return_value = None
+            process.kill.side_effect = PermissionError("private")
+            with self.assertRaises(TimeoutError):
+                self.invoke()
+            self.assertGreater(process.wait.call_args.kwargs["timeout"], 0)
+        saved = json.loads(self.report.read_bytes())
+        self.assertEqual(saved["failure"], "TimeoutError")
+        self.assertEqual(saved["cleanup_errors"], ["PermissionError"])
+        self.assertNotIn("private", self.report.read_text())
+        self.assertNotIn("product", self.load_outputs())
 
     def test_linux_build_only(self):
         self.environment.update(BUILD_PLATFORM="linux-x64", BUILD_MODE="build")

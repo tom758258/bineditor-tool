@@ -113,9 +113,7 @@ def run(root, report):
                     "Window check failed or unresolved")
             report["stage"] = "post-launch identity"
             verify_pair(copy, sha)
-    verify_pair(path, sha)
     check_source(root, report)
-    report["stage"] = "verified"
     return path
 
 
@@ -137,18 +135,37 @@ def summary(report):
     return "\n\n".join(lines) + "\n"
 
 
-def record(folder, report):
+def serialized(report):
+    return (json.dumps(report, indent=2) + "\n").encode(), summary(report).encode()
+
+
+def write_record(folder, contents):
+    for name, data in zip(("report.json", "summary.md"), contents):
+        path = folder / name
+        path.write_bytes(data)
+        require(plain(path) == data, "Report mismatch")
+
+
+def record(folder, contents):
     folder.mkdir()
-    data = folder / "report.json"
-    note = folder / "summary.md"
-    data.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    note.write_text(summary(report), encoding="utf-8")
-    require(json.loads(plain(data)) == report and plain(note).decode().splitlines() ==
-            summary(report).splitlines(), "Report mismatch")
+    write_record(folder, contents)
 
 
-def report_digest(folder):
-    return digest(plain(folder / "report.json") + b"\0" + plain(folder / "summary.md"))
+def checked_report(folder, expected, identity):
+    data, note = plain(folder / "report.json"), plain(folder / "summary.md")
+    require(digest(data + b"\0" + note) == expected, "Acceptance evidence changed")
+    saved = json.loads(data)
+    require(all(saved[key] == value for key, value in identity.items())
+            and note == summary(saved).encode(), "Wrong acceptance evidence")
+    return saved
+
+
+def failed(report, exc):
+    report.update(status="FAIL", failure=type(exc).__name__)
+    if isinstance(exc, subprocess.CalledProcessError):
+        report["exit_code"] = exc.returncode
+    if hasattr(exc, "cleanup_errors"):
+        report["cleanup_errors"] = exc.cleanup_errors
 
 
 def main():
@@ -162,12 +179,13 @@ def main():
     run_id, attempt = env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]
     require(run_id.isdecimal() and attempt.isdecimal(), "Invalid run identity")
     folder = Path(env["RUNNER_TEMP"]) / f"acceptance-{run_id}-{attempt}"
-    report = dict(commit=sha, mode=mode, platform=host, run=run_id, attempt=attempt,
+    identity = dict(commit=sha, mode=mode, platform=host, run=run_id, attempt=attempt)
+    report = dict(**identity,
                   commands={}, status="FAIL", stage="preflight", manual="NOT RUN",
                   windows=dict.fromkeys(["desktop"] if windows else ["mount", "extract"], "NOT RUN"))
     if sys.argv[1:] == ["--check-report"]:
         require(mode == "release-acceptance", "Unexpected evidence mode")
-        require(report_digest(folder) == env["REPORT_SHA"], "Acceptance evidence changed")
+        checked_report(folder, env["REPORT_SHA"], identity)
         return
     if sys.argv[1:] == ["--check-upload"]:
         require(windows and source_commit(ROOT) == sha, "Unexpected checkout")
@@ -175,32 +193,57 @@ def main():
         expected = env["PRODUCT_SHA"]
         verify_pair(path, expected)
         if mode == "release-acceptance":
-            saved = json.loads(plain(folder / "report.json"))
+            saved = checked_report(folder, env["REPORT_SHA"], identity)
             check_source(ROOT, saved)
             require(saved["status"] == "PASS" and saved["product"]["sha256"] == expected
-                    and saved["product"]["name"] == path.name and saved["platform"] == host
-                    and saved["run"] == run_id and saved["attempt"] == attempt
-                    and saved["mode"] == mode, "Wrong acceptance report")
+                    and saved["product"]["name"] == path.name
+                    and saved["product"]["bytes"] == path.stat().st_size, "Wrong acceptance report")
         return
     require(len(sys.argv) == 1, "Unsupported arguments")
+    formal = mode == "release-acceptance"
+    error = None
     try:
         path = run(ROOT, report)
-        report["status"] = "PASS"
+        report["stage"] = "final package verification"
+        verify_pair(path, report["product"]["sha256"])
+        report.update(status="PASS", stage="verified")
     except Exception as exc:
-        report["failure"] = type(exc).__name__
-        if isinstance(exc, subprocess.CalledProcessError):
-            report["exit_code"] = exc.returncode
-        raise
-    finally:
+        failed(report, exc)
+        error = exc
+
+    if formal:
+        # Keep the expected bytes independent of any subsequent filesystem read.
+        contents = serialized(report)
+        record(folder, contents)
+        checked_report(folder, digest(b"\0".join(contents)), identity)
+        if error is None:
+            try:
+                verify_pair(path, report["product"]["sha256"])
+            except Exception as exc:
+                report["stage"] = "package changed during reporting"
+                failed(report, exc)
+                error = exc
+    try:
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
             stream.write(summary(report))
-        if mode == "release-acceptance":
-            record(folder, report)
-            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
-                print("report_sha=" + report_digest(folder), file=stream)
-                print(f"evidence={folder}", file=stream)
-    verify_pair(path, report["product"]["sha256"])
+    except (OSError, KeyError) as exc:
+        report["summary_failure"] = type(exc).__name__
+        if error is None:
+            report["stage"] = "step summary"
+            failed(report, exc)
+            error = exc
+
+    if formal and error is not None:
+        final = serialized(report)
+        if final != contents:
+            write_record(folder, final)
+            contents = final
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        if formal:
+            print("report_sha=" + digest(b"\0".join(contents)), file=stream)
+            print(f"evidence={folder}", file=stream)
+        if error is not None:
+            raise error
         print("sha256=" + report["product"]["sha256"], file=stream)
         print(f"product={RELEASE.as_posix()}/{path.name}", file=stream)
 

@@ -55,6 +55,7 @@ def observe(exe, folder, windows, extract):
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     process = subprocess.Popen([exe], cwd=cwd, env=env, start_new_session=not windows,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    primary = None
     try:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -64,16 +65,30 @@ def observe(exe, folder, windows, extract):
                 return "PASS" if process.wait(timeout=20) == 0 else "FAIL: abnormal exit"
             time.sleep(0.5)
         return "FAIL: window unconfirmed"
+    except Exception as exc:
+        primary = exc
+        raise
     finally:
-        if windows:
-            if process.poll() is None:
-                process.kill()
-        else:
-            try:
+        cleanup = []
+        try:
+            if windows:
+                if process.poll() is None:
+                    process.kill()
+            else:
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        process.wait()
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            cleanup.append(exc)
+        try:
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            cleanup.append(exc)
+        if cleanup:
+            failure = primary if primary is not None else cleanup[0]
+            failure.cleanup_errors = [type(exc).__name__ for exc in cleanup]
+            if primary is None:
+                raise failure
 
 
 def check(package, expected, results):

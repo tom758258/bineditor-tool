@@ -70,6 +70,7 @@ jobs:
           if-no-files-found: error
       - name: Recheck Windows upload
         env:
+          REPORT_SHA: ${{ steps.desktop.outputs.report_sha }}
           PRODUCT_SHA: ${{ steps.desktop.outputs.sha256 }}
         run: python scripts/release_acceptance.py --check-upload
       - name: Upload verified Windows ZIP
