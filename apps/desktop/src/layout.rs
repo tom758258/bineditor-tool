@@ -666,7 +666,7 @@ impl Layout {
                 || self.removal_pending)
         {
             egui::Modal::new(egui::Id::unique("layout-exit")).show(ctx, |ui| {
-                ui.heading(l.text("視窗狀態", "Window state"));
+                crate::app::title_band(ui, l.text("視窗狀態", "Window state"), false);
                 self.warning(ui, l);
                 if ui
                     .button(l.text(

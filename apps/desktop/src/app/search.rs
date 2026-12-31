@@ -236,7 +236,7 @@ impl App {
             ctx,
             |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 480.));
-                ui.heading(l.text("搜尋 HEX", "Find HEX"));
+                title_band(ui, l.text("搜尋 HEX", "Find HEX"), false);
                 for (_, label) in self.ws.work_labels(None).0 {
                     ui.add(work_label(&label)).on_hover_text(label);
                 }

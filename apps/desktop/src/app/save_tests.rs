@@ -778,8 +778,10 @@ fn save_frames_readable_summary_and_safe_return() {
         wait_reload_button(&mut h, "Confirm save");
         let preview = h.frame(vec![]);
         for name in [
-            "Source file: sample.bin",
-            &format!("Save as: {filename}"),
+            "Source file",
+            "sample.bin",
+            "Save as",
+            filename,
             "Output format and size: BIN · 1874 Bytes",
             "Original backup: Not applicable; Save As leaves the original untouched",
             "Keep position, undo and redo",
@@ -796,8 +798,17 @@ fn save_frames_readable_summary_and_safe_return() {
             }
         }
         assert!(!preview.shapes.iter().any(|s| has_hex_details(&s.shape)));
-        assert!(find_text(&preview, &format!("Folder: {}", source_text(&folder))).is_some());
-        assert!(find_text(&preview, &format!("Folder: {}", source_text(&h.temp.0))).is_some());
+        let rows = status_texts(&preview);
+        for (role, file, dir) in [
+            ("Source file", "sample.bin", &h.temp.0),
+            ("Save as", filename, &folder),
+        ] {
+            let at = rows.iter().rposition(|(s, _, _)| s == role).unwrap();
+            assert_eq!(rows[at + 1].0, file);
+            assert_eq!(rows[at + 2].0, "Folder");
+            assert_eq!(rows[at + 3].0.replace('\n', ""), source_text(dir));
+            assert!((rows[at + 1].1.left() - rows[at + 3].1.left()).abs() < 1.);
+        }
         assert!(find_text(&preview, "Details").is_some());
         h.click("Details");
         assert!(!folder.join(filename).exists());
@@ -857,4 +868,48 @@ fn save_frames_sparse_conversion_summary_shows_nonzero_effects() {
         std::fs::read(h.temp.0.join("sparse-preview.hex")).unwrap(),
         data
     );
+}
+
+#[test]
+fn inspection_form_fits_content_and_rejects_invalid_names() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(680., 440.);
+    h.app.preferences.applied.interface_size = 18;
+    h.app.inspect_destination();
+    for _ in 0..5 {
+        h.frame(vec![]);
+    }
+    let out = h.frame(vec![]);
+    let area = h
+        .ctx
+        .memory(|m| m.area_rect(Id::unique("selection-output")))
+        .unwrap();
+    let title = status_readable(&out, "Check for leftover temporary files").unwrap();
+    let inspect = status_readable(&out, "Inspect only").unwrap();
+    let hint = status_readable(&out, "Choose a folder and enter").unwrap();
+    assert!((title.x - area.center().x).abs() < 2.);
+    assert!(inspect.y > hint.y && inspect.y - hint.y < 60.);
+    assert!(area.bottom() - inspect.y < 40.);
+    status_click(&mut h, inspect);
+    assert!(h.app.output_modal());
+    h.app.export.choose(h.temp.0.clone());
+    for name in ["", "bad/name"] {
+        h.app.export.filename(name);
+        for _ in 0..3 {
+            h.frame(vec![]);
+        }
+        let out = h.frame(vec![]);
+        assert!(status_texts(&out).iter().any(|(text, rect, clip)| {
+            text.replace('\n', "") == source_text(&h.temp.0) && clip.intersects(*rect)
+        }));
+        h.click("Inspect only");
+        assert!(h.app.output_modal() && !h.app.ws.busy());
+    }
+    h.app.export.filename("missing.bin");
+    for _ in 0..3 {
+        h.frame(vec![]);
+    }
+    h.click("Inspect only");
+    wait_for_source_data(&mut h, |h| !h.app.ws.busy() && !h.app.output_modal());
+    assert!(!h.temp.0.join("missing.bin").exists());
 }

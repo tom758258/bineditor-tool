@@ -1,12 +1,12 @@
 //! Exact Byte deletion and file-size operations. Core owns every edit plan;
 //! this dialog owns only input representation, preview and confirmation.
 use super::{
-    Radix,
+    Radix, check_box,
     edit_dialog::{
         DialogAction, dual, edit_color, fresh_key, repeated_confirmation, sample, sparse_info,
         sparse_sample,
     },
-    model,
+    model, radio_value,
 };
 use crate::i18n::{Lang, Message};
 use crate::workspace::{EditTarget, PreviewResult, Workspace};
@@ -270,8 +270,8 @@ impl SizeDialog {
     fn controls(&mut self, lang: Lang, ui: &mut egui::Ui, enter: bool) -> (bool, bool) {
         let before_radix = self.radix;
         ui.horizontal(|ui| {
-            ui.radio_value(&mut self.radix, Radix::Hex, "HEX");
-            ui.radio_value(&mut self.radix, Radix::Dec, "DEC");
+            radio_value(ui, &mut self.radix, Radix::Hex, "HEX");
+            radio_value(ui, &mut self.radix, Radix::Dec, "DEC");
         });
         let mut move_focus = false;
         let mut field_changed = false;
@@ -297,12 +297,18 @@ impl SizeDialog {
                 }
                 let old = *by_length;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(
+                    radio_value(
+                        ui,
                         by_length,
                         false,
                         lang.text("結束位址（含）", "End address (inclusive)"),
                     );
-                    ui.radio_value(by_length, true, lang.text("起點＋長度", "Start + length"));
+                    radio_value(
+                        ui,
+                        by_length,
+                        true,
+                        lang.text("起點＋長度", "Start + length"),
+                    );
                 });
                 if old != *by_length {
                     mode_changed = true;
@@ -339,18 +345,24 @@ impl SizeDialog {
                 }
                 let was_expand = *expand;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(expand, true, lang.text("擴充", "Expand"));
-                    ui.radio_value(expand, false, lang.text("裁切", "Crop"));
+                    radio_value(ui, expand, true, lang.text("擴充", "Expand"));
+                    radio_value(ui, expand, false, lang.text("裁切", "Crop"));
                 });
                 mode_changed |= was_expand != *expand;
                 let old = *end_address;
                 ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(
+                    radio_value(
+                        ui,
                         end_address,
                         false,
                         lang.text("目標大小（位元組）", "Target size (Bytes)"),
                     );
-                    ui.radio_value(end_address, true, lang.text("最後一個位址", "Last address"));
+                    radio_value(
+                        ui,
+                        end_address,
+                        true,
+                        lang.text("最後一個位址", "Last address"),
+                    );
                 });
                 if old != *end_address {
                     mode_changed = true;
@@ -634,11 +646,7 @@ impl SizeDialog {
         let ctx = ui.ctx().clone();
         let enter = fresh_key(&ctx, Key::Enter);
         let mut move_focus = false;
-        ui.heading(if self.is_delete() {
-            lang.text("範圍刪除", "Delete range")
-        } else {
-            lang.text("調整檔案大小", "Resize file")
-        });
+
         let wide = ui.available_width() >= 780.;
         let footer = 110. + if self.error.is_some() { 52. } else { 0. };
         let height = (ctx.content_rect().height() * 0.51)
@@ -677,7 +685,7 @@ impl SizeDialog {
         if outside > 0 {
             ui.add_enabled(
                 !ws.field_submit_blocked,
-                egui::Checkbox::new(
+                check_box(
                     &mut self.outside_confirmed,
                     tr!(
                         lang,
@@ -691,7 +699,7 @@ impl SizeDialog {
         if clear {
             ui.add_enabled(
                 !ws.field_submit_blocked,
-                egui::Checkbox::new(
+                check_box(
                     &mut self.clear_confirmed,
                     lang.text("確認清空整份文件", "Confirm clearing the entire document"),
                 ),

@@ -10,15 +10,18 @@ pub(in crate::app) enum Mode {
 }
 pub(in crate::app) fn options(ui: &mut egui::Ui, l: Lang, k: &mut Save, named: bool) {
     if named {
-        ui.checkbox(
+        ui.add(check_box(
             &mut k.backup,
             l.text(
                 "僅覆寫原件時保留一代 .bak",
                 "Keep one .bak when replacing the original",
             ),
-        );
+        ));
     }
-    ui.checkbox(&mut k.verify, l.text("寫入後驗證", "Verify after writing"));
+    ui.add(check_box(
+        &mut k.verify,
+        l.text("寫入後驗證", "Verify after writing"),
+    ));
 }
 
 impl Draft {
@@ -154,7 +157,7 @@ impl App {
                 return;
             }
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 148.).max(72.))
+                .max_height(form_height(ui))
                 .show(ui, |ui| {
                     if let Some(path) = &t.path {
                         path_summary(ui, l, l.text("來源檔案", "Source file"), path);
@@ -215,7 +218,7 @@ impl App {
                             ));
                         }
                         if let Some(d) = &mut self.export.draft {
-                            if ui.button(l.text("選擇資料夾", "Choose folder")).clicked() {
+                            if folder_picker(ui, l, d.dir.as_deref()) {
                                 pick = Some(d.serial)
                             }
                             ui.label(l.text(
@@ -225,7 +228,7 @@ impl App {
                             // A single-line editor releases focus on Enter. Keep its
                             // original owner until the entire draft has been validated.
                             let mut field = |ui: &mut egui::Ui, value: &mut String| {
-                                let response = ui.text_edit_singleline(value);
+                                let response = output_field(ui, value);
                                 if pressed && owner == Some(response.id) {
                                     field_enter = Some(response.id);
                                 }
@@ -235,8 +238,8 @@ impl App {
                             let span = t.position.bounds.len();
                             ui.horizontal(|ui| {
                                 ui.label(l.text("輸出格式", "Output format"));
-                                changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
-                                changed |= ui.radio_value(&mut d.hex, true, "Intel HEX").changed();
+                                changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
+                                changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
                             });
                             if d.hex && span != 0 {
                                 ui.label(l.text(
@@ -274,6 +277,7 @@ impl App {
                                 ));
                             }
                         }
+                        ui.separator();
                         options(ui, l, &mut k, named && mode != Mode::Copy);
                     }
                 });

@@ -396,8 +396,8 @@ impl App {
             self.comparison_ui.pair_serial,
         )))
         .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(180., 560.));
             if dialog_heading(ui, lang.text("選擇比較檔案", "Choose comparison files")) { cancel = true; return; }
-            ui.set_max_width((ctx.content_rect().width() - 64.).clamp(180., 560.));
             ui.label(lang.text(
                 "比較目前記憶體內容，不修改來源",
                 "Compare current contents without modifying sources",
@@ -600,7 +600,7 @@ impl App {
             self.gesture_epoch,
         )))
         .show(ctx, |ui| {
-            ui.heading(l.text("工作進行中", "Work in progress"));
+            title_band(ui, l.text("工作進行中", "Work in progress"), false);
             for (_, label) in self.ws.work_labels(None).0 {
                 ui.label(label);
             }
@@ -1672,8 +1672,7 @@ impl App {
                 .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)));
             let mut focus_pending = menu.focus_pending;
             let shown = popup
-                .show(|ui| {
-                    menu_rows(ui);
+                .show(scroll_menu(|ui| {
                     ui.label(format!(
                         "{} · {}",
                         if context_side == 0 { "A" } else { "B" },
@@ -1785,7 +1784,7 @@ impl App {
                             ui.close();
                         }
                     }
-                })
+                }))
                 .is_some();
             if !shown || !egui::Popup::is_id_open(&ctx, menu.id) {
                 let restore = context.is_some()
@@ -1885,10 +1884,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 can_query,
-                                egui::RadioButton::new(
-                                    s.fixed.is_none(),
-                                    l.text("全檔", "All bytes"),
-                                ),
+                                radio(s.fixed.is_none(), l.text("全檔", "All bytes")),
                             )
                             .clicked()
                         {

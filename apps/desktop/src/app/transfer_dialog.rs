@@ -548,7 +548,7 @@ impl TransferDialog {
             let old = self.format;
             ui.horizontal_wrapped(|ui| {
                 for (choice, label) in formats(lang) {
-                    ui.radio_value(&mut self.format, choice, label);
+                    radio_value(ui, &mut self.format, choice, label);
                 }
             });
             if old != self.format {
@@ -583,20 +583,20 @@ impl TransferDialog {
             lang.bytes(origin.len())
         ));
         ui.horizontal_wrapped(|ui| {
-            changed |= ui
-                .radio_value(
-                    &mut self.mode,
-                    EditMode::Overwrite,
-                    lang.text("覆寫", "Overwrite"),
-                )
-                .changed();
-            changed |= ui
-                .radio_value(
-                    &mut self.mode,
-                    EditMode::Insert,
-                    lang.text("插入資料", "Insert data"),
-                )
-                .changed();
+            changed |= radio_value(
+                ui,
+                &mut self.mode,
+                EditMode::Overwrite,
+                lang.text("覆寫", "Overwrite"),
+            )
+            .changed();
+            changed |= radio_value(
+                ui,
+                &mut self.mode,
+                EditMode::Insert,
+                lang.text("插入資料", "Insert data"),
+            )
+            .changed();
             if ui
                 .button(tr!(
                     lang,
@@ -617,10 +617,10 @@ impl TransferDialog {
         if self.has_gaps() {
             if self.mode == EditMode::Overwrite {
                 changed |= ui
-                    .checkbox(
+                    .add(check_box(
                         &mut self.fill_gaps,
                         lang.text("填補來源空缺", "Fill source gaps"),
-                    )
+                    ))
                     .changed();
             }
             if self.fill_gaps || self.mode == EditMode::Insert {
@@ -823,7 +823,7 @@ impl TransferDialog {
         if same {
             ui.add_enabled(
                 !ws.field_submit_blocked,
-                egui::Checkbox::new(
+                check_box(
                     &mut self.same,
                     lang.text(
                         "確認由目前文件的磁碟原檔匯入",
@@ -836,7 +836,7 @@ impl TransferDialog {
         if outside > 0 {
             ui.add_enabled(
                 !ws.field_submit_blocked,
-                egui::Checkbox::new(
+                check_box(
                     &mut self.outside,
                     tr!(
                         lang,

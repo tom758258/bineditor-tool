@@ -127,19 +127,19 @@ impl App {
                                                 (Preference::Fixed(Lang::Zh), "繁體中文"),
                                                 (Preference::Fixed(Lang::En), "English"),
                                             ] {
-                                                ui.radio_value(&mut draft.language, choice, label);
+                                                radio_value(ui, &mut draft.language, choice, label);
                                             }
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("主題", "Theme"));
                                             for (theme, label) in theme_options(lang) {
-                                                ui.radio_value(&mut draft.theme, theme, label);
+                                                radio_value(ui, &mut draft.theme, theme, label);
                                             }
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("介面字級", "Interface font size"));
                                             for n in [12, 14, 16, 18] {
-                                                ui.radio_value(
+                                                radio_value(ui,
                                                     &mut draft.interface_size,
                                                     n,
                                                     n.to_string(),
@@ -149,7 +149,7 @@ impl App {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("手冊字級", "Manual font size"));
                                             for n in [14, 16, 18, 20] {
-                                                ui.radio_value(&mut draft.manual_size, n, n.to_string());
+                                                radio_value(ui, &mut draft.manual_size, n, n.to_string());
                                             }
                                         });
                                     }
@@ -157,7 +157,7 @@ impl App {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("資料字級", "Data font size"));
                                             for n in [12, 14, 16, 18, 20] {
-                                                ui.radio_value(
+                                                radio_value(ui,
                                                     &mut draft.data_size,
                                                     n,
                                                     n.to_string(),
@@ -174,12 +174,12 @@ impl App {
                                             .into_iter()
                                             .enumerate()
                                             {
-                                                ui.radio_value(&mut draft.spacing, n as u8, label);
+                                                radio_value(ui, &mut draft.spacing, n as u8, label);
                                             }
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("格線間隔", "Grid interval"));
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.grid.grid_per_byte,
                                                 false,
                                                 lang.text(
@@ -187,7 +187,7 @@ impl App {
                                                     "Follow address unit",
                                                 ),
                                             );
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.grid.grid_per_byte,
                                                 true,
                                                 lang.text("每 1 Byte", "Every 1 Byte"),
@@ -195,12 +195,12 @@ impl App {
                                         });
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("每列位元組數", "Bytes per row"));
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.grid.row_bytes,
                                                 16,
                                                 "16 Bytes",
                                             );
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.grid.row_bytes,
                                                 32,
                                                 "32 Bytes",
@@ -217,33 +217,33 @@ impl App {
                                         .into_iter()
                                         .zip(grid_labels(lang))
                                         {
-                                            ui.checkbox(value, label);
+                                            ui.add(check_box(value, label));
                                         }
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("預設位址單位", "Default address unit"));
                                             for (u, label) in unit_options(lang) {
-                                                ui.radio_value(&mut draft.unit, u, label);
+                                                radio_value(ui, &mut draft.unit, u, label);
                                             }
                                         });
                                     }
                                     2 => {
                                         ui.horizontal_wrapped(|ui| {
                                             setting_label(ui, lang.text("排列", "Arrangement"));
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.stacked,
                                                 false,
                                                 lang.text("左右各半", "Side by side"),
                                             );
-                                            ui.radio_value(
+                                            radio_value(ui,
                                                 &mut draft.stacked,
                                                 true,
                                                 lang.text("上下排列", "Stacked"),
                                             );
                                         });
-                                        ui.checkbox(
+                                        ui.add(check_box(
                                             &mut draft.list,
                                             lang.text("差異清單", "Difference list"),
-                                        );
+                                        ));
                                     }
                                     _ => {
                                         ui.horizontal_wrapped(|ui| {
@@ -258,9 +258,9 @@ impl App {
                                             ui.label("00–FF");
                                         });
                                         ui.label(lang.text("匯入或輸出 BIN 需要補洞時使用", "Used when import or BIN output fills gaps."));
-                                        ui.checkbox(&mut draft.backup, lang.text("覆寫原檔時在同一資料夾保留一代 .bak", "Keep one .bak beside the original when replacing it"));
-                                        ui.checkbox(&mut draft.verify, lang.text("寫入後驗證", "Verify after writing"));
-                                        ui.checkbox(&mut draft.record_recent, lang.text("記錄最近開啟的檔案", "Record recent files"));
+                                        ui.add(check_box(&mut draft.backup, lang.text("覆寫原檔時在同一資料夾保留一代 .bak", "Keep one .bak beside the original when replacing it")));
+                                        ui.add(check_box(&mut draft.verify, lang.text("寫入後驗證", "Verify after writing")));
+                                        ui.add(check_box(&mut draft.record_recent, lang.text("記錄最近開啟的檔案", "Record recent files")));
                                         ui.label(lang.text("最多保留 10 筆完整路徑。停用後保留原清單，可另行清空。", "Keep up to 10 full paths. Disabling retains the list; you can clear it separately."));
                                         ui.label(lang.text("必要備份失敗會停止覆寫。", "If a required backup fails, replacement stops."));
                                         ui.label(lang.text("寫入後驗證於替換前再次讀取，需額外時間。只改本次可用本次儲存選項。", "Verification rereads the candidate before replacement and takes extra time. Use Save options for this operation only."));
@@ -417,7 +417,11 @@ impl App {
             });
         if self.preferences.reset_confirm {
             egui::Modal::new(Id::unique("reset-settings-confirm")).show(ctx, |ui| {
-                ui.label(lang.text("還原所有偏好設定？", "Reset all preferences?"));
+                title_band(
+                    ui,
+                    lang.text("還原所有偏好設定？", "Reset all preferences?"),
+                    false,
+                );
                 if ui.button(lang.text("是", "Yes")).clicked() {
                     draft = Default::default();
                     self.preferences.reset_confirm = false;

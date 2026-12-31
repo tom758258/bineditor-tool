@@ -1440,15 +1440,13 @@ impl App {
             if matches!(front.kind, FrontKind::Context(_)) && ui.visuals().dark_mode {
                 ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
             }
-            ui.horizontal(|ui| {
-                ui.heading(match front.kind {
+            dismiss |= super::dialog_heading(
+                ui,
+                match front.kind {
                     FrontKind::About => lang.text("關於 BinEditor Tool", "About BinEditor Tool"),
                     _ => lang.text("情境說明", "Contextual Help"),
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    dismiss |= ui.small_button("×").clicked();
-                });
-            });
+                },
+            );
             match front.kind {
                 FrontKind::Context(topic) => {
                     if front.expanded {

@@ -112,11 +112,78 @@ fn range_text(l: Lang, range: Option<bineditor_tool_core::ByteRange>) -> String 
         |r| format!("0x{:X}–0x{:X} ({} B)", r.start(), r.end() - 1, r.len()),
     )
 }
+fn output_field(ui: &mut egui::Ui, name: &mut String) -> egui::Response {
+    let response = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+    if response.gained_focus() || response.changed() {
+        response.scroll_to_me(None);
+    }
+    response
+}
+
+fn folder_picker(ui: &mut egui::Ui, l: Lang, dir: Option<&Path>) -> bool {
+    let pick = ui
+        .horizontal_wrapped(|ui| {
+            ui.label(l.text("資料夾", "Folder"));
+            if dir.is_none() {
+                ui.weak(l.text("尚未選擇", "Not selected"));
+            }
+            ui.button(l.text("選擇資料夾", "Choose folder")).clicked()
+        })
+        .inner;
+    if let Some(path) = dir {
+        folder_text(ui, path);
+    }
+    pick
+}
+// Wrap between directories first. Break a single oversize component with
+// egui's normal text wrapping. Never use these display lines as a path.
+fn folder_text(ui: &mut egui::Ui, path: &Path) {
+    let text = source_text(path);
+    let width = ui.available_width();
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mut line = String::new();
+    let mut used = 0.;
+    for part in text.split_inclusive(std::path::is_separator) {
+        let size = ui
+            .painter()
+            .layout_no_wrap(part.to_owned(), font.clone(), ui.visuals().text_color())
+            .size()
+            .x;
+        if used > 0. && used + size > width {
+            line.push('\n');
+            used = 0.;
+        }
+        line.push_str(part);
+        used += size;
+    }
+    ui.add(egui::Label::new(line).wrap());
+}
+
+fn file_row(ui: &mut egui::Ui, label: &str, value: impl FnOnce(&mut egui::Ui)) {
+    let column = ui.text_style_height(&egui::TextStyle::Body) * 6.5;
+    if ui.available_width() < column * 2.4 {
+        ui.label(label);
+        value(ui);
+    } else {
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui(egui::vec2(column, 0.), |ui| {
+                ui.set_width(column);
+                ui.label(label);
+            });
+            ui.vertical(value);
+        });
+    }
+}
+
 pub(super) fn path_summary(ui: &mut egui::Ui, l: Lang, label: &str, path: &Path) {
     let name = path.file_name().map(Path::new).unwrap_or(path);
-    ui.strong(format!("{label}: {}", source_text(name)));
+    file_row(ui, label, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(source_text(name)).strong()).wrap());
+    });
     if let Some(parent) = path.parent() {
-        ui.add(egui::Label::new(tr!(l, "資料夾：{}", "Folder: {}", source_text(parent))).wrap());
+        file_row(ui, l.text("資料夾", "Folder"), |ui| {
+            folder_text(ui, parent)
+        });
     }
 }
 // Reuse the Core preview for both whole-file and selection outputs. Only
@@ -346,23 +413,27 @@ impl App {
                 let mut confirm = self.export.confirm == Some(id);
                 egui::Modal::new(Id::unique(("output-question", id))).show(ctx, |ui| {
                     ui.set_max_width(500.);
-                    ui.heading(if q.reason == Reason::External {
-                        l.text("原檔已變更", "Original changed")
-                    } else if q.reason == Reason::Recreate {
-                        l.text("原檔已消失", "Original missing")
-                    } else if q.reason == Reason::KeepStartRecords {
-                        l.text(
-                            "資料已改址。保留 03/05 執行起始記錄的原值？",
-                            "Data relocated. Keep the original 03/05 execution addresses?",
-                        )
-                    } else if q.reason == Reason::Overwrite {
-                        l.text("覆寫這個版本？", "Overwrite this version?")
-                    } else {
-                        l.text(
-                            "來源已變，使用唯讀舊快照？",
-                            "Source changed. Use the previous read-only snapshot?",
-                        )
-                    });
+                    title_band(
+                        ui,
+                        if q.reason == Reason::External {
+                            l.text("原檔已變更", "Original changed")
+                        } else if q.reason == Reason::Recreate {
+                            l.text("原檔已消失", "Original missing")
+                        } else if q.reason == Reason::KeepStartRecords {
+                            l.text(
+                                "資料已改址。保留 03/05 執行起始記錄的原值？",
+                                "Data relocated. Keep the original 03/05 execution addresses?",
+                            )
+                        } else if q.reason == Reason::Overwrite {
+                            l.text("覆寫這個版本？", "Overwrite this version?")
+                        } else {
+                            l.text(
+                                "來源已變，使用唯讀舊快照？",
+                                "Source changed. Use the previous read-only snapshot?",
+                            )
+                        },
+                        false,
+                    );
                     egui::ScrollArea::vertical()
                         .max_height((ctx.content_rect().height() - 230.).max(48.))
                         .show(ui, |ui| {
@@ -557,9 +628,6 @@ impl App {
         let mut changed = false;
         egui::Modal::new(Id::unique("selection-output")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 510.));
-            if rescue {
-                ui.set_height((ctx.content_rect().height() * 0.8).min(480.));
-            }
             if dialog_heading(
                 ui,
                 if inspect {
@@ -578,7 +646,7 @@ impl App {
             let mut ready_now = false;
             let mut action = l.text("預覽", "Preview");
             egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 148.).max(72.))
+                .max_height(form_height(ui))
                 .show(ui, |ui| {
                     if comparing {
                         ui.horizontal_wrapped(|ui| {
@@ -590,10 +658,7 @@ impl App {
                                 let key = self.ws.export_side(side);
                                 let selected = key.is_some() && key == d.key;
                                 if ui
-                                    .add_enabled(
-                                        key.is_some(),
-                                        egui::RadioButton::new(selected, label),
-                                    )
+                                    .add_enabled(key.is_some(), radio(selected, label))
                                     .clicked()
                                     && !selected
                                     && let Some(k) = key
@@ -653,15 +718,19 @@ impl App {
                             ));
                         }
                     }
-                    pick = ui.button(l.text("選擇資料夾", "Choose folder")).clicked();
-                    ui.label(l.text("檔名（格式獨立）", "File name (independent of format)"));
-                    let field = ui.text_edit_singleline(&mut d.name);
+                    pick = folder_picker(ui, l, d.dir.as_deref());
+                    ui.label(if rescue {
+                        l.text("檔名", "File name")
+                    } else {
+                        l.text("檔名（格式獨立）", "File name (independent of format)")
+                    });
+                    let field = output_field(ui, &mut d.name);
                     changed |= field.changed();
                     focus = owner.filter(|id| pressed && *id == field.id);
                     if !rescue {
                         ui.horizontal(|ui| {
-                            changed |= ui.radio_value(&mut d.hex, false, "BIN").changed();
-                            changed |= ui.radio_value(&mut d.hex, true, "Intel HEX").changed();
+                            changed |= radio_value(ui, &mut d.hex, false, "BIN").changed();
+                            changed |= radio_value(ui, &mut d.hex, true, "Intel HEX").changed();
                         });
                         let source_hex = d
                             .key
@@ -686,14 +755,17 @@ impl App {
                             }
                         }
                         changed |= ui
-                            .checkbox(&mut d.verify, l.text("寫入後驗證", "Verify after writing"))
+                            .add(check_box(
+                                &mut d.verify,
+                                l.text("寫入後驗證", "Verify after writing"),
+                            ))
                             .changed();
                     }
                     if let Some(p) = d.path() {
-                        if rescue {
-                            ui.label(source_text(&p));
-                        } else {
+                        if !rescue {
                             path_summary(ui, l, l.text("匯出至", "Export to"), &p);
+                        } else {
+                            ui.add(egui::Label::new(egui::RichText::new(&d.name).strong()).wrap());
                         }
                     } else {
                         ui.label(l.text(
@@ -861,25 +933,38 @@ impl App {
                 }
                 return;
             }
-            ui.label(source_text(&found.0));
-            ui.label(if v.published() {
-                l.text(
-                    "已確認目標檔與本次輸出相符",
-                    "Destination matches this output",
-                )
-            } else {
-                l.text(
-                    "尚無法確認目標檔與本次輸出相符",
-                    "Could not confirm a match",
-                )
-            });
-            if let Some(main) = v.target() {
-                ui.label(format!("{} B · {:?}", main.length, main.modified));
-            }
             let safe = v.conflicts().is_empty();
             egui::ScrollArea::vertical()
-                .max_height(ctx.content_rect().height() * 0.5)
+                .id_salt(("remnants", deleting.is_some()))
+                .max_height(form_height(ui))
                 .show(ui, |ui| {
+                    if let Some(role) = deleting {
+                        if let Some(item) = v.remnants().iter().find(|i| Some(i.role) == role) {
+                            path_summary(
+                                ui,
+                                l,
+                                l.text("刪除此件…", "Delete this item…"),
+                                &item.path,
+                            );
+                        } else {
+                            ui.label(l.text("只刪除紀錄", "Delete only the record"));
+                        }
+                    }
+                    path_summary(ui, l, l.text("目的檔案", "Destination file"), &found.0);
+                    ui.label(if v.published() {
+                        l.text(
+                            "已確認目標檔與本次輸出相符",
+                            "Destination matches this output",
+                        )
+                    } else {
+                        l.text(
+                            "尚無法確認目標檔與本次輸出相符",
+                            "Could not confirm a match",
+                        )
+                    });
+                    if let Some(main) = v.target() {
+                        ui.label(format!("{} B · {:?}", main.length, main.modified));
+                    }
                     for conflict in v.conflicts() {
                         ui.label(format!(
                             "{} · {}",
@@ -900,7 +985,7 @@ impl App {
                                 l.text("不完整原始資料，未修復", "Incomplete raw data, no repairs")
                             }
                         ));
-                        ui.label(source_text(&item.path));
+                        folder_text(ui, &item.path);
                         if safe && deleting.is_none() {
                             if ui
                                 .button(l.text("原樣另存新檔", "Copy raw bytes to a new file"))
@@ -925,12 +1010,7 @@ impl App {
                         self.export.delete = Some(None)
                     }
                 });
-            if let Some(role) = deleting {
-                if let Some(item) = v.remnants().iter().find(|i| Some(i.role) == role) {
-                    ui.label(source_text(&item.path));
-                } else {
-                    ui.label(l.text("只刪除紀錄", "Delete only the record"));
-                }
+            if deleting.is_some() {
                 if esc || ui.button(l.text("返回", "Back")).clicked() {
                     self.export.delete = None
                 } else {
