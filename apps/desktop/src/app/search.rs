@@ -383,6 +383,7 @@ impl App {
                     s.control_key(),
                     t.position.selection.map(|v| (v.anchor, v.cursor)),
                 );
+                let fixed_mode = s.fixed.is_some();
                 ui.push_id(controls, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         details::hint(ui, l.text(
@@ -390,7 +391,7 @@ impl App {
                             "Complete hex bytes can match at overlapping positions but never across gaps. Select the current selection again to refresh it. F3 searches forward and Shift+F3 backward.",
                         ));
                         if ui
-                            .add(segment(s.fixed.is_none(), l.text("全檔", "Whole file")))
+                            .add(segment(!fixed_mode, l.text("全檔", "Whole file")))
                             .clicked()
                             && s.fixed.is_some()
                         {
@@ -401,7 +402,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 t.position.selection.is_some(),
-                                segment(s.fixed.is_some() && !s.stale,l.text("固定目前選區", "Use current selection")),
+                                segment(fixed_mode, l.text("固定目前選區", "Use current selection")),
                             )
                             .clicked()
                         {
@@ -419,15 +420,16 @@ impl App {
                     } else if !ready {
                         ui.label(l.text("正在檢查來源…", "Checking source…"));
                     } else if s.stale {
-                        ui.label(l.text("請重新指定選區", "Select the range again"));
+                        ui.label(l.text("固定範圍已失效，請再按「固定目前選區」", "Range expired. Click Use current selection again."));
                     } else if r.is_empty() {
                         ui.label("0 Bytes");
                     } else {
                         ui.monospace(format!(
-                            "0x{:X} - 0x{:X} · {} Bytes",
+                            "0x{:X} - 0x{:X} · {} {}",
                             r.start(),
                             r.end() - 1,
-                            r.len()
+                            r.len(),
+                            l.bytes(r.len())
                         ));
                     }
                     ui.add_enabled_ui(can_submit && !s.stale && ready, |ui| {

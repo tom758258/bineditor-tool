@@ -518,15 +518,17 @@ impl App {
                     }
                 });
             }
-            details::hint(ui, lang.text(
-                "交換時基址會跟著來源。BIN 基址 1000 讓首 Byte 對齊 Intel HEX 絕對位址 0x1000。",
-                "Bases move with the sources on swap. BIN base 1000 aligns its first byte with Intel HEX address 0x1000.",
-            ));
-            if ui.button(lang.text("交換 A / B", "Swap A / B")).clicked() {
-                d.ids.swap(0, 1);
-                d.bases.swap(0, 1);
-                d.edit_epoch = d.edit_epoch.wrapping_add(1);
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(lang.text("交換 A / B", "Swap A / B")).clicked() {
+                    d.ids.swap(0, 1);
+                    d.bases.swap(0, 1);
+                    d.edit_epoch = d.edit_epoch.wrapping_add(1);
+                }
+                details::hint(ui, lang.text(
+                    "交換時基址會跟著來源。BIN 基址 1000 讓首 Byte 對齊 Intel HEX 絕對位址 0x1000。",
+                    "Bases move with the sources on swap. BIN base 1000 aligns its first byte with Intel HEX address 0x1000.",
+                ));
+            });
             if let Some(e) = &d.error {
                 ui.colored_label(ui.visuals().error_fg_color, e.get(lang));
             }
@@ -1927,6 +1929,8 @@ impl App {
                     s.changed();
                     c.view.hits[side] = None;
                 }
+                // A new comparison drops the old range but still requires an explicit scope choice.
+                let fixed_mode = s.fixed.is_some() || s.stale_scope;
                 let valid = !s.stale_scope && hex_pattern_length(&s.text).is_ok();
                 let selector_scope = (scope, s.gesture_revision());
                 ui.push_id(("search-scope", selector_scope), |ui| {
@@ -1938,7 +1942,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 can_query,
-                                segment(s.fixed.is_none(), l.text("全檔", "All bytes")),
+                                segment(!fixed_mode, l.text("全檔", "All bytes")),
                             )
                             .clicked()
                         {
@@ -1950,7 +1954,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 can_query && target.is_some(),
-                                segment(s.fixed.is_some(),l.text("固定選區", "Fixed selection")),
+                                segment(fixed_mode, l.text("固定選區", "Fixed selection")),
                             )
                             .clicked()
                         {
@@ -2014,7 +2018,12 @@ impl App {
                     }
                 });
                 if verified || !has_result {
-                    ui.label(s.status.get(lang));
+                    let status = s.status.get(lang);
+                    if s.stale_scope && status.is_empty() {
+                        ui.label(l.text("請重新選擇搜尋範圍", "Select the search scope again."));
+                    } else {
+                        ui.label(status);
+                    }
                 } else {
                     ui.label(c.status.get(lang));
                 }

@@ -57,6 +57,14 @@ fn option_style(ui: &mut egui::Ui, checked_box: bool, widget: impl egui::Widget)
     }
     let response = widget.ui(ui);
     ui.set_style(old);
+    if response.enabled() && response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(1.),
+            3.,
+            egui::Stroke::new(1.5, focus),
+            egui::StrokeKind::Outside,
+        );
+    }
     response
 }
 

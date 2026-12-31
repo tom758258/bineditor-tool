@@ -411,7 +411,6 @@ impl NewDialog {
         let mut move_focus = false;
         let old_radix = self.radix;
         let old_value = model::parse(&self.size, old_radix).ok();
-        ui.label(super::memory_notice(lang));
         let before = (self.inclusive_end, self.unit, self.radix);
         let mut input_changed = false;
         egui::ScrollArea::vertical()
