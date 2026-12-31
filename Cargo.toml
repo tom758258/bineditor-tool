@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bineditor-tool-core", "apps/desktop"]
+members = ["crates/bineditor-tool-core", "crates/bineditor-tool-option-table", "apps/desktop"]
 resolver = "3"
 
 [workspace.package]

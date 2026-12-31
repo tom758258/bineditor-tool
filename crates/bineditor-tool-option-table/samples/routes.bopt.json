@@ -1,0 +1,140 @@
+{
+  "kind": "option_table",
+  "format_version": 1,
+  "name": "Routes",
+  "spaces": [
+    {
+      "id": "stage",
+      "unit": "byte",
+      "valid_bits": 8
+    }
+  ],
+  "fields": [],
+  "features": [
+    {
+      "id": "arc",
+      "name": "ARC_ROUTE",
+      "description": "",
+      "width": 1,
+      "segments": [
+        {
+          "space": "stage",
+          "address": "0x8C3D",
+          "source_bits": [
+            4
+          ],
+          "target_bits": [
+            0
+          ]
+        }
+      ],
+      "options": [
+        {
+          "id": "north",
+          "name": "North arc",
+          "description": "",
+          "rule": {
+            "raw": "1",
+            "kind": "exact",
+            "bits": "1"
+          },
+          "extra": {},
+          "evidence": []
+        }
+      ],
+      "extra": {},
+      "evidence": [
+        "address"
+      ]
+    }
+  ],
+  "regions": [
+    {
+      "id": "routes",
+      "label": "Routes"
+    }
+  ],
+  "batches": [
+    {
+      "id": "first",
+      "region": "routes",
+      "sheet": "Routes",
+      "range": "B6:H7",
+      "selected_fields": []
+    }
+  ],
+  "evidence": [
+    {
+      "id": "address",
+      "batch": "first",
+      "cell": "B6",
+      "merge": "B6:B9",
+      "display": "8C3D",
+      "stored": {
+        "text": "8C3D"
+      },
+      "cache": "literal",
+      "fill": null,
+      "font": null,
+      "runs": []
+    },
+    {
+      "id": "value",
+      "batch": "first",
+      "cell": "F7",
+      "merge": "F6:F7",
+      "display": "0",
+      "stored": {
+        "text": "0"
+      },
+      "cache": "literal",
+      "fill": null,
+      "font": null,
+      "runs": []
+    },
+    {
+      "id": "label",
+      "batch": "first",
+      "cell": "G7",
+      "merge": "G6:G7",
+      "display": "South arc",
+      "stored": {
+        "text": "South arc"
+      },
+      "cache": "literal",
+      "fill": null,
+      "font": null,
+      "runs": []
+    }
+  ],
+  "reviews": [
+    {
+      "id": "covered",
+      "batch": "first",
+      "evidence": [
+        "value",
+        "label"
+      ],
+      "target": "arc",
+      "column": "new_option",
+      "status": "pending",
+      "reason": "covered_cells",
+      "candidate": {
+        "option": {
+          "id": "south",
+          "name": "South arc",
+          "description": "",
+          "rule": {
+            "raw": "0",
+            "kind": "exact",
+            "bits": "0"
+          },
+          "extra": {},
+          "evidence": []
+        }
+      }
+    }
+  ],
+  "baselines": [],
+  "removals": []
+}

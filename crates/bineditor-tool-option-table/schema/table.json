@@ -1,0 +1,282 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": [
+    "kind",
+    "format_version",
+    "name",
+    "spaces",
+    "fields",
+    "features",
+    "regions",
+    "batches",
+    "evidence",
+    "reviews",
+    "baselines",
+    "removals"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "kind": {"const": "option_table"},
+    "format_version": {"const": 1},
+    "name": {"type": "string"},
+    "spaces": {"type": "array", "items": {"$ref": "#/$defs/space"}},
+    "fields": {"type": "array", "items": {"$ref": "#/$defs/field"}},
+    "features": {"type": "array", "items": {"$ref": "#/$defs/feature"}},
+    "regions": {"type": "array", "items": {"$ref": "#/$defs/region"}},
+    "batches": {"type": "array", "items": {"$ref": "#/$defs/batch"}},
+    "evidence": {"type": "array", "items": {"$ref": "#/$defs/evidence"}},
+    "reviews": {"type": "array", "items": {"$ref": "#/$defs/review"}},
+    "baselines": {"type": "array", "items": {"$ref": "#/$defs/baseline"}},
+    "removals": {"type": "array", "items": {"$ref": "#/$defs/removal"}},
+    "layouts": {"type": "array", "items": {"$ref": "#/$defs/layout"}}
+  },
+  "$defs": {
+    "space": {
+      "type": "object",
+      "required": ["id", "unit", "valid_bits"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "unit": {"type": "string"},
+        "valid_bits": {"type": "integer", "minimum": 0, "maximum": 255}
+      }
+    },
+    "field": {
+      "type": "object",
+      "required": ["id", "title", "level"],
+      "additionalProperties": false,
+      "properties": {"id": {"type": "string"}, "title": {"type": "string"}, "level": {"enum": ["feature", "option"]}}
+    },
+    "region": {
+      "type": "object",
+      "required": ["id", "label"],
+      "additionalProperties": false,
+      "properties": {"id": {"type": "string"}, "label": {"type": "string"}}
+    },
+    "batch": {
+      "type": "object",
+      "required": ["id", "region", "sheet", "range", "selected_fields"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "region": {"type": "string"},
+        "sheet": {"type": "string"},
+        "range": {"type": "string"},
+        "selected_fields": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "value": {
+      "oneOf": [
+        {"enum": ["missing"]},
+        {
+          "type": "object",
+          "required": ["text"],
+          "additionalProperties": false,
+          "properties": {"text": {"type": "string"}}
+        },
+        {
+          "type": "object",
+          "required": ["number"],
+          "additionalProperties": false,
+          "properties": {"number": {"type": "string"}}
+        },
+        {
+          "type": "object",
+          "required": ["boolean"],
+          "additionalProperties": false,
+          "properties": {"boolean": {"type": "boolean"}}
+        },
+        {
+          "type": "object",
+          "required": ["error"],
+          "additionalProperties": false,
+          "properties": {"error": {"type": "string"}}
+        }
+      ]
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["id", "batch", "cell", "merge", "display", "stored", "cache", "fill", "font", "runs"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "batch": {"type": "string"},
+        "cell": {"type": "string"},
+        "merge": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "display": {"type": "string"},
+        "stored": {"$ref": "#/$defs/value"},
+        "cache": {"enum": ["literal", "cached", "missing", "error"]},
+        "fill": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "font": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "runs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["text", "strike"],
+            "additionalProperties": false,
+            "properties": {"text": {"type": "string"}, "strike": {"type": "boolean"}}
+          }
+        }
+      }
+    },
+    "segment": {
+      "type": "object",
+      "required": ["space", "address", "source_bits", "target_bits"],
+      "additionalProperties": false,
+      "properties": {
+        "space": {"type": "string"},
+        "address": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "source_bits": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 255}},
+        "target_bits": {
+          "oneOf": [
+            {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 65535}},
+            {"type": "null"}
+          ]
+        }
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": ["raw", "kind", "bits"],
+      "additionalProperties": false,
+      "properties": {"raw": {"type": "string"}, "kind": {"enum": ["exact", "pattern"]}, "bits": {"type": "string"}}
+    },
+    "extra": {"type": "object", "additionalProperties": {"type": "string"}},
+    "option": {
+      "type": "object",
+      "required": ["id", "name", "description", "rule", "extra", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "description": {"type": "string"},
+        "rule": {"$ref": "#/$defs/rule"},
+        "extra": {"$ref": "#/$defs/extra"},
+        "evidence": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "feature": {
+      "type": "object",
+      "required": ["id", "name", "description", "width", "segments", "options", "extra", "evidence"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "description": {"type": "string"},
+        "width": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 65535}, {"type": "null"}]},
+        "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}},
+        "options": {"type": "array", "items": {"$ref": "#/$defs/option"}},
+        "extra": {"$ref": "#/$defs/extra"},
+        "evidence": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "column": {
+      "oneOf": [
+        {"enum": ["name", "description", "mapping", "rule", "new_option", "new_feature"]},
+        {
+          "type": "object",
+          "required": ["extra"],
+          "additionalProperties": false,
+          "properties": {"extra": {"type": "string"}}
+        }
+      ]
+    },
+    "candidate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["feature"],
+          "additionalProperties": false,
+          "properties": {"feature": {"$ref": "#/$defs/feature"}}
+        },
+        {
+          "type": "object",
+          "required": ["option"],
+          "additionalProperties": false,
+          "properties": {"option": {"$ref": "#/$defs/option"}}
+        },
+        {
+          "type": "object",
+          "required": ["value"],
+          "additionalProperties": false,
+          "properties": {"value": {"$ref": "#/$defs/value"}}
+        },
+        {
+          "type": "object",
+          "required": ["mapping"],
+          "additionalProperties": false,
+          "properties": {"mapping": {"type": "array", "items": {"$ref": "#/$defs/segment"}}}
+        },
+        {
+          "type": "object",
+          "required": ["rule"],
+          "additionalProperties": false,
+          "properties": {"rule": {"$ref": "#/$defs/rule"}}
+        }
+      ]
+    },
+    "review": {
+      "type": "object",
+      "required": ["id", "batch", "evidence", "target", "column", "status", "reason", "candidate"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string"},
+        "batch": {"type": "string"},
+        "evidence": {"type": "array", "items": {"type": "string"}},
+        "target": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "column": {"$ref": "#/$defs/column"},
+        "status": {"enum": ["pending", "source_only"]},
+        "reason": {"type": "string"},
+        "candidate": {"oneOf": [{"$ref": "#/$defs/candidate"}, {"type": "null"}]}
+      }
+    },
+    "key": {
+      "type": "object",
+      "required": ["segments", "rule"],
+      "additionalProperties": false,
+      "properties": {
+        "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}},
+        "rule": {"oneOf": [{"$ref": "#/$defs/rule"}, {"type": "null"}]}
+      }
+    },
+    "baseline": {
+      "type": "object",
+      "required": ["batch", "target", "column", "value", "key"],
+      "additionalProperties": false,
+      "properties": {
+        "batch": {"type": "string"},
+        "target": {"type": "string"},
+        "column": {"$ref": "#/$defs/column"},
+        "value": {"$ref": "#/$defs/value"},
+        "key": {"$ref": "#/$defs/key"}
+      }
+    },
+    "removal": {
+      "type": "object",
+      "required": ["region", "parent", "key"],
+      "additionalProperties": false,
+      "properties": {
+        "region": {"type": "string"},
+        "parent": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+        "key": {"$ref": "#/$defs/key"}
+      }
+    },
+    "layout": {
+      "type": "object",
+      "required": ["space", "first", "last", "file_start", "step", "stride", "bytes", "endian", "lsb"],
+      "additionalProperties": false,
+      "properties": {
+        "space": {"type": "string"},
+        "first": {"type": "string"},
+        "last": {"type": "string"},
+        "file_start": {"type": "string"},
+        "step": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "stride": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "bytes": {"type": "integer", "minimum": 0, "maximum": 255},
+        "endian": {"oneOf": [{"enum": ["LE", "BE"]}, {"type": "null"}]},
+        "lsb": {"type": "integer", "minimum": 0, "maximum": 255}
+      }
+    }
+  }
+}
