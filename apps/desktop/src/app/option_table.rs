@@ -6,7 +6,7 @@ mod window;
 use super::*;
 use crate::workspace::{
     operation_id,
-    option_table::{Done, File, Inspection, Job, Request},
+    option_table::{Done, File, Inspection, Job, Request, SaveResult},
 };
 use bineditor_tool_option_table::{self as opt, Table, edit::Edit};
 use history::{Action, Change, History};
@@ -67,6 +67,7 @@ pub(super) struct Editor {
     after_edit: Option<Intent>,
     leave: Option<Leave>,
     after_save: Option<Leave>,
+    warning_leave: Option<Leave>,
     close_after_work: Option<Leave>,
     closed: Option<Leave>,
     inspect: bool,
@@ -253,6 +254,16 @@ impl Editor {
         edit: Option<Edit>,
         intent: Option<Intent>,
     ) {
+        // Compound edits require explicit completion. Asking whether to leave
+        // must not apply one, split history, or discard redo. Save in the
+        // leave prompt still validates and commits the draft before writing.
+        if edit.is_none()
+            && self.forms.busy()
+            && let Some(Intent::Leave(action)) = &intent
+        {
+            self.dispatch(ws, ctx, Intent::Leave(*action));
+            return;
+        }
         let edit = edit.or_else(|| intent.as_ref().and_then(|_| self.forms.pending()));
         if edit.is_none() && self.forms.dirty() && intent.is_some() {
             self.stop(msg!(
@@ -334,7 +345,8 @@ impl Editor {
                 }
             }
             Ok(Done::Opened(table, file)) => self.install(table, file),
-            Ok(Done::Saved(file, ok, message)) => {
+            Ok(Done::Saved(file, result, message)) => {
+                let ok = result.confirmed();
                 // The editor stays locked for the entire save. If publication
                 // needs a recheck, retain that exact snapshot even if the user
                 // edits again. Pending output always keeps the window dirty.
@@ -348,20 +360,30 @@ impl Editor {
                 self.file = file;
                 if ok {
                     self.message = Some(message.clone());
-                    if let Some(next) = self.after_save.take() {
-                        ws.success(message);
-                        self.leave_now(ws, ctx, next);
+                    if let Some(next) = self.close_after_work.take().or(self.after_save.take()) {
+                        if result == SaveResult::SavedWithWarning {
+                            self.warning_leave = Some(next);
+                        } else {
+                            ws.success(message);
+                            self.leave_now(ws, ctx, next);
+                        }
                     }
                 } else {
                     self.stop(message);
                 }
             }
             Ok(Done::Inspected(i)) => self.inspection = Some(i),
-            Ok(Done::Copied(file, ok, message)) => {
+            Ok(Done::Copied(file, result, message)) => {
                 self.copy_pending = file.pending().map(|_| file.clone());
-                if ok {
+                if result.confirmed() {
                     self.inspection = None;
                     self.message = Some(message);
+                    // A verified recovery copy uses the same output result.
+                    // Keep its warning visible even if exit was requested
+                    // while that copy was being written.
+                    if result == SaveResult::SavedWithWarning {
+                        self.warning_leave = self.close_after_work.take();
+                    }
                 } else {
                     self.stop(message);
                 }
@@ -445,6 +467,11 @@ fn edit_error(error: opt::Error) -> Message {
 
 #[cfg(test)]
 impl Editor {
+    // Distinguish the actual picker request from an earlier edit job.
+    pub(super) fn awaiting_file_picker(&self) -> bool {
+        self.picker.is_some()
+    }
+
     // Supply the result of an OS file dialog to the normal asynchronous path.
     pub(super) fn selected_file(&mut self, save: bool, path: Option<PathBuf>) {
         self.picker = Some((

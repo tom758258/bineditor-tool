@@ -134,9 +134,18 @@ impl Group {
                 self.changed |= input.location(ui, l, table, mapping, &mut self.mapping, editing);
             }
             Edit::AddChoice { rule, name, .. } => {
-                self.changed |= input.rule(ui, l, feature, rule, Some(name))
+                self.changed |= input.rule(ui, l, feature, rule, Some(name), None)
             }
-            Edit::SetRule { rule, .. } => self.changed |= input.rule(ui, l, feature, rule, None),
+            Edit::SetRule { choice, rule } => {
+                let stored = if self.changed {
+                    None
+                } else {
+                    feature
+                        .and_then(|f| f.options.iter().find(|c| c.id == *choice))
+                        .map(|c| &c.rule)
+                };
+                self.changed |= input.rule(ui, l, feature, rule, None, stored);
+            }
             _ => {}
         }
     }
@@ -159,6 +168,7 @@ impl Input {
         feature: Option<&Feature>,
         rule: &mut RuleInput,
         name: Option<&mut String>,
+        stored: Option<&Rule>,
     ) -> bool {
         if let Some(f) = feature {
             ui.label(tr!(
@@ -199,7 +209,14 @@ impl Input {
                 "Select a radix for ambiguous values.",
             ));
         }
-        if let Some(value) = rule.preview(feature.and_then(|f| f.width)) {
+        let preview = if !changed {
+            stored
+                .cloned()
+                .or_else(|| rule.preview(feature.and_then(|f| f.width)))
+        } else {
+            rule.preview(feature.and_then(|f| f.width))
+        };
+        if let Some(value) = preview {
             ui.monospace(value.bits);
             if value.kind == RuleKind::Pattern {
                 changed |= ui

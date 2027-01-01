@@ -57,7 +57,7 @@ fn replacement_waits_without_a_session_lock_and_rechecks_the_confirmed_file() {
             fs::rename(&target, tmp.0.join("moved")).unwrap();
             fs::write(&target, b"other writer").unwrap();
             job.answer(true);
-            let Done::Saved(b, false, _) = wait(&mut ws, job).unwrap() else {
+            let Done::Saved(b, SaveResult::NotConfirmed, _) = wait(&mut ws, job).unwrap() else {
                 panic!()
             };
             assert_eq!(b.saved(), Some((path.as_path(), 7)));
@@ -95,7 +95,7 @@ fn protected_and_unreservable_names_block_table_output() {
     let settings = tmp.0.join("settings.json");
     assert!(matches!(
         send(&mut ws, &file, save(settings.clone())),
-        Ok(Done::Saved(_, false, _))
+        Ok(Done::Saved(_, SaveResult::NotConfirmed, _))
     ));
     assert!(!settings.exists());
     // An unreservable auxiliary directory must not silently lose its reservations.

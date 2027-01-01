@@ -55,10 +55,23 @@ pub(crate) struct Inspection {
 pub(crate) enum Done<T> {
     Edit(T),
     Opened(Arc<Table>, File),
-    Saved(File, bool, Message),
+    Saved(File, SaveResult, Message),
     Checked(File, u64),
     Inspected(Inspection),
-    Copied(File, bool, Message),
+    Copied(File, SaveResult, Message),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SaveResult {
+    Saved,
+    SavedWithWarning,
+    NotConfirmed,
+}
+
+impl SaveResult {
+    pub(crate) fn confirmed(self) -> bool {
+        self != Self::NotConfirmed
+    }
 }
 
 #[derive(Default)]
@@ -304,8 +317,8 @@ impl Worker<'_> {
                 let mut copy = Binding::new(OptionTable);
                 let save = candidate.copy(&mut copy, 1, &path, &self.reserved)?;
                 let out = self.run(save)?;
-                let (ok, msg) = saved(&out);
-                Ok(Done::Copied(File::new(copy), ok, msg))
+                let (result, msg) = saved(&out);
+                Ok(Done::Copied(File::new(copy), result, msg))
             }
             Request::Save(table, revision, to) => {
                 let doc = Definition::Table(Box::new((*table).clone()));
@@ -320,8 +333,8 @@ impl Worker<'_> {
                     })?;
                     self.run(save)
                 })?;
-                let (ok, msg) = saved(&out);
-                Ok(Done::Saved(b, ok, msg))
+                let (result, msg) = saved(&out);
+                Ok(Done::Saved(b, result, msg))
             }
             Request::Recheck => {
                 let (target, expected) = file.pending().ok_or(Problem::InvalidIntent)?;
@@ -443,9 +456,13 @@ fn problem(e: &Problem) -> Message {
     }
 }
 
-fn saved(out: &Outcome) -> (bool, Message) {
+fn saved(out: &Outcome) -> (SaveResult, Message) {
     let r = &out.disk;
-    let ok = matches!(out.status, Status::Saved | Status::SavedWithCleanupWarning);
+    let result = match out.status {
+        Status::Saved => SaveResult::Saved,
+        Status::SavedWithCleanupWarning => SaveResult::SavedWithWarning,
+        _ => SaveResult::NotConfirmed,
+    };
     let summary = Message::new(|l| {
         let title = match &out.status {
             Status::NotSaved => l.text("未儲存", "Not saved"),
@@ -482,7 +499,7 @@ fn saved(out: &Outcome) -> (bool, Message) {
         }
         text
     });
-    (ok, summary)
+    (result, summary)
 }
 
 fn inspect(

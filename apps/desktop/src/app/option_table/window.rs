@@ -82,27 +82,113 @@ impl App {
         self.poll_folder(ctx);
         let destination = self.table_destination_open();
         let editor = self.table.as_ref().unwrap();
+        let mut help_tail = None;
         if exit {
             self.help.dismiss_for_exit(ctx);
         } else if editor.picker.is_none() && !destination && (!ime_frame || self.help.front_open())
         {
             self.restore_help_focus(ctx);
-            self.help_f1(ctx);
-            if self.help.front_open() {
-                self.table.as_mut().unwrap().preserve = true;
-                self.draw_help_front(ctx);
-                return;
+            // Let the current field finish events which precede F1. The
+            // existing Help layer still consumes F1 and later events.
+            if !self.help.front_open() && !egui::Popup::is_any_open(ctx) {
+                let boundary = ctx.input(|i| {
+                    i.events.iter().position(|e| matches!(
+                        e, egui::Event::Key { key: Key::F1, pressed: true, repeat: false, modifiers, .. }
+                        if !modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd
+                    ))
+                });
+                if let Some(boundary) = boundary.filter(|n| *n > 0) {
+                    let tail = ctx.input_mut(|i| i.events.split_off(boundary));
+                    if tail.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerButton { .. }
+                                | egui::Event::PointerMoved(_)
+                                | egui::Event::PointerGone
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::Touch { .. }
+                        )
+                    }) {
+                        // egui resolves the pointer gesture over the whole raw
+                        // frame before rendering. A later click must not act
+                        // on the covered editor. Disarm that gesture rather
+                        // than submitting anything through an obsolete hit.
+                        let editor = self.table.as_ref().unwrap();
+                        let filter = Id::unique(("feature-filter", editor.document));
+                        let restore = editor.forms.focused_field().or_else(|| {
+                            ctx.memory(|m| m.had_focus_last_frame(filter))
+                                .then_some(filter)
+                        });
+                        ctx.input_mut(|i| {
+                            i.pointer = Default::default();
+                            i.smooth_scroll_delta = egui::Vec2::ZERO;
+                        });
+                        ctx.stop_dragging();
+                        if let Some(id) = restore {
+                            ctx.memory_mut(|m| m.request_focus(id));
+                        }
+                    }
+                    help_tail = Some(tail);
+                    self.table.as_mut().unwrap().preserve = true;
+                }
+            }
+            if help_tail.is_none() {
+                self.help_f1(ctx);
+                if self.help.front_open() {
+                    self.table.as_mut().unwrap().preserve = true;
+                    self.draw_help_front(ctx);
+                    return;
+                }
             }
         }
         self.check_field_focus(ctx);
         if !ime_frame
             && (destination
-                || self
-                    .table
-                    .as_ref()
-                    .is_some_and(|e| e.leave.is_none() && !e.active_job()))
+                || self.table.as_ref().is_some_and(|e| {
+                    e.leave.is_none() && e.warning_leave.is_none() && !e.active_job()
+                }))
         {
-            self.route_text_clipboard(ctx);
+            let transfer = self.table.as_ref().and_then(|editor| {
+                if !destination
+                    && !exit
+                    && !egui::Popup::is_any_open(ctx)
+                    && !editor.forms.busy()
+                    && !edit_dialog::fresh_key(ctx, Key::Escape)
+                    && editor.table.is_some()
+                    && let Some((boundary, Key::F, false)) = editor.command(ctx)
+                {
+                    Some((boundary, Id::unique(("feature-filter", editor.document))))
+                } else {
+                    None
+                }
+            });
+            if let Some((boundary, to)) = transfer {
+                let from = ctx.memory(|m| m.focused());
+                if from == Some(to) {
+                    self.route_text_clipboard(ctx);
+                } else {
+                    // Route the two parts with their own focus for clipboard
+                    // as well as for the fields' ordinary Text/Paste input.
+                    let tail = ctx.input_mut(|i| i.events.split_off(boundary));
+                    self.route_text_clipboard(ctx);
+                    let mut head = ctx.input_mut(|i| std::mem::replace(&mut i.events, tail));
+                    ctx.memory_mut(|m| m.request_focus(to));
+                    self.route_text_clipboard(ctx);
+                    let boundary = head.len();
+                    ctx.input_mut(|i| {
+                        head.append(&mut i.events);
+                        i.events = head;
+                    });
+                    ctx.data_mut(|d| {
+                        d.insert_temp(
+                            Id::unique("option-filter-transfer"),
+                            forms::FilterTransfer { from, to, boundary },
+                        )
+                    });
+                }
+            } else {
+                self.route_text_clipboard(ctx);
+            }
         }
         if destination {
             if self.export_folder_free() {
@@ -126,6 +212,7 @@ impl App {
             locked,
             exit,
         );
+        ctx.data_mut(|d| d.remove::<forms::FilterTransfer>(Id::unique("option-filter-transfer")));
         if std::mem::take(&mut editor.inspect) {
             self.inspect_destination();
         } else if let Some(leave) = editor.closed {
@@ -145,6 +232,16 @@ impl App {
         }) && let Some((id, count)) = self.paste_after_write.take()
         {
             self.read_field_pastes(id, count, ctx);
+        }
+        if let Some(tail) = help_tail {
+            ctx.input_mut(|i| i.events = tail);
+            if self.table.is_some() {
+                self.help_f1(ctx);
+                if self.help.front_open() {
+                    self.table.as_mut().unwrap().preserve = true;
+                    self.draw_help_front(ctx);
+                }
+            }
         }
     }
 }
@@ -175,18 +272,16 @@ impl Editor {
         format!("Option Table · {star}{} · {}", short(&t.name), short(&file))
     }
 
-    fn shortcuts(&mut self, ctx: &Context, escape: bool) -> Option<Intent> {
-        let filter = Id::unique(("feature-filter", self.document));
-        if escape {
-            if ctx.memory(|m| m.has_focus(filter) || m.had_focus_last_frame(filter)) {
-                ctx.memory_mut(|m| m.surrender_focus(filter));
-            } else if !self.forms.escape() {
-                return Some(Intent::Leave(Leave::Close));
-            }
-            return None;
-        }
-        let key = ctx.input(|i| {
-            i.events.iter().find_map(|event| {
+    fn command(&self, ctx: &Context) -> Option<(usize, Key, bool)> {
+        // Find the first command owned by the editor, not merely the first
+        // recognized chord. TextEdit owns Undo/Redo while typing, and may
+        // receive one before a Save or Filter command in the same frame.
+        let has_table = self.table.is_some();
+        let busy = self.forms.busy();
+        let typing = self.forms.editing()
+            || ctx.memory(|m| m.has_focus(Id::unique(("feature-filter", self.document))));
+        ctx.input(|i| {
+            i.events.iter().enumerate().find_map(|(index, event)| {
                 if let egui::Event::Key {
                     pressed: true,
                     repeat: false,
@@ -198,32 +293,41 @@ impl Editor {
                     && !modifiers.alt
                     && !modifiers.mac_cmd
                 {
-                    match (*key, modifiers.shift) {
-                        command @ ((Key::S | Key::Z, _) | (Key::W | Key::F | Key::Y, false)) => {
-                            Some(command)
-                        }
-                        _ => None,
-                    }
+                    let owned = match (*key, modifiers.shift) {
+                        (Key::W, false) => true,
+                        (Key::S, _) => has_table && (!busy || self.forms.dirty()),
+                        (Key::F, false) => has_table && !busy,
+                        (Key::Z, _) | (Key::Y, false) => has_table && !typing && !busy,
+                        _ => false,
+                    };
+                    owned.then_some((index, *key, modifiers.shift))
                 } else {
                     None
                 }
             })
-        })?;
-        if key == (Key::W, false) {
-            return Some(Intent::Leave(Leave::Close));
-        }
-        self.table.as_ref()?;
-        let typing = self.forms.editing() || ctx.memory(|m| m.has_focus(filter));
-        match key {
-            (Key::S, shift) if !self.forms.busy() || self.forms.dirty() => {
-                Some(Intent::Save(shift))
+        })
+    }
+
+    fn shortcuts(&mut self, ctx: &Context, escape: bool) -> Option<Intent> {
+        let filter = Id::unique(("feature-filter", self.document));
+        if escape {
+            if ctx.memory(|m| m.has_focus(filter) || m.had_focus_last_frame(filter)) {
+                ctx.memory_mut(|m| m.surrender_focus(filter));
+            } else if !self.forms.escape() {
+                return Some(Intent::Leave(Leave::Close));
             }
-            (Key::F, false) if !self.forms.busy() => {
+            return None;
+        }
+        let (_, key, shift) = self.command(ctx)?;
+        match (key, shift) {
+            (Key::W, false) => Some(Intent::Leave(Leave::Close)),
+            (Key::S, shift) => Some(Intent::Save(shift)),
+            (Key::F, false) => {
                 ctx.memory_mut(|m| m.request_focus(filter));
                 None
             }
-            (Key::Z, false) if !typing && !self.forms.busy() => Some(Intent::Undo),
-            (Key::Y, false) | (Key::Z, true) if !typing && !self.forms.busy() => Some(Intent::Redo),
+            (Key::Z, false) => Some(Intent::Undo),
+            (Key::Y, false) | (Key::Z, true) => Some(Intent::Redo),
             _ => None,
         }
     }
@@ -243,7 +347,7 @@ impl Editor {
         let mut intent = None;
         let mut edit = None;
         let locked = self.active_job();
-        let prompt = self.leave.is_some();
+        let prompt = self.leave.is_some() || self.warning_leave.is_some();
         if keys && !locked && !prompt && !was_locked {
             intent = self.shortcuts(ctx, escape);
         }
@@ -281,7 +385,11 @@ impl Editor {
                 });
             });
         if prompt {
-            self.question(ctx, ws, escape);
+            if self.warning_leave.is_some() {
+                self.warning_question(ctx, ws, escape);
+            } else {
+                self.question(ctx, ws, escape);
+            }
         } else if locked {
             if !open {
                 self.close_after_work = Some(Leave::Close);
@@ -563,6 +671,38 @@ impl Editor {
                 .inner;
         });
         result
+    }
+
+    fn warning_question(&mut self, ctx: &Context, ws: &mut Workspace, esc: bool) {
+        let l = ws.lang;
+        let mut back = esc;
+        let mut proceed = false;
+        egui::Modal::new(Id::unique("table-save-warning")).show(ctx, |ui| {
+            ui.set_max_width((ctx.content_rect().width() - 64.).clamp(170., 440.));
+            ui.heading(l.text("已儲存，請核對清理警告", "Saved. Review the cleanup warning."));
+            if let Some(message) = &self.message {
+                egui::ScrollArea::vertical().max_height(220.).show(ui, |ui| {
+                    ui.label(message.get(l));
+                });
+            }
+            ui.label(l.text(
+                "檔案已儲存，可返回檢查殘留暫存檔，不必再次儲存。",
+                "The file is saved. Return to inspect leftover temporary files; no further save is needed.",
+            ));
+            ui.horizontal_wrapped(|ui| {
+                back |= ui.button(l.text("返回", "Back")).clicked();
+                proceed = ui.button(l.text("繼續離開", "Continue leaving")).clicked();
+            });
+        });
+        if back {
+            self.warning_leave = None;
+            self.preserve = true;
+        } else if proceed {
+            let next = self.warning_leave.take().unwrap();
+            // Recovering a copy does not save the current table. Continue
+            // through its ordinary unsaved-draft protection when necessary.
+            self.dispatch(ws, ctx, Intent::Leave(next));
+        }
     }
 
     fn question(&mut self, ctx: &Context, ws: &mut Workspace, esc: bool) {

@@ -4,7 +4,7 @@ mod structure;
 use super::super::{check_box, segment_value, transfer_dialog::show_field};
 use crate::i18n::Lang;
 use bineditor_tool_option_table::{
-    Choice, Column, Feature, Field, Level, Radix, Table,
+    Choice, Column, Feature, Field, Level, Radix, Rule, RuleKind, Table,
     edit::{Edit, Mapping, Part, RuleInput},
 };
 use eframe::egui::{self, Id, Ui};
@@ -44,16 +44,37 @@ struct Input {
 // TextEdit processes keyboard input before placing the caret, and a complete
 // click can already have surrendered focus. Route each side of the press to
 // its owner independently of widget order. Keep TextEdit's selection and undo.
+#[derive(Clone, Copy)]
+pub(super) struct FilterTransfer {
+    pub(super) from: Option<Id>,
+    pub(super) to: Id,
+    pub(super) boundary: usize,
+}
+
 pub(super) fn text_field(ui: &mut Ui, id: Id, edit: egui::TextEdit<'_>) -> egui::Response {
     use egui::Event;
     let edit = edit.id(id);
+    let transfer = ui.data(|d| d.get_temp::<FilterTransfer>(Id::unique("option-filter-transfer")));
     let boundary = ui.input(|i| {
+        if let Some(t) = transfer {
+            return (ui.is_enabled() && t.from != Some(t.to))
+                .then_some(t.boundary.min(i.events.len()));
+        }
         if !ui.is_enabled()
             || !(i.pointer.primary_pressed() || i.pointer.primary_released())
-            || !i
-                .events
-                .iter()
-                .any(|e| matches!(e, Event::Text(_) | Event::Paste(_) | Event::Ime(_)))
+            || !i.events.iter().any(|e| {
+                // A focus-changing click must not lose editing keys or
+                // clipboard operations any more than inserted text.
+                matches!(
+                    e,
+                    Event::Text(_)
+                        | Event::Paste(_)
+                        | Event::Ime(_)
+                        | Event::Copy
+                        | Event::Cut
+                        | Event::Key { pressed: true, .. }
+                )
+            })
         {
             return None;
         }
@@ -70,11 +91,16 @@ pub(super) fn text_field(ui: &mut Ui, id: Id, edit: egui::TextEdit<'_>) -> egui:
     let Some(boundary) = boundary else {
         return show_field(ui, edit).response.response;
     };
-    let old = ui.memory(|m| m.had_focus_last_frame(id));
-    let new = ui
-        .ctx()
-        .read_response(id)
-        .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on());
+    let (old, new) = if let Some(t) = transfer {
+        (t.from == Some(id), t.to == id)
+    } else {
+        (
+            ui.memory(|m| m.had_focus_last_frame(id)),
+            ui.ctx()
+                .read_response(id)
+                .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on()),
+        )
+    };
     if old == new {
         return show_field(ui, edit).response.response;
     }
@@ -167,6 +193,10 @@ impl Forms {
 
     pub(super) fn editing(&self) -> bool {
         self.input.active.is_some()
+    }
+
+    pub(super) fn focused_field(&self) -> Option<Id> {
+        self.input.active
     }
 
     pub(super) fn pending(&self) -> Option<Edit> {
@@ -294,9 +324,14 @@ impl Forms {
                                 .add_enabled(group.valid(), egui::Button::new(confirm))
                                 .clicked()
                             {
-                                result = Some(group.edit.clone());
+                                // Finishing an unchanged rule must not reinterpret its raw spelling.
+                                if matches!(group.edit, Edit::SetRule { .. }) && !group.changed {
+                                    cancel = true;
+                                } else {
+                                    result = Some(group.edit.clone());
+                                }
                             }
-                            cancel = ui.button(lang.text("取消", "Cancel")).clicked();
+                            cancel |= ui.button(lang.text("取消", "Cancel")).clicked();
                         });
                     });
                 } else {
@@ -465,7 +500,7 @@ impl Forms {
             }
             choice = current;
             if let Some(c) = choice {
-                self.option(ui, l, c);
+                self.option(ui, l, c, f.width);
             }
         } else {
             ui.label(l.text(
@@ -524,22 +559,14 @@ impl Forms {
         );
     }
 
-    fn option(&mut self, ui: &mut Ui, l: Lang, choice: &Choice) {
+    fn option(&mut self, ui: &mut Ui, l: Lang, choice: &Choice, width: Option<u16>) {
         let rule = &choice.rule;
         ui.horizontal_wrapped(|ui| {
             ui.monospace(format!("{}  →  {}", rule.raw, rule.bits));
             if ui.button(l.text("編輯值", "Edit value")).clicked() {
                 self.start(Edit::SetRule {
                     choice: choice.id.clone(),
-                    rule: RuleInput {
-                        raw: rule.raw.clone(),
-                        radix: if rule.bits == rule.raw {
-                            Radix::Binary
-                        } else {
-                            Radix::Auto
-                        },
-                        confirmed: false,
-                    },
+                    rule: existing_rule_input(rule, width),
                 });
             }
             if ui.button(l.text("移除選項", "Remove option")).clicked() {
@@ -617,6 +644,26 @@ impl Forms {
             edit(Some(v))
         });
     }
+}
+
+// Raw spelling can admit several interpretations. Match the stored rule
+// through the existing parser instead of guessing from its spelling.
+fn existing_rule_input(rule: &Rule, width: Option<u16>) -> RuleInput {
+    let mut input = RuleInput {
+        raw: rule.raw.clone(),
+        radix: Radix::Auto,
+        confirmed: rule.kind == RuleKind::Pattern,
+    };
+    for radix in [Radix::Binary, Radix::Auto, Radix::Decimal, Radix::Hex] {
+        input.radix = radix;
+        if input.preview(width).as_ref() == Some(rule) {
+            return input;
+        }
+    }
+    // Imported raw text need not be valid manual input. Display the
+    // original value until the user actually edits the form.
+    input.radix = Radix::Auto;
+    input
 }
 
 fn text(target: &str, column: Column, value: Option<String>) -> Edit {

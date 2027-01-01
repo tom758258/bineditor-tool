@@ -518,7 +518,7 @@ Choose **Tools → Option Table…** to define how bits represent named options.
 
 Use **Ctrl+F** to filter features by name. Select a feature to edit its name, description or mapping. Bit 0 is the least significant. For a single address, `[3:2]` assigns bits 3 and 2 to destination bits 1 and 0. Open **Advanced** when adding a feature to choose the space, valid bits for a new space, width or additional segments. For several segments, enter the total width and pair every source bit with a destination bit in the same position. Each destination must occur once.
 
-Select an option and choose **Edit value** to change its rule. Choose binary, decimal or hexadecimal explicitly if Auto is ambiguous. Binary input must fill the feature width. A pattern such as `01x` matches `010` and `011`. Check **Confirm wildcard pattern** to use it. Rules for the same feature cannot overlap.
+Select an option and choose **Edit value** to change its rule. Choose binary, decimal or hexadecimal explicitly if Auto is ambiguous. Binary input must fill the feature width. A pattern such as `01x` matches `010` and `011`. Check **Confirm wildcard pattern** to use it. Rules for the same feature cannot overlap. Opening an existing rule and choosing **Done** without changes keeps its original value.
 
 Use **Add field** to create a text field for features or for individual options. Under **Custom fields**, select a field and check the item name before entering text. Leading zeros and line breaks are preserved. **Set empty** records an empty string. **Unset** removes the value for this item. Removing the field affects all its values. You cannot remove fields linked to source batches.
 
@@ -533,7 +533,7 @@ Use **Add field** to create a text field for features or for individual options.
 
 **Ctrl+S** saves this table. **Ctrl+Shift+S** saves under another name and switches to the new file after verification. Confirm an overwrite only after checking the destination. If the original changed or disappeared, keep your edits by saving to a new name.
 
-If the outcome is unknown or the file was written but still needs verification, choose **Recheck without writing** or save under a fresh name. A cleanup warning after a verified save does not require another write. **Stop waiting** leaves the background task running. Once a save starts committing, wait for the result.
+If the outcome is unknown or the file was written but still needs verification, choose **Recheck without writing** or save under a fresh name. A cleanup warning after a verified save does not require another write. If a leave or exit request was waiting, review the warning and choose **Back** to inspect temporary files or **Continue leaving**. **Stop waiting** leaves the background task running. Once a save starts committing, wait for the result.
 
 Choose **Check temporary files…** in the editor or **File → Check for leftover temporary files… → Option Table**. Specify the original folder and file name even if the file is missing. Compare the main file and the recovery copy. Only a complete, verified copy can be saved under an unused name. Use **Open Table…** to open that copy. The check leaves the original and temporary files in place.
 
