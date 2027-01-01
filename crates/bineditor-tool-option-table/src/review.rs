@@ -298,10 +298,7 @@ fn choice_fields(c: &Choice) -> Vec<(String, Column, String)> {
         (c.id.clone(), Column::Name, c.name.clone()),
         (c.id.clone(), Column::Rule, c.rule.raw.clone()),
     ];
-    // Absent/blank Description is not evidence of a sourced blank.
-    if !c.description.is_empty() {
-        fields.push((c.id.clone(), Column::Description, c.description.clone()));
-    }
+    fields.push((c.id.clone(), Column::Description, c.description.clone()));
     fields.extend(
         c.extra
             .iter()
@@ -316,9 +313,7 @@ fn feature_fields(f: &Feature) -> Vec<(String, Column, String)> {
     {
         fields.push((f.id.clone(), Column::Mapping, address.clone()));
     }
-    if !f.description.is_empty() {
-        fields.push((f.id.clone(), Column::Description, f.description.clone()));
-    }
+    fields.push((f.id.clone(), Column::Description, f.description.clone()));
     fields.extend(
         f.extra
             .iter()
@@ -412,6 +407,10 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
             )
         })
         .collect();
+    let proposal = matches!(
+        r.candidate,
+        Some(Candidate::Option(_) | Candidate::Feature(_))
+    );
     let mut out = vec![];
     for (target, column, value) in &fields {
         if matches!(column, Column::Extra(id) if !batch.selected_fields.contains(id)) {
@@ -468,23 +467,44 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
         // role witness, allow explicit exact evidence only for ordinary
         // name/rule text; custom/manual values cannot acquire a source owner
         // just because another column happens to contain the same string.
+        // An empty proposal description has no presence flag. Only a proven
+        // same-level role and an actual explicitly empty cell establish it;
+        // absence, missing cache, other blank columns and manual values do not.
+        let empty_description = *column == Column::Description && value.is_empty() && proposal;
+        let own_links = nested_links.unwrap_or(links);
         let valid: Vec<_> = valid
             .into_iter()
             .filter(|e| {
-                if role_columns.is_empty() {
+                if empty_description {
+                    role_columns.len() == 1
+                        && role_columns.contains(column_name(&e.cell))
+                        && own_links.contains(&e.id)
+                        && matches!(&e.stored, SourceValue::Text(s) if s.is_empty())
+                } else if role_columns.is_empty() {
                     !matches!(column, Column::Extra(_)) && exact_value(e, value)
                 } else {
                     role_columns.contains(column_name(&e.cell))
                 }
             })
             .collect();
+        if empty_description && valid.is_empty() {
+            continue;
+        }
         let matches = valid
             .iter()
             .filter(|e| {
                 exact_value(e, value)
                     && role_columns.len() == 1
                     && role_columns.contains(column_name(&e.cell))
-                    && fields.iter().filter(|(_, _, v)| exact_value(e, v)).count() == 1
+                    && (empty_description
+                        || fields
+                            .iter()
+                            .filter(|(_, col, v)| {
+                                !(proposal && *col == Column::Description && v.is_empty())
+                                    && exact_value(e, v)
+                            })
+                            .count()
+                            == 1)
             })
             .collect::<Vec<_>>();
         let inferred = (matches.len() == 1).then(|| matches[0].id.clone());

@@ -1046,3 +1046,79 @@ fn option_table_review_address_base_only_prefills_the_explicit_correction() {
         );
     }
 }
+
+#[test]
+fn option_table_trial_escape_leaves_editor_open() {
+    for addr in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Manual lookup");
+        if addr { h.click("Address data"); }
+        h.click(if addr {"Enter full address value"} else {"Enter feature value"});
+        h.frame(vec![egui::Event::Text(if addr {"10".into()} else {"1".into()})]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(h.app.table.is_some(), "Escape with trial text focused closed the entire editor; address={addr}");
+        assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        h.click("Manual lookup");
+    }
+}
+
+#[test]
+fn option_table_trial_escape_does_not_discard_rejected_name() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1350.,1020.);
+    let path=table_routes(&mut h);
+    let before=std::fs::read(&path).unwrap();
+    h.click("Manual lookup");
+    h.click("Routes");h.key(Key::A,EditUi::ctrl(),None);
+    h.key(Key::Backspace,Modifiers::NONE,None);
+    h.key(Key::Enter,Modifiers::NONE,None);table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"Enter a name").is_some());
+    h.click("Enter feature value");h.frame(vec![egui::Event::Text("1".into())]);
+    assert!(status_readable(&h.frame(vec![]),"Trial value: 1").is_some());
+    h.key(Key::Escape,Modifiers::NONE,None);
+    let out=h.frame(vec![]);
+    assert!(h.app.table.is_some());
+    assert!(status_readable(&out,"Enter a name").is_some(),"Escape in trial unexpectedly discarded invalid name draft");
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+}
+
+#[test]
+fn option_table_trial_focus_selection_and_explicit_transfer() {
+    for address in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Manual lookup");
+        if address { h.click("Address data"); }
+        h.click(if address { "Enter full address value" } else { "Enter feature value" });
+        h.frame(vec![egui::Event::Text(if address { "10".into() } else { "1".into() })]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some());
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste("0".into())]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 0").is_some(), "Help lost text selection");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.click("Stacked");
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste(if address {"10".into()} else {"1".into()})]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some(), "layout lost text selection");
+        h.key(Key::F1, Modifiers::NONE, None);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("missing-feature".into())]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "missing-feature").is_some(), "explicit filter move must supersede Help return");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}

@@ -64,6 +64,7 @@ pub(super) struct Editor {
     inline_submission: bool,
     // A temporary Help interruption must restore this document's filter once.
     filter_restore: bool,
+    trial_restore: Option<Id>,
     // A failed validation returns the next input to its original draft.
     filter_failed: bool,
     matches: Vec<usize>,
@@ -120,6 +121,7 @@ impl Editor {
         self.filter_validation = false;
         self.inline_submission = false;
         self.filter_restore = false;
+        self.trial_restore = None;
         self.filter_failed = false;
         self.selected = table.features.first().map(|f| f.id.clone());
         self.table = Some(table);

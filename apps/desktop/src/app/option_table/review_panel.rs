@@ -107,13 +107,23 @@ impl Panel {
         self.trial.snapshot_changed = true;
         self.trial.result = None;
     }
+    pub(super) fn owns_text(&self, id: Id) -> bool {
+        self.trial_open && self.trial.text_ids.contains(&id)
+    }
+    pub(super) fn focused_text(&self, ctx: &egui::Context) -> Option<Id> {
+        ctx.memory(|m| m.focused()).filter(|&id| self.owns_text(id))
+    }
     pub(super) fn text_focus(&self, ctx: &egui::Context) -> bool {
-        self.trial_open
-            && self
-                .trial
-                .text_ids
-                .iter()
-                .any(|&id| ctx.memory(|m| m.has_focus(id)))
+        self.focused_text(ctx).is_some()
+    }
+    pub(super) fn current_or_previous_text_focus(&self, ctx: &egui::Context) -> Option<Id> {
+        self.focused_text(ctx).or_else(|| {
+            if ctx.memory(|m| m.focused().is_none()) {
+                self.previous_text_focus(ctx)
+            } else {
+                None
+            }
+        })
     }
     pub(super) fn previous_text_focus(&self, ctx: &egui::Context) -> Option<Id> {
         self.trial
@@ -130,7 +140,7 @@ impl Panel {
             }))
     }
     pub(super) fn escape(&mut self, ctx: &egui::Context) -> bool {
-        if self.text_focus(ctx) {
+        if self.current_or_previous_text_focus(ctx).is_some() {
             for &id in &self.trial.text_ids {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }

@@ -750,3 +750,154 @@ fn same_address_groups_and_wide_values_are_not_truncated() {
     assert_eq!(wide.bits, bits);
     assert_eq!(wide.active.as_deref(), Some("wide"));
 }
+
+#[test]
+fn empty_description_requires_a_real_cell_and_same_level_role() {
+    // A candidate Feature can be preserved before review; its nested option
+    // has a different description role. Blank unrelated evidence cannot own either.
+    let mut t = routes();
+    t.reviews.clear();
+    let parent = &mut t.features[0];
+    let key = Key {
+        segments: parent.segments.clone(),
+        rule: None,
+    };
+    parent.description = "Manual modification".into();
+    parent.evidence.push("feature-desc".into());
+    parent.options[0].evidence.push("option-desc".into());
+    t.baselines.extend([
+        Baseline {
+            batch: "first".into(),
+            target: parent.id.clone(),
+            column: Column::Description,
+            value: SourceValue::Text("Original feature".into()),
+            key: key.clone(),
+        },
+        Baseline {
+            batch: "first".into(),
+            target: parent.options[0].id.clone(),
+            column: Column::Description,
+            value: SourceValue::Text("Original option".into()),
+            key: Key {
+                rule: Some(parent.options[0].rule.clone()),
+                ..key
+            },
+        },
+    ]);
+    t.evidence.extend([
+        evidence(
+            "feature-desc",
+            "J6",
+            SourceValue::Text("Original feature".into()),
+            "Original feature",
+            Cache::Literal,
+        ),
+        evidence(
+            "option-desc",
+            "K6",
+            SourceValue::Text("Original option".into()),
+            "Original option",
+            Cache::Literal,
+        ),
+        evidence(
+            "feature-blank",
+            "J7",
+            SourceValue::Text("".into()),
+            "",
+            Cache::Literal,
+        ),
+        evidence(
+            "option-blank",
+            "K7",
+            SourceValue::Text("".into()),
+            "",
+            Cache::Literal,
+        ),
+        evidence(
+            "unselected",
+            "L7",
+            SourceValue::Text("".into()),
+            "",
+            Cache::Literal,
+        ),
+        evidence("absent", "J8", SourceValue::Missing, "", Cache::Literal),
+        evidence(
+            "formula-missing",
+            "J9",
+            SourceValue::Missing,
+            "",
+            Cache::Missing,
+        ),
+    ]);
+    let mut f = parent.clone();
+    f.id = "new-feature".into();
+    f.name = "Second".into();
+    f.description.clear();
+    f.segments[0].address = Some("0x8C3E".into());
+    f.evidence = vec!["feature-blank".into(), "unselected".into()];
+    f.options = vec![choice("nested", "Second option", "0")];
+    f.options[0].evidence = vec!["option-blank".into(), "unselected".into()];
+    let review = Review {
+        id: "proposal".into(),
+        batch: "first".into(),
+        evidence: f.evidence.clone(),
+        target: None,
+        column: Column::NewFeature,
+        status: Status::Pending,
+        reason: "covered".into(),
+        candidate: Some(Candidate::Feature(f.clone())),
+    };
+    t.reviews.push(review);
+    t.validate(&|| false).unwrap();
+    let fields = review::source_fields(&t, &t.reviews[0]);
+    for (id, cell) in [("new-feature", "feature-blank"), ("nested", "option-blank")] {
+        let field = fields
+            .iter()
+            .find(|f| f.target == id && f.column == Column::Description)
+            .unwrap();
+        assert_eq!(field.evidence, vec![cell]);
+        assert_eq!(field.inferred.as_deref(), Some(cell));
+    }
+    let adopted = apply(&t, vec![resolution("proposal", review::Outcome::Adopt)]).unwrap();
+    for id in ["new-feature", "nested"] {
+        assert!(adopted.baselines.iter().any(|b| b.target == id
+            && b.column == Column::Description
+            && b.value == SourceValue::Text("".into())));
+    }
+    assert_eq!(adopted.features[0].description, "Manual modification");
+    assert!(adopted.baselines.iter().any(|b| b.target == "arc"
+        && b.column == Column::Description
+        && b.value == SourceValue::Text("Original feature".into())));
+    // Same level must be proven. Missing and other blank fields never become
+    // an empty Description even if a known role is available.
+    for link in ["unselected", "absent", "formula-missing"] {
+        let mut no_cell = t.clone();
+        let Some(Candidate::Feature(candidate)) = &mut no_cell.reviews[0].candidate else {
+            panic!()
+        };
+        candidate.evidence = vec![link.into()];
+        no_cell.reviews[0].evidence = vec![link.into()];
+        assert!(
+            !review::source_fields(&no_cell, &no_cell.reviews[0])
+                .iter()
+                .any(|f| f.target == "new-feature" && f.column == Column::Description)
+        );
+        let adopted = apply(
+            &no_cell,
+            vec![resolution("proposal", review::Outcome::Adopt)],
+        )
+        .unwrap();
+        assert!(
+            !adopted
+                .baselines
+                .iter()
+                .any(|b| b.target == "new-feature" && b.column == Column::Description)
+        );
+    }
+    t.baselines.retain(|b| b.target != "arc");
+    assert!(
+        !review::source_fields(&t, &t.reviews[0])
+            .iter()
+            .any(|f| f.target == "new-feature" && f.column == Column::Description)
+    );
+}

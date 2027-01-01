@@ -490,3 +490,123 @@ fn delivery_checks_the_request_and_source_after_confirmation() {
     assert!(matches!(result, Err(extract::Failure::Stale)));
     assert_eq!(fs::read(&src).unwrap(), changed);
 }
+
+#[test]
+fn extraction_offline_adoption_preserves_explicit_empty_description() {
+    let tmp = Temp::new();
+    let src = tmp.path("independent-description.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c><c t="str"><v></v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let req = Request::new("Beacon", vec![input(&book)]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    assert_eq!(pending.reviews.len(), 1);
+    let id = pending.reviews[0].id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let expected_id = expected.features[0].options[1].id.clone();
+    assert!(
+        expected.baselines.iter().any(|b| b.target == expected_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Text("".into())),
+        "fixture must have explicit empty sourced description"
+    );
+    drop(book);
+    fs::remove_file(&src).unwrap();
+    let encoded = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let saved = tmp.path("pending-table.bopt.json");
+    fs::write(&saved, &encoded).unwrap();
+    let (Document::Table(reopened), _) =
+        Binding::open(&saved, Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+    let (actual, actual_bytes) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    fs::write(tmp.path("adopted-table.bopt.json"), actual_bytes).unwrap();
+    assert_eq!(expected.features, actual.features);
+    let has_field = fields
+        .iter()
+        .any(|f| f.target == expected_id && f.column == Column::Description);
+    let has_baseline = actual.baselines.iter().any(|b| {
+        b.target == expected_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Text("".into())
+    });
+    println!(
+        "original preview baseline=true, reopened source field={}, reopened adopted baseline={}, saved pending unchanged={}",
+        has_field,
+        has_baseline,
+        fs::read(&saved).unwrap() == encoded
+    );
+    assert!(
+        has_field && has_baseline,
+        "Saved candidate cannot confirm the explicitly empty Description source; reopened adoption lost explicit empty baseline. fields={fields:?}"
+    );
+}
+
+#[test]
+fn extraction_offline_absent_description_does_not_claim_source() {
+    let tmp = Temp::new();
+    let src = tmp.path("independent-absent-description.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let req = Request::new("Beacon", vec![input(&book)]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    let id = pending.reviews[0].id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let candidate_id = expected.features[0].options[1].id.clone();
+    assert!(
+        !expected
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+    drop(book);
+    fs::remove_file(src).unwrap();
+    let encoded = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let Document::Table(reopened) = Codec::default()
+        .read(&encoded, Kind::OptionTable, &|| false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    assert_eq!(actual.features, expected.features);
+    assert!(
+        !actual
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+}
