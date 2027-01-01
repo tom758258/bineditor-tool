@@ -1,7 +1,8 @@
 //! A disposable extraction draft. Only a verified finished preview can replace
 //! the editor document. No spreadsheet editing is performed.
 use super::*;
-use bineditor_tool_core::safe_output::{FileVersion, Reservations};
+use crate::workspace::option_table::stopped;
+use bineditor_tool_core::safe_output::{FileVersion, Problem, Reservations};
 use bineditor_tool_option_table::{extract as ex, workbook as book};
 use egui::{Context, Ui};
 
@@ -9,11 +10,21 @@ type Outcome = Result<Update, Message>;
 enum Update {
     Open(Arc<book::Workbook>, Vec<ex::Suggestion>),
     Inspect(ex::Inspection),
-    Preview(ex::Request, ex::Preview, Option<Message>),
+    Preview(
+        ex::Request,
+        ex::Preview,
+        Option<Message>,
+        Arc<book::Workbook>,
+    ),
     Finished(Table, FileVersion),
-    Template(opt::Template, FileVersion, Vec<ex::ColumnMatch>),
-    Mapping(Vec<opt::Assignment>),
-    Gray(Vec<book::Position>),
+    Template(
+        opt::Template,
+        FileVersion,
+        Vec<ex::ColumnMatch>,
+        Arc<ex::Inspection>,
+    ),
+    Mapping(Vec<opt::Assignment>, FileVersion, Arc<ex::Inspection>),
+    Gray(Vec<book::Position>, Arc<ex::Inspection>),
 }
 #[derive(Clone, Copy)]
 enum Picker {
@@ -116,6 +127,30 @@ fn extract_issue(e: ex::Failure) -> Message {
         }
         other => issue(other),
     }
+}
+fn verify_source(v: &FileVersion) -> Result<(), Message> {
+    v.check().map_err(|e| match e {
+        Problem::Changed => workbook_issue(book::Failure::Stale),
+        other => issue(other),
+    })
+}
+fn template_changed() -> Message {
+    msg!(
+        "模板已變更，請重新開啟模板",
+        "Template changed; reopen the template"
+    )
+}
+fn verify_template(v: &FileVersion) -> Result<(), Message> {
+    v.check().map_err(|e| match e {
+        Problem::Changed => template_changed(),
+        other => {
+            let e = format!("{other:?}");
+            msg!(
+                "無法核對模板：{e}，請重新開啟模板",
+                "Could not verify template: {e}. Reopen the template."
+            )
+        }
+    })
 }
 fn role_label(l: Lang, role: &opt::Role) -> &str {
     match role {
@@ -234,7 +269,7 @@ impl Panel {
         self.invalidate();
         self.launch(ws, ctx, move |cancel| {
             let preview = ex::preview(&b, &request, &|_| cancel()).map_err(extract_issue)?;
-            Ok(Update::Preview(request, preview, None))
+            Ok(Update::Preview(request, preview, None, b))
         });
     }
     fn finish(&mut self, ws: &mut Workspace, ctx: &Context) {
@@ -254,13 +289,16 @@ impl Panel {
         });
     }
     fn resolve(&mut self, ws: &mut Workspace, ctx: &Context, id: String, d: opt::Decision) {
+        let Some(b) = self.book.clone() else {
+            return;
+        };
         let Some((r, mut p)) = self.preview.take() else {
             return;
         };
         self.permit = false;
         self.launch(ws, ctx, move |cancel| {
             let warning = p.resolve(&id, d, &|_| cancel()).err().map(extract_issue);
-            Ok(Update::Preview(r, p, warning))
+            Ok(Update::Preview(r, p, warning, b))
         });
     }
     fn poll(&mut self, ws: &mut Workspace, ctx: &Context) {
@@ -271,8 +309,9 @@ impl Panel {
         if self.picker.as_ref().is_some_and(|(_, h)| h.is_finished()) {
             let (kind, h) = self.picker.take().unwrap();
             let picked = h.join();
-            if picked.is_err() && !self.cancel_panel {
+            if picked.is_err() {
                 self.message = Some(issue("file picker stopped unexpectedly"));
+                self.exit_requested = false;
             }
             if let Ok(Some(path)) = picked
                 && !self.cancel_panel
@@ -292,8 +331,8 @@ impl Panel {
                                 };
                                 let changes =
                                     i.compare(&t, &|_| cancel()).map_err(extract_issue)?;
-                                v.check().map_err(issue)?;
-                                Ok(Update::Template(t, v, changes))
+                                verify_template(&v)?;
+                                Ok(Update::Template(t, v, changes, i))
                             });
                         }
                     }
@@ -320,7 +359,32 @@ impl Panel {
             return;
         };
         self.job = None;
-        if self.cancel_panel && !matches!(&result, Ok(Done::Saved(..) | Done::Checked(..))) {
+        if self.cancel_panel {
+            match &result {
+                Ok(Done::Saved(..) | Done::Checked(..)) => {}
+                // Returning revokes read-only adoption, not an actual writer or
+                // verification error. A cancelled job has a distinct result.
+                Err(e) if *e != stopped() => {
+                    self.message = Some(e.clone());
+                    self.exit_requested = false;
+                    return;
+                }
+                _ => return,
+            }
+        }
+        if let Ok(Done::Edit(Ok(update))) = &result
+            && let Err(e) = self.check_update(update)
+        {
+            if matches!(update, Update::Mapping(..)) {
+                self.template = None;
+                self.template_skip.clear();
+            }
+            if matches!(update, Update::Gray(..)) {
+                self.gray_fill = false;
+                self.gray_font = false;
+                self.gray_positions = None;
+            }
+            self.message = Some(e);
             return;
         }
         match result {
@@ -354,19 +418,16 @@ impl Panel {
                 self.correction_row = self.first_row;
                 self.correction_col = self.first_col;
             }
-            Ok(Done::Edit(Ok(Update::Preview(r, p, warning)))) => {
+            Ok(Done::Edit(Ok(Update::Preview(r, p, warning, _)))) => {
                 self.preview = Some((r, p));
                 self.message = warning;
             }
-            Ok(Done::Edit(Ok(Update::Finished(t, v)))) => match v.check() {
-                Ok(()) => self.finished = Some((t, v)),
-                Err(e) => self.message = Some(issue(e)),
-            },
-            Ok(Done::Edit(Ok(Update::Template(t, v, c)))) => {
+            Ok(Done::Edit(Ok(Update::Finished(t, v)))) => self.finished = Some((t, v)),
+            Ok(Done::Edit(Ok(Update::Template(t, v, c, _)))) => {
                 self.template = Some((t, v, c));
                 self.template_skip.clear();
             }
-            Ok(Done::Edit(Ok(Update::Mapping(m)))) => {
+            Ok(Done::Edit(Ok(Update::Mapping(m, _, _)))) => {
                 if let Some(i) = &mut self.input {
                     i.columns = m;
                     i.data_offset = None;
@@ -389,7 +450,7 @@ impl Panel {
                     "Template revision {revision} verified"
                 ));
             }
-            Ok(Done::Edit(Ok(Update::Gray(p)))) => {
+            Ok(Done::Edit(Ok(Update::Gray(p, _)))) => {
                 self.gray_positions = Some(p.into_iter().collect())
             }
             Ok(Done::Edit(Err(e))) | Err(e) => {
@@ -400,6 +461,63 @@ impl Panel {
                 }
             }
             _ => self.message = Some(issue("unexpected result")),
+        }
+    }
+    // The active job locks the extraction controls. Recheck the exact inputs and
+    // file versions when the completed read-only result is about to be admitted.
+    // Saved/Checked are terminal transaction outcomes, not read-only previews.
+    fn check_source(&self, v: &FileVersion) -> Result<(), Message> {
+        if self.book.as_ref().is_none_or(|b| b.version() != v) {
+            return Err(extract_issue(ex::Failure::Stale));
+        }
+        verify_source(v)
+    }
+    fn check_inspection(&self, i: &Arc<ex::Inspection>) -> Result<(), Message> {
+        if !self
+            .inspection
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, i))
+            || self.input.as_ref().is_none_or(|input| input.area != i.area)
+        {
+            return Err(extract_issue(ex::Failure::Stale));
+        }
+        self.check_source(i.data.version())
+    }
+    fn check_update(&self, update: &Update) -> Result<(), Message> {
+        let stale = || extract_issue(ex::Failure::Stale);
+        match update {
+            Update::Open(b, _) => verify_source(b.version()),
+            Update::Inspect(i) => {
+                if self.area().ok() != Some(i.area) {
+                    return Err(stale());
+                }
+                self.check_source(i.data.version())
+            }
+            Update::Preview(r, _, _, b) => {
+                if r.name != self.name
+                    || !r
+                        .inputs
+                        .iter()
+                        .eq(self.inputs.iter().chain(self.input.iter()))
+                {
+                    return Err(stale());
+                }
+                self.check_source(b.version())
+            }
+            Update::Finished(_, v) => self.check_source(v),
+            Update::Template(_, v, _, i) | Update::Mapping(_, v, i) => {
+                self.check_inspection(i)?;
+                if matches!(update, Update::Mapping(..))
+                    && self
+                        .template
+                        .as_ref()
+                        .is_none_or(|(_, current, _)| current != v)
+                {
+                    return Err(template_changed());
+                }
+                verify_template(v)
+            }
+            Update::Gray(_, i) => self.check_inspection(i),
         }
     }
     fn picker(&mut self, ctx: &Context, kind: Picker) {
@@ -982,6 +1100,7 @@ impl Panel {
                 self.launch(ws, ctx, move |cancel| {
                     Ok(Update::Gray(
                         inspect.gray(f, &|_| cancel()).map_err(extract_issue)?,
+                        inspect,
                     ))
                 });
                 return;
@@ -1104,9 +1223,49 @@ impl Panel {
         ));
         for (a, c) in t.columns.iter().zip(changes) {
             ui.horizontal_wrapped(|ui| {
+                let candidates = self
+                    .inspection
+                    .as_ref()
+                    .map(|i| {
+                        c.candidates
+                            .iter()
+                            .filter_map(|n| {
+                                i.columns.iter().find(|col| col.offset == *n).map(|col| {
+                                    format!(
+                                        "{} {}",
+                                        book::Position {
+                                            row: 1,
+                                            col: col.col
+                                        }
+                                        .a1()
+                                        .trim_end_matches('1'),
+                                        col.header
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                let candidates = if candidates.is_empty() {
+                    l.text("無", "None")
+                } else {
+                    &candidates
+                };
+                let status = match c.status {
+                    ex::MatchStatus::Matched => l.text("符合", "Matched"),
+                    ex::MatchStatus::Moved => l.text("位置移動", "Moved"),
+                    ex::MatchStatus::Missing => l.text("缺少", "Missing"),
+                    ex::MatchStatus::Ambiguous => l.text("不明確", "Ambiguous"),
+                    ex::MatchStatus::SampleMismatch => l.text("樣本不符", "Sample mismatch"),
+                };
                 ui.label(format!(
-                    "{} [{}] → {:?}: {:?}",
-                    a.header, a.offset, c.candidates, c.status
+                    "{} ({} {}) → {} · {}",
+                    a.header,
+                    l.text("模板欄位", "Template column"),
+                    a.offset + 1,
+                    candidates,
+                    status
                 ));
                 if matches!(a.role, opt::Role::Custom(_) | opt::Role::Description) {
                     let mut skip = self.template_skip.contains(&a.offset);
@@ -1127,12 +1286,12 @@ impl Panel {
         if apply && let Some(i) = self.inspection.clone() {
             let (t, v, skip) = (t.clone(), v.clone(), self.template_skip.clone());
             self.launch(ws, ctx, move |cancel| {
-                v.check().map_err(issue)?;
+                verify_template(&v)?;
                 let m = i
                     .review(&t, &skip, |_| true, &|_| cancel())
                     .map_err(extract_issue)?;
-                v.check().map_err(issue)?;
-                Ok(Update::Mapping(m))
+                verify_template(&v)?;
+                Ok(Update::Mapping(m, v, i))
             });
         }
     }
@@ -1207,7 +1366,20 @@ impl Panel {
                     .iter()
                     .filter_map(|id| p.table().evidence.iter().find(|e| e.id == *id))
                 {
-                    ui.label(format!("{} · {:?} · {}", e.cell, e.stored, e.display));
+                    if let Some(b) = p.table().batches.iter().find(|b| b.id == e.batch) {
+                        ui.label(format!(
+                            "{} · {} · {} · {:?} · {}",
+                            b.sheet, b.range, e.cell, e.stored, e.display
+                        ));
+                    } else {
+                        ui.label(format!(
+                            "{} · {} · {:?} · {}",
+                            l.text("來源不明", "Unknown source"),
+                            e.cell,
+                            e.stored,
+                            e.display
+                        ));
+                    }
                     if let Some(s) = p.revision(&e.id) {
                         ui.label(format!("{}: {s}", l.text("修訂建議", "Suggested revision")));
                     }
@@ -1242,7 +1414,13 @@ impl Panel {
         page(ui, l, &mut self.formula_page, p.formulas().len(), 8);
         for f in p.formulas().iter().skip(self.formula_page * 8).take(8) {
             ui.label(format!(
-                "{} {} {:?}",
+                "{} · {}:{} · {} · {} {:?}",
+                self.book
+                    .as_ref()
+                    .and_then(|b| b.sheets().get(f.area.sheet))
+                    .map_or("", |s| &s.name),
+                f.area.range.first.a1(),
+                f.area.range.last.a1(),
                 f.cell.a1(),
                 if f.critical {
                     l.text("關鍵", "Critical")
@@ -1275,6 +1453,9 @@ impl Panel {
             )
             .clicked();
         if let Some(id) = conflicts {
+            let Some(b) = self.book.clone() else {
+                return;
+            };
             let (r, p) = self.preview.take().unwrap();
             self.permit = false;
             self.launch(ws, ctx, move |cancel| {
@@ -1285,7 +1466,7 @@ impl Panel {
                     }
                     Err(e) => extract_issue(e),
                 };
-                Ok(Update::Preview(r, p, Some(notice)))
+                Ok(Update::Preview(r, p, Some(notice), b))
             });
         } else if let Some((id, d)) = resolve {
             self.resolve(ws, ctx, id, d)
@@ -1429,5 +1610,228 @@ impl Editor {
             .preview
             .as_ref()
             .map(|(_, p)| p.table())
+    }
+}
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::workspace::tests::Temp;
+    use std::{fs, time::Instant};
+
+    fn ready(p: &Panel) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !p.job.as_ref().unwrap().ready_for_test() {
+            assert!(Instant::now() < end);
+            thread::yield_now();
+        }
+    }
+
+    fn poll_ready(p: &mut Panel, a: &mut App, c: &Context) {
+        ready(p);
+        p.poll(&mut a.ws, c);
+    }
+
+    fn inspected(a: &mut App, c: &Context, tmp: &Temp) -> Panel {
+        let path = tmp.0.join("demo.xlsx");
+        fs::write(
+            &path,
+            include_bytes!("../../../../../tests/fixtures/option-table/demo.xlsx"),
+        )
+        .unwrap();
+        let mut p = Panel::default();
+        p.open(&mut a.ws, c, path);
+        poll_ready(&mut p, a, c);
+        p.set_area(ex::Area {
+            sheet: 0,
+            header: Some(1),
+            range: book::Rect::new(2, 1, 3, 6).unwrap(),
+        });
+        p.analyze(&mut a.ws, c);
+        poll_ready(&mut p, a, c);
+        assert!(p.input.is_some());
+        p
+    }
+
+    #[test]
+    fn template_completion_preserves_stale_mapping_and_actual_output_failure() {
+        let ctx = Context::default();
+        let mut a = App::empty(&ctx);
+        let tmp = Temp::new();
+        let mut p = inspected(&mut a, &ctx, &tmp);
+        let old = p.input.clone().unwrap();
+        let i = p.inspection.clone().unwrap();
+        let mut t = old.template("Demo").unwrap();
+        for col in &mut t.columns {
+            if col.role == opt::Role::Value {
+                col.radix = opt::Radix::Hex;
+            }
+        }
+        let path = tmp.0.join("layout.bopt-template.json");
+        let bytes = opt::Codec::default()
+            .write(&opt::Document::Template(t.clone()), &|| false)
+            .unwrap();
+        for replace in [true, false] {
+            fs::write(&path, &bytes).unwrap();
+            let (_, v) = FileVersion::read(&path, opt::Codec::default().bytes, &|| false).unwrap();
+            let changes = i.compare(&t, &|_| false).unwrap();
+            p.template = Some((t.clone(), v.clone(), changes));
+            let inspect = i.clone();
+            let tpl = t.clone();
+            let assignments = inspect.review(&tpl, &[], |_| true, &|_| false).unwrap();
+            assert_ne!(assignments, old.columns);
+            p.launch(&mut a.ws, &ctx, move |_| {
+                Ok(Update::Mapping(assignments, v, inspect))
+            });
+            ready(&p);
+            if replace {
+                fs::write(&path, b"external change").unwrap();
+            }
+            p.poll(&mut a.ws, &ctx);
+            if replace {
+                assert_eq!(p.input.as_ref(), Some(&old));
+                assert!(p.message.as_ref().unwrap().en.contains("Template changed"));
+            } else {
+                assert_ne!(p.input.as_ref(), Some(&old));
+                assert!(p.message.is_none());
+            }
+        }
+        // Real output reservation failure, after the worker has completed but
+        // before the Return/exit path receives it.
+        a.ws.state_root = Some(tmp.0.join("invalid\0root"));
+        let target = tmp.0.join("out.json");
+        p.job = Some(
+            a.ws.table_file(
+                &ctx,
+                &File::extracted(p.book.as_ref().unwrap().version().clone()),
+                None,
+                Request::SaveTemplate(t, target.clone()),
+            )
+            .unwrap(),
+        );
+        ready(&p);
+        let mut e = Editor::default();
+        e.install(Arc::new(Table::new("Kept")), File::default());
+        e.spreadsheet = Some(p);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            e.spreadsheet_window(&mut a.ws, &ctx, true, true)
+        });
+        out.textures_delta.clear();
+        assert!(!target.exists());
+        assert_eq!(e.table.as_ref().unwrap().name, "Kept");
+        assert!(e.spreadsheet.is_none() && e.closed.is_none() && e.leave.is_none());
+        assert!(e.message.as_ref().unwrap().en.contains("reserve"));
+    }
+
+    #[test]
+    fn source_completion_checks_version_and_ordinary_cancel_stays_silent() {
+        let ctx = Context::default();
+        let mut a = App::empty(&ctx);
+        let tmp = Temp::new();
+        let mut p = inspected(&mut a, &ctx, &tmp);
+        p.preview(&mut a.ws, &ctx);
+        ready(&p);
+        fs::write(tmp.0.join("demo.xlsx"), b"external").unwrap();
+        p.poll(&mut a.ws, &ctx);
+        assert!(p.preview.is_none() && p.input.is_some() && p.message.is_some());
+
+        let mut p = inspected(&mut a, &ctx, &tmp);
+        p.preview(&mut a.ws, &ctx);
+        ready(&p);
+        p.exit_requested = true;
+        p.cancel();
+        p.poll(&mut a.ws, &ctx);
+        assert!(p.preview.is_none() && p.message.is_none() && p.exit_requested);
+    }
+
+    #[test]
+    fn review_and_formula_cells_include_sheet_and_range() {
+        let ctx = Context::default();
+        let mut a = App::empty(&ctx);
+        let tmp = Temp::new();
+        let path = tmp.0.join("sheet-caches.ods");
+        fs::write(
+            &path,
+            include_bytes!("../../../../../tests/fixtures/option-table/sheet-caches.ods"),
+        )
+        .unwrap();
+        let b = book::Workbook::open(
+            &path,
+            book::Limits::default(),
+            &mut Reservations::default(),
+            &|_| false,
+        )
+        .unwrap();
+        let mut inputs = Vec::new();
+        for sheet in 0..2 {
+            let area = ex::Area {
+                sheet,
+                header: Some(1),
+                range: book::Rect::new(2, 1, 3, 6).unwrap(),
+            };
+            let i = ex::inspect(&b, area, &|_| false).unwrap();
+            let mut input = ex::Input::new(
+                area,
+                i.suggested,
+                opt::Space {
+                    id: "default".into(),
+                    unit: "address".into(),
+                    valid_bits: 8,
+                },
+            );
+            for a in &mut input.columns {
+                if let opt::Role::Custom(c) = &mut a.role
+                    && c.title == "Code"
+                {
+                    c.selected = true;
+                }
+            }
+            inputs.push(input);
+        }
+        let r = ex::Request::new("Example", inputs);
+        let p = ex::preview(&b, &r, &|_| false).unwrap();
+        let mut panel = Panel {
+            book: Some(Arc::new(b)),
+            preview: Some((r, p)),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1600., 3000.),
+                )),
+                ..Default::default()
+            },
+            |ui| panel.preview_panel(ui, &mut a.ws, &ctx, Lang::En),
+        );
+        out.textures_delta.clear();
+        let labels = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let egui::epaint::Shape::Text(t) = &s.shape {
+                    Some(t.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for sheet in ["Alpha", "Beta"] {
+            for (cell, state) in [("F2", "Missing"), ("F3", "Error")] {
+                let identity = format!("{sheet} · A2:F3 · {cell} · ");
+                assert!(
+                    labels.iter().any(|s| s.starts_with(&identity)
+                        && s.contains(state)
+                        && !s.contains("Optional")),
+                    "missing review: {identity} {state}; {labels:?}"
+                );
+                assert!(
+                    labels.iter().any(|s| s.starts_with(&identity)
+                        && s.contains("Optional")
+                        && s.contains(state)),
+                    "missing formula: {identity} {state}; {labels:?}"
+                );
+            }
+        }
     }
 }

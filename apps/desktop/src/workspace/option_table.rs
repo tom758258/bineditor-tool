@@ -106,6 +106,10 @@ pub(crate) struct Job<T> {
 }
 
 impl<T> Job<T> {
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.finished())
+    }
     pub fn cancellable(&self) -> bool {
         !self.recheck
             && self.task.as_ref().is_some_and(|t| !t.signal.cancelled())
@@ -441,7 +445,7 @@ impl File {
     }
 }
 
-fn stopped() -> Message {
+pub(crate) fn stopped() -> Message {
     msg!("已取消", "Cancelled")
 }
 fn failure(e: &Failure) -> Message {
