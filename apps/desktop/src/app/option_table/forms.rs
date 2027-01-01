@@ -2,7 +2,7 @@
 mod structure;
 
 use super::super::{check_box, segment_value, transfer_dialog::show_field};
-use crate::i18n::Lang;
+use crate::i18n::{Lang, Message};
 use bineditor_tool_option_table::{
     Choice, Column, Feature, Field, Level, Radix, Rule, RuleKind, Table,
     edit::{Edit, Mapping, Part, RuleInput},
@@ -16,13 +16,37 @@ pub(super) struct Forms {
     input: Input,
     // A focus change and input for the next field can arrive in one frame.
     // Keep both edits until each has passed its own validation.
-    drafts: std::collections::VecDeque<(Id, Edit)>,
+    drafts: std::collections::VecDeque<Draft>,
     group: Option<Group>,
     choice: Option<String>,
     field: Option<String>,
     custom: bool,
     serial: u64,
     after: Option<Next>,
+}
+
+// The current content owns its validation outcome; changing or removing
+// that content retires the outcome. The editor's job owns in-flight work.
+struct Draft {
+    id: Id,
+    edit: Edit,
+    status: DraftStatus,
+}
+
+enum DraftStatus {
+    Pending,
+    Rejected(Message),
+    Interrupted,
+}
+
+impl Draft {
+    fn new(id: Id, edit: Edit) -> Self {
+        Self {
+            id,
+            edit,
+            status: DraftStatus::Pending,
+        }
+    }
 }
 
 enum Next {
@@ -210,12 +234,70 @@ impl Forms {
     }
 
     pub(super) fn pending(&self) -> Option<Edit> {
-        self.drafts.front().map(|d| d.1.clone()).or_else(|| {
+        self.drafts.front().map(|d| d.edit.clone()).or_else(|| {
             self.group
                 .as_ref()
                 .filter(|g| g.changed && g.valid())
                 .map(|g| g.edit.clone())
         })
+    }
+
+    pub(super) fn inline_submission(&self, edit: &Edit) -> bool {
+        self.drafts.front().is_some_and(|d| &d.edit == edit)
+    }
+
+    pub(super) fn rejection(&self) -> Option<&Message> {
+        match &self.drafts.front()?.status {
+            DraftStatus::Rejected(message) => Some(message),
+            _ => None,
+        }
+    }
+
+    pub(super) fn interrupted(&self) -> bool {
+        self.drafts
+            .front()
+            .is_some_and(|d| matches!(d.status, DraftStatus::Interrupted))
+    }
+
+    pub(super) fn interrupt(&mut self) {
+        if let Some(draft) = self.drafts.front_mut() {
+            draft.status = DraftStatus::Interrupted;
+        }
+    }
+
+    pub(super) fn reject(
+        &mut self,
+        error: &bineditor_tool_option_table::Error,
+        message: Message,
+    ) -> bool {
+        use bineditor_tool_option_table::Error;
+        let Some(draft) = self.drafts.front_mut() else {
+            return false;
+        };
+        // Only a definite validation rejection belonging to this inline
+        // field makes unchanged content ineligible for another submission.
+        // Cancellation, capacity and task errors permit an explicit retry.
+        if matches!(
+            (&draft.edit, error),
+            (Edit::TableName(_), Error::Invalid("table" | "name"))
+                | (
+                    Edit::Text {
+                        column: Column::Name,
+                        ..
+                    },
+                    Error::Invalid("name" | "features.name" | "options.name")
+                )
+                | (Edit::RenameField { .. }, Error::Invalid("fields.title"))
+        ) {
+            draft.status = DraftStatus::Rejected(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn cancel_restore(&mut self) {
+        self.input.restore = None;
     }
 
     pub(super) fn escape(&mut self) -> bool {
@@ -225,7 +307,7 @@ impl Forms {
                 self.input.original = None;
             }
             self.input.restore = None;
-            self.drafts.retain(|(key, _)| *key != id);
+            self.drafts.retain(|draft| draft.id != id);
             true
         } else if self.drafts.pop_front().is_some() {
             self.input = Input::default();
@@ -253,7 +335,7 @@ impl Forms {
 
     pub(super) fn failed(&mut self) {
         self.after = None;
-        self.input.restore = self.drafts.front().map(|d| d.0).or(self.input.active);
+        self.input.restore = self.drafts.front().map(|d| d.id).or(self.input.active);
     }
 
     fn start(&mut self, edit: Edit) {
@@ -264,7 +346,11 @@ impl Forms {
     // showing that field on failure, including its selected option and column.
     fn go(&mut self, action: Next) {
         if !self.drafts.is_empty() {
-            self.after = Some(action);
+            // A blocked action must not unexpectedly execute after the
+            // user later corrects (or retries) a retained draft.
+            if self.rejection().is_none() && !self.interrupted() {
+                self.after = Some(action);
+            }
             return;
         }
         match action {
@@ -313,6 +399,19 @@ impl Forms {
             .iter()
             .find(|f| Some(f.id.as_str()) == selected);
         let active = self.input.active;
+        let enter = ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        });
         let mut result = None;
         let mut cancel = false;
         let group = self.group.as_ref().map(|_| self.serial);
@@ -374,11 +473,15 @@ impl Forms {
         }
         // Decide after all widgets have seen the event, including a click into
         // a later field. Enter surrenders focus only for single-line editors.
-        if let Some((id, edit)) = self.drafts.front()
+        if let Some(draft) = self.drafts.front()
             && !preserve_focus
-            && !ui.memory(|m| m.has_focus(*id))
+            && !ui.memory(|m| m.has_focus(draft.id))
+            && (matches!(draft.status, DraftStatus::Pending)
+                || matches!(draft.status, DraftStatus::Interrupted)
+                    && enter
+                    && active == Some(draft.id))
         {
-            return Some(edit.clone());
+            return Some(draft.edit.clone());
         }
         result
     }
@@ -391,7 +494,7 @@ impl Forms {
         multi: bool,
         make: impl FnOnce(String) -> Edit,
     ) {
-        let current = match self.drafts.iter().find(|d| d.0 == id).map(|d| &d.1) {
+        let current = match self.drafts.iter().find(|d| d.id == id).map(|d| &d.edit) {
             Some(
                 Edit::TableName(s)
                 | Edit::RenameField { title: s, .. }
@@ -401,14 +504,19 @@ impl Forms {
         };
         if let Some(text) = self.input.text(ui, id, current, multi) {
             if text == value {
-                self.drafts.retain(|(key, _)| *key != id);
-            } else if let Some(draft) = self.drafts.iter_mut().find(|d| d.0 == id) {
-                draft.1 = make(text);
+                self.drafts.retain(|draft| draft.id != id);
+            } else if let Some(draft) = self.drafts.iter_mut().find(|d| d.id == id) {
+                let edit = make(text);
+                if draft.edit != edit {
+                    draft.edit = edit;
+                    draft.status = DraftStatus::Pending;
+                }
             } else {
+                let draft = Draft::new(id, make(text));
                 if ui.memory(|m| m.had_focus_last_frame(id)) {
-                    self.drafts.push_front((id, make(text)));
+                    self.drafts.push_front(draft);
                 } else {
-                    self.drafts.push_back((id, make(text)));
+                    self.drafts.push_back(draft);
                 }
             }
         }
@@ -639,14 +747,15 @@ impl Forms {
             if value.is_none() {
                 ui.label(l.text("未填", "Unset"));
                 if ui.button(l.text("設為空字串", "Set empty")).clicked() && !self.dirty() {
-                    self.drafts.push_back((key, edit(Some(String::new()))));
+                    self.drafts
+                        .push_back(Draft::new(key, edit(Some(String::new()))));
                 }
             } else {
                 if value.is_some_and(|s| s.is_empty()) {
                     ui.label(l.text("空字串", "Empty text"));
                 }
                 if ui.button(l.text("改為未填", "Unset")).clicked() && !self.dirty() {
-                    self.drafts.push_back((key, edit(None)));
+                    self.drafts.push_back(Draft::new(key, edit(None)));
                 }
             }
         });

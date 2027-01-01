@@ -167,7 +167,35 @@ impl App {
                 && editor.leave.is_none()
                 && editor.warning_leave.is_none()
             {
-                if !editor.active_job() && std::mem::take(&mut editor.filter_failed) {
+                // The failure has already completed. A new explicit filter
+                // choice supersedes the one-shot return to the rejected field.
+                // The command that originally caused validation is rendered
+                // before the failure is observed and cannot enter this branch.
+                let filter_rect = ctx.read_response(filter).map(|r| r.rect);
+                let filter_focused = ctx.memory(|m| m.has_focus(filter));
+                let explicit_filter = !editor.forms.busy()
+                    && editor.table.is_some()
+                    && !egui::Popup::is_any_open(ctx)
+                    && !edit_dialog::fresh_key(ctx, Key::Escape)
+                    && (matches!(editor.command(ctx), Some((_, Key::F, false)))
+                        || ctx.input(|i| {
+                            let pointer = i.events.iter().any(|event| {
+                                matches!(event, egui::Event::PointerButton {
+                                    pos, button: egui::PointerButton::Primary, pressed: true, ..
+                                } if filter_rect.is_some_and(|r| r.contains(*pos)))
+                            });
+                            pointer || i.key_pressed(Key::Tab) && filter_focused
+                        }));
+                if !editor.active_job()
+                    && explicit_filter
+                    && (editor.filter_failed || editor.forms.recovery_field().is_some())
+                {
+                    if std::mem::take(&mut editor.filter_failed) {
+                        self.ws.cancel_field_paste();
+                    }
+                    editor.filter_restore = false;
+                    editor.forms.cancel_restore();
+                } else if !editor.active_job() && std::mem::take(&mut editor.filter_failed) {
                     self.ws.cancel_field_paste();
                     if let Some(id) = editor.forms.recovery_field() {
                         ctx.memory_mut(|m| m.request_focus(id));
@@ -728,6 +756,13 @@ impl Editor {
         ui.separator();
         if let Some(msg) = &self.message {
             ui.strong(msg.get(l));
+        }
+        if let Some(msg) = self.forms.rejection() {
+            ui.strong(msg.get(l));
+            ui.label(l.text(
+                "仍可篩選，儲存前須修正該欄位。",
+                "Filtering remains available; correct the field before saving.",
+            ));
         }
         if let Some(i) = &self.inspection {
             ui.label(i.summary.get(l));

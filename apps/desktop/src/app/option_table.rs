@@ -57,6 +57,7 @@ pub(super) struct Editor {
     filter: String,
     // Only automatic field validation may leave the non-mutating filter live.
     filter_validation: bool,
+    inline_submission: bool,
     // A temporary Help interruption must restore this document's filter once.
     filter_restore: bool,
     // A failed validation returns the next input to its original draft.
@@ -112,6 +113,7 @@ impl Editor {
         self.file = file;
         self.filter.clear();
         self.filter_validation = false;
+        self.inline_submission = false;
         self.filter_restore = false;
         self.filter_failed = false;
         self.selected = table.features.first().map(|f| f.id.clone());
@@ -135,7 +137,7 @@ impl Editor {
                 (filter.is_empty() || f.name.to_lowercase().contains(&filter)).then_some(i)
             }));
     }
-    fn stop(&mut self, message: Message) {
+    fn abort(&mut self) {
         self.filter_failed |= std::mem::take(&mut self.filter_validation);
         if self.filter_failed {
             self.filter_restore = false;
@@ -143,8 +145,25 @@ impl Editor {
         self.after_edit = None;
         self.after_save = None;
         self.close_after_work = None;
-        self.message = Some(message);
+        if std::mem::take(&mut self.inline_submission) {
+            self.forms.interrupt();
+        }
         self.forms.failed();
+    }
+    fn stop(&mut self, message: Message) {
+        self.abort();
+        self.message = Some(message);
+    }
+    fn edit_failed(&mut self, error: opt::Error) {
+        let message = edit_error(error.clone());
+        if self.inline_submission && self.forms.reject(&error, message.clone()) {
+            self.inline_submission = false;
+            self.abort();
+            // This diagnostic belongs to the rejected draft, not unrelated
+            // work messages. It disappears with changed/restored content.
+        } else {
+            self.stop(message);
+        }
     }
     fn start(&mut self, ws: &mut Workspace, ctx: &egui::Context, work: Work) {
         if !ws.table_ready() {
@@ -289,6 +308,24 @@ impl Editor {
             self.dispatch(ws, ctx, Intent::Leave(*action));
             return;
         }
+        if self.forms.rejection().is_some() && (intent.is_some() || edit.is_some()) {
+            // An explicit action cannot bypass the unchanged invalid draft.
+            // Reassert its error without creating another validation job.
+            self.filter_failed = true;
+            self.abort();
+            return;
+        }
+        if self.forms.interrupted()
+            && edit.is_none()
+            && intent.is_some()
+            && !matches!(intent, Some(Intent::Save(_)))
+        {
+            self.stop(msg!(
+                "請先修正未完成的欄位",
+                "Correct the unfinished field first"
+            ));
+            return;
+        }
         let edit = edit.or_else(|| intent.as_ref().and_then(|_| self.forms.pending()));
         if edit.is_none() && self.forms.dirty() && intent.is_some() {
             self.stop(msg!(
@@ -298,6 +335,7 @@ impl Editor {
             return;
         }
         if let Some(e) = edit {
+            self.inline_submission = self.forms.inline_submission(&e);
             self.filter_validation = intent.is_none()
                 && !self.forms.busy()
                 && ctx.memory(|m| m.has_focus(self.filter_id()));
@@ -343,9 +381,10 @@ impl Editor {
         ctx.request_repaint();
         match result {
             Err(e) => self.stop(e),
-            Ok(Done::Edit(Err(e))) => self.stop(edit_error(e)),
+            Ok(Done::Edit(Err(e))) => self.edit_failed(e),
             Ok(Done::Edit(Ok(change))) => {
                 self.filter_validation = false;
+                self.inline_submission = false;
                 if let Some(table) = self.history.commit(change) {
                     let current = self.table.as_ref().unwrap();
                     if table.features.len() > current.features.len() {

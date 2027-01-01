@@ -731,3 +731,79 @@ fn option_table_filter_retains_cursor_when_help_or_layout_changes() {
     assert_eq!(read_table_json(&path)["name"], "Routes");
     assert!(status_readable(&h.frame(vec![]), "· Routes ·").is_some());
 }
+
+#[test]
+fn option_table_rejected_name_can_filter_but_cannot_save() {
+    for mouse in [false, true] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Routes");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Backspace, Modifiers::NONE, None);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+
+        if mouse {
+            h.click("Filter features (Ctrl+F)");
+        } else {
+            h.key(Key::F, EditUi::ctrl(), None);
+        }
+        assert!(!h.app.table.as_ref().unwrap().active_job());
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste("After".into())]);
+        h.frame(vec![egui::Event::Text("Z".into())]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "AfterZ").is_some());
+        assert!(status_readable(&out, "Enter a name").is_some());
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+
+        // The explicit Save returns to the invalid draft, but a fresh
+        // filter selection is still legal and must not duplicate the job.
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("Q".into())]);
+        assert!(status_readable(&h.frame(vec![]), "AfterZQ").is_some());
+        assert!(!h.app.table.as_ref().unwrap().active_job());
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        h.frame(vec![egui::Event::Text("Repaired".into())]);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], "Repaired");
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_none());
+    }
+}
+
+#[test]
+fn option_table_rejected_name_error_retires_with_the_draft() {
+    for mode in 0..3 {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Routes");
+        h.time += 1.2;
+        h.frame(vec![]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Backspace, Modifiers::NONE, None);
+        h.time += 1.2;
+        h.frame(vec![]);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+        match mode {
+            0 => { h.frame(vec![egui::Event::Text("Routes".into())]); }
+            1 => h.key(Key::Escape, Modifiers::NONE, None),
+            _ => h.key(Key::Z, EditUi::ctrl(), None),
+        }
+        table_wait(&mut h);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "Enter a name").is_none(), "restore mode {mode}");
+        assert!(status_readable(&out, "· Routes ·").is_some());
+        assert!(status_readable(&out, "*Routes").is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
