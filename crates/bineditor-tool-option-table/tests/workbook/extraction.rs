@@ -124,6 +124,38 @@ fn covered_pair_is_one_decision_and_survives_independent_reopen() {
             assert!(t.reviews[0].candidate.is_none())
         }
     }
+    // The deferred preview is no longer present. Recover only provable
+    // source ownership from the saved same-batch evidence, and compare to
+    // the already verified preview-adopted copy, without reopening XLSX.
+    let (Document::Table(pending), _) =
+        Binding::open(&tmp.path("copy0"), Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let (Document::Table(expected), _) =
+        Binding::open(&tmp.path("copy1"), Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let action = edit::Edit::Review(vec![review::Resolution {
+        id: pending.reviews[0].id.clone(),
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }]);
+    let (actual, _) = action.apply(pending, &|| false).unwrap();
+    assert_eq!(actual.features, expected.features);
+    let by_field = |t: &Table| {
+        t.baselines
+            .iter()
+            .map(|b| {
+                (
+                    (b.target.clone(), b.column.clone()),
+                    (b.value.clone(), b.key.clone()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(by_field(&actual), by_field(&expected));
 }
 #[test]
 fn moved_columns_require_review_and_patterns_require_adoption() {
@@ -457,4 +489,477 @@ fn delivery_checks_the_request_and_source_after_confirmation() {
     );
     assert!(matches!(result, Err(extract::Failure::Stale)));
     assert_eq!(fs::read(&src).unwrap(), changed);
+}
+
+#[test]
+fn extraction_offline_adoption_preserves_explicit_empty_description() {
+    let tmp = Temp::new();
+    let src = tmp.path("independent-description.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c><c t="str"><v></v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let req = Request::new("Beacon", vec![input(&book)]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    assert_eq!(pending.reviews.len(), 1);
+    let id = pending.reviews[0].id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let expected_id = expected.features[0].options[1].id.clone();
+    assert!(
+        expected.baselines.iter().any(|b| b.target == expected_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Text("".into())),
+        "fixture must have explicit empty sourced description"
+    );
+    drop(book);
+    fs::remove_file(&src).unwrap();
+    let encoded = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let saved = tmp.path("pending-table.bopt.json");
+    fs::write(&saved, &encoded).unwrap();
+    let (Document::Table(reopened), _) =
+        Binding::open(&saved, Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+    let (actual, actual_bytes) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    fs::write(tmp.path("adopted-table.bopt.json"), actual_bytes).unwrap();
+    assert_eq!(expected.features, actual.features);
+    let has_field = fields
+        .iter()
+        .any(|f| f.target == expected_id && f.column == Column::Description);
+    let has_baseline = actual.baselines.iter().any(|b| {
+        b.target == expected_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Text("".into())
+    });
+    println!(
+        "original preview baseline=true, reopened source field={}, reopened adopted baseline={}, saved pending unchanged={}",
+        has_field,
+        has_baseline,
+        fs::read(&saved).unwrap() == encoded
+    );
+    assert!(
+        has_field && has_baseline,
+        "Saved candidate cannot confirm the explicitly empty Description source; reopened adoption lost explicit empty baseline. fields={fields:?}"
+    );
+}
+
+#[test]
+fn extraction_offline_absent_description_does_not_claim_source() {
+    let tmp = Temp::new();
+    let src = tmp.path("independent-absent-description.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let req = Request::new("Beacon", vec![input(&book)]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    let id = pending.reviews[0].id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let candidate_id = expected.features[0].options[1].id.clone();
+    assert!(
+        !expected
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+    drop(book);
+    fs::remove_file(src).unwrap();
+    let encoded = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let Document::Table(reopened) = Codec::default()
+        .read(&encoded, Kind::OptionTable, &|| false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    assert_eq!(actual.features, expected.features);
+    assert!(
+        !actual
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+}
+
+#[test]
+fn extraction_offline_missing_formula_corrected_to_empty_description() {
+    let tmp = Temp::new();
+    let src = tmp.path("confirmed-empty-formula.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c><c r="F3"><f>1+2</f></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut chosen = input(&book);
+    // The user explicitly reviews the missing formula and supplies the empty string.
+    chosen.corrections.insert(p(3, 6), String::new());
+    let req = Request::new("Beacon", vec![chosen]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    assert_eq!(pending.reviews.len(), 1);
+    let review_id = pending.reviews[0].id.clone();
+    let formula = pending.evidence.iter().find(|e| e.cell == "F3").unwrap();
+    assert_eq!(formula.stored, SourceValue::Missing);
+    assert_eq!(formula.cache, Cache::Missing);
+    let formula_id = formula.id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct
+        .resolve(&review_id, Decision::Adopt, &|_| false)
+        .unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let candidate_id = expected.features[0].options[1].id.clone();
+    assert!(
+        expected.baselines.iter().any(|b| b.target == candidate_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Missing),
+        "direct preview must retain the original missing-cache formula, not a literal empty cell"
+    );
+    drop(book);
+    fs::remove_file(src).unwrap();
+    let bytes = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let Document::Table(reopened) = Codec::default()
+        .read(&bytes, Kind::OptionTable, &|| false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+    assert!(
+        fields.iter().any(|f| f.target == candidate_id
+            && f.column == Column::Description
+            && f.evidence.contains(&formula_id)),
+        "The actual confirmed formula source must at least be explicitly selectable, not discarded. fields={fields:?}"
+    );
+    let link = review::SourceLink {
+        target: candidate_id.clone(),
+        column: Column::Description,
+        evidence: Some(formula_id),
+    };
+    let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+        id: review_id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![link],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    assert!(
+        actual.baselines.iter().any(|b| b.target == candidate_id
+            && b.column == Column::Description
+            && b.value == SourceValue::Missing),
+        "missing formula cannot become a literal empty value"
+    );
+}
+
+#[test]
+fn extraction_offline_error_cell_explicit_correction_preserves_original_kind() {
+    let tmp = Temp::new();
+    let src = tmp.path("confirmed-error.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c><c r="F3" t="e"><v>#VALUE!</v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut chosen = input(&book);
+    chosen.corrections.insert(p(3, 6), "Reviewed note".into());
+    let req = Request::new("Beacon", vec![chosen]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    assert_eq!(pending.reviews.len(), 1);
+    let id = pending.reviews[0].id.clone();
+    let source = pending.evidence.iter().find(|e| e.cell == "F3").unwrap();
+    assert_eq!(source.stored, SourceValue::Error("#VALUE!".into()));
+    let source_id = source.id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let candidate_id = expected.features[0].options[1].id.clone();
+    assert_eq!(expected.features[0].options[1].description, "Reviewed note");
+    assert!(expected.baselines.iter().any(|b| b.target == candidate_id
+        && b.column == Column::Description
+        && b.value == SourceValue::Error("#VALUE!".into())));
+    drop(book);
+    fs::remove_file(src).unwrap();
+    let bytes = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let Document::Table(reopened) = Codec::default()
+        .read(&bytes, Kind::OptionTable, &|| false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+    assert!(
+        fields.iter().any(|f| f.target == candidate_id
+            && f.column == Column::Description
+            && f.evidence.contains(&source_id)),
+        "existing confirmed original error cell cannot be explicitly associated with manually corrected text: {fields:?}"
+    );
+    let link = review::SourceLink {
+        target: candidate_id.clone(),
+        column: Column::Description,
+        evidence: Some(source_id),
+    };
+    let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![link],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    assert_eq!(actual.features[0].options[1].description, "Reviewed note");
+    assert!(actual.baselines.iter().any(|b| b.target == candidate_id
+        && b.column == Column::Description
+        && b.value == SourceValue::Error("#VALUE!".into())));
+}
+
+#[test]
+fn extraction_offline_pure_manual_description_no_original_cell() {
+    let tmp = Temp::new();
+    let src = tmp.path("manual-description.xlsx");
+    let xml = row("Address|Bit|Name|Value|Option|Description")
+        + &row("0x31|0|Beacon|1|On|First explanation")
+        + r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c></row>"#;
+    fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+    let book = super::open(&src, Limits::default()).unwrap();
+    let mut chosen = input(&book);
+    chosen.corrections.insert(p(3, 6), "Reviewed note".into());
+    let req = Request::new("Beacon", vec![chosen]);
+    let pending = preview(&book, &req, &|_| false)
+        .unwrap()
+        .finish(&book, &req, |_| true, &|_| false)
+        .unwrap();
+    assert_eq!(pending.reviews.len(), 1);
+    let id = pending.reviews[0].id.clone();
+    let source = pending.evidence.iter().find(|e| e.cell == "F3").unwrap();
+    assert_eq!(source.stored, SourceValue::Missing);
+    assert_eq!(source.cache, Cache::Literal);
+    let source_id = source.id.clone();
+    let mut direct = preview(&book, &req, &|_| false).unwrap();
+    direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+    let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+    let candidate_id = expected.features[0].options[1].id.clone();
+    assert_eq!(expected.features[0].options[1].description, "Reviewed note");
+    assert!(
+        !expected
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+    drop(book);
+    fs::remove_file(src).unwrap();
+    let bytes = Codec::default()
+        .write(&Document::Table(Box::new(pending)), &|| false)
+        .unwrap();
+    let Document::Table(reopened) = Codec::default()
+        .read(&bytes, Kind::OptionTable, &|| false)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+    assert!(!fields.iter().any(|f| f.target == candidate_id
+        && f.column == Column::Description
+        && f.evidence.contains(&source_id)));
+    let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+        id,
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }])
+    .apply(reopened, &|| false)
+    .unwrap();
+    assert_eq!(actual.features, expected.features);
+    assert!(
+        !actual
+            .baselines
+            .iter()
+            .any(|b| b.target == candidate_id && b.column == Column::Description)
+    );
+}
+
+#[test]
+fn extraction_offline_uncorrected_formula_or_error_never_automatically_claims_baseline() {
+    for (label, cell) in [
+        ("formula", r#"<c r="F3"><f>1+2</f></c>"#),
+        ("error", r#"<c r="F3" t="e"><v>#VALUE!</v></c>"#),
+    ] {
+        let tmp = Temp::new();
+        let src = tmp.path(label);
+        let xml = row("Address|Bit|Name|Value|Option|Description")
+            + &row("0x31|0|Beacon|1|On|First explanation")
+            + &format!(r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c>{cell}</row>"#);
+        fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+        let book = super::open(&src, Limits::default()).unwrap();
+        let req = Request::new("Beacon", vec![input(&book)]);
+        let pending = preview(&book, &req, &|_| false)
+            .unwrap()
+            .finish(&book, &req, |_| true, &|_| false)
+            .unwrap();
+        assert_eq!(
+            pending.reviews.len(),
+            2,
+            "{label} has separate unresolved source issue"
+        );
+        let proposal = pending
+            .reviews
+            .iter()
+            .find(|r| matches!(r.candidate, Some(Candidate::Option(_))))
+            .unwrap();
+        let id = proposal.id.clone();
+        let mut direct = preview(&book, &req, &|_| false).unwrap();
+        direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+        let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+        let candidate_id = expected.features[0].options[1].id.clone();
+        assert_eq!(expected.reviews.len(), 1);
+        assert!(
+            !expected
+                .baselines
+                .iter()
+                .any(|b| b.target == candidate_id && b.column == Column::Description)
+        );
+        let fields = review::source_fields(&pending, proposal);
+        assert!(
+            !fields.iter().any(|f| f.target == candidate_id
+                && f.column == Column::Description
+                && f.inferred.is_some()),
+            "{label} not confirmed"
+        );
+        let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+            id,
+            outcome: review::Outcome::Adopt,
+            sources: vec![],
+        }])
+        .apply(Box::new(pending), &|| false)
+        .unwrap();
+        assert_eq!(actual.reviews.len(), 1);
+        assert!(
+            !actual
+                .baselines
+                .iter()
+                .any(|b| b.target == candidate_id && b.column == Column::Description),
+            "{label} never automatically claimed"
+        );
+    }
+}
+
+#[test]
+fn extraction_offline_source_values_keep_their_types_without_guessing_a_role() {
+    // Direct Preview owns role assignments, but a reopened v1 file must
+    // corroborate a role from its own source evidence rather than guessing.
+    for (cell, stored, witness) in [
+        (
+            r#"<c r="F3"><v>42</v></c>"#,
+            SourceValue::Number("42".into()),
+            true,
+        ),
+        (
+            r#"<c r="F3" t="b"><v>1</v></c>"#,
+            SourceValue::Boolean(true),
+            true,
+        ),
+        (
+            r#"<c r="F3"><f>1+2</f><v>3</v></c>"#,
+            SourceValue::Number("3".into()),
+            true,
+        ),
+        (
+            r#"<c r="F3" t="str"><v></v></c>"#,
+            SourceValue::Text("".into()),
+            false,
+        ),
+    ] {
+        let tmp = Temp::new();
+        let src = tmp.path("typed-source.xlsx");
+        let first = if witness {
+            "0x31|0|Beacon|1|On|First explanation"
+        } else {
+            "0x31|0|Beacon|1|On"
+        };
+        let xml = row("Address|Bit|Name|Value|Option|Description")
+            + &row(first)
+            + &format!(r#"<row><c r="D3"><v>0</v></c><c t="str"><v>Off</v></c>{cell}</row>"#);
+        fs::write(&src, x(&xml, "A2:A3 B2:B3 C2:C3 D2:D3 E2:E3")).unwrap();
+        let book = super::open(&src, Limits::default()).unwrap();
+        let req = Request::new("Beacon", vec![input(&book)]);
+        let pending = preview(&book, &req, &|_| false)
+            .unwrap()
+            .finish(&book, &req, |_| true, &|_| false)
+            .unwrap();
+        let id = pending.reviews[0].id.clone();
+        let mut direct = preview(&book, &req, &|_| false).unwrap();
+        direct.resolve(&id, Decision::Adopt, &|_| false).unwrap();
+        let expected = direct.finish(&book, &req, |_| true, &|_| false).unwrap();
+        let candidate_id = expected.features[0].options[1].id.clone();
+        assert!(expected.baselines.iter().any(|b| b.target == candidate_id
+            && b.column == Column::Description
+            && b.value == stored));
+        drop(book);
+        fs::remove_file(src).unwrap();
+        let bytes = Codec::default()
+            .write(&Document::Table(Box::new(pending)), &|| false)
+            .unwrap();
+        let Document::Table(reopened) = Codec::default()
+            .read(&bytes, Kind::OptionTable, &|| false)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let fields = review::source_fields(&reopened, &reopened.reviews[0]);
+        assert_eq!(
+            fields.iter().any(|f| f.target == candidate_id
+                && f.column == Column::Description
+                && f.inferred.is_some()),
+            witness
+        );
+        let (actual, _) = edit::Edit::Review(vec![review::Resolution {
+            id,
+            outcome: review::Outcome::Adopt,
+            sources: vec![],
+        }])
+        .apply(reopened, &|| false)
+        .unwrap();
+        assert_eq!(expected.features, actual.features);
+        assert_eq!(
+            actual.baselines.iter().any(|b| b.target == candidate_id
+                && b.column == Column::Description
+                && b.value == stored),
+            witness
+        );
+    }
 }

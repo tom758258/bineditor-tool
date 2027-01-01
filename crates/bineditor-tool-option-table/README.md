@@ -32,7 +32,7 @@ assert_eq!(draft, copy);
 
 ## Manual edits
 
-Use `edit::Edit::apply` on a disposable table copy. Only a validated table and its encoded bytes are returned on success. `RuleInput::preview` shows normalized bits before explicit pattern approval. Editing current values preserves source baselines. Removing a sourced item retains its original structural key where available. Desktop owns pending text, history and file selection.
+Use `edit::Edit::apply` on a disposable table copy. Only a validated table and its encoded bytes are returned on success. `RuleInput::preview` shows normalized bits before explicit pattern approval. Editing current values preserves source baselines. Removing a sourced item retains its original structural key where available. Desktop owns pending text, history and file selection. Offline review decisions use the same edit entry point; verified source ownership is separate from current manual content. The lookup module combines explicit source-to-destination bit pairs and matches confirmed rules without reading a binary file.
 
 ## Templates and limits
 

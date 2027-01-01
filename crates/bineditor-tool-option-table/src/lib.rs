@@ -2,7 +2,9 @@
 mod codec;
 pub mod edit;
 pub mod extract;
+pub mod lookup;
 mod model;
+pub mod review;
 pub mod storage;
 mod validate;
 pub mod workbook;

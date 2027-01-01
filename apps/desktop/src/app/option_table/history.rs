@@ -332,6 +332,81 @@ mod tests {
     }
 
     #[test]
+    fn review_batch_is_one_revision_and_never_partially_published() {
+        use bineditor_tool_option_table::{Candidate, review};
+        let Document::Table(mut t) = Codec::default()
+            .read(
+                include_bytes!(
+                    "../../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json"
+                ),
+                Kind::OptionTable,
+                &|| false,
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        let f = &mut t.features[0];
+        f.width = Some(2);
+        f.segments[0].source_bits = vec![4, 3];
+        f.segments[0].target_bits = Some(vec![1, 0]);
+        f.options[0].rule.bits = "01".into();
+        let Some(Candidate::Option(c)) = &mut t.reviews[0].candidate else {
+            panic!()
+        };
+        c.rule.bits = "00".into();
+        let mut second = t.reviews[0].clone();
+        second.id = "second".into();
+        let Some(Candidate::Option(c)) = &mut second.candidate else {
+            panic!()
+        };
+        c.id = "third".into();
+        c.rule.bits = "10".into();
+        t.reviews.push(second);
+        t.validate(&|| false).unwrap();
+        let original = t.clone();
+        let decisions = t
+            .reviews
+            .iter()
+            .map(|r| review::Resolution {
+                id: r.id.clone(),
+                outcome: review::Outcome::Adopt,
+                sources: vec![],
+            })
+            .collect::<Vec<_>>();
+        let action = Action::Apply(Edit::Review(decisions));
+        let mut h = History::default();
+        h.checkpoint(Arc::new(*t.clone()));
+        let late = h
+            .prepare(action.clone())
+            .unwrap()
+            .run(&t, &|| false)
+            .unwrap();
+        assert!(matches!(
+            h.prepare(action.clone()).unwrap().run(&t, &|| true),
+            Err(Error::Cancelled)
+        ));
+        let mut limited = h.prepare(action.clone()).unwrap();
+        limited.budget = Delta::OVERHEAD;
+        assert!(matches!(
+            limited.run(&t, &|| false),
+            Err(Error::Limit("history"))
+        ));
+        assert_eq!(t, original);
+        assert!(!h.can_undo());
+        step(&mut h, &mut t, action);
+        let applied = t.clone();
+        assert_eq!(applied.features[0].options.len(), 3);
+        assert!(applied.reviews.is_empty());
+        assert!(h.commit(late).is_none());
+        step(&mut h, &mut t, Action::Undo);
+        assert_eq!(t, original);
+        assert!(!h.can_undo() && h.can_redo() && h.matches_checkpoint());
+        step(&mut h, &mut t, Action::Redo);
+        assert_eq!(t, applied);
+    }
+
+    #[test]
     fn one_byte_over_or_cancelled_keeps_both_sides_of_the_timeline() {
         let mut t = Box::new(Table::new("A"));
         let mut h = History {

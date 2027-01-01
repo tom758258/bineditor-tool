@@ -22,7 +22,7 @@
 
 ## Option Table 製作視窗
 
-未開啟 BIN 也能由 **工具 → Option Table…** 建立或編輯 `.bopt.json` 定義。可設定位元配對、選項名稱及自訂欄位。製作視窗有獨立的復原紀錄、儲存和檔案復原功能。詳見[建立與復原 Table](docs/desktop/USER_GUIDE.zh-TW.md#option-table)。
+未開啟 BIN 也能由 **工具 → Option Table…** 建立或編輯 `.bopt.json` 定義。可設定位元配對、選項名稱及自訂欄位。可離線校對來源證據、採用提案，並手動試查功能值與位址資料。製作視窗有獨立的復原紀錄、儲存和檔案復原功能。詳見[建立與復原 Table](docs/desktop/USER_GUIDE.zh-TW.md#option-table)。
 
 ## 全檔與選區校驗
 

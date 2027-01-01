@@ -8,6 +8,27 @@ enum Access {
     Locked,
 }
 
+// A covered TextEdit is not registered in the previous Help frame. Its
+// saved owner must nevertheless receive the first new Escape, exactly once.
+// Deliberate focus changes supersede restoration; ordinary input resumes it.
+fn return_text_focus(ctx: &Context, id: Id, escaped: &mut bool) -> bool {
+    if edit_dialog::fresh_key(ctx, Key::Escape) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        *escaped = true;
+        return false;
+    }
+    let redirect = ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Tab));
+    if redirect {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    } else {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    !redirect
+}
+
 impl App {
     pub(in crate::app) fn start_table(&mut self, ctx: &Context) {
         if self.table.is_some() {
@@ -122,10 +143,14 @@ impl App {
                         // than submitting anything through an obsolete hit.
                         let editor = self.table.as_ref().unwrap();
                         let filter = editor.filter_id();
-                        let restore = editor.forms.focused_field().or_else(|| {
-                            ctx.memory(|m| m.had_focus_last_frame(filter))
-                                .then_some(filter)
-                        });
+                        let restore = editor
+                            .forms
+                            .focused_field()
+                            .or_else(|| {
+                                ctx.memory(|m| m.had_focus_last_frame(filter))
+                                    .then_some(filter)
+                            })
+                            .or_else(|| editor.review.previous_text_focus(ctx));
                         ctx.input_mut(|i| {
                             i.pointer = Default::default();
                             i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -144,12 +169,19 @@ impl App {
                 let was_filter = ctx.memory(|m| {
                     m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
                 });
+                let was_trial = self
+                    .table
+                    .as_ref()
+                    .unwrap()
+                    .review
+                    .current_or_previous_text_focus(ctx);
                 let was_open = self.help.front_open();
                 self.help_f1(ctx);
                 if self.help.front_open() {
                     let editor = self.table.as_mut().unwrap();
-                    if !was_open && was_filter {
-                        editor.filter_restore = true;
+                    if !was_open {
+                        editor.filter_restore |= was_filter;
+                        editor.trial_restore = was_trial;
                     }
                     editor.preserve = true;
                     self.draw_help_front(ctx);
@@ -158,6 +190,8 @@ impl App {
             }
         }
         let mut resume_filter = false;
+        let mut resume_trial = None;
+        let mut returned_escape = false;
         {
             let editor = self.table.as_mut().unwrap();
             let filter = editor.filter_id();
@@ -171,11 +205,21 @@ impl App {
                 // choice supersedes the one-shot return to the rejected field.
                 // The command that originally caused validation is rendered
                 // before the failure is observed and cannot enter this branch.
+                if !editor.active_job()
+                    && let Some(id) = editor.trial_restore.take()
+                {
+                    if !editor.review.owns_text(id) {
+                        ctx.memory_mut(|m| m.surrender_focus(id));
+                    } else if return_text_focus(ctx, id, &mut returned_escape) {
+                        resume_trial = Some(id);
+                    }
+                }
                 let filter_rect = ctx.read_response(filter).map(|r| r.rect);
                 let filter_focused = ctx.memory(|m| m.has_focus(filter));
                 let explicit_filter = !editor.forms.busy()
                     && editor.table.is_some()
                     && !egui::Popup::is_any_open(ctx)
+                    && !returned_escape
                     && !edit_dialog::fresh_key(ctx, Key::Escape)
                     && (matches!(editor.command(ctx), Some((_, Key::F, false)))
                         || ctx.input(|i| {
@@ -185,7 +229,8 @@ impl App {
                                 } if filter_rect.is_some_and(|r| r.contains(*pos)))
                             });
                             pointer || i.key_pressed(Key::Tab) && filter_focused
-                        }));
+                        })
+                        || editor.review.explicit_text_choice(ctx));
                 if !editor.active_job()
                     && explicit_filter
                     && (editor.filter_failed || editor.forms.recovery_field().is_some())
@@ -195,38 +240,25 @@ impl App {
                     }
                     editor.filter_restore = false;
                     editor.forms.cancel_restore();
-                } else if !editor.active_job() && std::mem::take(&mut editor.filter_failed) {
+                } else if !returned_escape
+                    && !editor.active_job()
+                    && std::mem::take(&mut editor.filter_failed)
+                {
                     self.ws.cancel_field_paste();
                     if let Some(id) = editor.forms.recovery_field() {
                         ctx.memory_mut(|m| m.request_focus(id));
                     }
                 } else if (!editor.active_job() || editor.filter_job())
                     && std::mem::take(&mut editor.filter_restore)
+                    && !returned_escape
                 {
-                    // A deliberate new pointer/keyboard move takes precedence over Help restoration.
-                    if !ctx.input(|i| {
-                        i.pointer.any_pressed()
-                            || i.events.iter().any(|e| {
-                                matches!(
-                                    e,
-                                    egui::Event::Key {
-                                        key: Key::Escape | Key::Tab,
-                                        pressed: true,
-                                        ..
-                                    }
-                                )
-                            })
-                    }) {
-                        ctx.memory_mut(|m| m.request_focus(filter));
-                        resume_filter = true;
-                    } else {
-                        ctx.memory_mut(|m| m.surrender_focus(filter));
-                    }
+                    resume_filter = return_text_focus(ctx, filter, &mut returned_escape);
                 }
             }
         }
         self.check_field_focus(ctx);
         if !ime_frame
+            && !returned_escape
             && (destination
                 || self.table.as_ref().is_some_and(|e| {
                     e.leave.is_none()
@@ -302,7 +334,7 @@ impl App {
         editor.window(
             &mut self.ws,
             ctx,
-            !ime_frame && !exit && !egui::Popup::is_any_open(ctx),
+            !ime_frame && !exit && !returned_escape && !egui::Popup::is_any_open(ctx),
             locked,
             exit,
             filter_validation,
@@ -318,6 +350,16 @@ impl App {
             && ctx.memory(|m| m.focused().is_none() || m.has_focus(editor.filter_id()))
         {
             ctx.memory_mut(|m| m.request_focus(editor.filter_id()));
+        }
+        if let Some(id) = resume_trial
+            && editor.review.owns_text(id)
+            && editor.closed.is_none()
+            && editor.leave.is_none()
+            && editor.warning_leave.is_none()
+            && !editor.active_job()
+            && ctx.memory(|m| m.focused().is_none() || m.has_focus(id))
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
         }
         ctx.data_mut(|d| d.remove::<forms::FilterTransfer>(Id::unique("option-filter-transfer")));
         if std::mem::take(&mut editor.inspect) {
@@ -345,10 +387,12 @@ impl App {
             if self.table.is_some() {
                 let filter = self.table.as_ref().unwrap().filter_id();
                 let was_filter = ctx.memory(|m| m.has_focus(filter));
+                let was_trial = self.table.as_ref().unwrap().review.focused_text(ctx);
                 self.help_f1(ctx);
                 if self.help.front_open() {
                     let editor = self.table.as_mut().unwrap();
                     editor.filter_restore |= was_filter;
+                    editor.trial_restore = was_trial;
                     editor.preserve = true;
                     self.draw_help_front(ctx);
                 }
@@ -389,7 +433,9 @@ impl Editor {
         // receive one before a Save or Filter command in the same frame.
         let has_table = self.table.is_some();
         let busy = self.forms.busy();
-        let typing = self.forms.editing() || ctx.memory(|m| m.has_focus(self.filter_id()));
+        let typing = self.forms.editing()
+            || ctx.memory(|m| m.has_focus(self.filter_id()))
+            || self.review.text_focus(ctx);
         ctx.input(|i| {
             i.events.iter().enumerate().find_map(|(index, event)| {
                 if let egui::Event::Key {
@@ -425,7 +471,7 @@ impl Editor {
                 m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
             }) {
                 ctx.memory_mut(|m| m.surrender_focus(filter));
-            } else if !self.forms.escape() {
+            } else if !self.review.escape(ctx) && !self.forms.escape() {
                 return Some(Intent::Leave(Leave::Close));
             }
             return None;
@@ -572,6 +618,7 @@ impl Editor {
         let filter_only = access == Access::Filter;
         let filter = self.filter_id();
         let was_filter = ui.memory(|m| m.has_focus(filter) || m.had_focus_last_frame(filter));
+        let was_trial = self.review.current_or_previous_text_focus(ui.ctx());
         let layout_gesture = ui
             .add_enabled_ui(enabled, |ui| self.toolbar(ui, l, intent, preserve))
             .inner;
@@ -594,7 +641,7 @@ impl Editor {
             let id = if was_filter {
                 Some(filter)
             } else {
-                self.forms.focused_field()
+                was_trial.or_else(|| self.forms.focused_field())
             };
             id.and_then(|id| {
                 egui::TextEdit::load_state(ui.ctx(), id)
@@ -605,6 +652,10 @@ impl Editor {
             None
         };
         let preserve_filter = enabled && layout_gesture && was_filter && intent.is_none();
+        let preserve_trial = enabled && layout_gesture && intent.is_none() && !was_filter;
+        if preserve_trial && let Some(id) = was_trial {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
         if preserve_filter {
             // Only a layout/temporary interruption (not another real intent) restores
             // the filter here; maintain TextEdit's existing cursor/selection state.
@@ -640,12 +691,54 @@ impl Editor {
                         .on_hover_text(path.to_string_lossy());
                 }
             });
+            // Review is view state. Actual navigation and decisions are
+            // routed through the same submission gate as ordinary edits.
+            // Do not queue a decision from a snapshot with pending drafts.
+            let action_ready = !self.forms.dirty() && !self.forms.busy();
+            let view_ready =
+                !self.forms.busy() && (action_ready || self.forms.rejection().is_some());
+            let form_focus = self.forms.focused_field();
+            let toggled = ui
+                .push_id(self.document, |ui| {
+                    ui.add_enabled_ui(enabled && !self.forms.busy(), |ui| {
+                        self.review.show(
+                            ui,
+                            l,
+                            review_panel::View {
+                                table: &table,
+                                feature: self.selected.as_deref(),
+                                choice: self.forms.selected_choice(),
+                                ready: action_ready,
+                                view_ready,
+                            },
+                            intent,
+                        )
+                    })
+                    .inner
+                })
+                .inner;
+            if toggled && intent.is_none() {
+                // Expanding a view alone does not commit a half-typed field.
+                *preserve = true;
+                if let Some(id) = form_focus {
+                    ui.memory_mut(|m| m.request_focus(id));
+                } else if was_filter {
+                    ui.memory_mut(|m| m.request_focus(filter));
+                }
+            }
             let edit = ui
                 .push_id(self.document, |ui| {
                     self.columns(ui, l, &table, intent, *preserve, access)
                 })
                 .inner;
             // A layout button can surrender TextEdit's focus while it registers.
+            if preserve_trial
+                && let Some(id) = was_trial
+                && self.review.owns_text(id)
+                && intent.is_none()
+            {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
             if preserve_filter {
                 ui.memory_mut(|m| m.request_focus(filter));
                 self.forms.filter_has_focus();
@@ -913,7 +1006,9 @@ impl Editor {
                 })
                 .inner;
         });
-        if (enabled || filter_only) && ui.memory(|m| m.has_focus(self.filter_id())) {
+        if (enabled || filter_only)
+            && (ui.memory(|m| m.has_focus(self.filter_id())) || self.review.text_focus(ui.ctx()))
+        {
             // The old field has already seen the prefix and recorded its edit.
             // Only clear its focus bookkeeping, never its draft.
             if !self.filter_failed {

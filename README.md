@@ -28,7 +28,7 @@ You can keep editing the in-memory copy. Save checks the original again before r
 
 ## Option Table editor
 
-Use **Tools → Option Table…** to create or edit a `.bopt.json` definition without opening a BIN file. Define bit mappings, named options and custom fields. The editor has separate undo history, saving and recovery. See [Create and recover tables](docs/desktop/USER_GUIDE.md#option-table).
+Use **Tools → Option Table…** to create or edit a `.bopt.json` definition without opening a BIN file. Define bit mappings, named options and custom fields. Review saved source evidence, adopt proposals, and manually try feature or address values without a binary file. The editor has separate undo history, saving and recovery. See [Create and recover tables](docs/desktop/USER_GUIDE.md#option-table).
 
 ## Whole-file and selection checksums
 

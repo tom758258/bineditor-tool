@@ -807,3 +807,696 @@ fn option_table_rejected_name_error_retires_with_the_draft() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+#[test]
+fn option_table_offline_review_trial_and_history_use_real_file() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    h.open("background.bin", &[0, 1], false);
+    let background = h.tab().content_version();
+    let selection = h.tab().position.selection;
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.click("Manual lookup");
+    h.click("Address data");
+    h.click("Enter full address value");
+    h.frame(vec![egui::Event::Text("00".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Pending:").is_some());
+    h.click("4:0→0");
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_some());
+    h.click("0:0");
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_some());
+    h.click("11");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("100".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Enter a valid value").is_some());
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_none());
+    h.click("Manual lookup");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    assert!(status_readable(&h.frame(vec![]), "Routes · F7").is_some());
+    h.click("Adopt proposal");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_some());
+    h.click("Undo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Redo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let copy = h.temp.0.join("reviewed.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(copy.clone()));
+    table_wait(&mut h);
+    assert_eq!(
+        read_table_json(&copy)["features"][0]["options"][1]["name"],
+        "South arc"
+    );
+    assert_eq!(
+        read_table_json(&copy)["reviews"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(h.tab().content_version(), background);
+    assert_eq!(h.tab().position.selection, selection);
+}
+
+#[test]
+fn option_table_rejected_draft_protects_review_and_trial_focus() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.click("Routes");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::Backspace, Modifiers::NONE, None);
+    h.key(Key::Enter, Modifiers::NONE, None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    h.click("Manual lookup");
+    h.click("Enter feature value");
+    h.frame(vec![egui::Event::Paste("0".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Pending:").is_some());
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("ARC".into())]);
+    assert!(status_readable(&h.frame(vec![]), "ARC").is_some());
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    h.click("Manual lookup");
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Adopt proposal");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    h.click("Review issues (1)");
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    h.frame(vec![egui::Event::Text("Repaired".into())]);
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(read_table_json(&path)["name"], "Repaired");
+    assert_eq!(
+        read_table_json(&path)["reviews"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn option_table_issue_navigation_and_source_only_keep_saved_state() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("no such feature".into())]);
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Go to field");
+    h.frame(vec![]);
+    assert!(status_readable(&h.frame(vec![]), "Filter features (Ctrl+F)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Review issues (1)");
+    h.click("Keep source only");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    h.click("Save");
+    table_wait(&mut h);
+    let doc = read_table_json(&path);
+    assert_eq!(doc["features"][0]["options"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["reviews"][0]["status"], "source_only");
+    assert!(doc["reviews"][0]["candidate"].is_null());
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+    h.click("Review issues (0)");
+    h.click("Manual lookup");
+    h.click("Enter feature value");
+    h.frame(vec![egui::Event::Text("0".into())]);
+    assert!(status_readable(&h.frame(vec![]), "No matching option").is_some());
+    h.key(Key::F1, Modifiers::NONE, None);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    assert!(status_readable(&h.frame(vec![]), "No matching option").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+}
+
+#[test]
+fn option_table_review_click_cannot_replay_after_preceding_text_change() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Routes");
+    h.key(Key::A, EditUi::ctrl(), None);
+    let out = h.frame(vec![]);
+    let pos = find_text(&out, "Adopt proposal").expect("review button");
+    h.frame(vec![
+        egui::Event::Text("Edited".into()),
+        egui::Event::PointerMoved(pos),
+        table_pointer(pos, true),
+        table_pointer(pos, false),
+    ]);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    let doc = read_table_json(&path);
+    assert_eq!(doc["name"], "Edited");
+    assert_eq!(doc["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["features"][0]["options"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn option_table_review_address_base_only_prefills_the_explicit_correction() {
+    for (label, expected) in [
+        ("Use B6 display HEX → 0x88", "0x88"),
+        ("Use B6 stored DEC → 0x58", "0x58"),
+    ] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        open_table_tool(&mut h);
+        let path = h.temp.0.join("ambiguous.bopt.json");
+        let mut t: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json"
+        ))
+        .unwrap();
+        t["features"][0]["segments"][0]["address"] = serde_json::Value::Null;
+        t["evidence"][0]["display"] = "$ 88".into();
+        t["evidence"][0]["stored"] = serde_json::json!({"number":"88"});
+        t["reviews"] = serde_json::json!([{"id":"mapping","batch":"first","evidence":["address"],"target":"arc","column":"mapping","status":"pending","reason":"address","candidate":null}]);
+        std::fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        h.app
+            .table
+            .as_mut()
+            .unwrap()
+            .selected_file(false, Some(path.clone()));
+        table_wait(&mut h);
+        h.click("Review issues (1)");
+        h.click("ARC_ROUTE · Mapping · Address not confirmed");
+        h.click(label);
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, expected).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A mapping editor has an independent details scroll area. Verify
+        // the real confirmation remains reachable below its advanced fields.
+        let pos = find_text(&out, "Add segment")
+            .unwrap_or_else(|| find_text(&out, "Feature width").unwrap());
+        for _ in 0..12 {
+            if find_text(&h.frame(vec![]), "Done").is_some() {
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -80.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            h.frame(vec![]);
+        }
+        h.click("Done");
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+        h.click("Review issues (1)");
+        h.click("ARC_ROUTE · Mapping · Address not confirmed");
+        h.click("Confirm current correction");
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+        h.click("Save");
+        table_wait(&mut h);
+        assert_eq!(
+            read_table_json(&path)["features"][0]["segments"][0]["address"],
+            expected
+        );
+    }
+}
+
+#[test]
+fn option_table_trial_escape_leaves_editor_open() {
+    for addr in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Manual lookup");
+        if addr { h.click("Address data"); }
+        h.click(if addr {"Enter full address value"} else {"Enter feature value"});
+        h.frame(vec![egui::Event::Text(if addr {"10".into()} else {"1".into()})]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        assert!(h.app.table.is_some(), "Escape with trial text focused closed the entire editor; address={addr}");
+        assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        h.click("Manual lookup");
+    }
+}
+
+#[test]
+fn option_table_trial_escape_does_not_discard_rejected_name() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1350.,1020.);
+    let path=table_routes(&mut h);
+    let before=std::fs::read(&path).unwrap();
+    h.click("Manual lookup");
+    h.click("Routes");h.key(Key::A,EditUi::ctrl(),None);
+    h.key(Key::Backspace,Modifiers::NONE,None);
+    h.key(Key::Enter,Modifiers::NONE,None);table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"Enter a name").is_some());
+    h.click("Enter feature value");h.frame(vec![egui::Event::Text("1".into())]);
+    assert!(status_readable(&h.frame(vec![]),"Trial value: 1").is_some());
+    h.key(Key::Escape,Modifiers::NONE,None);
+    let out=h.frame(vec![]);
+    assert!(h.app.table.is_some());
+    assert!(status_readable(&out,"Enter a name").is_some(),"Escape in trial unexpectedly discarded invalid name draft");
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+}
+
+#[test]
+fn option_table_trial_focus_selection_and_explicit_transfer() {
+    for address in [false, true] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Manual lookup");
+        if address { h.click("Address data"); }
+        h.click(if address { "Enter full address value" } else { "Enter feature value" });
+        h.frame(vec![egui::Event::Text(if address { "10".into() } else { "1".into() })]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some());
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::F1, Modifiers::NONE, None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste("0".into())]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 0").is_some(), "Help lost text selection");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.click("Stacked");
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste(if address {"10".into()} else {"1".into()})]);
+        assert!(status_readable(&h.frame(vec![]), "Trial value: 1").is_some(), "layout lost text selection");
+        h.key(Key::F1, Modifiers::NONE, None);
+        h.key(Key::Escape, Modifiers::NONE, None);
+        h.frame(vec![]);
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("missing-feature".into())]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "missing-feature").is_some(), "explicit filter move must supersede Help return");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}
+
+#[test]
+fn option_table_help_return_escape_has_one_owner_and_can_close_afterward() {
+    // The next Escape after Help exits its text field, not the editor.
+    // A third independent Escape can still close a clean Table normally.
+    for mode in ["filter", "feature", "address"] {
+        let mut h=EditUi::new();
+        h.screen=egui::vec2(1350.,1020.);
+        let path=table_routes(&mut h);
+        let before=std::fs::read(&path).unwrap();
+        if mode=="filter" {
+            h.key(Key::F,EditUi::ctrl(),None);
+            h.frame(vec![egui::Event::Text("ARC".into())]);
+        } else {
+            h.click("Manual lookup");
+            if mode=="address" { h.click("Address data"); }
+            h.click(if mode=="address" {"Enter full address value"} else {"Enter feature value"});
+            h.frame(vec![egui::Event::Text(if mode=="address" {"10".into()} else {"1".into()})]);
+        }
+        h.key(Key::F1,Modifiers::NONE,None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(!h.app.help.front_open());
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(h.app.table.is_some(),"first editor Escape closes {mode} owner only");
+        h.key(Key::Escape,Modifiers::NONE,None);
+        h.frame(vec![]);
+        assert!(h.app.table.is_none(),"next independent Escape must still close clean {mode} Table");
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+}
+
+#[test]
+fn option_table_trial_help_immediate_escape_keeps_other_rejected_draft() {
+    let mut h=EditUi::new(); h.screen=egui::vec2(1350.,1020.);
+    let path=table_routes(&mut h);let before=std::fs::read(&path).unwrap();
+    h.click("Manual lookup");h.click("Routes");
+    h.key(Key::A,EditUi::ctrl(),None);h.key(Key::Backspace,Modifiers::NONE,None);
+    h.key(Key::Enter,Modifiers::NONE,None);table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"Enter a name").is_some());
+    h.click("Enter feature value");h.frame(vec![egui::Event::Text("1".into())]);
+    assert!(status_readable(&h.frame(vec![]),"Trial value: 1").is_some());
+    h.key(Key::F1,Modifiers::NONE,None);assert!(h.app.help.front_open());
+    h.key(Key::Escape,Modifiers::NONE,None);assert!(!h.app.help.front_open());
+    // Fresh second Escape, without inserting an idle frame after Help.
+    h.key(Key::Escape,Modifiers::NONE,None);
+    let out=h.frame(vec![]);
+    assert!(h.app.table.is_some(),"second Esc closed table instead of ending trial focus");
+    assert!(status_readable(&out,"Enter a name").is_some(),"second Esc after Help discarded the unrelated rejected draft");
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+}
+
+#[test]
+fn option_table_batch_adoption_preserves_selected_source() {
+    let mut failures = vec![];
+    for (case, label, expected) in [
+        ("formula", "F3: Missing", serde_json::json!("missing")),
+        (
+            "error",
+            "F3: Error: #VALUE!",
+            serde_json::json!({"error":"#VALUE!"}),
+        ),
+    ] {
+        for method in ["single", "batch", "batch-no-link"] {
+            let mut h = EditUi::new();
+            h.screen = egui::vec2(1550., 1180.);
+            open_table_tool(&mut h);
+            let path = h.temp.0.join("table.bopt.json");
+            let original = if case == "formula" {
+                include_bytes!("../../../../tests/fixtures/option-table/formula.json").as_slice()
+            } else {
+                include_bytes!("../../../../tests/fixtures/option-table/error.json").as_slice()
+            };
+            std::fs::write(&path, original).unwrap();
+            h.app
+                .table
+                .as_mut()
+                .unwrap()
+                .selected_file(false, Some(path.clone()));
+            table_wait(&mut h);
+            h.click("Review issues (1)");
+            let row = "Beacon · Proposed option · Covered cells need review";
+            let out = h.frame(vec![]);
+            let (_, r, c) = status_texts(&out)
+                .into_iter()
+                .find(|(s, _, _)| s == row)
+                .unwrap();
+            assert!(c.contains(r.center()));
+            if method.starts_with("batch") {
+                let check = egui::pos2(r.left() - 22., r.center().y);
+                assert!(c.contains(check));
+                status_click(&mut h, check);
+                assert!(
+                    status_readable(&h.frame(vec![]), "Review batch adoption").is_some(),
+                    "Checkbox did not select the proposal"
+                );
+            }
+            h.click(row);
+            let pos = find_text(&h.frame(vec![]), "Proposal").unwrap();
+            for _ in 0..24 {
+                if status_readable(&h.frame(vec![]), "No baseline").is_some() {
+                    break;
+                }
+                h.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -65.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(status_readable(&h.frame(vec![]), "No baseline").is_some());
+            if method != "batch-no-link" {
+                h.click("No baseline");
+                assert!(status_readable(&h.frame(vec![]), label).is_some());
+                h.click(label);
+                let out = h.frame(vec![]);
+                assert!(!egui::Popup::is_any_open(&h.ctx));
+                assert!(
+                    status_texts(&out)
+                        .iter()
+                        .any(|(s, r, c)| s == "F3" && c.contains(r.center()))
+                );
+                assert!(status_readable(&out, "No baseline").is_none());
+            }
+            if method.starts_with("batch") {
+                h.click("Review batch adoption…");
+                let out = h.frame(vec![]);
+                let choice = status_texts(&out)
+                    .into_iter()
+                    .filter(|(s, r, c)| {
+                        (s == "F3" || s == "No baseline" || s.contains("Apply 1 selected"))
+                            && c.contains(r.center())
+                    })
+                    .map(|(s, _, _)| s)
+                    .collect::<Vec<_>>();
+                eprintln!("before confirm {case} {method}: {choice:?}");
+                assert!(status_readable(&out, "Confirm batch adoption").is_some());
+                h.click("Confirm batch adoption");
+            } else {
+                h.click("Adopt proposal");
+            }
+            table_wait(&mut h);
+            assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+            let copy = h.temp.0.join("copy.bopt.json");
+            h.app
+                .table
+                .as_mut()
+                .unwrap()
+                .selected_file(true, Some(copy.clone()));
+            table_wait(&mut h);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let doc = read_table_json(&copy);
+            let original_doc = read_table_json(&path);
+            assert_eq!(
+                doc["features"][0]["options"][0],
+                original_doc["features"][0]["options"][0]
+            );
+            assert!(
+                original_doc["baselines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|b| doc["baselines"].as_array().unwrap().contains(b))
+            );
+
+            let new = &doc["features"][0]["options"][1];
+            assert_eq!(new["name"], "Off");
+            assert_eq!(
+                new["description"],
+                if case == "formula" {
+                    ""
+                } else {
+                    "Reviewed note"
+                }
+            );
+            assert!(doc["reviews"].as_array().unwrap().is_empty());
+            let baseline = doc["baselines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["target"] == new["id"] && b["column"] == "description")
+                .map(|b| b["value"].clone());
+            eprintln!(
+                "after {case} {method}: original unchanged, pending 0, current {}, baseline {baseline:?}",
+                new["description"]
+            );
+            if method == "batch-no-link" {
+                assert!(baseline.is_none());
+            } else if baseline.as_ref() != Some(&expected) {
+                failures.push((case, method));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "explicit source not retained {failures:?}"
+    );
+}
+
+#[test]
+fn option_table_batch_source_choices_survive_switch_and_cancel() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1550., 1180.);
+    open_table_tool(&mut h);
+    let path = h.temp.0.join("table.bopt.json");
+    let bytes = include_bytes!("../../../../tests/fixtures/option-table/two.json");
+    std::fs::write(&path, bytes).unwrap();
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(false, Some(path.clone()));
+    table_wait(&mut h);
+    h.click("Review issues (2)");
+    let rows = [
+        "Beacon · Proposed option · Covered cells need review",
+        "Signal · Proposed option · Covered cells need review",
+    ];
+    for (row, label) in rows.into_iter().zip(["F3: Missing", "F3: Error: #VALUE!"]) {
+        let out = h.frame(vec![]);
+        let (_, r, c) = status_texts(&out)
+            .into_iter()
+            .find(|(s, _, _)| s == row)
+            .unwrap();
+        let check = egui::pos2(r.left() - 22., r.center().y);
+        assert!(c.contains(check));
+        status_click(&mut h, check);
+        h.click(row);
+        let pos = find_text(&h.frame(vec![]), "Proposal").unwrap();
+        for _ in 0..24 {
+            if status_readable(&h.frame(vec![]), "No baseline").is_some() {
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -65.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        h.click("No baseline");
+        h.click(label);
+    }
+    h.click("Review batch adoption…");
+    h.click("Cancel batch");
+    // Wheel events in the evidence pane can propagate to the window body.
+    // Return to the top before checking the pending count or changing rows.
+    let pos = status_readable(&h.frame(vec![]), "Selected 2 proposals").unwrap();
+    h.frame(vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., 600.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    assert!(status_readable(&h.frame(vec![]), "Review issues (2)").is_some());
+    h.click(rows[0]);
+    h.click("Review batch adoption…");
+    let out = h.frame(vec![]);
+    let (_, r, c) = status_texts(&out)
+        .into_iter()
+        .find(|(s, _, _)| s == rows[1])
+        .unwrap();
+    let check = egui::pos2(r.left() - 22., r.center().y);
+    assert!(c.contains(check));
+    status_click(&mut h, check);
+    assert!(status_readable(&h.frame(vec![]), "Confirm batch adoption").is_none());
+    status_click(&mut h, check);
+    h.click("Review batch adoption…");
+    let out = h.frame(vec![]);
+    let pos = status_readable(&out, "Source ownership")
+        .or_else(|| status_readable(&out, "Proposal"))
+        .or_else(|| status_readable(&out, "Verified source"))
+        .unwrap();
+    for _ in 0..24 {
+        if status_texts(&h.frame(vec![]))
+            .into_iter()
+            .any(|(s, r, c)| s == "F3" && c.contains(r.center()))
+        {
+            break;
+        }
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -65.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    let out = h.frame(vec![]);
+    let (_, r, c) = status_texts(&out)
+        .into_iter()
+        .find(|(s, r, c)| s == "F3" && c.contains(r.center()))
+        .unwrap();
+    assert!(c.contains(r.center()));
+    status_click(&mut h, r.center());
+    h.click("No baseline");
+    assert!(status_readable(&h.frame(vec![]), "Confirm batch adoption").is_none());
+    h.click("No baseline");
+    h.click("F3: Missing");
+    h.click("Review batch adoption…");
+    h.click("Confirm batch adoption");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    h.click("Undo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (2)").is_some());
+    h.click("Redo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    let copy = h.temp.0.join("copy.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(copy.clone()));
+    table_wait(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let doc = read_table_json(&copy);
+    let original = read_table_json(&path);
+    assert!(doc["reviews"].as_array().unwrap().is_empty());
+    for (index, expected) in [
+        serde_json::json!("missing"),
+        serde_json::json!({"error":"#VALUE!"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            doc["features"][index]["options"][0],
+            original["features"][index]["options"][0]
+        );
+        let target = &doc["features"][index]["options"][1]["id"];
+        assert!(
+            doc["baselines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| &b["target"] == target
+                    && b["column"] == "description"
+                    && b["value"] == expected)
+        );
+    }
+    assert!(
+        original["baselines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| doc["baselines"].as_array().unwrap().contains(b))
+    );
+    let mut reopened = EditUi::new();
+    open_table_tool(&mut reopened);
+    reopened
+        .app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(false, Some(copy));
+    table_wait(&mut reopened);
+    assert!(status_readable(&reopened.frame(vec![]), "Review issues (0)").is_some());
+}
