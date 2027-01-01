@@ -23,6 +23,7 @@ pub(super) struct Forms {
     custom: bool,
     serial: u64,
     after: Option<Next>,
+    reveal: Option<(String, Column)>,
 }
 
 // The current content owns its validation outcome; changing or removing
@@ -365,6 +366,64 @@ impl Forms {
         }
     }
 
+    /// Select the stable target of a review after the editor has admitted
+    /// any outstanding draft. Never change selection on a rejected edit.
+    pub(super) fn navigate(
+        &mut self,
+        feature: &Feature,
+        review: &bineditor_tool_option_table::Review,
+        address: Option<String>,
+    ) {
+        let Some(target) = review.target.as_ref() else {
+            return;
+        };
+        if target != &feature.id {
+            self.choice = Some(target.clone());
+        }
+        if let Column::Extra(id) = &review.column {
+            self.custom = true;
+            self.field = Some(id.clone());
+        }
+        match review.column {
+            Column::Mapping => {
+                let mut mapping = structure::mapping(feature);
+                if mapping.parts.len() == 1
+                    && feature.segments[0].address.is_none()
+                    && let Some(address) = address
+                {
+                    mapping.parts[0].address = address;
+                }
+                self.start(Edit::SetMapping {
+                    feature: feature.id.clone(),
+                    mapping,
+                });
+            }
+            Column::Rule => {
+                if let Some(c) = feature.options.iter().find(|c| &c.id == target) {
+                    self.start(Edit::SetRule {
+                        choice: c.id.clone(),
+                        rule: existing_rule_input(&c.rule, feature.width),
+                    });
+                }
+            }
+            _ => self.reveal = Some((target.clone(), review.column.clone())),
+        }
+    }
+    pub(super) fn selected_choice(&self) -> Option<&str> {
+        self.choice.as_deref()
+    }
+    fn reveal(&mut self, ui: &Ui, target: &str, column: Column, id: Id) {
+        if ui.is_enabled()
+            && self
+                .reveal
+                .as_ref()
+                .is_some_and(|(t, c)| t == target && *c == column)
+        {
+            self.reveal = None;
+            self.input.restore = Some(id);
+        }
+    }
+
     pub(super) fn add_feature(&mut self, table: &Table) {
         let space = table.spaces.first().map_or("main", |s| s.id.as_str());
         self.start(Edit::AddFeature {
@@ -538,13 +597,11 @@ impl Forms {
         if let Some(f) = feature {
             ui.horizontal(|ui| {
                 ui.label(l.text("功能名稱", "Feature name"));
-                self.inline(
-                    ui,
-                    ui.make_persistent_id(("name", &f.id)),
-                    &f.name,
-                    false,
-                    |name| text(&f.id, Column::Name, Some(name)),
-                );
+                let id = ui.make_persistent_id(("name", &f.id));
+                self.reveal(ui, &f.id, Column::Name, id);
+                self.inline(ui, id, &f.name, false, |name| {
+                    text(&f.id, Column::Name, Some(name))
+                });
             });
             ui.horizontal_wrapped(|ui| {
                 let s = &f.segments[0];
@@ -584,16 +641,24 @@ impl Forms {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong(l.text("值與選項", "Value / Option"));
-                if ui
+                let add = ui
                     .add_enabled(
                         f.width.is_some(),
                         egui::Button::new(l.text("新增選項", "Add option")),
                     )
                     .on_disabled_hover_text(
                         l.text("請先確定位寬。", "Set the feature width first."),
-                    )
-                    .clicked()
+                    );
+                if ui.is_enabled()
+                    && self
+                        .reveal
+                        .as_ref()
+                        .is_some_and(|(id, c)| id == &f.id && *c == Column::NewOption)
                 {
+                    self.reveal = None;
+                    add.scroll_to_me(None);
+                }
+                if add.clicked() {
                     self.start(Edit::AddChoice {
                         feature: f.id.clone(),
                         name: String::new(),
@@ -668,13 +733,11 @@ impl Forms {
 
     fn description(&mut self, ui: &mut Ui, l: Lang, id: &str, description: &str) {
         ui.label(l.text("說明", "Description"));
-        self.inline(
-            ui,
-            ui.make_persistent_id(("description", id)),
-            description,
-            true,
-            |value| text(id, Column::Description, Some(value)),
-        );
+        let key = ui.make_persistent_id(("description", id));
+        self.reveal(ui, id, Column::Description, key);
+        self.inline(ui, key, description, true, |value| {
+            text(id, Column::Description, Some(value))
+        });
     }
 
     fn option(&mut self, ui: &mut Ui, l: Lang, choice: &Choice, width: Option<u16>) {
@@ -693,13 +756,11 @@ impl Forms {
         });
         ui.horizontal(|ui| {
             ui.label(l.text("選項名稱", "Option name"));
-            self.inline(
-                ui,
-                ui.make_persistent_id(("name", &choice.id)),
-                &choice.name,
-                false,
-                |value| text(&choice.id, Column::Name, Some(value)),
-            );
+            let id = ui.make_persistent_id(("name", &choice.id));
+            self.reveal(ui, &choice.id, Column::Name, id);
+            self.inline(ui, id, &choice.name, false, |value| {
+                text(&choice.id, Column::Name, Some(value))
+            });
         });
         self.description(ui, l, &choice.id, &choice.description);
     }
@@ -740,6 +801,7 @@ impl Forms {
             return;
         };
         let key = ui.make_persistent_id(("extra", id, &field.id));
+        self.reveal(ui, id, Column::Extra(field.id.clone()), key);
         let value = extra.get(&field.id);
         let edit = |value| text(id, Column::Extra(field.id.clone()), value);
         ui.horizontal_wrapped(|ui| {

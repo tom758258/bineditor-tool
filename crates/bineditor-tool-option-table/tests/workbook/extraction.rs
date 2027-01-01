@@ -124,6 +124,38 @@ fn covered_pair_is_one_decision_and_survives_independent_reopen() {
             assert!(t.reviews[0].candidate.is_none())
         }
     }
+    // The deferred preview is no longer present. Recover only provable
+    // source ownership from the saved same-batch evidence, and compare to
+    // the already verified preview-adopted copy, without reopening XLSX.
+    let (Document::Table(pending), _) =
+        Binding::open(&tmp.path("copy0"), Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let (Document::Table(expected), _) =
+        Binding::open(&tmp.path("copy1"), Kind::OptionTable, 1, &|| false).unwrap()
+    else {
+        panic!()
+    };
+    let action = edit::Edit::Review(vec![review::Resolution {
+        id: pending.reviews[0].id.clone(),
+        outcome: review::Outcome::Adopt,
+        sources: vec![],
+    }]);
+    let (actual, _) = action.apply(pending, &|| false).unwrap();
+    assert_eq!(actual.features, expected.features);
+    let by_field = |t: &Table| {
+        t.baselines
+            .iter()
+            .map(|b| {
+                (
+                    (b.target.clone(), b.column.clone()),
+                    (b.value.clone(), b.key.clone()),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(by_field(&actual), by_field(&expected));
 }
 #[test]
 fn moved_columns_require_review_and_patterns_require_adoption() {

@@ -122,10 +122,14 @@ impl App {
                         // than submitting anything through an obsolete hit.
                         let editor = self.table.as_ref().unwrap();
                         let filter = editor.filter_id();
-                        let restore = editor.forms.focused_field().or_else(|| {
-                            ctx.memory(|m| m.had_focus_last_frame(filter))
-                                .then_some(filter)
-                        });
+                        let restore = editor
+                            .forms
+                            .focused_field()
+                            .or_else(|| {
+                                ctx.memory(|m| m.had_focus_last_frame(filter))
+                                    .then_some(filter)
+                            })
+                            .or_else(|| editor.review.previous_text_focus(ctx));
                         ctx.input_mut(|i| {
                             i.pointer = Default::default();
                             i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -185,7 +189,8 @@ impl App {
                                 } if filter_rect.is_some_and(|r| r.contains(*pos)))
                             });
                             pointer || i.key_pressed(Key::Tab) && filter_focused
-                        }));
+                        })
+                        || editor.review.explicit_text_choice(ctx));
                 if !editor.active_job()
                     && explicit_filter
                     && (editor.filter_failed || editor.forms.recovery_field().is_some())
@@ -389,7 +394,9 @@ impl Editor {
         // receive one before a Save or Filter command in the same frame.
         let has_table = self.table.is_some();
         let busy = self.forms.busy();
-        let typing = self.forms.editing() || ctx.memory(|m| m.has_focus(self.filter_id()));
+        let typing = self.forms.editing()
+            || ctx.memory(|m| m.has_focus(self.filter_id()))
+            || self.review.text_focus(ctx);
         ctx.input(|i| {
             i.events.iter().enumerate().find_map(|(index, event)| {
                 if let egui::Event::Key {
@@ -425,7 +432,7 @@ impl Editor {
                 m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
             }) {
                 ctx.memory_mut(|m| m.surrender_focus(filter));
-            } else if !self.forms.escape() {
+            } else if !self.review.escape(ctx) && !self.forms.escape() {
                 return Some(Intent::Leave(Leave::Close));
             }
             return None;
@@ -640,6 +647,41 @@ impl Editor {
                         .on_hover_text(path.to_string_lossy());
                 }
             });
+            // Review is view state. Actual navigation and decisions are
+            // routed through the same submission gate as ordinary edits.
+            // Do not queue a decision from a snapshot with pending drafts.
+            let action_ready = !self.forms.dirty() && !self.forms.busy();
+            let view_ready =
+                !self.forms.busy() && (action_ready || self.forms.rejection().is_some());
+            let form_focus = self.forms.focused_field();
+            let toggled = ui
+                .push_id(self.document, |ui| {
+                    ui.add_enabled_ui(enabled && !self.forms.busy(), |ui| {
+                        self.review.show(
+                            ui,
+                            l,
+                            review_panel::View {
+                                table: &table,
+                                feature: self.selected.as_deref(),
+                                choice: self.forms.selected_choice(),
+                                ready: action_ready,
+                                view_ready,
+                            },
+                            intent,
+                        )
+                    })
+                    .inner
+                })
+                .inner;
+            if toggled && intent.is_none() {
+                // Expanding a view alone does not commit a half-typed field.
+                *preserve = true;
+                if let Some(id) = form_focus {
+                    ui.memory_mut(|m| m.request_focus(id));
+                } else if was_filter {
+                    ui.memory_mut(|m| m.request_focus(filter));
+                }
+            }
             let edit = ui
                 .push_id(self.document, |ui| {
                     self.columns(ui, l, &table, intent, *preserve, access)
@@ -913,7 +955,9 @@ impl Editor {
                 })
                 .inner;
         });
-        if (enabled || filter_only) && ui.memory(|m| m.has_focus(self.filter_id())) {
+        if (enabled || filter_only)
+            && (ui.memory(|m| m.has_focus(self.filter_id())) || self.review.text_focus(ui.ctx()))
+        {
             // The old field has already seen the prefix and recorded its edit.
             // Only clear its focus bookkeeping, never its draft.
             if !self.filter_failed {

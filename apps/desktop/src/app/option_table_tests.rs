@@ -807,3 +807,242 @@ fn option_table_rejected_name_error_retires_with_the_draft() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+#[test]
+fn option_table_offline_review_trial_and_history_use_real_file() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    h.open("background.bin", &[0, 1], false);
+    let background = h.tab().content_version();
+    let selection = h.tab().position.selection;
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.click("Manual lookup");
+    h.click("Address data");
+    h.click("Enter full address value");
+    h.frame(vec![egui::Event::Text("00".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Pending:").is_some());
+    h.click("4:0→0");
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_some());
+    h.click("0:0");
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_some());
+    h.click("11");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("100".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Enter a valid value").is_some());
+    assert!(status_readable(&h.frame(vec![]), "1 → North arc").is_none());
+    h.click("Manual lookup");
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    assert!(status_readable(&h.frame(vec![]), "Routes · F7").is_some());
+    h.click("Adopt proposal");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_some());
+    h.click("Undo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Redo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let copy = h.temp.0.join("reviewed.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(copy.clone()));
+    table_wait(&mut h);
+    assert_eq!(
+        read_table_json(&copy)["features"][0]["options"][1]["name"],
+        "South arc"
+    );
+    assert_eq!(
+        read_table_json(&copy)["reviews"].as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(h.tab().content_version(), background);
+    assert_eq!(h.tab().position.selection, selection);
+}
+
+#[test]
+fn option_table_rejected_draft_protects_review_and_trial_focus() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.click("Routes");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::Backspace, Modifiers::NONE, None);
+    h.key(Key::Enter, Modifiers::NONE, None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    h.click("Manual lookup");
+    h.click("Enter feature value");
+    h.frame(vec![egui::Event::Paste("0".into())]);
+    assert!(status_readable(&h.frame(vec![]), "Pending:").is_some());
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("ARC".into())]);
+    assert!(status_readable(&h.frame(vec![]), "ARC").is_some());
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    h.click("Manual lookup");
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Adopt proposal");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    h.click("Review issues (1)");
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    h.frame(vec![egui::Event::Text("Repaired".into())]);
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(read_table_json(&path)["name"], "Repaired");
+    assert_eq!(
+        read_table_json(&path)["reviews"].as_array().unwrap().len(),
+        1
+    );
+}
+
+#[test]
+fn option_table_issue_navigation_and_source_only_keep_saved_state() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    let original = std::fs::read(&path).unwrap();
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("no such feature".into())]);
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Go to field");
+    h.frame(vec![]);
+    assert!(status_readable(&h.frame(vec![]), "Filter features (Ctrl+F)").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+    h.click("Review issues (1)");
+    h.click("Keep source only");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    h.click("Save");
+    table_wait(&mut h);
+    let doc = read_table_json(&path);
+    assert_eq!(doc["features"][0]["options"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["reviews"][0]["status"], "source_only");
+    assert!(doc["reviews"][0]["candidate"].is_null());
+    assert_ne!(std::fs::read(&path).unwrap(), original);
+    h.click("Review issues (0)");
+    h.click("Manual lookup");
+    h.click("Enter feature value");
+    h.frame(vec![egui::Event::Text("0".into())]);
+    assert!(status_readable(&h.frame(vec![]), "No matching option").is_some());
+    h.key(Key::F1, Modifiers::NONE, None);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    assert!(status_readable(&h.frame(vec![]), "No matching option").is_some());
+    assert!(status_readable(&h.frame(vec![]), "*Routes").is_none());
+}
+
+#[test]
+fn option_table_review_click_cannot_replay_after_preceding_text_change() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1350., 1020.);
+    let path = table_routes(&mut h);
+    h.click("Review issues (1)");
+    h.click("ARC_ROUTE · Proposed option · Covered cells need review");
+    h.click("Routes");
+    h.key(Key::A, EditUi::ctrl(), None);
+    let out = h.frame(vec![]);
+    let pos = find_text(&out, "Adopt proposal").expect("review button");
+    h.frame(vec![
+        egui::Event::Text("Edited".into()),
+        egui::Event::PointerMoved(pos),
+        table_pointer(pos, true),
+        table_pointer(pos, false),
+    ]);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    let doc = read_table_json(&path);
+    assert_eq!(doc["name"], "Edited");
+    assert_eq!(doc["reviews"].as_array().unwrap().len(), 1);
+    assert_eq!(doc["features"][0]["options"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn option_table_review_address_base_only_prefills_the_explicit_correction() {
+    for (label, expected) in [
+        ("Use B6 display HEX → 0x88", "0x88"),
+        ("Use B6 stored DEC → 0x58", "0x58"),
+    ] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        open_table_tool(&mut h);
+        let path = h.temp.0.join("ambiguous.bopt.json");
+        let mut t: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json"
+        ))
+        .unwrap();
+        t["features"][0]["segments"][0]["address"] = serde_json::Value::Null;
+        t["evidence"][0]["display"] = "$ 88".into();
+        t["evidence"][0]["stored"] = serde_json::json!({"number":"88"});
+        t["reviews"] = serde_json::json!([{"id":"mapping","batch":"first","evidence":["address"],"target":"arc","column":"mapping","status":"pending","reason":"address","candidate":null}]);
+        std::fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        h.app
+            .table
+            .as_mut()
+            .unwrap()
+            .selected_file(false, Some(path.clone()));
+        table_wait(&mut h);
+        h.click("Review issues (1)");
+        h.click("ARC_ROUTE · Mapping · Address not confirmed");
+        h.click(label);
+        h.frame(vec![]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, expected).is_some());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // A mapping editor has an independent details scroll area. Verify
+        // the real confirmation remains reachable below its advanced fields.
+        let pos = find_text(&out, "Add segment")
+            .unwrap_or_else(|| find_text(&out, "Feature width").unwrap());
+        for _ in 0..12 {
+            if find_text(&h.frame(vec![]), "Done").is_some() {
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -80.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            h.frame(vec![]);
+        }
+        h.click("Done");
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Review issues (1)").is_some());
+        h.click("Review issues (1)");
+        h.click("ARC_ROUTE · Mapping · Address not confirmed");
+        h.click("Confirm current correction");
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+        h.click("Save");
+        table_wait(&mut h);
+        assert_eq!(
+            read_table_json(&path)["features"][0]["segments"][0]["address"],
+            expected
+        );
+    }
+}

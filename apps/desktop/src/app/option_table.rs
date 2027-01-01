@@ -1,6 +1,7 @@
 //! Foreground owner. No covered page receives input while this window is alive.
 mod forms;
 mod history;
+mod review_panel;
 mod window;
 
 use super::*;
@@ -37,6 +38,9 @@ enum Intent {
     Undo,
     Redo,
     Select(String),
+    ReviewNavigate(String, Option<String>),
+    Resolve(Vec<opt::review::Resolution>),
+    ReviewAgain,
     Add,
     Remove,
     Inspect,
@@ -64,6 +68,7 @@ pub(super) struct Editor {
     filter_failed: bool,
     matches: Vec<usize>,
     pending: usize,
+    review: review_panel::Panel,
     message: Option<Message>,
     inspection: Option<Inspection>,
     copy_pending: Option<File>,
@@ -119,6 +124,8 @@ impl Editor {
         self.selected = table.features.first().map(|f| f.id.clone());
         self.table = Some(table);
         self.forms = forms::Forms::default();
+        self.review = review_panel::Panel::default();
+        self.review.refresh(self.table.as_ref().unwrap());
         self.message = None;
         self.inspection = None;
         self.refresh();
@@ -271,7 +278,34 @@ impl Editor {
             }
             Intent::Undo => self.start(ws, ctx, Work::Edit(Action::Undo)),
             Intent::Redo => self.start(ws, ctx, Work::Edit(Action::Redo)),
-            Intent::Select(id) => self.selected = Some(id),
+            Intent::Select(id) => {
+                if self.selected.as_ref() != Some(&id) {
+                    self.review.refresh_trial();
+                    self.selected = Some(id);
+                }
+            }
+            Intent::ReviewNavigate(id, address) => {
+                let table = self.table.as_ref().unwrap();
+                if let Some(r) = table.reviews.iter().find(|r| r.id == id)
+                    && let Some(f) = opt::review::feature_for(table, r)
+                {
+                    self.selected = Some(f.id.clone());
+                    self.filter.clear();
+                    self.review.refresh_trial();
+                    self.review.focus_details();
+                    self.forms.navigate(f, r, address);
+                    self.refresh();
+                }
+            }
+            Intent::Resolve(decisions) => {
+                self.start(ws, ctx, Work::Edit(Action::Apply(Edit::Review(decisions))))
+            }
+            Intent::ReviewAgain => {
+                self.message = Some(msg!(
+                    "欄位已更新，請重新核對校對操作",
+                    "Field updated. Review the decision again"
+                ))
+            }
             Intent::Add => self.forms.add_feature(self.table.as_ref().unwrap()),
             Intent::Remove => {
                 if let Some(f) = self.table.as_ref().and_then(|t| {
@@ -298,6 +332,18 @@ impl Editor {
         edit: Option<Edit>,
         intent: Option<Intent>,
     ) {
+        // A text event preceding a review click can create a draft later in
+        // the same frame. Commit it normally, but never replay a decision
+        // captured from the prior version.
+        let intent = if matches!(
+            intent,
+            Some(Intent::Resolve(_) | Intent::ReviewNavigate(_, Some(_)))
+        ) && (edit.is_some() || self.forms.dirty())
+        {
+            Some(Intent::ReviewAgain)
+        } else {
+            intent
+        };
         // Compound edits require explicit completion. Asking whether to leave
         // must not apply one, split history, or discard redo. Save in the
         // leave prompt still validates and commits the draft before writing.
@@ -405,6 +451,7 @@ impl Editor {
                         self.selected = table.features.first().map(|f| f.id.clone());
                     }
                     self.table = Some(Arc::from(table));
+                    self.review.refresh(self.table.as_ref().unwrap());
                     self.refresh();
                 }
                 self.forms.applied();
@@ -517,6 +564,14 @@ fn edit_error(error: opt::Error) -> Message {
             "options.rule" => msg!("請檢查規則、進位及位寬", "Check the rule, radix and width"),
             "options.confirm" => msg!("請先確認模式", "Confirm the pattern first"),
             "options.overlap" => msg!("此規則與其他選項重疊", "The rule overlaps another option"),
+            "reviews.candidate" | "reviews.confirm" => msg!(
+                "無法直接確認，請先修正相關內容",
+                "Cannot confirm this item. Correct the related fields first"
+            ),
+            "reviews.source" | "reviews.id" | "reviews.batch" => msg!(
+                "校對項目已變更或不適用，請重新核對",
+                "Review items changed or are not applicable. Check them again"
+            ),
             "fields.source" => msg!(
                 "此欄仍與來源批次相連，無法移除",
                 "Cannot remove a field linked to a source batch"

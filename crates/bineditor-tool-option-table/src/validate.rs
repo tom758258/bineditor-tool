@@ -499,19 +499,26 @@ impl Table {
     pub fn resolve(&self, id: &str, decision: Decision, cancel: &dyn Fn() -> bool) -> Result<Self> {
         self.validate(cancel)?;
         let mut next = self.clone();
-        let pos = next
+        next.resolve_addition(id, decision)?;
+        next.validate(cancel)?;
+        Ok(next)
+    }
+
+    // Shared disposable-copy mutation. The caller validates the complete result.
+    pub(crate) fn resolve_addition(&mut self, id: &str, decision: Decision) -> Result<()> {
+        let pos = self
             .reviews
             .iter()
             .position(|r| r.id == id && r.status == Status::Pending)
             .ok_or(Error::Invalid("reviews.id"))?;
         if decision == Decision::SourceOnly {
-            next.reviews[pos].status = Status::SourceOnly;
-            next.reviews[pos].candidate = None;
+            self.reviews[pos].status = Status::SourceOnly;
+            self.reviews[pos].candidate = None;
         } else {
-            let r = next.reviews.remove(pos);
+            let r = self.reviews.remove(pos);
             let links = match r.candidate {
                 Some(Candidate::Option(c)) => {
-                    let f = next
+                    let f = self
                         .features
                         .iter_mut()
                         .find(|f| Some(&f.id) == r.target.as_ref())
@@ -520,8 +527,8 @@ impl Table {
                     &mut f.options.last_mut().unwrap().evidence
                 }
                 Some(Candidate::Feature(f)) => {
-                    next.features.push(f);
-                    &mut next.features.last_mut().unwrap().evidence
+                    self.features.push(f);
+                    &mut self.features.last_mut().unwrap().evidence
                 }
                 _ => return Err(Error::Invalid("reviews.candidate")),
             };
@@ -533,8 +540,7 @@ impl Table {
                 .collect();
             links.extend(new);
         }
-        next.validate(cancel)?;
-        Ok(next)
+        Ok(())
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

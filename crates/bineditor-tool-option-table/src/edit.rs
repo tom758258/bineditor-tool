@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
     TableName(String),
+    Review(Vec<review::Resolution>),
     Text {
         target: String,
         column: Column,
@@ -66,6 +67,15 @@ impl RuleInput {
         )?;
         Ok(rule)
     }
+}
+
+/// Normalize an explicitly chosen interpretation for a manual correction.
+/// The existing mapping parser continues to own address syntax.
+pub fn address_preview(raw: &str, radix: Radix) -> Option<String> {
+    if raw.len() > Codec::default().string_bytes || !matches!(radix, Radix::Hex | Radix::Decimal) {
+        return None;
+    }
+    extract::parse_address(raw, &radix)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,6 +357,7 @@ impl Edit {
         poll(cancel)?;
         match self {
             Self::TableName(name) => table.name = name,
+            Self::Review(actions) => review::apply(&mut table, &actions, cancel)?,
             Self::Text {
                 target,
                 column,
