@@ -143,14 +143,18 @@ impl App {
                         // than submitting anything through an obsolete hit.
                         let editor = self.table.as_ref().unwrap();
                         let filter = editor.filter_id();
-                        let restore = editor
-                            .forms
-                            .focused_field()
-                            .or_else(|| {
-                                ctx.memory(|m| m.had_focus_last_frame(filter))
-                                    .then_some(filter)
-                            })
-                            .or_else(|| editor.review.previous_text_focus(ctx));
+                        let restore = if let Some(panel) = &editor.spreadsheet {
+                            panel.text_focus
+                        } else {
+                            editor
+                                .forms
+                                .focused_field()
+                                .or_else(|| {
+                                    ctx.memory(|m| m.had_focus_last_frame(filter))
+                                        .then_some(filter)
+                                })
+                                .or_else(|| editor.review.previous_text_focus(ctx))
+                        };
                         ctx.input_mut(|i| {
                             i.pointer = Default::default();
                             i.smooth_scroll_delta = egui::Vec2::ZERO;
@@ -179,7 +183,7 @@ impl App {
                 self.help_f1(ctx);
                 if self.help.front_open() {
                     let editor = self.table.as_mut().unwrap();
-                    if !was_open {
+                    if !was_open && editor.spreadsheet.is_none() {
                         editor.filter_restore |= was_filter;
                         editor.trial_restore = was_trial;
                     }
@@ -188,6 +192,42 @@ impl App {
                     return;
                 }
             }
+        }
+        if self.table.as_ref().is_some_and(|e| e.spreadsheet.is_some()) {
+            self.check_field_focus(ctx);
+            self.route_text_clipboard(ctx);
+            self.table.as_mut().unwrap().spreadsheet_window(
+                &mut self.ws,
+                ctx,
+                !ime_frame && !egui::Popup::is_any_open(ctx),
+                exit,
+            );
+            if let Some(leave) = self.table.as_ref().and_then(|e| e.closed) {
+                self.ws.cancel_field_paste();
+                self.table = None;
+                self.ime = false;
+                self.settings_close_requested = leave == Leave::Exit;
+                egui::Popup::close_all(ctx);
+                ctx.stop_dragging();
+                ctx.request_repaint();
+            }
+            self.check_paste_selection(ctx);
+            if !ctx.output(|o| {
+                o.commands
+                    .iter()
+                    .any(|c| matches!(c, egui::OutputCommand::CopyText(_)))
+            }) && let Some((id, count)) = self.paste_after_write.take()
+            {
+                self.read_field_pastes(id, count, ctx);
+            }
+            if let Some(tail) = help_tail {
+                ctx.input_mut(|i| i.events = tail);
+                self.help_f1(ctx);
+                if self.help.front_open() {
+                    self.draw_help_front(ctx);
+                }
+            }
+            return;
         }
         let mut resume_filter = false;
         let mut resume_trial = None;
@@ -499,6 +539,10 @@ impl Editor {
         exit: bool,
         filter_validation: bool,
     ) {
+        if self.spreadsheet.is_some() {
+            self.spreadsheet_window(ws, ctx, keys, exit);
+            return;
+        }
         let l = ws.lang;
         let screen = ctx.content_rect();
         let mut open = true;
@@ -774,6 +818,17 @@ impl Editor {
         let mut layout_gesture = false;
         let narrow = ui.available_width() < 535.;
         ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.file.pending().is_none() && self.copy_pending.is_none(),
+                    egui::Button::new(l.text("提取試算表…", "Extract…")),
+                )
+                .on_hover_text(l.text("從 XLSX 或 ODS 提取", "Extract from XLSX or ODS"))
+                .clicked()
+            {
+                *intent = Some(Intent::Spreadsheet);
+                *preserve = true;
+            }
             if ui.button(l.text("新增空白", "New blank")).clicked() {
                 *intent = Some(Intent::Leave(Leave::New));
             }
