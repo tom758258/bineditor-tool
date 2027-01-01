@@ -13,6 +13,17 @@ use crate::{
 use bineditor_tool_core::safe_output::FileVersion;
 use std::collections::{BTreeMap, BTreeSet};
 
+// Shared by manual entry. Workbook parsing stays local to this module.
+pub(crate) fn parse_address(raw: &str, radix: &Radix) -> Option<String> {
+    parse::address(raw, radix)
+}
+pub(crate) fn parse_bits(raw: &str, valid: u8) -> Option<(Vec<u8>, bool)> {
+    parse::bits(raw, valid)
+}
+pub(crate) fn parse_rule(raw: &str, radix: &Radix, width: u16) -> Option<Rule> {
+    parse::rule(raw, radix, width, false)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Book(workbook::Failure),

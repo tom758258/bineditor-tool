@@ -1141,6 +1141,9 @@ impl App {
         }
     }
     fn context_topic(&self, ctx: &egui::Context) -> Option<&'static str> {
+        if self.table.is_some() {
+            return Some("option-table");
+        }
         if self.help.active && !self.modal() {
             return None;
         }

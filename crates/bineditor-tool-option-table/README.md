@@ -2,7 +2,7 @@
 
 [繁體中文](README.zh-TW.md)
 
-This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It also supports safe file operations through Core. It extracts definitions from selected XLSX and ODS ranges locally. Firmware and Desktop integration are unavailable. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
+This internal Rust library works on UTF-8 byte slices and returns validated definitions or encoded bytes. It also supports safe file operations through Core. It extracts definitions from selected XLSX and ODS ranges locally. Desktop uses this library for the [standalone editor](../../docs/desktop/USER_GUIDE.md#option-table). Workbook extraction and template handling are library operations. Run `cargo test --locked -p bineditor-tool-option-table` from the workspace root.
 
 | Kind | Suggested suffix | Draft 2020-12 | Synthetic examples |
 | --- | --- | --- | --- |
@@ -29,6 +29,10 @@ assert_eq!(draft, copy);
 - Active choices live in `options`. Reviews refer to a specific column, batch and evidence in that batch. Proposed additions may only include custom fields selected in that batch, including fields on nested options. Current values can be entered manually. A new feature has no target yet. A pending review can represent uncertainty without inventing a value. `Table::resolve` returns a validated copy. Adopting a proposed addition carries its evidence forward. Source-only keeps the original evidence and drops the proposal. Edit existing fields and baselines explicitly on a draft and validate before replacing the current object.
 - A baseline records one confirmed source per target and column via batch → region. The actual field retains the current value. Numeric source values keep their spelling as tagged strings. Missing values, empty text, unselected fields and absent baselines are distinct. Evidence holds display text, stored result, cache state, colors and optional text runs that must reconstruct the display. Removal keys retain the former mapping and optional rule with a surviving parent. Treat shared tables as sensitive because they can contain source text.
 - Optional layouts describe one inclusive range per space. Step divides the address span. Stride covers 1–4 storage bytes. Multi-byte records require LE or BE. Valid bits must fit above the low-bit offset. A layout is a suggestion without a file binding.
+
+## Manual edits
+
+Use `edit::Edit::apply` on a disposable table copy. Only a validated table and its encoded bytes are returned on success. `RuleInput::preview` shows normalized bits before explicit pattern approval. Editing current values preserves source baselines. Removing a sourced item retains its original structural key where available. Desktop owns pending text, history and file selection.
 
 ## Templates and limits
 

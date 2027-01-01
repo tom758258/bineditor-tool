@@ -17,6 +17,7 @@
   "settings": "settings",
   "configuration": "configuration",
   "inspector": "inspector",
+  "option-table": "option-table",
   "checksum": "checksum",
   "bookmarks": "bookmarks",
   "busy": "busy",

@@ -131,6 +131,7 @@ use search::{Action, Waiting};
 pub(crate) use search::{PageAction, Query};
 pub(crate) mod export;
 mod external;
+pub(crate) mod option_table;
 pub(crate) struct Tab {
     pub pending_save: Option<export::save::Pending>,
     external_epoch: u64,
@@ -931,6 +932,8 @@ pub(crate) struct Workspace {
     pub state_root: Option<PathBuf>,
     pub bookmarks: crate::layout::bookmarks::Bookmarks,
     pub output: export::Output,
+    // The foreground owns its typed handle through collection, including on exit.
+    table_job: std::sync::Weak<Signal>,
     checks: external::Checks,
     #[cfg(test)]
     pub hold_source_checks: bool,
@@ -1131,6 +1134,7 @@ impl Workspace {
             .running
             .as_ref()
             .map(|r| r.id())
+            .or_else(|| self.table_job.upgrade().map(|s| s.id))
             .or_else(|| self.compare_job_id())
             .or_else(|| self.opening.as_ref().map(|o| o.job.signal.id))
             .or_else(|| self.format_prompt.as_ref().map(|r| r.serial))
@@ -1141,7 +1145,8 @@ impl Workspace {
             .or(self.pending_copy.map(|(id, _)| id))
     }
     pub fn can_replace(&self) -> bool {
-        self.output.running.as_ref().is_none_or(|r| r.can_cancel())
+        self.table_job.upgrade().is_none()
+            && self.output.running.as_ref().is_none_or(|r| r.can_cancel())
             && !self
                 .calculation
                 .as_ref()
@@ -1223,6 +1228,7 @@ impl Workspace {
     }
     pub fn busy(&self) -> bool {
         self.output.running.is_some()
+            || self.table_job.upgrade().is_some()
             || self.comparing.is_some()
             || self.comparison_reading.is_some()
             || self.calculation.is_some()

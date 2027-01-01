@@ -20,6 +20,10 @@
 回到視窗、文件或比較頁時，程式會在背景檢查具名來源的身分與檔案資訊。比較頁會檢查兩側。
 發現不同時，狀態區列出路徑及未存狀態。保留原頁可繼續編輯，儲存時會再核對原檔。
 
+## Option Table 製作視窗
+
+未開啟 BIN 也能由 **工具 → Option Table…** 建立或編輯 `.bopt.json` 定義。可設定位元配對、選項名稱及自訂欄位。製作視窗有獨立的復原紀錄、儲存和檔案復原功能。詳見[建立與復原 Table](docs/desktop/USER_GUIDE.zh-TW.md#option-table)。
+
 ## 全檔與選區校驗
 
 在來源分頁選擇**工具 → CRC／Checksum**，唯讀或未命名文件也可使用。各頁預選**全檔**與 CRC-32/ISO-HDLC。選好方法再按**計算**。**固定選區**會記住選區兩端的 Byte 位址，移動游標不改範圍。按**重新取得選區**才改用目前選區。更換方法或範圍會清除結果並撤回等候中的校驗，請再按計算。編輯、復原或重做後須重新取得固定選區。
@@ -165,8 +169,8 @@ python scripts/release_package.py --verify
 | 元件 | 職責 |
 | --- | --- |
 | [Core](crates/bineditor-tool-core) | 獨立 Rust 位址運算、BIN／Intel HEX 讀取、記憶體編輯、歷史及唯讀比較，不依賴 GUI。 |
-| [Option Table](crates/bineditor-tool-option-table/README.zh-TW.md) | 建議 XLSX 與 ODS 選區、核對欄位及提取可校對的定義。驗證定義表與解析模板 JSON，透過 Core 儲存及復原，尚未接入 Desktop。 |
-| [Desktop](apps/desktop) | 以 WGPU 渲染的 egui／eframe 原生視窗，呼叫 Core。 |
+| [Option Table](crates/bineditor-tool-option-table/README.zh-TW.md) | 建議 XLSX 與 ODS 選區、核對欄位及提取可校對的定義。驗證手動編輯，透過 Core 儲存及復原定義表與解析模板 JSON。 |
+| [Desktop](apps/desktop) | 以 WGPU 渲染的 egui／eframe 原生視窗，呼叫 Core 及 Option Table 函式庫。 |
 
 三套件共用一個 Cargo 工作區、版本與根鎖檔。
 

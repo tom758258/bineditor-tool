@@ -30,6 +30,7 @@ struct Draft {
     serial: u64,
     dir: Option<PathBuf>,
     picked: bool,
+    table: bool,
     name: String,
     hex: bool,
     offset: String,
@@ -43,6 +44,7 @@ impl Draft {
             serial: operation_id(),
             dir: None,
             picked: false,
+            table: false,
             name: if key.is_none() {
                 "recovered.bin"
             } else if hex {
@@ -297,7 +299,7 @@ fn preview_summary(ui: &mut egui::Ui, l: Lang, p: &Preview) {
         }
     });
 }
-fn step(l: Lang, s: Step) -> &'static str {
+pub(super) fn step(l: Lang, s: Step) -> &'static str {
     use Step::*;
     match s {
         Inspect => l.text("檢查", "Inspect"),
@@ -318,6 +320,7 @@ impl App {
     pub(super) fn inspect_destination(&mut self) {
         let mut d = Draft::new(None, false);
         d.name.clear();
+        d.table = self.table.is_some();
         self.export.draft = Some(d);
     }
     pub(super) fn begin_export(&mut self) {
@@ -584,7 +587,13 @@ impl App {
         }
         false
     }
-    fn export_form(&mut self, ctx: &egui::Context, esc: bool) {
+    pub(super) fn export_folder_free(&self) -> bool {
+        self.export.folder.is_none()
+    }
+    pub(super) fn table_destination_open(&self) -> bool {
+        self.export.draft.as_ref().is_some_and(|d| d.table) || self.export.folder.is_some()
+    }
+    pub(super) fn export_form(&mut self, ctx: &egui::Context, esc: bool) {
         let l = self.ws.lang;
         let mut d = self.export.draft.take().unwrap();
         if let Some(old) = d.key {
@@ -733,6 +742,14 @@ impl App {
                         }
                     }
                     if inspect {
+                        if self.table.is_none() {
+                            ui.horizontal_wrapped(|ui| {
+                                changed |= segment_value(ui, &mut d.table, false, "BIN / HEX").clicked();
+                                changed |= segment_value(ui, &mut d.table, true, "Option Table").clicked();
+                            });
+                        } else {
+                            ui.strong("Option Table");
+                        }
                         details::field(ui,
                             l.text("請指定原目的資料夾與檔名。主檔不存在時仍可檢查。", "Choose the original folder and file name, even if the destination file is missing."),
                             l.text("識別紀錄用於核對暫存輸出與原目的檔。", "The record identifies staged output and its intended destination."));
@@ -884,7 +901,9 @@ impl App {
                 })
             })
         {
-            if inspect {
+            if inspect && d.table {
+                self.inspect_table(ctx, d.path().unwrap())
+            } else if inspect {
                 self.ws.inspect_output(d.path().unwrap(), false, ctx)
             } else if let Some(role) = self.export.rescue.take() {
                 self.ws

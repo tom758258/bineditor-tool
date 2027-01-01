@@ -1,0 +1,809 @@
+fn open_table_tool(h: &mut EditUi) {
+    h.frame(vec![]);
+    h.click("Tools");
+    h.click("Option Table…");
+    h.frame(vec![]);
+    h.frame(vec![]);
+    assert!(h.app.table.is_some());
+}
+fn table_wait(h: &mut EditUi) {
+    wait_for_source_data(h, |h| h.app.table.as_ref().is_none_or(|e| !e.active_job()));
+    h.frame(vec![]);
+    h.frame(vec![]);
+}
+fn table_text(h: &mut EditUi, previous: &str, value: &str) {
+    h.click(previous);
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text(value.into())]);
+}
+
+#[test]
+fn option_table_edits_commit_before_save_and_restore_the_saved_revision() {
+    let mut h = EditUi::new();
+    open_table_tool(&mut h);
+    h.click("New blank");
+    h.frame(vec![]);
+    assert!(h.app.ws.tabs.is_empty());
+    let path = h.temp.0.join("表格 A.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(path.clone()));
+    table_wait(&mut h);
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(read()["name"], "Untitled");
+    table_text(&mut h, "Untitled", "Beacon");
+    h.click("Stacked");
+    assert!(!h.app.table.as_ref().unwrap().active_job());
+    h.key(Key::F1, Modifiers::NONE, None);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    assert!(!h.app.table.as_ref().unwrap().active_job());
+    h.click("Save");
+    table_wait(&mut h);
+    assert_eq!(read()["name"], "Beacon");
+    h.key(Key::Z, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "*Untitled").is_some());
+    h.key(Key::Y, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "· Beacon ·").is_some());
+    table_text(&mut h, "Beacon", "   ");
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(read()["name"], "Beacon");
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    h.key(Key::W, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+    assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_none());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.key(Key::W, EditUi::ctrl(), None);
+    assert!(h.app.table.is_none());
+}
+
+#[test]
+fn option_table_keeps_background_commands_and_exit_separate() {
+    let mut h = EditUi::new();
+    h.open("unchanged.bin", &[0, 1], false);
+    h.click("00");
+    h.typing(Key::A, "a");
+    h.typing(Key::B, "b");
+    h.typing(Key::C, "c");
+    assert!(h.app.grid.draft.is_some());
+    let version = h.tab().content_version();
+    let selection = h.tab().position.selection;
+    let steps = h.app.ws.history_summary().steps;
+    assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+    open_table_tool(&mut h);
+    for key in [
+        Key::S,
+        Key::Z,
+        Key::Y,
+        Key::N,
+        Key::O,
+        Key::I,
+        Key::Tab,
+        Key::F,
+    ] {
+        h.key(key, EditUi::ctrl(), None);
+    }
+    for key in [Key::F3, Key::F7, Key::Delete, Key::Insert] {
+        h.key(key, Modifiers::NONE, None);
+    }
+    h.frame_with_focus(vec![], false);
+    h.frame(vec![egui::Event::Paste("01".into())]);
+    h.click("New blank");
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "編".into(),
+        active_range_chars: None,
+    })]);
+    h.key(Key::W, EditUi::ctrl(), None);
+    h.frame(vec![
+        egui::Event::Ime(egui::ImeEvent::Commit("編".into())),
+        comparison_gesture_key(Key::Escape, Modifiers::NONE, true),
+    ]);
+    assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_none());
+    h.key(Key::W, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.click("Back");
+    h.frame(vec![]);
+    assert!(h.app.table.is_some());
+    assert_eq!(h.tab().content_version(), version);
+    assert_eq!(h.tab().position.selection, selection);
+    assert_eq!(h.tab().cell(0), Cell::Data(0xab));
+    assert_eq!(h.app.ws.history_summary().steps, steps);
+    assert_eq!(
+        std::fs::read(h.temp.0.join("unchanged.bin")).unwrap(),
+        [0, 1]
+    );
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.ctx
+        .run_ui(input, |ui| h.app.frame(ui))
+        .textures_delta
+        .clear();
+    h.frame(vec![]);
+    h.click("Discard and continue");
+    h.frame(vec![]);
+    assert!(h.app.table.is_none());
+    assert!(h.app.ws.discard_prompt.is_some() || h.app.ws.close_prompt.is_some());
+    assert!(!h.app.ws.exit_ready);
+}
+
+#[test]
+fn option_table_preserves_comparison_side_on_cancel_and_failed_open() {
+    let mut h = ordered_bytes_pair();
+    let before = h.app.ws.comparison().unwrap().view.side;
+    let page = h.app.ws.active;
+    open_table_tool(&mut h);
+    h.click("New blank");
+    h.frame(vec![]);
+    table_text(&mut h, "Untitled", "Kept");
+    h.key(Key::Enter, Modifiers::NONE, None);
+    table_wait(&mut h);
+    let invalid = h.temp.0.join("invalid.bopt.json");
+    std::fs::write(&invalid, b"{").unwrap();
+    for path in [None, Some(invalid)] {
+        h.app.table.as_mut().unwrap().selected_file(false, path);
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "*Kept").is_some());
+    }
+    h.key(Key::Z, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "*Untitled").is_some());
+    h.key(Key::W, EditUi::ctrl(), None);
+    h.frame(vec![]);
+    h.click("Discard and continue");
+    h.frame(vec![]);
+    assert!(h.app.ws.comparison_active());
+    assert_eq!(h.app.ws.active, page);
+    assert_eq!(h.app.ws.comparison().unwrap().view.side, before);
+}
+
+#[test]
+fn option_table_exit_observes_text_from_the_same_frame() {
+    let mut h = EditUi::new();
+    open_table_tool(&mut h);
+    h.click("New blank");
+    let path = h.temp.0.join("last.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(path.clone()));
+    table_wait(&mut h);
+    h.click("Untitled");
+    h.key(Key::A, EditUi::ctrl(), None);
+    let mut input = egui::RawInput {
+        focused: true,
+        events: vec![egui::Event::Text("Last".into())],
+        ..Default::default()
+    };
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    h.ctx
+        .run_ui(input, |ui| h.app.frame(ui))
+        .textures_delta
+        .clear();
+    table_wait(&mut h);
+    assert!(h.app.table.is_some());
+    h.click("Back");
+    h.frame(vec![]);
+    assert!(!h.app.table.as_ref().unwrap().active_job());
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    let val: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(val["name"], "Last");
+    // Ctrl+W belongs to the window even inside a text selection.
+    h.click("Last");
+    h.key(Key::A, EditUi::ctrl(), None);
+    h.key(Key::W, EditUi::ctrl(), None);
+    assert!(h.app.table.is_none());
+}
+
+fn table_routes(h: &mut EditUi) -> std::path::PathBuf {
+    open_table_tool(h);
+    let path = h.temp.0.join("routes.bopt.json");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json"),
+    )
+    .unwrap();
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(false, Some(path.clone()));
+    table_wait(h);
+    path
+}
+
+fn table_pointer(pos: Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+#[test]
+fn option_table_last_input_before_toolbar_click() {
+    for (label, split) in [
+        ("Save", false),
+        ("Save", true),
+        ("New blank", false),
+        ("Open Table…", false),
+    ] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        h.click("Routes");
+        h.key(Key::A, EditUi::ctrl(), None);
+        let p = find_text(&h.frame(vec![]), label).unwrap();
+        let mut events = vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::Text("Edited".into()),
+            table_pointer(p, true),
+        ];
+        if split {
+            h.frame(std::mem::take(&mut events));
+        }
+        events.push(table_pointer(p, false));
+        h.frame(events);
+        table_wait(&mut h);
+        if label != "Save" {
+            assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_some());
+            h.click("Back");
+            h.key(Key::S, EditUi::ctrl(), None);
+            table_wait(&mut h);
+        }
+        let t: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(t["name"], "Edited", "{label}");
+    }
+}
+
+#[test]
+fn option_table_field_switch_routes_text_once_in_either_direction() {
+    use egui::Event::{Ime, Paste, PointerMoved, Text};
+    for reverse in [false, true] {
+        for event in [
+            Text("Z".into()),
+            Paste("Z".into()),
+            Ime(egui::ImeEvent::Commit("Z".into())),
+        ] {
+            let mut h = EditUi::new();
+            let path = table_routes(&mut h);
+            let field = |h: &mut EditUi, name| {
+                find_texts(&h.frame(vec![]), name)
+                    .into_iter()
+                    .max_by(|a, b| a.x.total_cmp(&b.x))
+                    .unwrap()
+                    + egui::vec2(60., 0.)
+            };
+            let (first, second) = if reverse {
+                ("ARC_ROUTE", "Routes")
+            } else {
+                ("Routes", "ARC_ROUTE")
+            };
+            let old = field(&mut h, first);
+            status_click(&mut h, old);
+            h.key(Key::A, EditUi::ctrl(), None);
+            h.frame(vec![Text("Ocean".into())]);
+            let next = field(&mut h, second);
+            h.frame(vec![
+                PointerMoved(next),
+                Text("Y".into()),
+                table_pointer(next, true),
+                event.clone(),
+            ]);
+            h.frame(vec![table_pointer(next, false)]);
+            table_wait(&mut h);
+            h.key(Key::S, EditUi::ctrl(), None);
+            table_wait(&mut h);
+            let t: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let expected = if reverse {
+                ("RoutesZ", "OceanY")
+            } else {
+                ("OceanY", "ARC_ROUTEZ")
+            };
+            assert_eq!(
+                (
+                    t["name"].as_str().unwrap(),
+                    t["features"][0]["name"].as_str().unwrap()
+                ),
+                expected,
+                "{event:?}, reverse={reverse}"
+            );
+        }
+    }
+}
+
+#[test]
+fn option_table_manual_return_to_saved_contents() {
+    let mut h = EditUi::new();
+    table_routes(&mut h);
+    for (before, after) in [("Routes", "Other"), ("Other", "Routes")] {
+        table_text(&mut h, before, after);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+    }
+    assert!(status_readable(&h.frame(vec![]), "· Routes ·").is_some());
+    h.key(Key::W, EditUi::ctrl(), None);
+    assert!(h.app.table.is_none());
+}
+
+fn read_table_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn option_table_unchanged_rule_retains_its_explicit_value() {
+    // The same raw spelling is meaningful in two radices. Use a real
+    // 8-bit rule, save and reopen, then finish without a change.
+    for (radix, bits) in [("HEX", "11010001"), ("DEC", "00000001")] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        open_table_tool(&mut h);
+        let path = h.temp.0.join("manual.bopt.json");
+        let mut t: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json"
+        ))
+        .unwrap();
+        for key in ["reviews", "evidence", "regions", "batches"] {
+            t[key] = serde_json::json!([]);
+        }
+        let f = &mut t["features"][0];
+        f["evidence"] = serde_json::json!([]);
+        f["width"] = 8.into();
+        for key in ["source_bits", "target_bits"] {
+            f["segments"][0][key] = serde_json::json!([7, 6, 5, 4, 3, 2, 1, 0]);
+        }
+        f["options"][0]["rule"] =
+            serde_json::json!({"raw":"00000001","bits":"00000001","kind":"exact"});
+        std::fs::write(&path, serde_json::to_vec(&t).unwrap()).unwrap();
+        h.app
+            .table
+            .as_mut()
+            .unwrap()
+            .selected_file(false, Some(path.clone()));
+        table_wait(&mut h);
+        h.click("Edit value");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        table_text(&mut h, "00000001", "0D1");
+        h.click(radix);
+        h.frame(vec![]);
+        h.click("Done");
+        table_wait(&mut h);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        let expected = read_table_json(&path)["features"][0]["options"][0]["rule"].clone();
+        assert_eq!(expected["bits"], bits);
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert!(h.app.table.is_none());
+        open_table_tool(&mut h);
+        h.app
+            .table
+            .as_mut()
+            .unwrap()
+            .selected_file(false, Some(path.clone()));
+        table_wait(&mut h);
+        h.click("Edit value");
+        h.frame(vec![]);
+        assert!(status_readable(&h.frame(vec![]), bits).is_some());
+        h.click("Done");
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "· Routes ·").is_some());
+        // No history means Undo and close remain harmless.
+        h.key(Key::Z, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(
+            read_table_json(&path)["features"][0]["options"][0]["rule"],
+            expected
+        );
+        h.key(Key::W, EditUi::ctrl(), None);
+        assert!(h.app.table.is_none());
+    }
+}
+
+#[test]
+fn option_table_last_input_before_help_or_filter_keeps_its_owner() {
+    use egui::Event::{Paste, Text};
+    for (key, same, input) in [
+        (Key::F1, true, Text("Y".into())),
+        (Key::F1, false, Text("Y".into())),
+        (Key::F1, true, Paste("Y".into())),
+        (Key::F, true, Text("Y".into())),
+        (Key::F, false, Text("Y".into())),
+        (Key::F, true, Paste("Y".into())),
+    ] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        table_text(&mut h, "Routes", "Ocean");
+        let mods = if key == Key::F1 {
+            Modifiers::NONE
+        } else {
+            EditUi::ctrl()
+        };
+        let mut events = vec![input];
+        if !same {
+            h.frame(std::mem::take(&mut events));
+        }
+        events.push(comparison_gesture_key(key, mods, true));
+        // A following keystroke cannot go back to the original field.
+        events.push(Text("After".into()));
+        h.frame(events);
+        h.frame(vec![comparison_gesture_key(key, mods, false)]);
+        if key == Key::F1 {
+            assert!(h.app.help.front_open());
+            h.key(Key::Escape, Modifiers::NONE, None);
+            h.frame(vec![]);
+        } else {
+            assert!(status_readable(&h.frame(vec![]), "After").is_some());
+        }
+        table_wait(&mut h);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(
+            read_table_json(&path)["name"],
+            "OceanY",
+            "{key:?}, same={same}"
+        );
+    }
+}
+
+#[test]
+fn option_table_return_preserves_an_unfinished_group_and_redo() {
+    for action in ["Close", "New blank"] {
+        let mut h = EditUi::new();
+        h.screen = egui::vec2(1350., 1020.);
+        let path = table_routes(&mut h);
+        table_text(&mut h, "Routes", "Plan");
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        h.key(Key::Z, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        h.click("Add field");
+        h.frame(vec![]);
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("Notes".into())]);
+        if action == "Close" {
+            h.key(Key::W, EditUi::ctrl(), None);
+        } else {
+            h.click(action);
+        }
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Leave this table?").is_some());
+        h.click("Back");
+        table_wait(&mut h);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "Notes").is_some());
+        assert!(status_readable(&out, "Done").is_some());
+        h.click("Cancel");
+        h.frame(vec![]);
+        h.click("Redo");
+        table_wait(&mut h);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        let t = read_table_json(&path);
+        assert_eq!(t["name"], "Plan");
+        assert_eq!(t["fields"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn option_table_help_blocks_later_pointer_from_old_editor() {
+    let mut h = EditUi::new();
+    let path = table_routes(&mut h);
+    table_text(&mut h, "Routes", "Ocean");
+    let button = find_text(&h.frame(vec![]), "Save").unwrap();
+    h.frame(vec![
+        egui::Event::Text("Y".into()),
+        comparison_gesture_key(Key::F1, Modifiers::NONE, true),
+        egui::Event::PointerMoved(button),
+        table_pointer(button, true),
+        table_pointer(button, false),
+    ]);
+    h.frame(vec![comparison_gesture_key(
+        Key::F1,
+        Modifiers::NONE,
+        false,
+    )]);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![]);
+    table_wait(&mut h);
+    assert_eq!(
+        read_table_json(&path)["name"],
+        "Routes",
+        "later click must not save through Help"
+    );
+    h.key(Key::S, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert_eq!(read_table_json(&path)["name"], "OceanY");
+}
+
+#[test]
+fn option_table_editing_keys_before_save_click_reach_the_old_field() {
+    for key in [Key::Backspace, Key::Delete, Key::X] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        h.app.ws.test_clipboard(Some("KEEP"), false);
+        h.click("Routes");
+        h.key(Key::A, EditUi::ctrl(), None);
+        let pos = find_text(&h.frame(vec![]), "Save").unwrap();
+        let mods = if key == Key::X {
+            EditUi::ctrl()
+        } else {
+            Modifiers::NONE
+        };
+        h.frame(vec![
+            comparison_gesture_key(key, mods, true),
+            egui::Event::PointerMoved(pos),
+            table_pointer(pos, true),
+            table_pointer(pos, false),
+        ]);
+        h.frame(vec![comparison_gesture_key(key, mods, false)]);
+        table_wait(&mut h);
+        let out = h.frame(vec![]);
+        assert_eq!(read_table_json(&path)["name"], "Routes");
+        assert!(
+            status_readable(&out, "Enter a name").is_some(),
+            "deleted/cut name must fail validation instead of silently saving old name: {key:?}"
+        );
+    }
+}
+
+#[test]
+fn option_table_text_undo_or_redo_before_save_is_not_an_editor_command() {
+    for (undo_key, undo_shift, as_new) in [
+        (Key::Z, false, false),
+        (Key::Y, false, true),
+        (Key::Z, true, false),
+    ] {
+        // An independently committed but unsaved feature name proves Save
+        // actually ran even when text Undo restores the stored table name.
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        let feature = find_texts(&h.frame(vec![]), "ARC_ROUTE")
+            .into_iter()
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .unwrap()
+            + egui::vec2(60., 0.);
+        status_click(&mut h, feature);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("New feature".into())]);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        table_text(&mut h, "Routes", "Ocean");
+        // Establish two actual text undo points without committing the
+        // field to the table's history. Redo then has a distinct value.
+        h.time += 1.2;
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Text("Y".into())]);
+        h.time += 1.2;
+        h.frame(vec![]);
+        let redo = undo_key != Key::Z || undo_shift;
+        if redo {
+            h.key(Key::Z, EditUi::ctrl(), None);
+            let id = h.ctx.memory(|m| m.focused()).unwrap();
+            let state = egui::TextEdit::load_state(&h.ctx, id).unwrap();
+            let range = state.cursor.char_range().unwrap();
+            assert!(state.undoer().has_redo(&(range, "Ocean".to_owned())));
+            assert!(status_readable(&h.frame(vec![]), "Ocean").is_some());
+        }
+        // Keep the first chord with TextEdit and execute the following save.
+        let text_mods = Modifiers {
+            shift: undo_shift,
+            ..EditUi::ctrl()
+        };
+        let save_mods = Modifiers {
+            shift: as_new,
+            ..EditUi::ctrl()
+        };
+        h.frame(vec![
+            comparison_gesture_key(undo_key, text_mods, true),
+            comparison_gesture_key(Key::S, save_mods, true),
+        ]);
+        let destination = if as_new {
+            let target = h.temp.0.join("saved-with-redo.bopt.json");
+            // Save As may first apply the text edit in a worker. Supply
+            // the dialog response only after the real picker was requested.
+            wait_for_source_data(&mut h, |h| {
+                h.app
+                    .table
+                    .as_ref()
+                    .is_some_and(|editor| editor.awaiting_file_picker())
+            });
+            h.app
+                .table
+                .as_mut()
+                .unwrap()
+                .selected_file(true, Some(target.clone()));
+            target
+        } else {
+            path.clone()
+        };
+        h.frame(vec![
+            comparison_gesture_key(undo_key, text_mods, false),
+            comparison_gesture_key(Key::S, save_mods, false),
+        ]);
+        table_wait(&mut h);
+        let saved = read_table_json(&destination);
+        assert_eq!(
+            saved["features"][0]["name"], "New feature",
+            "save command was skipped"
+        );
+        assert_eq!(
+            saved["name"],
+            if redo { "OceanY" } else { "Ocean" },
+            "text operation {undo_key:?}, shift={undo_shift}, as_new={as_new}"
+        );
+        if as_new {
+            assert_eq!(read_table_json(&path)["features"][0]["name"], "ARC_ROUTE");
+        }
+    }
+}
+
+#[test]
+fn option_table_first_filter_keeps_input_after_validation() {
+    use egui::Event::{Paste, Text};
+    for (dirty, paste) in [(false, false), (true, false), (true, true)] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        if dirty {
+            table_text(&mut h, "Routes", "Ocean");
+        } else {
+            h.click("Routes");
+        }
+        let m = EditUi::ctrl();
+        let mut prefix = if dirty {
+            vec![Text("Y".into())]
+        } else {
+            Vec::new()
+        };
+        prefix.push(comparison_gesture_key(Key::F, m, true));
+        h.frame(prefix);
+        h.frame(vec![comparison_gesture_key(Key::F, m, false)]);
+        table_wait(&mut h);
+        // The first post-command payload arrives in a different frame,
+        // after the old field's worker has settled. No second Ctrl+F.
+        h.frame(vec![if paste { Paste("After".into()) } else { Text("After".into()) }]);
+        h.frame(vec![Text("Z".into())]);
+        assert!(status_readable(&h.frame(vec![]), "AfterZ").is_some());
+        h.key(Key::S, m, None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], if dirty { "OceanY" } else { "Routes" });
+        // Save may release focus while the file is written; explicitly use
+        // the editor's Undo button, not Escape which could close the editor.
+        // Filtering does not introduce another model history entry.
+        h.click("Undo");
+        table_wait(&mut h);
+        h.key(Key::S, m, None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], "Routes");
+    }
+}
+
+#[test]
+fn option_table_filter_retains_cursor_when_help_or_layout_changes() {
+    let mut h = EditUi::new();
+    let path = table_routes(&mut h);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("Sea".into())]);
+    h.key(Key::Home, Modifiers::NONE, None);
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    h.key(Key::F1, Modifiers::NONE, None);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![egui::Event::Text("X".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXea").is_some());
+    h.key(Key::ArrowRight, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    h.click("Stacked");
+    h.frame(vec![egui::Event::Text("Z".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZa").is_some());
+    h.screen = egui::vec2(820., 720.);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("Q".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZQa").is_some());
+    h.key(Key::ArrowLeft, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    h.key(Key::F1, Modifiers::NONE, None);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![egui::Event::Text("R".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZRa").is_some());
+    assert_eq!(read_table_json(&path)["name"], "Routes");
+    assert!(status_readable(&h.frame(vec![]), "· Routes ·").is_some());
+}
+
+#[test]
+fn option_table_rejected_name_can_filter_but_cannot_save() {
+    for mouse in [false, true] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Routes");
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Backspace, Modifiers::NONE, None);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+
+        if mouse {
+            h.click("Filter features (Ctrl+F)");
+        } else {
+            h.key(Key::F, EditUi::ctrl(), None);
+        }
+        assert!(!h.app.table.as_ref().unwrap().active_job());
+        h.frame(vec![]);
+        h.frame(vec![egui::Event::Paste("After".into())]);
+        h.frame(vec![egui::Event::Text("Z".into())]);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "AfterZ").is_some());
+        assert!(status_readable(&out, "Enter a name").is_some());
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+
+        // The explicit Save returns to the invalid draft, but a fresh
+        // filter selection is still legal and must not duplicate the job.
+        h.key(Key::F, EditUi::ctrl(), None);
+        h.frame(vec![egui::Event::Text("Q".into())]);
+        assert!(status_readable(&h.frame(vec![]), "AfterZQ").is_some());
+        assert!(!h.app.table.as_ref().unwrap().active_job());
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        h.frame(vec![egui::Event::Text("Repaired".into())]);
+        h.key(Key::S, EditUi::ctrl(), None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], "Repaired");
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_none());
+    }
+}
+
+#[test]
+fn option_table_rejected_name_error_retires_with_the_draft() {
+    for mode in 0..3 {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        let before = std::fs::read(&path).unwrap();
+        h.click("Routes");
+        h.time += 1.2;
+        h.frame(vec![]);
+        h.key(Key::A, EditUi::ctrl(), None);
+        h.key(Key::Backspace, Modifiers::NONE, None);
+        h.time += 1.2;
+        h.frame(vec![]);
+        h.key(Key::Enter, Modifiers::NONE, None);
+        table_wait(&mut h);
+        assert!(status_readable(&h.frame(vec![]), "Enter a name").is_some());
+        match mode {
+            0 => { h.frame(vec![egui::Event::Text("Routes".into())]); }
+            1 => h.key(Key::Escape, Modifiers::NONE, None),
+            _ => h.key(Key::Z, EditUi::ctrl(), None),
+        }
+        table_wait(&mut h);
+        let out = h.frame(vec![]);
+        assert!(status_readable(&out, "Enter a name").is_none(), "restore mode {mode}");
+        assert!(status_readable(&out, "· Routes ·").is_some());
+        assert!(status_readable(&out, "*Routes").is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+}

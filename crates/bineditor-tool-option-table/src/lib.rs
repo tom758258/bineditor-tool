@@ -1,5 +1,6 @@
 //! Self-contained option definitions. Use [Codec] for JSON and [storage] for safe files.
 mod codec;
+pub mod edit;
 pub mod extract;
 mod model;
 pub mod storage;
