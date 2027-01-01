@@ -199,6 +199,16 @@ impl Forms {
         self.input.active
     }
 
+    pub(super) fn filter_has_focus(&mut self) {
+        // A real move to the filter supersedes any old automatic restoration.
+        self.input.restore = None;
+        self.input.active = None;
+    }
+
+    pub(super) fn recovery_field(&self) -> Option<Id> {
+        self.input.restore
+    }
+
     pub(super) fn pending(&self) -> Option<Edit> {
         self.drafts.front().map(|d| d.1.clone()).or_else(|| {
             self.group

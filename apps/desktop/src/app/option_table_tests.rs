@@ -661,3 +661,73 @@ fn option_table_text_undo_or_redo_before_save_is_not_an_editor_command() {
         }
     }
 }
+
+#[test]
+fn option_table_first_filter_keeps_input_after_validation() {
+    use egui::Event::{Paste, Text};
+    for (dirty, paste) in [(false, false), (true, false), (true, true)] {
+        let mut h = EditUi::new();
+        let path = table_routes(&mut h);
+        if dirty {
+            table_text(&mut h, "Routes", "Ocean");
+        } else {
+            h.click("Routes");
+        }
+        let m = EditUi::ctrl();
+        let mut prefix = if dirty {
+            vec![Text("Y".into())]
+        } else {
+            Vec::new()
+        };
+        prefix.push(comparison_gesture_key(Key::F, m, true));
+        h.frame(prefix);
+        h.frame(vec![comparison_gesture_key(Key::F, m, false)]);
+        table_wait(&mut h);
+        // The first post-command payload arrives in a different frame,
+        // after the old field's worker has settled. No second Ctrl+F.
+        h.frame(vec![if paste { Paste("After".into()) } else { Text("After".into()) }]);
+        h.frame(vec![Text("Z".into())]);
+        assert!(status_readable(&h.frame(vec![]), "AfterZ").is_some());
+        h.key(Key::S, m, None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], if dirty { "OceanY" } else { "Routes" });
+        // Save may release focus while the file is written; explicitly use
+        // the editor's Undo button, not Escape which could close the editor.
+        // Filtering does not introduce another model history entry.
+        h.click("Undo");
+        table_wait(&mut h);
+        h.key(Key::S, m, None);
+        table_wait(&mut h);
+        assert_eq!(read_table_json(&path)["name"], "Routes");
+    }
+}
+
+#[test]
+fn option_table_filter_retains_cursor_when_help_or_layout_changes() {
+    let mut h = EditUi::new();
+    let path = table_routes(&mut h);
+    h.key(Key::F, EditUi::ctrl(), None);
+    h.frame(vec![egui::Event::Text("Sea".into())]);
+    h.key(Key::Home, Modifiers::NONE, None);
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    h.key(Key::F1, Modifiers::NONE, None);
+    assert!(h.app.help.front_open());
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![egui::Event::Text("X".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXea").is_some());
+    h.key(Key::ArrowRight, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    h.click("Stacked");
+    h.frame(vec![egui::Event::Text("Z".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZa").is_some());
+    h.screen = egui::vec2(820., 720.);
+    h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("Q".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZQa").is_some());
+    h.key(Key::ArrowLeft, Modifiers { shift: true, ..Modifiers::NONE }, None);
+    h.key(Key::F1, Modifiers::NONE, None);
+    h.key(Key::Escape, Modifiers::NONE, None);
+    h.frame(vec![egui::Event::Text("R".into())]);
+    assert!(status_readable(&h.frame(vec![]), "SXZRa").is_some());
+    assert_eq!(read_table_json(&path)["name"], "Routes");
+    assert!(status_readable(&h.frame(vec![]), "· Routes ·").is_some());
+}

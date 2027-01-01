@@ -55,6 +55,12 @@ pub(super) struct Editor {
     forms: forms::Forms,
     stacked: bool,
     filter: String,
+    // Only automatic field validation may leave the non-mutating filter live.
+    filter_validation: bool,
+    // A temporary Help interruption must restore this document's filter once.
+    filter_restore: bool,
+    // A failed validation returns the next input to its original draft.
+    filter_failed: bool,
     matches: Vec<usize>,
     pending: usize,
     message: Option<Message>,
@@ -76,6 +82,17 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    fn filter_id(&self) -> egui::Id {
+        egui::Id::unique(("feature-filter", self.document))
+    }
+
+    fn filter_job(&self) -> bool {
+        self.filter_validation
+            && self.job.is_some()
+            && self.close_after_work.is_none()
+            && self.closed.is_none()
+    }
+
     pub(super) fn active_job(&self) -> bool {
         self.job.is_some() || self.picker.is_some() || self.waiting.is_some()
     }
@@ -94,6 +111,9 @@ impl Editor {
         }
         self.file = file;
         self.filter.clear();
+        self.filter_validation = false;
+        self.filter_restore = false;
+        self.filter_failed = false;
         self.selected = table.features.first().map(|f| f.id.clone());
         self.table = Some(table);
         self.forms = forms::Forms::default();
@@ -116,6 +136,10 @@ impl Editor {
             }));
     }
     fn stop(&mut self, message: Message) {
+        self.filter_failed |= std::mem::take(&mut self.filter_validation);
+        if self.filter_failed {
+            self.filter_restore = false;
+        }
         self.after_edit = None;
         self.after_save = None;
         self.close_after_work = None;
@@ -131,6 +155,7 @@ impl Editor {
                 ));
             } else {
                 self.waiting = Some(work);
+                self.filter_restore |= self.filter_validation;
             }
             return;
         }
@@ -273,6 +298,9 @@ impl Editor {
             return;
         }
         if let Some(e) = edit {
+            self.filter_validation = intent.is_none()
+                && !self.forms.busy()
+                && ctx.memory(|m| m.has_focus(self.filter_id()));
             self.after_edit = intent;
             self.start(ws, ctx, Work::Edit(Action::Apply(e)));
         } else if let Some(action) = intent {
@@ -317,6 +345,7 @@ impl Editor {
             Err(e) => self.stop(e),
             Ok(Done::Edit(Err(e))) => self.stop(edit_error(e)),
             Ok(Done::Edit(Ok(change))) => {
+                self.filter_validation = false;
                 if let Some(table) = self.history.commit(change) {
                     let current = self.table.as_ref().unwrap();
                     if table.features.len() > current.features.len() {

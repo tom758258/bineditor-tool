@@ -1,6 +1,13 @@
 use super::*;
 use egui::{Context, Ui};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Edit,
+    Filter,
+    Locked,
+}
+
 impl App {
     pub(in crate::app) fn start_table(&mut self, ctx: &Context) {
         if self.table.is_some() {
@@ -114,7 +121,7 @@ impl App {
                         // on the covered editor. Disarm that gesture rather
                         // than submitting anything through an obsolete hit.
                         let editor = self.table.as_ref().unwrap();
-                        let filter = Id::unique(("feature-filter", editor.document));
+                        let filter = editor.filter_id();
                         let restore = editor.forms.focused_field().or_else(|| {
                             ctx.memory(|m| m.had_focus_last_frame(filter))
                                 .then_some(filter)
@@ -133,11 +140,60 @@ impl App {
                 }
             }
             if help_tail.is_none() {
+                let filter = self.table.as_ref().unwrap().filter_id();
+                let was_filter = ctx.memory(|m| {
+                    m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
+                });
+                let was_open = self.help.front_open();
                 self.help_f1(ctx);
                 if self.help.front_open() {
-                    self.table.as_mut().unwrap().preserve = true;
+                    let editor = self.table.as_mut().unwrap();
+                    if !was_open && was_filter {
+                        editor.filter_restore = true;
+                    }
+                    editor.preserve = true;
                     self.draw_help_front(ctx);
                     return;
+                }
+            }
+        }
+        let mut resume_filter = false;
+        {
+            let editor = self.table.as_mut().unwrap();
+            let filter = editor.filter_id();
+            if !destination
+                && !exit
+                && !ime_frame
+                && editor.leave.is_none()
+                && editor.warning_leave.is_none()
+            {
+                if !editor.active_job() && std::mem::take(&mut editor.filter_failed) {
+                    self.ws.cancel_field_paste();
+                    if let Some(id) = editor.forms.recovery_field() {
+                        ctx.memory_mut(|m| m.request_focus(id));
+                    }
+                } else if (!editor.active_job() || editor.filter_job())
+                    && std::mem::take(&mut editor.filter_restore)
+                {
+                    // A deliberate new pointer/keyboard move takes precedence over Help restoration.
+                    if !ctx.input(|i| {
+                        i.pointer.any_pressed()
+                            || i.events.iter().any(|e| {
+                                matches!(
+                                    e,
+                                    egui::Event::Key {
+                                        key: Key::Escape | Key::Tab,
+                                        pressed: true,
+                                        ..
+                                    }
+                                )
+                            })
+                    }) {
+                        ctx.memory_mut(|m| m.request_focus(filter));
+                        resume_filter = true;
+                    } else {
+                        ctx.memory_mut(|m| m.surrender_focus(filter));
+                    }
                 }
             }
         }
@@ -145,7 +201,15 @@ impl App {
         if !ime_frame
             && (destination
                 || self.table.as_ref().is_some_and(|e| {
-                    e.leave.is_none() && e.warning_leave.is_none() && !e.active_job()
+                    e.leave.is_none()
+                        && e.warning_leave.is_none()
+                        && (!e.active_job()
+                            || !exit
+                                && e.filter_job()
+                                && (ctx.memory(|m| m.has_focus(e.filter_id()))
+                                    || !egui::Popup::is_any_open(ctx)
+                                        && !edit_dialog::fresh_key(ctx, Key::Escape)
+                                        && matches!(e.command(ctx), Some((_, Key::F, false)))))
                 }))
         {
             let transfer = self.table.as_ref().and_then(|editor| {
@@ -157,7 +221,7 @@ impl App {
                     && editor.table.is_some()
                     && let Some((boundary, Key::F, false)) = editor.command(ctx)
                 {
-                    Some((boundary, Id::unique(("feature-filter", editor.document))))
+                    Some((boundary, editor.filter_id()))
                 } else {
                     None
                 }
@@ -199,9 +263,11 @@ impl App {
         }
         let editor = self.table.as_mut().unwrap();
         let locked = editor.active_job();
+        let filter_validation = editor.filter_job();
         if locked {
             if exit {
                 editor.close_after_work = Some(Leave::Exit);
+                editor.filter_restore = false;
             }
             editor.poll(&mut self.ws, ctx);
         }
@@ -211,7 +277,20 @@ impl App {
             !ime_frame && !exit && !egui::Popup::is_any_open(ctx),
             locked,
             exit,
+            filter_validation,
         );
+        // The previous Help modal is still registered during the first return pass.
+        // Let TextEdit finish its input once, then retain the valid focus after registration.
+        if resume_filter
+            && !editor.filter_failed
+            && editor.closed.is_none()
+            && editor.leave.is_none()
+            && editor.warning_leave.is_none()
+            && (!editor.active_job() || editor.filter_job())
+            && ctx.memory(|m| m.focused().is_none() || m.has_focus(editor.filter_id()))
+        {
+            ctx.memory_mut(|m| m.request_focus(editor.filter_id()));
+        }
         ctx.data_mut(|d| d.remove::<forms::FilterTransfer>(Id::unique("option-filter-transfer")));
         if std::mem::take(&mut editor.inspect) {
             self.inspect_destination();
@@ -236,9 +315,13 @@ impl App {
         if let Some(tail) = help_tail {
             ctx.input_mut(|i| i.events = tail);
             if self.table.is_some() {
+                let filter = self.table.as_ref().unwrap().filter_id();
+                let was_filter = ctx.memory(|m| m.has_focus(filter));
                 self.help_f1(ctx);
                 if self.help.front_open() {
-                    self.table.as_mut().unwrap().preserve = true;
+                    let editor = self.table.as_mut().unwrap();
+                    editor.filter_restore |= was_filter;
+                    editor.preserve = true;
                     self.draw_help_front(ctx);
                 }
             }
@@ -278,8 +361,7 @@ impl Editor {
         // receive one before a Save or Filter command in the same frame.
         let has_table = self.table.is_some();
         let busy = self.forms.busy();
-        let typing = self.forms.editing()
-            || ctx.memory(|m| m.has_focus(Id::unique(("feature-filter", self.document))));
+        let typing = self.forms.editing() || ctx.memory(|m| m.has_focus(self.filter_id()));
         ctx.input(|i| {
             i.events.iter().enumerate().find_map(|(index, event)| {
                 if let egui::Event::Key {
@@ -309,9 +391,11 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ctx: &Context, escape: bool) -> Option<Intent> {
-        let filter = Id::unique(("feature-filter", self.document));
+        let filter = self.filter_id();
         if escape {
-            if ctx.memory(|m| m.has_focus(filter) || m.had_focus_last_frame(filter)) {
+            if ctx.memory(|m| {
+                m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
+            }) {
                 ctx.memory_mut(|m| m.surrender_focus(filter));
             } else if !self.forms.escape() {
                 return Some(Intent::Leave(Leave::Close));
@@ -339,6 +423,7 @@ impl Editor {
         keys: bool,
         was_locked: bool,
         exit: bool,
+        filter_validation: bool,
     ) {
         let l = ws.lang;
         let screen = ctx.content_rect();
@@ -348,6 +433,36 @@ impl Editor {
         let mut edit = None;
         let locked = self.active_job();
         let prompt = self.leave.is_some() || self.warning_leave.is_some();
+        // Keep the same TextEdit enabled through the completion frame; all
+        // model-mutating controls still obey the original lock.
+        let enabled = !prompt && !locked && !was_locked;
+        let filter_only = !enabled
+            && !prompt
+            && !exit
+            && self.closed.is_none()
+            && self.close_after_work.is_none()
+            && filter_validation
+            && (!locked || self.filter_job());
+        let access = if enabled {
+            Access::Edit
+        } else if filter_only {
+            Access::Filter
+        } else {
+            Access::Locked
+        };
+        if filter_only && escape {
+            let filter = self.filter_id();
+            if ctx.memory(|m| {
+                m.has_focus(filter) || m.focused().is_none() && m.had_focus_last_frame(filter)
+            }) {
+                ctx.memory_mut(|m| m.surrender_focus(filter));
+                self.filter_restore = false;
+            } else if let Some(job) = &self.job
+                && job.cancellable()
+            {
+                job.cancel();
+            }
+        }
         if keys && !locked && !prompt && !was_locked {
             intent = self.shortcuts(ctx, escape);
         }
@@ -375,14 +490,12 @@ impl Editor {
             .max_size(size)
             .show(ctx, |ui| {
                 ui.set_min_size(ui.available_size());
-                ui.add_enabled_ui(!prompt && !locked && !was_locked, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("table-body")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            edit = self.body(ui, l, &mut intent, &mut preserve);
-                        });
-                });
+                egui::ScrollArea::vertical()
+                    .id_salt("table-body")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        edit = self.body(ui, l, &mut intent, &mut preserve, access);
+                    });
             });
         if prompt {
             if self.warning_leave.is_some() {
@@ -393,8 +506,11 @@ impl Editor {
         } else if locked {
             if !open {
                 self.close_after_work = Some(Leave::Close);
+                self.filter_restore = false;
             }
-            self.progress(ctx, ws, escape);
+            if !filter_only {
+                self.progress(ctx, ws, escape);
+            }
         } else if !was_locked {
             // Text and an OS close request can arrive in the same input frame.
             // Ask about unsaved edits only after the focused field has run.
@@ -422,8 +538,66 @@ impl Editor {
         l: Lang,
         intent: &mut Option<Intent>,
         preserve: &mut bool,
+        access: Access,
     ) -> Option<Edit> {
-        self.toolbar(ui, l, intent, preserve);
+        let enabled = access == Access::Edit;
+        let filter_only = access == Access::Filter;
+        let filter = self.filter_id();
+        let was_filter = ui.memory(|m| m.has_focus(filter) || m.had_focus_last_frame(filter));
+        let layout_gesture = ui
+            .add_enabled_ui(enabled, |ui| self.toolbar(ui, l, intent, preserve))
+            .inner;
+        // A layout click is not a selection gesture inside a text field.
+        // Preserve the cursor when there is no actual text/selection input to apply.
+        let layout_cursor = if enabled
+            && layout_gesture
+            && !ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+            }) {
+            let id = if was_filter {
+                Some(filter)
+            } else {
+                self.forms.focused_field()
+            };
+            id.and_then(|id| {
+                egui::TextEdit::load_state(ui.ctx(), id)
+                    .and_then(|s| s.cursor.char_range())
+                    .map(|range| (id, range))
+            })
+        } else {
+            None
+        };
+        let preserve_filter = enabled && layout_gesture && was_filter && intent.is_none();
+        if preserve_filter {
+            // Only a layout/temporary interruption (not another real intent) restores
+            // the filter here; maintain TextEdit's existing cursor/selection state.
+            ui.memory_mut(|m| m.request_focus(filter));
+        }
+        if filter_only {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(l.text(
+                    "正在驗證欄位。仍可篩選，完成後再儲存。",
+                    "Validating field. Filtering remains available; save after validation.",
+                ));
+                if let Some(job) = &self.job {
+                    if job.cancelling() {
+                        ui.label(l.text("正在取消…", "Cancelling…"));
+                    } else if job.cancellable() && ui.button(l.text("取消", "Cancel")).clicked() {
+                        job.cancel();
+                    }
+                }
+            });
+        }
         if let Some(table) = self.table.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr!(
@@ -438,10 +612,26 @@ impl Editor {
                         .on_hover_text(path.to_string_lossy());
                 }
             });
-            ui.push_id(self.document, |ui| {
-                self.columns(ui, l, &table, intent, *preserve)
-            })
-            .inner
+            let edit = ui
+                .push_id(self.document, |ui| {
+                    self.columns(ui, l, &table, intent, *preserve, access)
+                })
+                .inner;
+            // A layout button can surrender TextEdit's focus while it registers.
+            if preserve_filter {
+                ui.memory_mut(|m| m.request_focus(filter));
+                self.forms.filter_has_focus();
+            }
+            if enabled
+                && layout_gesture
+                && let Some((id, range)) = layout_cursor
+                && ui.memory(|m| m.has_focus(id))
+                && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id)
+            {
+                state.cursor.set_char_range(Some(range));
+                state.store(ui.ctx(), id);
+            }
+            edit
         } else {
             ui.heading(l.text("建立或開啟定義", "Create or open a definition"));
             ui.label(l.text(
@@ -453,7 +643,14 @@ impl Editor {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, l: Lang, intent: &mut Option<Intent>, preserve: &mut bool) {
+    fn toolbar(
+        &mut self,
+        ui: &mut Ui,
+        l: Lang,
+        intent: &mut Option<Intent>,
+        preserve: &mut bool,
+    ) -> bool {
+        let mut layout_gesture = false;
         let narrow = ui.available_width() < 535.;
         ui.horizontal_wrapped(|ui| {
             if ui.button(l.text("新增空白", "New blank")).clicked() {
@@ -514,7 +711,8 @@ impl Editor {
                     if b.clicked() {
                         self.stacked = value;
                     }
-                    *preserve |= b.is_pointer_button_down_on() || b.clicked();
+                    layout_gesture |= b.is_pointer_button_down_on() || b.clicked();
+                    *preserve |= layout_gesture;
                 }
             }
             if ui
@@ -575,6 +773,7 @@ impl Editor {
                 }
             }
         }
+        layout_gesture
     }
 
     fn columns(
@@ -584,7 +783,10 @@ impl Editor {
         table: &Table,
         intent: &mut Option<Intent>,
         preserve: bool,
+        access: Access,
     ) -> Option<Edit> {
+        let enabled = access == Access::Edit;
+        let filter_only = access == Access::Filter;
         let width = ui.available_width();
         let height = ui.available_height().max(270.);
         let stacked = self.stacked || width < 535.;
@@ -602,17 +804,20 @@ impl Editor {
         ui.with_layout(layout, |ui| {
             ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_max_size(size);
-                ui.add_enabled_ui(!self.forms.busy(), |ui| {
+                ui.add_enabled_ui((enabled || filter_only) && !self.forms.busy(), |ui| {
                     let response = forms::text_field(
                         ui,
-                        Id::unique(("feature-filter", self.document)),
+                        self.filter_id(),
                         egui::TextEdit::singleline(&mut self.filter)
                             .hint_text(l.text("篩選功能 (Ctrl+F)", "Filter features (Ctrl+F)"))
+                            .interactive(ui.is_enabled() && ui.input(|i| i.focused))
                             .desired_width(f32::INFINITY),
                     );
-                    if response.changed() {
+                    if response.changed() && ui.is_enabled() {
                         self.refresh();
                     }
+                });
+                ui.add_enabled_ui(enabled && !self.forms.busy(), |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(l.text("新增功能", "Add feature")).clicked() {
                             *intent = Some(Intent::Add);
@@ -665,11 +870,21 @@ impl Editor {
             result = ui
                 .allocate_ui_with_layout(right, egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.set_max_size(right);
-                    self.forms
-                        .show(ui, l, table, self.selected.as_deref(), preserve)
+                    ui.add_enabled_ui(enabled, |ui| {
+                        self.forms
+                            .show(ui, l, table, self.selected.as_deref(), preserve)
+                    })
+                    .inner
                 })
                 .inner;
         });
+        if (enabled || filter_only) && ui.memory(|m| m.has_focus(self.filter_id())) {
+            // The old field has already seen the prefix and recorded its edit.
+            // Only clear its focus bookkeeping, never its draft.
+            if !self.filter_failed {
+                self.forms.filter_has_focus();
+            }
+        }
         result
     }
 
