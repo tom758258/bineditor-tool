@@ -8,6 +8,27 @@ enum Access {
     Locked,
 }
 
+// A covered TextEdit is not registered in the previous Help frame. Its
+// saved owner must nevertheless receive the first new Escape, exactly once.
+// Deliberate focus changes supersede restoration; ordinary input resumes it.
+fn return_text_focus(ctx: &Context, id: Id, escaped: &mut bool) -> bool {
+    if edit_dialog::fresh_key(ctx, Key::Escape) {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+        ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::Escape);
+        });
+        *escaped = true;
+        return false;
+    }
+    let redirect = ctx.input(|i| i.pointer.any_pressed() || i.key_pressed(Key::Tab));
+    if redirect {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    } else {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+    !redirect
+}
+
 impl App {
     pub(in crate::app) fn start_table(&mut self, ctx: &Context) {
         if self.table.is_some() {
@@ -170,6 +191,7 @@ impl App {
         }
         let mut resume_filter = false;
         let mut resume_trial = None;
+        let mut returned_escape = false;
         {
             let editor = self.table.as_mut().unwrap();
             let filter = editor.filter_id();
@@ -186,25 +208,10 @@ impl App {
                 if !editor.active_job()
                     && let Some(id) = editor.trial_restore.take()
                 {
-                    if editor.review.owns_text(id)
-                        && !ctx.input(|i| {
-                            i.pointer.any_pressed()
-                                || i.events.iter().any(|e| {
-                                    matches!(
-                                        e,
-                                        egui::Event::Key {
-                                            key: Key::Escape | Key::Tab,
-                                            pressed: true,
-                                            ..
-                                        }
-                                    )
-                                })
-                        })
-                    {
-                        ctx.memory_mut(|m| m.request_focus(id));
-                        resume_trial = Some(id);
-                    } else {
+                    if !editor.review.owns_text(id) {
                         ctx.memory_mut(|m| m.surrender_focus(id));
+                    } else if return_text_focus(ctx, id, &mut returned_escape) {
+                        resume_trial = Some(id);
                     }
                 }
                 let filter_rect = ctx.read_response(filter).map(|r| r.rect);
@@ -212,6 +219,7 @@ impl App {
                 let explicit_filter = !editor.forms.busy()
                     && editor.table.is_some()
                     && !egui::Popup::is_any_open(ctx)
+                    && !returned_escape
                     && !edit_dialog::fresh_key(ctx, Key::Escape)
                     && (matches!(editor.command(ctx), Some((_, Key::F, false)))
                         || ctx.input(|i| {
@@ -232,38 +240,25 @@ impl App {
                     }
                     editor.filter_restore = false;
                     editor.forms.cancel_restore();
-                } else if !editor.active_job() && std::mem::take(&mut editor.filter_failed) {
+                } else if !returned_escape
+                    && !editor.active_job()
+                    && std::mem::take(&mut editor.filter_failed)
+                {
                     self.ws.cancel_field_paste();
                     if let Some(id) = editor.forms.recovery_field() {
                         ctx.memory_mut(|m| m.request_focus(id));
                     }
                 } else if (!editor.active_job() || editor.filter_job())
                     && std::mem::take(&mut editor.filter_restore)
+                    && !returned_escape
                 {
-                    // A deliberate new pointer/keyboard move takes precedence over Help restoration.
-                    if !ctx.input(|i| {
-                        i.pointer.any_pressed()
-                            || i.events.iter().any(|e| {
-                                matches!(
-                                    e,
-                                    egui::Event::Key {
-                                        key: Key::Escape | Key::Tab,
-                                        pressed: true,
-                                        ..
-                                    }
-                                )
-                            })
-                    }) {
-                        ctx.memory_mut(|m| m.request_focus(filter));
-                        resume_filter = true;
-                    } else {
-                        ctx.memory_mut(|m| m.surrender_focus(filter));
-                    }
+                    resume_filter = return_text_focus(ctx, filter, &mut returned_escape);
                 }
             }
         }
         self.check_field_focus(ctx);
         if !ime_frame
+            && !returned_escape
             && (destination
                 || self.table.as_ref().is_some_and(|e| {
                     e.leave.is_none()
@@ -339,7 +334,7 @@ impl App {
         editor.window(
             &mut self.ws,
             ctx,
-            !ime_frame && !exit && !egui::Popup::is_any_open(ctx),
+            !ime_frame && !exit && !returned_escape && !egui::Popup::is_any_open(ctx),
             locked,
             exit,
             filter_validation,

@@ -1122,3 +1122,54 @@ fn option_table_trial_focus_selection_and_explicit_transfer() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }
+
+#[test]
+fn option_table_help_return_escape_has_one_owner_and_can_close_afterward() {
+    // The next Escape after Help exits its text field, not the editor.
+    // A third independent Escape can still close a clean Table normally.
+    for mode in ["filter", "feature", "address"] {
+        let mut h=EditUi::new();
+        h.screen=egui::vec2(1350.,1020.);
+        let path=table_routes(&mut h);
+        let before=std::fs::read(&path).unwrap();
+        if mode=="filter" {
+            h.key(Key::F,EditUi::ctrl(),None);
+            h.frame(vec![egui::Event::Text("ARC".into())]);
+        } else {
+            h.click("Manual lookup");
+            if mode=="address" { h.click("Address data"); }
+            h.click(if mode=="address" {"Enter full address value"} else {"Enter feature value"});
+            h.frame(vec![egui::Event::Text(if mode=="address" {"10".into()} else {"1".into()})]);
+        }
+        h.key(Key::F1,Modifiers::NONE,None);
+        assert!(h.app.help.front_open());
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(!h.app.help.front_open());
+        h.key(Key::Escape,Modifiers::NONE,None);
+        assert!(h.app.table.is_some(),"first editor Escape closes {mode} owner only");
+        h.key(Key::Escape,Modifiers::NONE,None);
+        h.frame(vec![]);
+        assert!(h.app.table.is_none(),"next independent Escape must still close clean {mode} Table");
+        assert_eq!(std::fs::read(&path).unwrap(),before);
+    }
+}
+
+#[test]
+fn option_table_trial_help_immediate_escape_keeps_other_rejected_draft() {
+    let mut h=EditUi::new(); h.screen=egui::vec2(1350.,1020.);
+    let path=table_routes(&mut h);let before=std::fs::read(&path).unwrap();
+    h.click("Manual lookup");h.click("Routes");
+    h.key(Key::A,EditUi::ctrl(),None);h.key(Key::Backspace,Modifiers::NONE,None);
+    h.key(Key::Enter,Modifiers::NONE,None);table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"Enter a name").is_some());
+    h.click("Enter feature value");h.frame(vec![egui::Event::Text("1".into())]);
+    assert!(status_readable(&h.frame(vec![]),"Trial value: 1").is_some());
+    h.key(Key::F1,Modifiers::NONE,None);assert!(h.app.help.front_open());
+    h.key(Key::Escape,Modifiers::NONE,None);assert!(!h.app.help.front_open());
+    // Fresh second Escape, without inserting an idle frame after Help.
+    h.key(Key::Escape,Modifiers::NONE,None);
+    let out=h.frame(vec![]);
+    assert!(h.app.table.is_some(),"second Esc closed table instead of ending trial focus");
+    assert!(status_readable(&out,"Enter a name").is_some(),"second Esc after Help discarded the unrelated rejected draft");
+    assert_eq!(std::fs::read(&path).unwrap(),before);
+}

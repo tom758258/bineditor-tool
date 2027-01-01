@@ -485,7 +485,7 @@ impl Panel {
                                 ui.selectable_value(selected, None, l.text("無基準", "No baseline"));
                                 for id in &field.evidence {
                                     if let Some(e) = table.evidence.iter().find(|e| &e.id == id) {
-                                        ui.selectable_value(selected, Some(id.clone()), format!("{}: {}", e.cell, e.display));
+                                        ui.selectable_value(selected, Some(id.clone()), format!("{}: {}", e.cell, source_value(l, &e.stored)));
                                     }
                                 }
                             });

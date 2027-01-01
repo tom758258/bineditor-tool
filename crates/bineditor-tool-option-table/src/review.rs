@@ -287,11 +287,18 @@ pub struct SourceField {
     pub inferred: Option<String>,
 }
 
-fn eligible(e: &Evidence) -> bool {
-    !matches!(e.stored, SourceValue::Missing | SourceValue::Error(_)) || e.cache == Cache::Missing
+// Source ownership is independent of the usable, corrected current value.
+// A real formula (even without a cache) or error cell may supply original
+// provenance; an absent literal never may. Only usable values can be inferred
+// from a displayed/stored match; exceptional sources need explicit selection.
+fn has_original(e: &Evidence) -> bool {
+    e.stored != SourceValue::Missing || e.cache == Cache::Missing
+}
+fn usable_value(e: &Evidence) -> bool {
+    !matches!(e.stored, SourceValue::Missing | SourceValue::Error(_))
 }
 fn exact_value(e: &Evidence, text: &str) -> bool {
-    eligible(e) && (e.display == text || text_value(&e.stored).is_ok_and(|s| s == text))
+    usable_value(e) && (e.display == text || text_value(&e.stored).is_ok_and(|s| s == text))
 }
 fn choice_fields(c: &Choice) -> Vec<(String, Column, String)> {
     let mut fields = vec![
@@ -407,6 +414,17 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
             )
         })
         .collect();
+    let unresolved: HashSet<_> = table
+        .reviews
+        .iter()
+        .filter(|other| {
+            other.id != r.id
+                && other.batch == r.batch
+                && other.status == Status::Pending
+                && other.candidate.is_none()
+        })
+        .flat_map(|other| other.evidence.iter().map(String::as_str))
+        .collect();
     let proposal = matches!(
         r.candidate,
         Some(Candidate::Option(_) | Candidate::Feature(_))
@@ -431,7 +449,7 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
         let valid: Vec<_> = ids
             .into_iter()
             .filter_map(|id| evidence_by_id.get(id).copied())
-            .filter(|e| e.batch == r.batch && eligible(e))
+            .filter(|e| e.batch == r.batch && has_original(e))
             .collect();
         // Role corroboration from a previous sibling baseline and its own linked
         // evidence, same batch and same original mapping. Avoid matching just
@@ -455,7 +473,7 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
                 let cols: BTreeSet<_> = links
                     .iter()
                     .filter_map(|id| evidence_by_id.get(id.as_str()).copied())
-                    .filter(|e| e.batch == b.batch && eligible(e) && e.stored == b.value)
+                    .filter(|e| e.batch == b.batch && has_original(e) && e.stored == b.value)
                     .map(|e| column_name(&e.cell))
                     .collect();
                 if cols.len() == 1 {
@@ -463,21 +481,35 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
                 }
             }
         }
-        // When a role is known, exclude other columns entirely. Without a
-        // role witness, allow explicit exact evidence only for ordinary
-        // name/rule text; custom/manual values cannot acquire a source owner
-        // just because another column happens to contain the same string.
-        // An empty proposal description has no presence flag. Only a proven
-        // same-level role and an actual explicitly empty cell establish it;
-        // absence, missing cache, other blank columns and manual values do not.
+        // A known role excludes other columns. The saved format omits the
+        // original role assignments, so ambiguous/unselected evidence is not
+        // a license to infer provenance. An absent proposal Description is
+        // indistinguishable from an empty current string unless its own source
+        // cell and one same-level role can be established.
         let empty_description = *column == Column::Description && value.is_empty() && proposal;
         let own_links = nested_links.unwrap_or(links);
         let valid: Vec<_> = valid
             .into_iter()
             .filter(|e| {
-                if empty_description {
-                    role_columns.len() == 1
-                        && role_columns.contains(column_name(&e.cell))
+                let proven_role =
+                    role_columns.len() == 1 && role_columns.contains(column_name(&e.cell));
+                // An unresolved companion source issue is not a confirmed
+                // correction. Do not establish its baseline merely by adopting
+                // the surrounding proposal. The issue itself remains reviewable.
+                if unresolved.contains(e.id.as_str()) {
+                    return false;
+                }
+                if !usable_value(e) {
+                    // The current value is already corrected or explicitly
+                    // confirmed separately. Only offer the actual original
+                    // missing-cache/error cell with an unambiguous role; it is
+                    // never a usable current value or an inferred association.
+                    proven_role
+                        && (!(empty_description
+                            || matches!(r.candidate, Some(Candidate::Feature(_))))
+                            || own_links.contains(&e.id))
+                } else if empty_description {
+                    proven_role
                         && own_links.contains(&e.id)
                         && matches!(&e.stored, SourceValue::Text(s) if s.is_empty())
                 } else if role_columns.is_empty() {
@@ -507,7 +539,11 @@ pub fn source_fields(table: &Table, r: &Review) -> Vec<SourceField> {
                             == 1)
             })
             .collect::<Vec<_>>();
-        let inferred = (matches.len() == 1).then(|| matches[0].id.clone());
+        // A real exceptional source in the same role makes provenance
+        // ambiguous even if another cell exactly matches the corrected text.
+        // Leave that choice explicit instead of locking a guessed baseline.
+        let inferred = (matches.len() == 1 && valid.iter().all(|e| usable_value(e)))
+            .then(|| matches[0].id.clone());
         out.push(SourceField {
             target: target.clone(),
             column: column.clone(),
@@ -554,8 +590,9 @@ fn source_rows(table: &Table, r: &Review, links: &[SourceLink]) -> Result<Vec<Ba
             .iter()
             .find(|e| &e.id == id)
             .ok_or(Error::Invalid("reviews.source"))?;
-        // Missing formulas may be explicitly confirmed; missing literals may not.
-        check(eligible(evidence), "reviews.source")?;
+        // The same source_fields eligibility controls display and commit.
+        // Store the real source type, never the corrected text/default value.
+        check(has_original(evidence), "reviews.source")?;
         let key = match &r.candidate {
             Some(Candidate::Option(c)) => {
                 let f = feature_for(table, r).ok_or(Error::Invalid("reviews.target"))?;

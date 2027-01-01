@@ -868,8 +868,9 @@ fn empty_description_requires_a_real_cell_and_same_level_role() {
     assert!(adopted.baselines.iter().any(|b| b.target == "arc"
         && b.column == Column::Description
         && b.value == SourceValue::Text("Original feature".into())));
-    // Same level must be proven. Missing and other blank fields never become
-    // an empty Description even if a known role is available.
+    // Same level must be proven. An absent literal or unselected blank
+    // never owns Description; a linked formula without cache is explicit
+    // evidence only, not an automatically inferred empty value.
     for link in ["unselected", "absent", "formula-missing"] {
         let mut no_cell = t.clone();
         let Some(Candidate::Feature(candidate)) = &mut no_cell.reviews[0].candidate else {
@@ -877,11 +878,48 @@ fn empty_description_requires_a_real_cell_and_same_level_role() {
         };
         candidate.evidence = vec![link.into()];
         no_cell.reviews[0].evidence = vec![link.into()];
-        assert!(
-            !review::source_fields(&no_cell, &no_cell.reviews[0])
-                .iter()
-                .any(|f| f.target == "new-feature" && f.column == Column::Description)
-        );
+        let fields = review::source_fields(&no_cell, &no_cell.reviews[0]);
+        let description = fields
+            .iter()
+            .find(|f| f.target == "new-feature" && f.column == Column::Description);
+        if link == "formula-missing" {
+            let field = description.unwrap();
+            assert_eq!(field.evidence, vec![link]);
+            assert!(field.inferred.is_none());
+            let explicit = apply(
+                &no_cell,
+                vec![review::Resolution {
+                    id: "proposal".into(),
+                    outcome: review::Outcome::Adopt,
+                    sources: vec![review::SourceLink {
+                        target: "new-feature".into(),
+                        column: Column::Description,
+                        evidence: Some(link.into()),
+                    }],
+                }],
+            )
+            .unwrap();
+            assert!(explicit.baselines.iter().any(|b| b.target == "new-feature"
+                && b.column == Column::Description
+                && b.value == SourceValue::Missing));
+        } else {
+            assert!(description.is_none());
+            assert!(
+                apply(
+                    &no_cell,
+                    vec![review::Resolution {
+                        id: "proposal".into(),
+                        outcome: review::Outcome::Adopt,
+                        sources: vec![review::SourceLink {
+                            target: "new-feature".into(),
+                            column: Column::Description,
+                            evidence: Some(link.into())
+                        }],
+                    }]
+                )
+                .is_err()
+            );
+        }
         let adopted = apply(
             &no_cell,
             vec![resolution("proposal", review::Outcome::Adopt)],
@@ -894,6 +932,27 @@ fn empty_description_requires_a_real_cell_and_same_level_role() {
                 .any(|b| b.target == "new-feature" && b.column == Column::Description)
         );
     }
+    // A previously explicitly confirmed Error is a role witness, not a
+    // usable value. The next actual empty literal can still be corroborated.
+    let original_error = SourceValue::Error("#VALUE!".into());
+    t.evidence
+        .iter_mut()
+        .find(|e| e.id == "feature-desc")
+        .unwrap()
+        .stored = original_error.clone();
+    t.baselines
+        .iter_mut()
+        .find(|b| b.target == "arc" && b.column == Column::Description)
+        .unwrap()
+        .value = original_error;
+    t.validate(&|| false).unwrap();
+    assert!(
+        review::source_fields(&t, &t.reviews[0])
+            .iter()
+            .any(|f| f.target == "new-feature"
+                && f.column == Column::Description
+                && f.inferred.as_deref() == Some("feature-blank"))
+    );
     t.baselines.retain(|b| b.target != "arc");
     assert!(
         !review::source_fields(&t, &t.reviews[0])
