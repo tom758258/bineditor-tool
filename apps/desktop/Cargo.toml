@@ -12,6 +12,7 @@ serde_json = { version = "1", features = ["raw_value"] }
 sys-locale = "0.3.2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 bineditor-tool-core = { path = "../../crates/bineditor-tool-core" }
+bineditor-tool-option-table = { path = "../../crates/bineditor-tool-option-table" }
 eframe = { version = "0.38.1", default-features = false, features = ["wgpu", "x11", "wayland", "system_fonts", "clipboard"] }
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "pollster", "wayland"] }
 

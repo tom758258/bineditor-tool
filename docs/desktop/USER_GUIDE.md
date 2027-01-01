@@ -502,6 +502,41 @@ is modified on disk. Comparison does not allow editing, replacement or merging.
 
 B is the active side in this example; F7 or Shift+F7 locates the next or previous difference.
 
+<a id="option-table"></a>
+## Option Table editor
+
+Choose **Tools → Option Table…** to define how bits represent named options. You can start without a BIN file. The window has its own edits, history and file. Move or resize it, or choose **Stacked** to put the feature list above the details.
+
+### Make a one-bit feature
+
+1. Choose **New blank** and enter a **Table name**. To continue an existing definition, use **Open Table…** and select a `.bopt.json` file.
+2. Choose **Add feature**. Enter `Beacon`, address `0x31` and source bit `0`. The first address space defaults to eight valid bits per address. Choose **Done**.
+3. Choose **Add option**. With **BIN** selected, enter `0` and the option name `Off`. Choose **Done**. Repeat with `1` and `On`.
+4. Choose **Save** and give the file a name such as `Beacon.bopt.json`. Reopen it with **Open Table…** to see both options.
+
+### Edit mappings and values
+
+Use **Ctrl+F** to filter features by name. Select a feature to edit its name, description or mapping. Bit 0 is the least significant. For a single address, `[3:2]` assigns bits 3 and 2 to destination bits 1 and 0. Open **Advanced** when adding a feature to choose the space, valid bits for a new space, width or additional segments. For several segments, enter the total width and pair every source bit with a destination bit in the same position. Each destination must occur once.
+
+Select an option and choose **Edit value** to change its rule. Choose binary, decimal or hexadecimal explicitly if Auto is ambiguous. Binary input must fill the feature width. A pattern such as `01x` matches `010` and `011`. Check **Confirm wildcard pattern** to use it. Rules for the same feature cannot overlap.
+
+Use **Add field** to create a text field for features or for individual options. Under **Custom fields**, select a field and check the item name before entering text. Leading zeros and line breaks are preserved. **Set empty** records an empty string. **Unset** removes the value for this item. Removing the field affects all its values. You cannot remove fields linked to source batches.
+
+### Apply or cancel edits
+
+- Enter or leaving a single-line field applies the change in memory. In a multiline field, Enter inserts a line break. Tab and Shift+Tab move focus. For related fields, choose **Done** to apply them together. Correct invalid input before saving.
+- Esc dismisses the topmost prompt or cancels the current input. F1 opens Help. **Ctrl+Z** and **Ctrl+Y** or **Ctrl+Shift+Z** act on text while typing and on the table after leaving the field. A confirmed removal also removes dependent entries. Undo restores them together.
+- A star marks unsaved work. **Pending** counts items awaiting review. They can remain in a saved file. Editing a current value preserves its original source baseline. A table may contain original source text, so check it before sharing.
+- **Ctrl+W** requests closing this window. When prompted, choose **Save**, **Discard and continue** or **Back**. Background documents retain their own edits.
+
+### Save or recover a table
+
+**Ctrl+S** saves this table. **Ctrl+Shift+S** saves under another name and switches to the new file after verification. Confirm an overwrite only after checking the destination. If the original changed or disappeared, keep your edits by saving to a new name.
+
+If the outcome is unknown or the file was written but still needs verification, choose **Recheck without writing** or save under a fresh name. A cleanup warning after a verified save does not require another write. **Stop waiting** leaves the background task running. Once a save starts committing, wait for the result.
+
+Choose **Check temporary files…** in the editor or **File → Check for leftover temporary files… → Option Table**. Specify the original folder and file name even if the file is missing. Compare the main file and the recovery copy. Only a complete, verified copy can be saved under an unused name. Use **Open Table…** to open that copy. The check leaves the original and temporary files in place.
+
 <a id="checksum"></a>
 ## Whole-file and selection checksums
 
@@ -685,7 +720,7 @@ Switching sides in the dialog keeps only the folder and verification choice. It 
 
 ### Inspect leftover temporary files
 
-Reopen the destination or choose **File → Check for leftover temporary files** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
+For table definitions, follow the [Option Table recovery steps](#option-table). For BIN / HEX, reopen the destination or choose **File → Check for leftover temporary files** and specify its folder and name even if the file never appeared. Review the record and any conflicts. **Later** leaves the files in place. Copy a remnant as raw bytes to a new name before deleting it. An incomplete HEX copy remains incomplete. Confirm each deletion separately, then remove the empty record. Recheck after a conflict. Start a new export explicitly when ready.
 
 <a id="external-change"></a>
 ## Changes on disk
@@ -853,11 +888,11 @@ At exit, any remaining unsaved state still requires a decision. Retry a failed w
 | --- | --- | --- |
 | Ctrl+O | Open file | Workspace |
 | Ctrl+N | New BIN | Workspace |
-| Ctrl+W | Close active tab | Workspace |
+| Ctrl+W | Close active tab or table editor | Workspace or Option Table |
 | Ctrl+Tab | Next tab | Workspace |
 | Ctrl+Shift+Tab | Previous tab | Workspace |
-| Ctrl+S | Save | Editable file |
-| Ctrl+Shift+S | Save As | Editable file |
+| Ctrl+S | Save | Editable file or Option Table |
+| Ctrl+Shift+S | Save As | Editable file or Option Table |
 | Ctrl+E | Export selection | Document / comparison |
 | Ctrl+I | Import | Editable file |
 
@@ -867,9 +902,9 @@ At exit, any remaining unsaved state still requires a decision. Retry a failed w
 | --- | --- | --- |
 | Ctrl+C | Copy text or HEX | Focused field or grid |
 | Ctrl+V | Paste text or HEX | Focused field or editable grid |
-| Ctrl+Z | Undo | Editable grid or text field |
-| Ctrl+Y | Redo | Editable grid or text field |
-| Ctrl+Shift+Z | Redo | Editable grid or text field |
+| Ctrl+Z | Undo | Editable grid, Option Table or text field |
+| Ctrl+Y | Redo | Editable grid, Option Table or text field |
+| Ctrl+Shift+Z | Redo | Editable grid, Option Table or text field |
 | Ctrl+R | Repeat write | Editable document |
 | Insert | Toggle overwrite/insert | Editable HEX grid |
 | Enter | Enter HEX sequence | Editable HEX grid |
@@ -893,7 +928,7 @@ At exit, any remaining unsaved state still requires a decision. Retry a failed w
 
 | Key | Action | Context |
 | --- | --- | --- |
-| Ctrl+F | Find HEX or manual text | Active page |
+| Ctrl+F | Find HEX, search the manual or filter features | Active page or Option Table |
 | F3 | Next match | Active page |
 | Shift+F3 | Previous match | Active page |
 | Ctrl+H | Replace HEX | Editable document |

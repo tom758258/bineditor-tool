@@ -174,7 +174,7 @@ impl Running {
 #[derive(Default)]
 pub(crate) struct Output {
     pub saves: Saves,
-    session: Arc<Mutex<disk::Session>>,
+    pub(super) session: Arc<Mutex<disk::Session>>,
     pub running: Option<Running>,
     pub ready: Option<(Spec, out::Plan)>,
     pub found: VecDeque<Found>,
@@ -183,7 +183,7 @@ pub(crate) struct Output {
     #[cfg(test)]
     pub last_core_options: Option<(bool, bool)>,
     opened: Arc<Mutex<VecDeque<Result<Found, Message>>>>,
-    disabled: bool,
+    pub(super) disabled: bool,
 }
 impl Output {
     pub(super) fn open_probe(&self, path: PathBuf) -> impl FnOnce() + use<> {

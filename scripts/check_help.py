@@ -13,7 +13,7 @@ ERRORS = []
 REQUIRED_TARGETS = {
     "open", "recent", "new", "range", "sequence", "size", "transfer",
     "find", "replace", "compare", "compare-search", "save", "export", "reload",
-    "history", "settings", "configuration", "inspector", "checksum", "bookmarks",
+    "history", "settings", "configuration", "inspector", "option-table", "checksum", "bookmarks",
     "busy", "manual", "shortcuts", "file-defaults", "navigate",
     "jump", "array", "unsaved-close", "busy-close",
 }

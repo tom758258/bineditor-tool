@@ -16,6 +16,7 @@ mod edit_dialog;
 mod external_notice;
 mod help;
 mod inspection;
+mod option_table;
 use inspection::array_label;
 mod export;
 use export::save::Mode as SaveMode;
@@ -692,6 +693,7 @@ mod toolbar;
 use toolbar::Icon;
 mod search;
 pub(crate) struct App {
+    table: Option<Box<option_table::Editor>>,
     help: help::Help,
     external_prompt: Option<external_notice::Prompt>,
     layout: crate::layout::Layout,
@@ -829,6 +831,7 @@ impl App {
     }
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
+            table: None,
             help: Default::default(),
             external_prompt: None,
             layout: Default::default(),
@@ -884,7 +887,8 @@ impl App {
         }
     }
     fn modal(&self) -> bool {
-        self.bits.is_some()
+        self.table.is_some()
+            || self.bits.is_some()
             || self.help.front_open()
             || self.external_prompt.is_some()
             || self.preferences.draft.is_some()
@@ -2569,6 +2573,10 @@ impl App {
                         ui.label(
                             lang.text("請回來源分頁校驗", "Return to a source tab to calculate"),
                         );
+                    }
+                    if ui.add_enabled(!self.ime, menu_button("Option Table…")).clicked() {
+                        self.start_table(ui.ctx());
+                        ui.close();
                     }
                     let permission = self.ws.array_permission();
                     let button = ui
@@ -4717,7 +4725,11 @@ impl App {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let had_front = self.help.front_open();
         self.frame_body(ui);
-        if !had_front && !self.help.front_open() {
+        if !had_front
+            && !self.help.front_open()
+            && self.table.is_none()
+            && !egui::Popup::is_any_open(ui.ctx())
+        {
             self.help.remember_backdrop(ui.ctx());
         }
     }
@@ -4729,6 +4741,10 @@ impl App {
             || self.ws.queued.is_some()
             || self.ws.exit_ready
             || ctx.input(|i| i.viewport().close_requested());
+        if self.table.is_some() {
+            self.table_frame(ui, &ctx);
+            return;
+        }
         let settings_was_busy = self.preferences.busy();
         self.preferences.poll(&ctx);
         if !self.help.front_open() {
@@ -5017,10 +5033,16 @@ impl App {
         let previous = self.theme;
         egui::Panel::top("menu-and-tabs").show(ui, |ui| {
             self.menu(ui, draft_at_press);
-            self.tabs(ui);
+            if self.table.is_none() {
+                self.tabs(ui);
+            }
         });
         if self.help.front_open() {
             self.foreground_help_frame(ui, &ctx);
+            return;
+        }
+        if self.table.is_some() {
+            ctx.request_repaint();
             return;
         }
         self.sync_replace_tab();
@@ -7132,6 +7154,7 @@ mod tests {
     include!("app/transfer_tests.rs");
     include!("app/language_tests.rs");
     include!("app/settings_tests.rs");
+    include!("app/option_table_tests.rs");
     #[test]
     fn comparison_defaults_exclude_invalid_second_document() {
         let mut h = EditUi::new();

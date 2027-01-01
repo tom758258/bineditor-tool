@@ -1,0 +1,609 @@
+//! The editor owns only transient input. One accepted command changes the document.
+mod structure;
+
+use super::super::{check_box, segment_value, transfer_dialog::show_field};
+use crate::i18n::Lang;
+use bineditor_tool_option_table::{
+    Choice, Column, Feature, Field, Level, Radix, Table,
+    edit::{Edit, Mapping, Part, RuleInput},
+};
+use eframe::egui::{self, Id, Ui};
+use std::borrow::Cow;
+use structure::Group;
+
+#[derive(Default)]
+pub(super) struct Forms {
+    input: Input,
+    // A focus change and input for the next field can arrive in one frame.
+    // Keep both edits until each has passed its own validation.
+    drafts: std::collections::VecDeque<(Id, Edit)>,
+    group: Option<Group>,
+    choice: Option<String>,
+    field: Option<String>,
+    custom: bool,
+    serial: u64,
+    after: Option<Next>,
+}
+
+enum Next {
+    Start(Edit),
+    Choice(String),
+    Field(String),
+    Custom(bool),
+}
+
+#[derive(Default)]
+struct Input {
+    active: Option<Id>,
+    restore: Option<Id>,
+    // Inside a compound edit, Escape restores the field as it was on entry.
+    original: Option<String>,
+    revert: Option<Id>,
+}
+
+impl Input {
+    fn text(&mut self, ui: &mut Ui, id: Id, value: &str, multi: bool) -> Option<String> {
+        let enabled = ui.is_enabled();
+        let revert = enabled && self.revert == Some(id);
+        if revert {
+            self.revert = None;
+            ui.memory_mut(|m| m.surrender_focus(id));
+            egui::TextEdit::store_state(ui.ctx(), id, Default::default());
+        }
+        let restoring = enabled && self.restore == Some(id);
+        // TextEdit handles keys before pointer focus. Claim a click followed by
+        // typing in this frame so the new field can receive its first character.
+        let typing_on_press = enabled
+            && ui.input(|i| {
+                i.pointer.primary_pressed()
+                    && i.events
+                        .iter()
+                        .rev()
+                        .take_while(|e| {
+                            !matches!(e, egui::Event::PointerButton { pressed: true, .. })
+                        })
+                        .any(|e| matches!(e, egui::Event::Text(_)))
+            })
+            && ui
+                .ctx()
+                .read_response(id)
+                .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on());
+        if restoring || typing_on_press {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        let mut buffer = Cow::Borrowed(value);
+        let edit = if multi {
+            egui::TextEdit::multiline(&mut buffer).desired_rows(2)
+        } else {
+            egui::TextEdit::singleline(&mut buffer)
+        };
+        let response = show_field(ui, edit.id(id).desired_width(f32::INFINITY)).response;
+        if enabled && ui.memory(|m| m.has_focus(id)) {
+            if self.active != Some(id) {
+                self.original = Some(value.to_owned());
+            }
+            self.active = Some(id);
+            if restoring || response.gained_focus() {
+                response.scroll_to_me(None);
+            }
+            if restoring {
+                self.restore = None;
+            }
+        }
+        if revert {
+            self.original.take()
+        } else {
+            (enabled && response.changed()).then(|| buffer.into_owned())
+        }
+    }
+}
+
+impl Forms {
+    pub(super) fn busy(&self) -> bool {
+        self.group.is_some()
+    }
+
+    pub(super) fn dirty(&self) -> bool {
+        !self.drafts.is_empty() || self.group.as_ref().is_some_and(|g| g.changed)
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.input.active.is_some()
+    }
+
+    pub(super) fn pending(&self) -> Option<Edit> {
+        self.drafts.front().map(|d| d.1.clone()).or_else(|| {
+            self.group
+                .as_ref()
+                .filter(|g| g.changed && g.valid())
+                .map(|g| g.edit.clone())
+        })
+    }
+
+    pub(super) fn escape(&mut self) -> bool {
+        if let Some(id) = self.input.active.take() {
+            self.input.revert = Some(id);
+            if !self.busy() {
+                self.input.original = None;
+            }
+            self.input.restore = None;
+            self.drafts.retain(|(key, _)| *key != id);
+            true
+        } else if self.drafts.pop_front().is_some() {
+            self.input = Input::default();
+            true
+        } else {
+            self.input = Input::default();
+            self.group.take().is_some()
+        }
+    }
+
+    pub(super) fn applied(&mut self) {
+        if let Some(group) = self.group.take() {
+            match group.edit {
+                Edit::AddChoice { .. } => self.choice = None,
+                Edit::AddField { .. } => self.field = None,
+                _ => {}
+            }
+            self.input = Input::default();
+        }
+        self.drafts.pop_front();
+        if let Some(action) = self.after.take() {
+            self.go(action);
+        }
+    }
+
+    pub(super) fn failed(&mut self) {
+        self.after = None;
+        self.input.restore = self.drafts.front().map(|d| d.0).or(self.input.active);
+    }
+
+    fn start(&mut self, edit: Edit) {
+        self.go(Next::Start(edit));
+    }
+
+    // A click that leaves a dirty field must wait for its validation. Keep
+    // showing that field on failure, including its selected option and column.
+    fn go(&mut self, action: Next) {
+        if !self.drafts.is_empty() {
+            self.after = Some(action);
+            return;
+        }
+        match action {
+            Next::Start(edit) => {
+                self.serial += 1;
+                self.input = Input::default();
+                self.group = Some(Group::new(edit));
+            }
+            Next::Choice(id) => self.choice = Some(id),
+            Next::Field(id) => self.field = Some(id),
+            Next::Custom(open) => self.custom = open,
+        }
+    }
+
+    pub(super) fn add_feature(&mut self, table: &Table) {
+        let space = table.spaces.first().map_or("main", |s| s.id.as_str());
+        self.start(Edit::AddFeature {
+            name: String::new(),
+            mapping: Mapping {
+                new_space: table.spaces.is_empty().then(structure::new_space),
+                width: 0,
+                parts: vec![Part {
+                    space: space.to_owned(),
+                    address: String::new(),
+                    source: String::new(),
+                    target: String::new(),
+                }],
+            },
+        });
+    }
+
+    pub(super) fn remove_feature(&mut self, feature: &Feature) {
+        self.start(Edit::RemoveFeature(feature.id.clone()));
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        lang: Lang,
+        table: &Table,
+        selected: Option<&str>,
+        preserve_focus: bool,
+    ) -> Option<Edit> {
+        let feature = table
+            .features
+            .iter()
+            .find(|f| Some(f.id.as_str()) == selected);
+        let active = self.input.active;
+        let mut result = None;
+        let mut cancel = false;
+        let group = self.group.as_ref().map(|_| self.serial);
+        egui::ScrollArea::vertical()
+            .id_salt(("details", selected, group))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(group) = self.group.as_mut() {
+                    ui.push_id(self.serial, |ui| {
+                        group.show(ui, lang, table, feature, &mut self.input);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            let confirm = if group.removal() {
+                                lang.text("移除", "Remove")
+                            } else {
+                                lang.text("完成", "Done")
+                            };
+                            if ui
+                                .add_enabled(group.valid(), egui::Button::new(confirm))
+                                .clicked()
+                            {
+                                result = Some(group.edit.clone());
+                            }
+                            cancel = ui.button(lang.text("取消", "Cancel")).clicked();
+                        });
+                    });
+                } else {
+                    self.details(ui, lang, table, feature);
+                }
+            });
+        // Modal prompts and background jobs temporarily disable the panel.
+        // Preserve focus without routing any input back through the modal.
+        if !ui.is_enabled() {
+            self.input.restore = self.input.restore.or(active);
+            return None;
+        }
+        // The restored field may belong to a previously selected item.
+        self.input.restore = None;
+        if cancel {
+            self.group = None;
+            self.input = Input::default();
+        } else if preserve_focus && let Some(id) = active {
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        if self
+            .input
+            .active
+            .is_some_and(|id| !ui.memory(|m| m.has_focus(id)))
+        {
+            self.input.active = None;
+        }
+        // Decide after all widgets have seen the event, including a click into
+        // a later field. Enter surrenders focus only for single-line editors.
+        if let Some((id, edit)) = self.drafts.front()
+            && !preserve_focus
+            && !ui.memory(|m| m.has_focus(*id))
+        {
+            return Some(edit.clone());
+        }
+        result
+    }
+
+    fn inline(
+        &mut self,
+        ui: &mut Ui,
+        id: Id,
+        value: &str,
+        multi: bool,
+        make: impl FnOnce(String) -> Edit,
+    ) {
+        let current = match self.drafts.iter().find(|d| d.0 == id).map(|d| &d.1) {
+            Some(
+                Edit::TableName(s)
+                | Edit::RenameField { title: s, .. }
+                | Edit::Text { value: Some(s), .. },
+            ) => s.as_str(),
+            _ => value,
+        };
+        if let Some(text) = self.input.text(ui, id, current, multi) {
+            if text == value {
+                self.drafts.retain(|(key, _)| *key != id);
+            } else if let Some(draft) = self.drafts.iter_mut().find(|d| d.0 == id) {
+                draft.1 = make(text);
+            } else {
+                self.drafts.push_back((id, make(text)));
+            }
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui, l: Lang, table: &Table, feature: Option<&Feature>) {
+        ui.horizontal(|ui| {
+            ui.label(l.text("表格名稱", "Table name"));
+            self.inline(
+                ui,
+                ui.make_persistent_id("table"),
+                &table.name,
+                false,
+                Edit::TableName,
+            );
+        });
+        ui.separator();
+        let mut choice = None;
+        if let Some(f) = feature {
+            ui.horizontal(|ui| {
+                ui.label(l.text("功能名稱", "Feature name"));
+                self.inline(
+                    ui,
+                    ui.make_persistent_id(("name", &f.id)),
+                    &f.name,
+                    false,
+                    |name| text(&f.id, Column::Name, Some(name)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                let s = &f.segments[0];
+                let bits = f.width.map_or_else(|| "?".to_owned(), |w| w.to_string());
+                ui.monospace(tr!(
+                    l,
+                    "{}   位址 {}   位元 {:?}   ·   位寬 {}",
+                    "{}   Address {}   Bits {:?}   ·   Width {}",
+                    s.space,
+                    s.address.as_deref().unwrap_or("?"),
+                    s.source_bits,
+                    bits
+                ));
+                if f.segments.len() > 1 {
+                    ui.label(tr!(l, "共 {} 段", "{} segments", f.segments.len()));
+                }
+                if ui
+                    .button(l.text("編輯位址與位元", "Edit mapping"))
+                    .clicked()
+                {
+                    self.start(Edit::SetMapping {
+                        feature: f.id.clone(),
+                        mapping: structure::mapping(f),
+                    });
+                }
+            });
+            if !f.mapping_complete() {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    l.text(
+                        "位址、位寬或配對尚待確認。",
+                        "Address, width or bit order needs review.",
+                    ),
+                );
+            }
+            self.description(ui, l, &f.id, &f.description);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(l.text("值與選項", "Value / Option"));
+                if ui
+                    .add_enabled(
+                        f.width.is_some(),
+                        egui::Button::new(l.text("新增選項", "Add option")),
+                    )
+                    .on_disabled_hover_text(
+                        l.text("請先確定位寬。", "Set the feature width first."),
+                    )
+                    .clicked()
+                {
+                    self.start(Edit::AddChoice {
+                        feature: f.id.clone(),
+                        name: String::new(),
+                        rule: RuleInput {
+                            raw: String::new(),
+                            radix: Radix::Binary,
+                            confirmed: false,
+                        },
+                    });
+                }
+            });
+            let (current, clicked) = pick(
+                ui,
+                ("options", &f.id),
+                &f.options,
+                &mut self.choice,
+                |c| &c.id,
+                |c| format!("{}     {}", c.rule.bits, c.name),
+            );
+            if let Some(id) = clicked {
+                self.go(Next::Choice(id));
+            }
+            choice = current;
+            if let Some(c) = choice {
+                self.option(ui, l, c);
+            }
+        } else {
+            ui.label(l.text(
+                "新增或選取功能以編輯位址與選項。",
+                "Add or select a feature to edit its address and options.",
+            ));
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(self.custom, l.text("自訂欄位", "Custom fields"))
+                .clicked()
+            {
+                self.go(Next::Custom(!self.custom));
+            }
+            if ui.button(l.text("新增欄位", "Add field")).clicked() {
+                self.custom = true;
+                self.start(Edit::AddField {
+                    title: String::new(),
+                    level: Level::Feature,
+                });
+            }
+        });
+        if self.custom {
+            let (selected, clicked) = pick(
+                ui,
+                "custom",
+                &table.fields,
+                &mut self.field,
+                |f| &f.id,
+                |f| {
+                    let scope = match f.level {
+                        Level::Feature => l.text("功能", "Feature"),
+                        Level::Option => l.text("選項", "Option"),
+                    };
+                    format!("{scope}   {}   ({})", f.title, f.id)
+                },
+            );
+            if let Some(id) = clicked {
+                self.go(Next::Field(id));
+            }
+            if let Some(field) = selected {
+                self.extra(ui, l, field, feature, choice);
+            }
+        }
+    }
+
+    fn description(&mut self, ui: &mut Ui, l: Lang, id: &str, description: &str) {
+        ui.label(l.text("說明", "Description"));
+        self.inline(
+            ui,
+            ui.make_persistent_id(("description", id)),
+            description,
+            true,
+            |value| text(id, Column::Description, Some(value)),
+        );
+    }
+
+    fn option(&mut self, ui: &mut Ui, l: Lang, choice: &Choice) {
+        let rule = &choice.rule;
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(format!("{}  →  {}", rule.raw, rule.bits));
+            if ui.button(l.text("編輯值", "Edit value")).clicked() {
+                self.start(Edit::SetRule {
+                    choice: choice.id.clone(),
+                    rule: RuleInput {
+                        raw: rule.raw.clone(),
+                        radix: if rule.bits == rule.raw {
+                            Radix::Binary
+                        } else {
+                            Radix::Auto
+                        },
+                        confirmed: false,
+                    },
+                });
+            }
+            if ui.button(l.text("移除選項", "Remove option")).clicked() {
+                self.start(Edit::RemoveChoice(choice.id.clone()));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(l.text("選項名稱", "Option name"));
+            self.inline(
+                ui,
+                ui.make_persistent_id(("name", &choice.id)),
+                &choice.name,
+                false,
+                |value| text(&choice.id, Column::Name, Some(value)),
+            );
+        });
+        self.description(ui, l, &choice.id, &choice.description);
+    }
+
+    fn extra(
+        &mut self,
+        ui: &mut Ui,
+        l: Lang,
+        field: &Field,
+        feature: Option<&Feature>,
+        choice: Option<&Choice>,
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(l.text("欄位名稱", "Field title"));
+            self.inline(
+                ui,
+                ui.make_persistent_id(("title", &field.id)),
+                &field.title,
+                false,
+                |title| Edit::RenameField {
+                    field: field.id.clone(),
+                    title,
+                },
+            );
+        });
+        if ui.button(l.text("移除欄位", "Remove field")).clicked() {
+            self.start(Edit::RemoveField(field.id.clone()));
+        }
+        let target = match field.level {
+            Level::Feature => feature.map(|f| (&f.id, &f.name, &f.extra)),
+            Level::Option => choice.map(|c| (&c.id, &c.name, &c.extra)),
+        };
+        let Some((id, name, extra)) = target else {
+            ui.label(match field.level {
+                Level::Feature => l.text("請先選取功能。", "Select a feature first."),
+                Level::Option => l.text("請先選取選項。", "Select an option first."),
+            });
+            return;
+        };
+        let key = ui.make_persistent_id(("extra", id, &field.id));
+        let value = extra.get(&field.id);
+        let edit = |value| text(id, Column::Extra(field.id.clone()), value);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(name);
+            if value.is_none() {
+                ui.label(l.text("未填", "Unset"));
+                if ui.button(l.text("設為空字串", "Set empty")).clicked() && !self.dirty() {
+                    self.drafts.push_back((key, edit(Some(String::new()))));
+                }
+            } else {
+                if value.is_some_and(|s| s.is_empty()) {
+                    ui.label(l.text("空字串", "Empty text"));
+                }
+                if ui.button(l.text("改為未填", "Unset")).clicked() && !self.dirty() {
+                    self.drafts.push_back((key, edit(None)));
+                }
+            }
+        });
+        self.inline(ui, key, value.map_or("", String::as_str), true, |v| {
+            edit(Some(v))
+        });
+    }
+}
+
+fn text(target: &str, column: Column, value: Option<String>) -> Edit {
+    Edit::Text {
+        target: target.to_owned(),
+        column,
+        value,
+    }
+}
+
+// Only lay out visible rows. Keep the selection by ID across renames and undo.
+fn pick<'a, T>(
+    ui: &mut Ui,
+    salt: impl egui::AsIdSalt,
+    items: &'a [T],
+    selected: &mut Option<String>,
+    id: impl Fn(&T) -> &str,
+    label: impl Fn(&T) -> String,
+) -> (Option<&'a T>, Option<String>) {
+    let Some(last) = items.last() else {
+        return (None, None);
+    };
+    let mut clicked = None;
+    let index = selected
+        .as_ref()
+        .and_then(|key| items.iter().position(|item| key == id(item)))
+        .unwrap_or(items.len() - 1);
+    let h = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Button) + 4.);
+    let mut list = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .max_height(4. * (h + ui.spacing().item_spacing.y))
+        .min_scrolled_height(h);
+    if selected.is_none() {
+        list = list.vertical_scroll_offset((h + ui.spacing().item_spacing.y) * index as f32);
+        *selected = Some(id(last).to_owned());
+    }
+    list.show_rows(ui, h, items.len(), |ui, rows| {
+        for i in rows {
+            if ui
+                .add_sized(
+                    [ui.available_width(), h],
+                    egui::Button::selectable(i == index, label(&items[i])).truncate(),
+                )
+                .clicked()
+            {
+                clicked = Some(id(&items[i]).to_owned());
+            }
+        }
+    });
+    (Some(&items[index]), clicked)
+}

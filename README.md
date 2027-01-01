@@ -26,6 +26,10 @@ in the background, including both sides of a comparison. When file identity
 or metadata changes, the status area shows the path and unsaved state.
 You can keep editing the in-memory copy. Save checks the original again before replacing it.
 
+## Option Table editor
+
+Use **Tools → Option Table…** to create or edit a `.bopt.json` definition without opening a BIN file. Define bit mappings, named options and custom fields. The editor has separate undo history, saving and recovery. See [Create and recover tables](docs/desktop/USER_GUIDE.md#option-table).
+
 ## Whole-file and selection checksums
 
 Open **Tools → CRC / Checksum** on a source tab, including a read-only or untitled document. Each tab starts with **Whole file** and CRC-32/ISO-HDLC. Choose a method and press **Calculate**. **Fixed selection** captures both endpoints in byte addresses. Moving the cursor leaves the range unchanged. Use **Capture again** to replace it. Changing the range or method clears the result and withdraws a waiting calculation. Calculate again after changes. After editing, undo or redo, capture a fixed range again.
@@ -177,8 +181,8 @@ Standard mode is the default. Add an empty `local-config.flag` next to the EXE a
 | Component | Responsibility |
 | --- | --- |
 | [Core](crates/bineditor-tool-core) | Standalone Rust address arithmetic, BIN/Intel HEX loading, memory edits, history and read-only comparison; no GUI dependencies. |
-| [Option Table](crates/bineditor-tool-option-table) | Suggests XLSX and ODS ranges, checks column mappings and extracts reviewable definitions. Validates, saves and recovers table and parse template JSON through Core. No Desktop integration. |
-| [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer and calling Core. |
+| [Option Table](crates/bineditor-tool-option-table) | Suggests XLSX and ODS ranges, checks column mappings and extracts reviewable definitions. Validates manual edits and uses Core to save and recover table and parse template JSON. |
+| [Desktop](apps/desktop) | Native egui/eframe window using the WGPU renderer, Core and the Option Table library. |
 
 All three packages use one Cargo workspace, version and root lockfile.
 
