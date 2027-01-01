@@ -31,6 +31,7 @@ pub(super) struct Panel {
     confirmation: Option<Vec<review::Resolution>>,
     source_fields: Vec<review::SourceField>,
     source_choices: Vec<Option<String>>,
+    saved_sources: BTreeMap<String, Vec<review::SourceLink>>,
     trial: Trial,
 }
 struct Issue {
@@ -91,6 +92,7 @@ impl Panel {
         self.selected = None;
         self.source_fields.clear();
         self.source_choices.clear();
+        self.saved_sources.clear();
         self.trial.snapshot_changed = true;
         self.trial.result = None;
     }
@@ -156,28 +158,58 @@ impl Panel {
         self.source_choices = self
             .source_fields
             .iter()
-            .map(|f| f.inferred.clone())
+            .map(|f| {
+                self.saved_sources
+                    .get(&r.id)
+                    .and_then(|links| {
+                        links
+                            .iter()
+                            .find(|link| link.target == f.target && link.column == f.column)
+                    })
+                    .map_or_else(|| f.inferred.clone(), |link| link.evidence.clone())
+            })
             .collect();
     }
-    fn decision(&self, r: &Review, outcome: review::Outcome) -> review::Resolution {
-        let sources = if outcome != review::Outcome::KeepSource {
-            self.source_fields
-                .iter()
-                .zip(&self.source_choices)
-                .map(|(field, selected)| review::SourceLink {
-                    target: field.target.clone(),
-                    column: field.column.clone(),
-                    evidence: selected.clone(),
+    fn current_sources(&self) -> Vec<review::SourceLink> {
+        self.source_fields
+            .iter()
+            .zip(&self.source_choices)
+            .map(|(field, selected)| review::SourceLink {
+                target: field.target.clone(),
+                column: field.column.clone(),
+                evidence: selected.clone(),
+            })
+            .collect()
+    }
+
+    fn decision(&self, table: &Table, r: &Review, outcome: review::Outcome) -> review::Resolution {
+        let sources = if outcome == review::Outcome::KeepSource {
+            vec![]
+        } else if let Some(links) = self.saved_sources.get(&r.id) {
+            links.clone()
+        } else {
+            review::source_fields(table, r)
+                .into_iter()
+                .map(|field| review::SourceLink {
+                    target: field.target,
+                    column: field.column,
+                    evidence: field.inferred,
                 })
                 .collect()
-        } else {
-            vec![]
         };
         review::Resolution {
             id: r.id.clone(),
             outcome,
             sources,
         }
+    }
+
+    fn batch_decisions(&self, table: &Table) -> Vec<review::Resolution> {
+        self.checked
+            .iter()
+            .filter_map(|id| table.reviews.iter().find(|r| &r.id == id))
+            .map(|r| self.decision(table, r, review::Outcome::Adopt))
+            .collect()
     }
 
     pub(super) fn show(
@@ -381,6 +413,8 @@ impl Panel {
         if let Some(index) = clicked {
             self.select(table, &table.reviews[index]);
         }
+        let mut review_batch = false;
+        let mut confirm_batch = false;
         if !self.checked.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(tr!(
@@ -400,16 +434,7 @@ impl Panel {
                     )
                     .clicked()
                 {
-                    self.confirmation = Some(
-                        self.checked
-                            .iter()
-                            .map(|id| review::Resolution {
-                                id: id.clone(),
-                                outcome: review::Outcome::Adopt,
-                                sources: vec![],
-                            })
-                            .collect(),
-                    );
+                    review_batch = true;
                 }
             });
         }
@@ -422,6 +447,32 @@ impl Panel {
                     for action in actions {
                         if let Some(r) = table.reviews.iter().find(|r| r.id == action.id) {
                             ui.label(format!("{} · {}", r.id, reason(l, &r.reason)));
+                            for link in &action.sources {
+                                let source = link
+                                    .evidence
+                                    .as_ref()
+                                    .and_then(|id| table.evidence.iter().find(|e| &e.id == id));
+                                let label = source.map_or_else(
+                                    || l.text("無基準", "No baseline").to_owned(),
+                                    |e| {
+                                        let sheet = table
+                                            .batches
+                                            .iter()
+                                            .find(|b| b.id == e.batch)
+                                            .map_or("?", |b| b.sheet.as_str());
+                                        format!(
+                                            "{sheet} · {}: {}",
+                                            e.cell,
+                                            source_value(l, &e.stored)
+                                        )
+                                    },
+                                );
+                                ui.label(format!(
+                                    "{} · {}: {label}",
+                                    link.target,
+                                    column(l, table, &link.column)
+                                ));
+                            }
                         }
                     }
                 });
@@ -433,13 +484,36 @@ impl Panel {
                     )
                     .clicked()
                 {
-                    *intent = Some(Intent::Resolve(actions.clone()));
+                    confirm_batch = true;
                 }
             });
             if ui.button(l.text("取消批次", "Cancel batch")).clicked() {
                 self.confirmation = None;
             }
         }
+        self.issue_details(ui, l, table, ready, intent);
+        // A source edit in the detail controls may have invalidated the snapshot.
+        // Dispatch only after all controls have processed this frame.
+        if confirm_batch
+            && intent.is_none()
+            && let Some(actions) = &self.confirmation
+            && *actions == self.batch_decisions(table)
+        {
+            *intent = Some(Intent::Resolve(actions.clone()));
+        }
+        if review_batch && intent.is_none() && !self.checked.is_empty() {
+            self.confirmation = Some(self.batch_decisions(table));
+        }
+    }
+
+    fn issue_details(
+        &mut self,
+        ui: &mut Ui,
+        l: Lang,
+        table: &Table,
+        ready: bool,
+        intent: &mut Option<Intent>,
+    ) {
         let Some(r) = table
             .reviews
             .iter()
@@ -461,6 +535,7 @@ impl Panel {
             });
             ui.label(reason(l, &r.reason));
         });
+        let previous_sources = self.current_sources();
         egui::ScrollArea::vertical().id_salt(("issue-evidence", &r.id)).max_height(145.).show(ui, |ui| {
             current(ui, l, table, r);
             if let Some(c) = &r.candidate { ui.label(l.text("提案", "Proposal")); ui.label(candidate(l, c)); }
@@ -493,6 +568,11 @@ impl Panel {
                 }
             }
         });
+        let sources = self.current_sources();
+        if sources != previous_sources {
+            self.saved_sources.insert(r.id.clone(), sources);
+            self.confirmation = None;
+        }
         ui.horizontal_wrapped(|ui| {
             // An ambiguous source is shown, never automatically interpreted.
             // The chosen base only prefills the existing mapping editor.
@@ -563,9 +643,11 @@ impl Panel {
                         )
                         .clicked()
                 {
-                    *intent = Some(Intent::Resolve(vec![
-                        self.decision(r, review::Outcome::Adopt),
-                    ]));
+                    *intent = Some(Intent::Resolve(vec![self.decision(
+                        table,
+                        r,
+                        review::Outcome::Adopt,
+                    )]));
                 }
                 if review::can_confirm(table, r)
                     && ui
@@ -575,9 +657,11 @@ impl Panel {
                         )
                         .clicked()
                 {
-                    *intent = Some(Intent::Resolve(vec![
-                        self.decision(r, review::Outcome::ConfirmCurrent),
-                    ]));
+                    *intent = Some(Intent::Resolve(vec![self.decision(
+                        table,
+                        r,
+                        review::Outcome::ConfirmCurrent,
+                    )]));
                 }
                 if ui
                     .add_enabled(
@@ -586,9 +670,11 @@ impl Panel {
                     )
                     .clicked()
                 {
-                    *intent = Some(Intent::Resolve(vec![
-                        self.decision(r, review::Outcome::KeepSource),
-                    ]));
+                    *intent = Some(Intent::Resolve(vec![self.decision(
+                        table,
+                        r,
+                        review::Outcome::KeepSource,
+                    )]));
                 }
                 if ui.button(l.text("稍後決定", "Decide later")).clicked() {
                     self.selected = None;

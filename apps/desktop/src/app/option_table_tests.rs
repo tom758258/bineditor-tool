@@ -1173,3 +1173,330 @@ fn option_table_trial_help_immediate_escape_keeps_other_rejected_draft() {
     assert!(status_readable(&out,"Enter a name").is_some(),"second Esc after Help discarded the unrelated rejected draft");
     assert_eq!(std::fs::read(&path).unwrap(),before);
 }
+
+#[test]
+fn option_table_batch_adoption_preserves_selected_source() {
+    let mut failures = vec![];
+    for (case, label, expected) in [
+        ("formula", "F3: Missing", serde_json::json!("missing")),
+        (
+            "error",
+            "F3: Error: #VALUE!",
+            serde_json::json!({"error":"#VALUE!"}),
+        ),
+    ] {
+        for method in ["single", "batch", "batch-no-link"] {
+            let mut h = EditUi::new();
+            h.screen = egui::vec2(1550., 1180.);
+            open_table_tool(&mut h);
+            let path = h.temp.0.join("table.bopt.json");
+            let original = if case == "formula" {
+                include_bytes!("../../../../tests/fixtures/option-table/formula.json").as_slice()
+            } else {
+                include_bytes!("../../../../tests/fixtures/option-table/error.json").as_slice()
+            };
+            std::fs::write(&path, original).unwrap();
+            h.app
+                .table
+                .as_mut()
+                .unwrap()
+                .selected_file(false, Some(path.clone()));
+            table_wait(&mut h);
+            h.click("Review issues (1)");
+            let row = "Beacon · Proposed option · Covered cells need review";
+            let out = h.frame(vec![]);
+            let (_, r, c) = status_texts(&out)
+                .into_iter()
+                .find(|(s, _, _)| s == row)
+                .unwrap();
+            assert!(c.contains(r.center()));
+            if method.starts_with("batch") {
+                let check = egui::pos2(r.left() - 22., r.center().y);
+                assert!(c.contains(check));
+                status_click(&mut h, check);
+                assert!(
+                    status_readable(&h.frame(vec![]), "Review batch adoption").is_some(),
+                    "Checkbox did not select the proposal"
+                );
+            }
+            h.click(row);
+            let pos = find_text(&h.frame(vec![]), "Proposal").unwrap();
+            for _ in 0..24 {
+                if status_readable(&h.frame(vec![]), "No baseline").is_some() {
+                    break;
+                }
+                h.frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0., -65.),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(status_readable(&h.frame(vec![]), "No baseline").is_some());
+            if method != "batch-no-link" {
+                h.click("No baseline");
+                assert!(status_readable(&h.frame(vec![]), label).is_some());
+                h.click(label);
+                let out = h.frame(vec![]);
+                assert!(!egui::Popup::is_any_open(&h.ctx));
+                assert!(
+                    status_texts(&out)
+                        .iter()
+                        .any(|(s, r, c)| s == "F3" && c.contains(r.center()))
+                );
+                assert!(status_readable(&out, "No baseline").is_none());
+            }
+            if method.starts_with("batch") {
+                h.click("Review batch adoption…");
+                let out = h.frame(vec![]);
+                let choice = status_texts(&out)
+                    .into_iter()
+                    .filter(|(s, r, c)| {
+                        (s == "F3" || s == "No baseline" || s.contains("Apply 1 selected"))
+                            && c.contains(r.center())
+                    })
+                    .map(|(s, _, _)| s)
+                    .collect::<Vec<_>>();
+                eprintln!("before confirm {case} {method}: {choice:?}");
+                assert!(status_readable(&out, "Confirm batch adoption").is_some());
+                h.click("Confirm batch adoption");
+            } else {
+                h.click("Adopt proposal");
+            }
+            table_wait(&mut h);
+            assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+            let copy = h.temp.0.join("copy.bopt.json");
+            h.app
+                .table
+                .as_mut()
+                .unwrap()
+                .selected_file(true, Some(copy.clone()));
+            table_wait(&mut h);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            let doc = read_table_json(&copy);
+            let original_doc = read_table_json(&path);
+            assert_eq!(
+                doc["features"][0]["options"][0],
+                original_doc["features"][0]["options"][0]
+            );
+            assert!(
+                original_doc["baselines"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|b| doc["baselines"].as_array().unwrap().contains(b))
+            );
+
+            let new = &doc["features"][0]["options"][1];
+            assert_eq!(new["name"], "Off");
+            assert_eq!(
+                new["description"],
+                if case == "formula" {
+                    ""
+                } else {
+                    "Reviewed note"
+                }
+            );
+            assert!(doc["reviews"].as_array().unwrap().is_empty());
+            let baseline = doc["baselines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|b| b["target"] == new["id"] && b["column"] == "description")
+                .map(|b| b["value"].clone());
+            eprintln!(
+                "after {case} {method}: original unchanged, pending 0, current {}, baseline {baseline:?}",
+                new["description"]
+            );
+            if method == "batch-no-link" {
+                assert!(baseline.is_none());
+            } else if baseline.as_ref() != Some(&expected) {
+                failures.push((case, method));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "explicit source not retained {failures:?}"
+    );
+}
+
+#[test]
+fn option_table_batch_source_choices_survive_switch_and_cancel() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1550., 1180.);
+    open_table_tool(&mut h);
+    let path = h.temp.0.join("table.bopt.json");
+    let bytes = include_bytes!("../../../../tests/fixtures/option-table/two.json");
+    std::fs::write(&path, bytes).unwrap();
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(false, Some(path.clone()));
+    table_wait(&mut h);
+    h.click("Review issues (2)");
+    let rows = [
+        "Beacon · Proposed option · Covered cells need review",
+        "Signal · Proposed option · Covered cells need review",
+    ];
+    for (row, label) in rows.into_iter().zip(["F3: Missing", "F3: Error: #VALUE!"]) {
+        let out = h.frame(vec![]);
+        let (_, r, c) = status_texts(&out)
+            .into_iter()
+            .find(|(s, _, _)| s == row)
+            .unwrap();
+        let check = egui::pos2(r.left() - 22., r.center().y);
+        assert!(c.contains(check));
+        status_click(&mut h, check);
+        h.click(row);
+        let pos = find_text(&h.frame(vec![]), "Proposal").unwrap();
+        for _ in 0..24 {
+            if status_readable(&h.frame(vec![]), "No baseline").is_some() {
+                break;
+            }
+            h.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -65.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        h.click("No baseline");
+        h.click(label);
+    }
+    h.click("Review batch adoption…");
+    h.click("Cancel batch");
+    // Wheel events in the evidence pane can propagate to the window body.
+    // Return to the top before checking the pending count or changing rows.
+    let pos = status_readable(&h.frame(vec![]), "Selected 2 proposals").unwrap();
+    h.frame(vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., 600.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    for _ in 0..8 {
+        h.frame(vec![]);
+    }
+    assert!(status_readable(&h.frame(vec![]), "Review issues (2)").is_some());
+    h.click(rows[0]);
+    h.click("Review batch adoption…");
+    let out = h.frame(vec![]);
+    let (_, r, c) = status_texts(&out)
+        .into_iter()
+        .find(|(s, _, _)| s == rows[1])
+        .unwrap();
+    let check = egui::pos2(r.left() - 22., r.center().y);
+    assert!(c.contains(check));
+    status_click(&mut h, check);
+    assert!(status_readable(&h.frame(vec![]), "Confirm batch adoption").is_none());
+    status_click(&mut h, check);
+    h.click("Review batch adoption…");
+    let out = h.frame(vec![]);
+    let pos = status_readable(&out, "Source ownership")
+        .or_else(|| status_readable(&out, "Proposal"))
+        .or_else(|| status_readable(&out, "Verified source"))
+        .unwrap();
+    for _ in 0..24 {
+        if status_texts(&h.frame(vec![]))
+            .into_iter()
+            .any(|(s, r, c)| s == "F3" && c.contains(r.center()))
+        {
+            break;
+        }
+        h.frame(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -65.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    let out = h.frame(vec![]);
+    let (_, r, c) = status_texts(&out)
+        .into_iter()
+        .find(|(s, r, c)| s == "F3" && c.contains(r.center()))
+        .unwrap();
+    assert!(c.contains(r.center()));
+    status_click(&mut h, r.center());
+    h.click("No baseline");
+    assert!(status_readable(&h.frame(vec![]), "Confirm batch adoption").is_none());
+    h.click("No baseline");
+    h.click("F3: Missing");
+    h.click("Review batch adoption…");
+    h.click("Confirm batch adoption");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    h.click("Undo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (2)").is_some());
+    h.click("Redo");
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "Review issues (0)").is_some());
+    let copy = h.temp.0.join("copy.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(copy.clone()));
+    table_wait(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    let doc = read_table_json(&copy);
+    let original = read_table_json(&path);
+    assert!(doc["reviews"].as_array().unwrap().is_empty());
+    for (index, expected) in [
+        serde_json::json!("missing"),
+        serde_json::json!({"error":"#VALUE!"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            doc["features"][index]["options"][0],
+            original["features"][index]["options"][0]
+        );
+        let target = &doc["features"][index]["options"][1]["id"];
+        assert!(
+            doc["baselines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| &b["target"] == target
+                    && b["column"] == "description"
+                    && b["value"] == expected)
+        );
+    }
+    assert!(
+        original["baselines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| doc["baselines"].as_array().unwrap().contains(b))
+    );
+    let mut reopened = EditUi::new();
+    open_table_tool(&mut reopened);
+    reopened
+        .app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(false, Some(copy));
+    table_wait(&mut reopened);
+    assert!(status_readable(&reopened.frame(vec![]), "Review issues (0)").is_some());
+}
