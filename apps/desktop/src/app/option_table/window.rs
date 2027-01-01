@@ -198,7 +198,12 @@ impl Editor {
                     && !modifiers.alt
                     && !modifiers.mac_cmd
                 {
-                    Some((*key, modifiers.shift))
+                    match (*key, modifiers.shift) {
+                        command @ ((Key::S | Key::Z, _) | (Key::W | Key::F | Key::Y, false)) => {
+                            Some(command)
+                        }
+                        _ => None,
+                    }
                 } else {
                     None
                 }
@@ -490,9 +495,10 @@ impl Editor {
             ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.set_max_size(size);
                 ui.add_enabled_ui(!self.forms.busy(), |ui| {
-                    let response = ui.add(
+                    let response = forms::text_field(
+                        ui,
+                        Id::unique(("feature-filter", self.document)),
                         egui::TextEdit::singleline(&mut self.filter)
-                            .id(Id::unique(("feature-filter", self.document)))
                             .hint_text(l.text("篩選功能 (Ctrl+F)", "Filter features (Ctrl+F)"))
                             .desired_width(f32::INFINITY),
                     );
@@ -667,5 +673,49 @@ impl Editor {
                 ui.label(l.text("請完成系統選檔", "Finish choosing a file"));
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_skip_modifier_presses() {
+        let mut editor = Editor {
+            table: Some(Arc::new(Table::new("Example"))),
+            ..Default::default()
+        };
+        let ctx = Context::default();
+        for key in [Key::S, Key::Z] {
+            let events = [Key::ControlLeft, Key::ShiftLeft, key]
+                .into_iter()
+                .map(|k| egui::Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers {
+                        ctrl: true,
+                        shift: k == key,
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    assert!(matches!(
+                        (key, editor.shortcuts(&ctx, false)),
+                        (Key::S, Some(Intent::Save(true))) | (Key::Z, Some(Intent::Redo))
+                    ));
+                },
+            )
+            .textures_delta
+            .clear();
+        }
     }
 }

@@ -79,11 +79,18 @@ impl Editor {
         self.job.is_some() || self.picker.is_some() || self.waiting.is_some()
     }
     fn dirty(&self) -> bool {
-        self.table.is_some() && (self.forms.dirty() || self.file.modified(self.history.revision()))
+        self.table.is_some()
+            && (self.forms.dirty()
+                || self.file.pending().is_some()
+                || (self.file.modified(self.history.revision())
+                    && !self.history.matches_checkpoint()))
     }
     fn install(&mut self, table: Arc<Table>, file: File) {
         self.document = operation_id();
         self.history = History::default();
+        if file.saved().is_some() {
+            self.history.checkpoint(table.clone());
+        }
         self.file = file;
         self.filter.clear();
         self.selected = table.features.first().map(|f| f.id.clone());
@@ -238,7 +245,7 @@ impl Editor {
         ctx.request_repaint();
     }
     // A click on Save may also blur a field. Commit the field once and defer
-    // the click until validation succeeds. Leaving offers Discard even on errors.
+    // the click or leave request until all pending edits have passed validation.
     fn submit(
         &mut self,
         ws: &mut Workspace,
@@ -246,10 +253,6 @@ impl Editor {
         edit: Option<Edit>,
         intent: Option<Intent>,
     ) {
-        if let Some(action @ Intent::Leave(_)) = intent {
-            self.dispatch(ws, ctx, action);
-            return;
-        }
         let edit = edit.or_else(|| intent.as_ref().and_then(|_| self.forms.pending()));
         if edit.is_none() && self.forms.dirty() && intent.is_some() {
             self.stop(msg!(
@@ -332,6 +335,16 @@ impl Editor {
             }
             Ok(Done::Opened(table, file)) => self.install(table, file),
             Ok(Done::Saved(file, ok, message)) => {
+                // The editor stays locked for the entire save. If publication
+                // needs a recheck, retain that exact snapshot even if the user
+                // edits again. Pending output always keeps the window dirty.
+                if ok
+                    || file
+                        .pending()
+                        .is_some_and(|(_, rev)| rev == self.history.revision())
+                {
+                    self.history.checkpoint(self.table.clone().unwrap());
+                }
                 self.file = file;
                 if ok {
                     self.message = Some(message.clone());
@@ -371,7 +384,7 @@ impl Editor {
             && self.waiting.is_none()
             && let Some(next) = self.close_after_work.take()
         {
-            self.dispatch(ws, ctx, Intent::Leave(next));
+            self.submit(ws, ctx, None, Some(Intent::Leave(next)));
         }
     }
 }

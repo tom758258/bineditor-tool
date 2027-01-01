@@ -163,6 +163,17 @@ impl App {
         // TextEdit updates drag selections after processing keyboard input.
         // Hold the result until the selection gesture has finished.
         let selecting = ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+        // The table editor splits supplied text at a focus-changing press.
+        // Holding the payload on the previous field would lose it on blur.
+        let table_press = self.table.is_some()
+            && !self.table_destination_open()
+            && ctx.input(|i| {
+                (i.pointer.primary_pressed() || i.pointer.primary_released())
+                    && i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+            })
+            && !ctx
+                .read_response(id)
+                .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on());
         let mut held = Vec::new();
         let ready = if selecting {
             None
@@ -199,7 +210,7 @@ impl App {
                             conflict = true;
                             return false;
                         }
-                        if !selecting {
+                        if !selecting || table_press {
                             return true;
                         }
                         Some(std::mem::take(text))

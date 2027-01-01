@@ -16,6 +16,8 @@ pub(super) struct History {
     latest: u64,
     revision: u64,
     generation: Arc<()>,
+    checkpoint: Option<Arc<Table>>,
+    matches_checkpoint: bool,
     used: usize,
     budget: usize,
 }
@@ -28,6 +30,8 @@ impl Default for History {
             latest: 1,
             revision: 1,
             generation: Arc::new(()),
+            checkpoint: None,
+            matches_checkpoint: false,
             used: 0,
             budget: 64 << 20,
         }
@@ -82,6 +86,7 @@ enum Work {
 
 pub(super) struct Command {
     generation: Arc<()>,
+    checkpoint: Option<Arc<Table>>,
     work: Work,
     budget: usize,
     available: usize,
@@ -90,6 +95,7 @@ pub(super) struct Command {
 pub(super) struct Change {
     generation: Arc<()>,
     table: Box<Table>,
+    matches_checkpoint: bool,
     movement: Movement,
 }
 
@@ -156,6 +162,7 @@ impl Command {
         }
         Ok(Change {
             generation: self.generation,
+            matches_checkpoint: self.checkpoint.as_deref() == Some(table.as_ref()),
             table,
             movement,
         })
@@ -163,6 +170,18 @@ impl Command {
 }
 
 impl History {
+    // Share one immutable snapshot within the reserved cache allowance
+    // (96 bytes per node plus text). Compare on the worker, never per frame.
+    pub(super) fn checkpoint(&mut self, table: Arc<Table>) {
+        self.checkpoint = Some(table);
+        self.matches_checkpoint = true;
+        self.generation = Arc::new(());
+    }
+
+    pub(super) fn matches_checkpoint(&self) -> bool {
+        self.matches_checkpoint
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
@@ -181,6 +200,7 @@ impl History {
         };
         Some(Command {
             generation: self.generation.clone(),
+            checkpoint: self.checkpoint.clone(),
             work,
             budget: self.budget,
             // Keep room for caches and for validating and saving the draft.
@@ -218,6 +238,7 @@ impl History {
             }
         }
         self.generation = Arc::new(());
+        self.matches_checkpoint = change.matches_checkpoint;
         Some(change.table)
     }
 }
@@ -263,6 +284,7 @@ mod tests {
         let mut h = History::default();
         let original = t.clone();
         step(&mut h, &mut t, rename("北"));
+        h.checkpoint(Arc::new(*t.clone()));
         let saved = h.revision();
         let late = h
             .prepare(rename("discarded"))
@@ -283,6 +305,7 @@ mod tests {
         assert_eq!(t, before);
         step(&mut h, &mut t, Action::Undo);
         assert_eq!(h.revision(), saved);
+        assert!(h.matches_checkpoint());
         assert!(h.commit(late).is_none());
         assert_eq!(t.name, "北");
         step(&mut h, &mut t, Action::Undo);
@@ -292,10 +315,20 @@ mod tests {
             step(&mut h, &mut t, Action::Redo);
         }
         assert_eq!(t, removed);
+        assert!(!h.matches_checkpoint());
         let previous = h.revision();
         step(&mut h, &mut t, Action::Undo);
         step(&mut h, &mut t, rename("南站"));
         assert!(h.revision() > previous && !h.can_redo());
+        step(&mut h, &mut t, rename("北"));
+        assert!(h.revision() > previous && h.matches_checkpoint());
+        step(
+            &mut h,
+            &mut t,
+            Action::Apply(Edit::RemoveFeature("arc".into())),
+        );
+        assert_eq!(t.name, "北");
+        assert!(!h.matches_checkpoint());
     }
 
     #[test]

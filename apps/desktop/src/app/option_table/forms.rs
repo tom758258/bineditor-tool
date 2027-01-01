@@ -41,6 +41,81 @@ struct Input {
     revert: Option<Id>,
 }
 
+// TextEdit processes keyboard input before placing the caret, and a complete
+// click can already have surrendered focus. Route each side of the press to
+// its owner independently of widget order. Keep TextEdit's selection and undo.
+pub(super) fn text_field(ui: &mut Ui, id: Id, edit: egui::TextEdit<'_>) -> egui::Response {
+    use egui::Event;
+    let edit = edit.id(id);
+    let boundary = ui.input(|i| {
+        if !ui.is_enabled()
+            || !(i.pointer.primary_pressed() || i.pointer.primary_released())
+            || !i
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Text(_) | Event::Paste(_) | Event::Ime(_)))
+        {
+            return None;
+        }
+        i.events.iter().position(|e| {
+            matches!(
+                e,
+                Event::PointerButton {
+                    button: egui::PointerButton::Primary,
+                    ..
+                }
+            )
+        })
+    });
+    let Some(boundary) = boundary else {
+        return show_field(ui, edit).response.response;
+    };
+    let old = ui.memory(|m| m.had_focus_last_frame(id));
+    let new = ui
+        .ctx()
+        .read_response(id)
+        .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on());
+    if old == new {
+        return show_field(ui, edit).response.response;
+    }
+
+    // Split without copying clipboard contents. The pointer state is already
+    // computed by egui for this frame and remains available to both fields.
+    let mut other = ui.input_mut(|i| i.events.split_off(boundary));
+    if new {
+        ui.input_mut(|i| std::mem::swap(&mut i.events, &mut other));
+    }
+    // Only this widget may finish the input that preceded a blur.
+    let policy = ui.ctx().options_mut(|o| {
+        std::mem::replace(
+            &mut o.input_options.surrender_focus_on,
+            egui::SurrenderFocusOn::Never,
+        )
+    });
+    let previous = ui.memory(|m| m.focused());
+    ui.memory_mut(|m| m.request_focus(id));
+    let response = show_field(ui, edit).response.response;
+    ui.ctx()
+        .options_mut(|o| o.input_options.surrender_focus_on = policy);
+    ui.input_mut(|i| {
+        if new {
+            std::mem::swap(&mut i.events, &mut other);
+        }
+        i.events.append(&mut other);
+    });
+    // A button press on its own need not blur yet. Starting validation
+    // before release would disable the very button the user is clicking.
+    if old && previous != Some(id) {
+        ui.memory_mut(|m| {
+            m.surrender_focus(id);
+            if let Some(other) = previous {
+                m.request_focus(other);
+            }
+        });
+    }
+    response
+}
+
 impl Input {
     fn text(&mut self, ui: &mut Ui, id: Id, value: &str, multi: bool) -> Option<String> {
         let enabled = ui.is_enabled();
@@ -51,24 +126,7 @@ impl Input {
             egui::TextEdit::store_state(ui.ctx(), id, Default::default());
         }
         let restoring = enabled && self.restore == Some(id);
-        // TextEdit handles keys before pointer focus. Claim a click followed by
-        // typing in this frame so the new field can receive its first character.
-        let typing_on_press = enabled
-            && ui.input(|i| {
-                i.pointer.primary_pressed()
-                    && i.events
-                        .iter()
-                        .rev()
-                        .take_while(|e| {
-                            !matches!(e, egui::Event::PointerButton { pressed: true, .. })
-                        })
-                        .any(|e| matches!(e, egui::Event::Text(_)))
-            })
-            && ui
-                .ctx()
-                .read_response(id)
-                .is_some_and(|r| r.clicked() || r.is_pointer_button_down_on());
-        if restoring || typing_on_press {
+        if restoring {
             ui.memory_mut(|m| m.request_focus(id));
         }
         let mut buffer = Cow::Borrowed(value);
@@ -77,7 +135,7 @@ impl Input {
         } else {
             egui::TextEdit::singleline(&mut buffer)
         };
-        let response = show_field(ui, edit.id(id).desired_width(f32::INFINITY)).response;
+        let response = text_field(ui, id, edit.desired_width(f32::INFINITY));
         if enabled && ui.memory(|m| m.has_focus(id)) {
             if self.active != Some(id) {
                 self.original = Some(value.to_owned());
@@ -256,7 +314,10 @@ impl Forms {
         if cancel {
             self.group = None;
             self.input = Input::default();
-        } else if preserve_focus && let Some(id) = active {
+        } else if preserve_focus
+            && self.input.active == active
+            && let Some(id) = active
+        {
             ui.memory_mut(|m| m.request_focus(id));
         }
         if self
@@ -299,7 +360,11 @@ impl Forms {
             } else if let Some(draft) = self.drafts.iter_mut().find(|d| d.0 == id) {
                 draft.1 = make(text);
             } else {
-                self.drafts.push_back((id, make(text)));
+                if ui.memory(|m| m.had_focus_last_frame(id)) {
+                    self.drafts.push_front((id, make(text)));
+                } else {
+                    self.drafts.push_back((id, make(text)));
+                }
             }
         }
     }
