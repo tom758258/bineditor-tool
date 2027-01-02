@@ -1990,6 +1990,75 @@ fn option_panel_discarded_draft_is_not_restored_as_saved_editor() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["name"],"Routes");
 }
 
+// Read-only view refresh can schedule its worker in the next rendered
+// frame. Being idle before that frame is not proof that a Table job can
+// start. Keep these waits local to the ordinary (not intentionally busy)
+// read-only verification test.
+fn option_panel_readonly_wait(h: &mut EditUi, stage: &str, ready: impl Fn(&EditUi) -> bool) {
+    let end=std::time::Instant::now()+Duration::from_secs(10);
+    while !ready(h) {
+        h.frame(vec![]);
+        assert!(std::time::Instant::now()<end,
+            "{stage}: source not ready (view={}, busy={}, table_ready={}, source_error={:?}, panel_message={:?}, draft_error={})",
+            h.tab().view.is_some(),h.app.ws.busy(),h.app.ws.table_ready(),
+            h.tab().error.as_ref().map(|e|e.get(Lang::En)),
+            h.app.option_panel.test_message(Lang::En),
+            h.app.option_panel.test_draft_error());
+    }
+}
+fn option_panel_readonly_source_ready(h:&EditUi)->bool {
+    h.tab().view.is_some() && h.app.ws.table_ready() &&
+        h.tab().error.is_none() && !h.tab().has_external_notice()
+}
+fn option_panel_readonly_wait_ready(h:&mut EditUi,stage:&str) {
+    h.frame(vec![]);
+    option_panel_readonly_wait(h,&format!("{stage}: workspace and visible view"),|h|{
+        assert!(h.tab().error.is_none() && !h.tab().has_external_notice(),
+            "{stage}: unhealthy source: {:?}",
+            h.tab().error.as_ref().map(|e|e.get(Lang::En)));
+        option_panel_readonly_source_ready(h)
+    });
+}
+fn option_panel_readonly_load(h:&mut EditUi, path:std::path::PathBuf, stage:&str) {
+    option_panel_readonly_wait_ready(h,stage);
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,path);
+    option_panel_readonly_wait(h,&format!("{stage}: load result"),|h|{
+        let draft=h.app.option_panel.test_draft();
+        assert!(draft || h.app.option_panel.test_loading(),
+            "{stage}: Table load ended without draft: {:?}", h.app.option_panel.test_message(Lang::En));
+        draft
+    });
+}
+fn option_panel_readonly_preview(h:&mut EditUi,stage:&str,mapped:bool) {
+    option_panel_readonly_wait_ready(h,stage);
+    assert!(h.app.option_panel.test_draft(),"{stage}: expected layout draft");
+    h.click("Preview");
+    option_panel_readonly_wait(h,&format!("{stage}: prepared index"),|h|{
+        assert!(h.app.option_panel.test_draft() && !h.app.option_panel.test_draft_error(),
+            "{stage}: Preview was rejected");
+        h.app.option_panel.test_prepared()
+    });
+    if mapped {
+        option_panel_readonly_wait(h,&format!("{stage}: preview bytes"),|h|{
+            assert!(h.tab().error.is_none() && !h.tab().has_external_notice(),
+                "{stage}: mapped preview read failed: {:?}",h.tab().error.as_ref().map(|e|e.get(Lang::En)));
+            h.app.option_panel.test_preview_ready(&h.app.ws)
+        });
+    }
+}
+fn option_panel_readonly_confirm(h:&mut EditUi,stage:&str) {
+    h.app.option_panel.test_file_start("0");
+    option_panel_readonly_preview(h,stage,true);
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft(),"{stage}: Apply did not complete");
+    option_panel_readonly_wait(h,&format!("{stage}: live value"),|h|{
+        assert!(h.tab().error.is_none() && !h.tab().has_external_notice(),
+            "{stage}: source failed after Apply: {:?}",h.tab().error.as_ref().map(|e|e.get(Lang::En)));
+        h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1")
+    });
+}
+
 #[test]
 fn option_panel_final_readonly_verification_retires_previous_values() {
     let mut h=EditUi::new();h.screen=egui::vec2(1600.,1100.);
@@ -1998,10 +2067,8 @@ fn option_panel_final_readonly_verification_retires_previous_values() {
     let table=h.temp.0.join("ro.bopt.json");
     std::fs::write(&table,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
     h.app.inspecting=true;h.app.option_panel.tab=true;
-    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,table.clone());
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
-    option_panel_confirm(&mut h);
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1"));
+    option_panel_readonly_load(&mut h,table.clone(),"initial Table load");
+    option_panel_readonly_confirm(&mut h,"initial mapped Preview and Apply");
     // A normal viewport read diagnostic also revokes the Option epoch.
     // This is a controlled diagnostic; the separate real truncation below
     // exercises final source verification without a read request.
@@ -2011,10 +2078,10 @@ fn option_panel_final_readonly_verification_retires_previous_values() {
     assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
     let key=h.app.ws.retry_key().unwrap();
     h.app.ws.retry_read(key);
-    wait_for_source_data(&mut h, |h| !h.app.ws.busy());
+    option_panel_readonly_wait_ready(&mut h,"viewport Retry");
     assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
-    h.click("Confirm layout again");option_panel_confirm(&mut h);
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1"));
+    h.click("Confirm layout again");
+    option_panel_readonly_confirm(&mut h,"reconfirm after Retry");
     // Healthy cancellation does not invalidate current snapshot.
     h.click("Confirm layout again");h.click("Cancel");
     assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
@@ -2024,9 +2091,8 @@ fn option_panel_final_readonly_verification_retires_previous_values() {
     raw["layouts"]=serde_json::json!([{"space":"stage","first":"0x99","last":"0x99","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]);
     let other=h.temp.0.join("other.bopt.json");
     std::fs::write(&other,serde_json::to_vec(&raw).unwrap()).unwrap();
-    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,other);
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
-    h.click("Preview");wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    option_panel_readonly_load(&mut h,other,"unmapped Table load");
+    option_panel_readonly_preview(&mut h,"unmapped Preview",false);
     std::fs::write(&path,[]).unwrap();
     h.click("Apply for this session");h.frame(vec![]);
     assert!(h.tab().error.is_some() || h.tab().has_external_notice());
