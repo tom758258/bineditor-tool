@@ -3723,7 +3723,7 @@ impl App {
                     })
             })
     }
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(&mut self, ctx: &egui::Context, comparison_escape: &mut bool) {
         let lang = self.ws.lang;
         // consume_key includes auto-repeat. Only a new Escape press may close
         // a modal; drain repeats too so lower controls cannot see them.
@@ -4471,7 +4471,11 @@ impl App {
             } else {
                 self.number = Some(d)
             }
+            return;
         }
+        // All higher-priority dialog owners returned above. Settings handles
+        // its own keys separately; do not forward its Escape.
+        *comparison_escape = escape && self.preferences.draft.is_none();
     }
     fn collect_edit_completion(&mut self) {
         // A report belongs to the operation, not the visibility of its window.
@@ -5480,6 +5484,7 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui))
             .inner;
+        let mut comparison_escape = false;
         if self.modal()
             && !self
                 .comparison_ui
@@ -5487,7 +5492,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| !p.suspended)
         {
-            self.dialogs(&ctx)
+            self.dialogs(&ctx, &mut comparison_escape)
         }
         self.pair_window(&ctx);
         if before_input != position(&self.ws) {
@@ -5534,7 +5539,7 @@ impl App {
             self.read_field_pastes(id, count, &ctx);
         }
         let correct_search = self.ws.poll(&ctx);
-        self.option_panel_frame(&ctx);
+        self.option_panel_frame_with_escape(&ctx, comparison_escape);
         self.poll_picker(&ctx);
         self.collect_recent(&ctx);
         self.sync_replace_tab();

@@ -3175,3 +3175,120 @@ fn option_comparison_picker_rejects_retired_choices_without_replay() {
         eprintln!("picker retired mode={mode}");
     }
 }
+
+#[test]
+fn option_comparison_picker_escape_is_owned_once_in_full_frames() {
+    for mode in ["visible", "delivery", "late", "ime", "upper", "layout"] {
+        let (mut h, path) = comparison_picker_pair(0, false);
+        let bytes = std::fs::read(&path).unwrap();
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        comparison_picker_return(&mut h, send, Some(path.clone()));
+        h.frame(vec![]);
+        comparison_picker_apply(&mut h, 0);
+        comparison_picker_settle(&mut h);
+        let history = h.app.ws.history_summary();
+        let cursor = h.app.ws.comparison().unwrap().view.cursor;
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        if mode == "late" {
+            h.key(Key::Escape, Modifiers::NONE, None);
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame(vec![]);
+        } else if mode == "delivery" {
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.key(Key::Escape, Modifiers::NONE, None);
+        } else if mode == "layout" {
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame(vec![]);
+            wait_for_source_data(&mut h, |h| h.app.option_panel.test_current_draft(&h.app.ws));
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, "Confirm binary layout").is_some());
+            assert!(find_text(&out, "Stop waiting").is_none());
+            h.click("Preview");
+            wait_for_source_data(&mut h, |h| h.app.option_panel.test_preview_ready(&h.app.ws));
+            h.click("First feature");
+            assert!(egui::Popup::is_any_open(&h.ctx));
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+            assert!(h.app.option_panel.test_draft());
+            h.key(Key::Escape, Modifiers::NONE, None);
+        } else {
+            h.app.ws.hold_source_checks = true;
+            h.frame_with_focus(vec![], false);
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame_with_focus(vec![], true);
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, "Stop waiting").is_some());
+            assert!(find_text(&out, "Verifying comparison sources").is_some());
+            assert!(h.app.option_panel.test_waiting());
+            if mode == "ime" {
+                h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "編".into(), active_range_chars: None,
+                })]);
+                h.key(Key::Escape, Modifiers::NONE, None);
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: String::new(), active_range_chars: None,
+                }), comparison_gesture_key(Key::Escape, Modifiers::NONE, true),
+                    comparison_gesture_key(Key::Escape, Modifiers::NONE, false)]);
+                assert!(h.app.option_panel.test_waiting());
+            } else if mode == "upper" {
+                h.app.open_options = Some(OpenOptions::default());
+                h.frame(vec![]);
+                h.frame(vec![comparison_gesture_key(Key::Escape, Modifiers::NONE, true)]);
+                assert!(h.app.open_options.is_none());
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![egui::Event::Key { key: Key::Escape,
+                    physical_key: Some(Key::Escape), pressed: true,
+                    repeat: true, modifiers: Modifiers::NONE }]);
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![comparison_gesture_key(Key::Escape, Modifiers::NONE, false)]);
+            }
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!h.app.option_panel.test_waiting(), "{mode}");
+            h.app.ws.hold_source_checks = false;
+        }
+        comparison_picker_settle(&mut h);
+        for _ in 0..4 {
+            let out = h.frame(vec![]);
+            assert!(!h.app.option_panel.test_loading() && !h.app.option_panel.test_draft(), "{mode}");
+            assert!(find_text(&out, "Confirm binary layout").is_none(), "{mode}");
+        }
+        assert_eq!(h.app.option_panel.test_count(), 1, "{mode}");
+        assert_eq!(h.app.option_panel.test_value(&h.app.ws, "venue").as_deref(), Some("000"));
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, cursor);
+        assert_eq!(h.app.ws.history_summary(), history);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        for name in ["left.bin", "right.bin"] {
+            let mut expected = [0u8; 34];
+            expected[30..].copy_from_slice(&[0xc9, 4, 4, 0xa0]);
+            assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), expected);
+        }
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        comparison_picker_return(&mut h, send, Some(path));
+        h.frame(vec![]);
+        comparison_picker_apply(&mut h, 0);
+        assert_eq!(h.app.option_panel.test_count(), 1);
+        eprintln!("full frame Escape owner: {mode}; prior value/bytes/history intact, next picker passed");
+    }
+}
+
+#[test]
+fn option_comparison_escape_handoff_does_not_change_ordinary_picker() {
+    let mut h = EditUi::new();
+    h.open("ordinary.bin", &[0x10], false);
+    let file = h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file, include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting = true;
+    h.app.option_panel.tab = true;
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    comparison_picker_return(&mut h, send, Some(file));
+    h.key(Key::Escape, Modifiers::NONE, None);
+    wait_for_source_data(&mut h, |h| h.app.option_panel.test_current_draft(&h.app.ws));
+    assert!(!h.app.ws.comparison_active());
+    assert_eq!(h.app.option_panel.test_count(), 0);
+    h.click("Cancel");
+    assert!(!h.app.option_panel.test_draft());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(std::fs::read(h.temp.0.join("ordinary.bin")).unwrap(), [0x10]);
+}

@@ -763,6 +763,27 @@ impl Panel {
             ws.record_failure(error);
         }
     }
+    // Retire only the pending comparison selection, not the old applied
+    // layout or an unrelated read. Keep an in-flight native handle until
+    // it returns, but ignore its result.
+    fn withdraw_comparison_picker(&mut self) -> bool {
+        if matches!(
+            self.waiting_open,
+            Some((OpenIntent::ComparisonPicker(_), _))
+        ) {
+            self.waiting_open = None;
+            true
+        } else if self
+            .picker
+            .as_ref()
+            .is_some_and(|(target, _)| target.comparison.is_some())
+        {
+            self.picker_ignored = true;
+            true
+        } else {
+            false
+        }
+    }
     fn admit_comparison_picker(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
         let Some((OpenIntent::ComparisonPicker(previous), _)) = &self.waiting_open else {
             return;
@@ -1055,6 +1076,7 @@ impl Panel {
         ws: &mut Workspace,
         ctx: &egui::Context,
         editor: Option<&Editor>,
+        comparison_escape: bool,
     ) -> bool {
         let Some(d) = &mut self.draft else {
             if self.opening.is_some() || self.waiting_open.is_some() {
@@ -1095,7 +1117,15 @@ impl Panel {
                     } else {
                         ws.lang.text("取消", "Cancel")
                     };
-                    if ui.button(label).clicked() || edit_dialog::fresh_key(ctx, Key::Escape) {
+                    let escape = if matches!(
+                        self.waiting_open,
+                        Some((OpenIntent::ComparisonPicker(_), _))
+                    ) {
+                        comparison_escape
+                    } else {
+                        edit_dialog::fresh_key(ctx, Key::Escape)
+                    };
+                    if ui.button(label).clicked() || escape {
                         self.waiting_open = None;
                         if let Some((_, j)) = &self.opening {
                             j.cancel();
@@ -1284,7 +1314,11 @@ impl Panel {
                         .clicked();
                 }
                 cancel = ui.button(l.text("取消", "Cancel")).clicked()
-                    || edit_dialog::fresh_key(ctx, Key::Escape);
+                    || if d.target.comparison.is_some() {
+                        comparison_escape
+                    } else {
+                        edit_dialog::fresh_key(ctx, Key::Escape)
+                    };
             });
         });
         if cancel {
@@ -2281,12 +2315,25 @@ impl App {
         ctx.request_repaint();
     }
     pub(in crate::app) fn option_panel_frame(&mut self, ctx: &egui::Context) {
+        let escape = self.fresh_escape(ctx) && !egui::Popup::is_any_open(ctx);
+        self.option_panel_frame_with_escape(ctx, escape);
+    }
+    pub(in crate::app) fn option_panel_frame_with_escape(
+        &mut self,
+        ctx: &egui::Context,
+        comparison_escape: bool,
+    ) {
+        // Cancel before taking a native result or admitting a retained one.
+        // If the picker owned this Escape, it cannot also close a draft.
+        let comparison_escape =
+            comparison_escape && !self.option_panel.withdraw_comparison_picker();
         self.option_panel.poll(&mut self.ws, ctx);
         let had_draft = self.option_panel.draft.is_some();
         let from_editor = self.option_panel.confirm_ui(
             &mut self.ws,
             ctx,
             self.table.as_deref().or(self.parked_table.as_deref()),
+            comparison_escape,
         );
         // A waiting cancellation (including a held button's release or
         // Escape in the delivery frame) takes precedence over admission.
