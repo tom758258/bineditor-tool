@@ -53,7 +53,7 @@ fn address_label(unit: bineditor_tool_core::AddressUnit, byte: u64) -> String {
         format!("0x{:X} +{}", address.address, address.offset)
     }
 }
-fn position_label(unit: bineditor_tool_core::AddressUnit, byte: u64, l: Lang) -> String {
+pub(super) fn position_label(unit: bineditor_tool_core::AddressUnit, byte: u64, l: Lang) -> String {
     let shown = address_label(unit, byte);
     if unit.bytes() == 1 {
         shown
@@ -219,7 +219,7 @@ impl App {
         }
         ctx.request_repaint();
     }
-    fn bookmark_jump(&mut self, byte: u64) -> bool {
+    pub(super) fn bookmark_jump(&mut self, byte: u64) -> bool {
         let Some(t) = self
             .ws
             .active_tab_mut()
