@@ -1920,3 +1920,124 @@ fn option_panel_current_editor_can_save_twice_and_shows_layout_and_choice_detail
     // Save does not replace the previously applied version.
     assert!(h.app.option_panel.test_count()==1);
 }
+
+#[test]
+fn option_panel_saved_definition_reopens_after_close_without_replacing_snapshot() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1600.,1100.);
+    h.open("routes.bin",&[0x10,0],false);
+    let path=table_routes(&mut h);
+    h.click("View in current BIN");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    open_table_tool(&mut h);
+    let frame=h.frame(vec![]);
+    status_click(&mut h,*find_texts(&frame,"Routes").last().unwrap());
+    h.key(Key::A,EditUi::ctrl(),None);
+    h.frame(vec![egui::Event::Text("Revised".into())]);
+    h.key(Key::S,EditUi::ctrl(),None);
+    table_wait(&mut h);
+    h.key(Key::W,EditUi::ctrl(),None);
+    table_wait(&mut h);
+    assert!(h.app.table.is_none());
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Updated Table available").is_some());
+    assert!(status_readable(&frame,"North arc").is_some());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["name"],"Revised");
+    for _ in 0..2 {
+        h.click("Open Table editor");
+        table_wait(&mut h);
+        let frame=h.frame(vec![]);
+        assert!(status_readable(&frame,"Option Table · Revised").is_some());
+        assert!(status_readable(&frame,"View in current BIN").is_some());
+        assert!(status_readable(&frame,"Create or open a definition").is_none());
+        h.key(Key::W,EditUi::ctrl(),None);
+        table_wait(&mut h);
+        assert!(h.app.table.is_none());
+    }
+    assert!(status_readable(&h.frame(vec![]),"Updated Table available").is_some());
+    h.click("Open Table editor");table_wait(&mut h);
+    h.click("View in current BIN");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Updated Table available").is_none());
+    assert!(status_readable(&frame,"Revised").is_some());
+}
+
+#[test]
+fn option_panel_discarded_draft_is_not_restored_as_saved_editor() {
+    let mut h=EditUi::new();h.screen=egui::vec2(1600.,1100.);
+    h.open("routes.bin",&[0x10,0],false);
+    let path=table_routes(&mut h);
+    table_text(&mut h,"Routes","Draft only");
+    h.click("View in current BIN");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"Unsaved snapshot").is_some());
+    open_table_tool(&mut h);
+    h.key(Key::W,EditUi::ctrl(),None);
+    table_wait(&mut h);
+    h.click("Discard and continue");
+    table_wait(&mut h);
+    assert!(h.app.table.is_none() && h.app.parked_table.is_none());
+    assert!(status_readable(&h.frame(vec![]),"Draft only").is_some()); // snapshot remains explicitly applied
+    h.click("Open Table editor");table_wait(&mut h);
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Option Table · Routes").is_some());
+    assert!(status_readable(&frame,"*Draft only").is_none());
+    assert!(status_readable(&frame,"View in current BIN").is_some());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()["name"],"Routes");
+}
+
+#[test]
+fn option_panel_final_readonly_verification_retires_previous_values() {
+    let mut h=EditUi::new();h.screen=egui::vec2(1600.,1100.);
+    let path=h.temp.0.join("readonly.bin");
+    h.open("readonly.bin",&[0x10,0x20],true);
+    let table=h.temp.0.join("ro.bopt.json");
+    std::fs::write(&table,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,table.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1"));
+    // A normal viewport read diagnostic also revokes the Option epoch.
+    // This is a controlled diagnostic; the separate real truncation below
+    // exercises final source verification without a read request.
+    let id=h.app.ws.active.unwrap();
+    h.app.ws.read_failed(id, "controlled read error".into(),false);
+    h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    let key=h.app.ws.retry_key().unwrap();
+    h.app.ws.retry_read(key);
+    wait_for_source_data(&mut h, |h| !h.app.ws.busy());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    h.click("Confirm layout again");option_panel_confirm(&mut h);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1"));
+    // Healthy cancellation does not invalidate current snapshot.
+    h.click("Confirm layout again");h.click("Cancel");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    // New definition has an unmapped feature, so Preview performs no reads.
+    let mut raw:serde_json::Value=serde_json::from_slice(&std::fs::read(&table).unwrap()).unwrap();
+    raw["name"]="Other".into();
+    raw["layouts"]=serde_json::json!([{"space":"stage","first":"0x99","last":"0x99","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]);
+    let other=h.temp.0.join("other.bopt.json");
+    std::fs::write(&other,serde_json::to_vec(&raw).unwrap()).unwrap();
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,other);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.click("Preview");wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    std::fs::write(&path,[]).unwrap();
+    h.click("Apply for this session");h.frame(vec![]);
+    assert!(h.tab().error.is_some() || h.tab().has_external_notice());
+    h.click("Cancel");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    assert!(status_readable(&h.frame(vec![]),"North arc").is_none());
+    if let Some(key)=h.app.ws.retry_key(){h.app.ws.retry_read(key);}
+    for _ in 0..4 {h.frame(vec![]);}
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    // Another document does not adopt or revive the rejected association.
+    h.open("different.bin",&[0],false);
+    h.click("readonly.bin");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+}

@@ -185,6 +185,10 @@ impl History {
         self.generation = Arc::new(());
     }
 
+    pub(super) fn checkpoint_table(&self) -> Option<&Arc<Table>> {
+        self.checkpoint.as_ref()
+    }
+
     pub(super) fn matches_checkpoint(&self) -> bool {
         self.matches_checkpoint
     }

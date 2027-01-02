@@ -279,3 +279,40 @@ fn option_pending_destinations_guard_template_and_recheck_by_owner() {
     assert_eq!(fs::read(&template).unwrap(), sample);
     assert_eq!(fs::read(&alias).unwrap(), sample);
 }
+
+#[test]
+fn reopening_verified_binding_keeps_owner_and_cancelled_authority() {
+    let tmp = Temp::new();
+    let mut ws = Workspace::default();
+    let path = tmp.0.join("applied.bopt.json");
+    fs::write(&path, ROUTES).unwrap();
+    let Done::Opened(_, file) =
+        send(&mut ws, &File::default(), Request::Open(path.clone(), 7)).unwrap()
+    else {
+        panic!()
+    };
+    let expected = file.version().unwrap();
+    let ctx = egui::Context::default();
+    let mut job: Job<()> = ws
+        .table_file(&ctx, &file, None, Request::Reopen(1))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !job.ready_for_test() {
+        assert!(Instant::now() < end);
+        thread::yield_now();
+    }
+    // Completion before adoption, then cancellation. Existing binding must
+    // remain usable rather than moving out of the panel's only slot.
+    job.cancel();
+    assert!(job.poll(&mut ws).unwrap().is_err());
+    assert_eq!(file.version(), Some(expected));
+    let Done::Opened(table, reopened) = send(&mut ws, &file, Request::Reopen(1)).unwrap() else {
+        panic!()
+    };
+    assert_eq!(reopened.owner(), file.owner());
+    assert_eq!(reopened.saved(), Some((path.as_path(), 1)));
+    assert_eq!(table.name, "Routes");
+    fs::write(&path, b"external").unwrap();
+    assert!(send(&mut ws, &reopened, Request::Reopen(1)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), b"external");
+}

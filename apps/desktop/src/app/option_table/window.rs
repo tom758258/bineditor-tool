@@ -385,7 +385,7 @@ impl App {
                 editor.close_after_work = Some(Leave::Exit);
                 editor.filter_restore = false;
             }
-            editor.poll(&mut self.ws, ctx);
+            editor.poll(&mut self.ws, ctx, &mut self.option_panel);
         }
         editor.window(
             &mut self.ws,

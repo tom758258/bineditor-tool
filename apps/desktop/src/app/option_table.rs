@@ -88,6 +88,7 @@ pub(super) struct Editor {
     waiting: Option<Work>,
     job: Option<Job<opt::Result<Change>>>,
     checking_copy: bool,
+    reopening: bool,
     after_edit: Option<Intent>,
     leave: Option<Leave>,
     after_save: Option<Leave>,
@@ -201,6 +202,7 @@ impl Editor {
         }
         self.message = None;
         self.checking_copy = matches!(work, Work::CheckCopy);
+        self.reopening = matches!(&work, Work::File(Request::Reopen(_)));
         let result = match work {
             Work::File(request) => {
                 ws.table_file(ctx, &self.file, self.copy_pending.as_ref(), request)
@@ -430,7 +432,7 @@ impl Editor {
             self.dispatch(ws, ctx, action);
         }
     }
-    fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+    fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context, panel: &mut binary_panel::Panel) {
         ctx.request_repaint_after(Duration::from_millis(60));
         if self.picker.as_ref().is_some_and(|(_, p)| p.is_finished()) {
             let (kind, picker) = self.picker.take().unwrap();
@@ -469,8 +471,14 @@ impl Editor {
         };
         self.job = None;
         ctx.request_repaint();
+        let reopening = std::mem::take(&mut self.reopening);
         match result {
-            Err(e) => self.stop(e),
+            Err(e) => {
+                if reopening && e != crate::workspace::option_table::stopped() {
+                    panel.note_reopen_failed(self.file.owner());
+                }
+                self.stop(e)
+            }
             Ok(Done::Edit(Err(e))) => self.edit_failed(e),
             Ok(Done::Edit(Ok(change))) => {
                 self.filter_validation = false;
@@ -503,7 +511,10 @@ impl Editor {
                     self.submit(ws, ctx, None, Some(intent));
                 }
             }
-            Ok(Done::Opened(table, file)) => self.install(table, file),
+            Ok(Done::Opened(table, file)) => {
+                panel.note_file(&file, Some(&table));
+                self.install(table, file);
+            }
             Ok(Done::Saved(file, result, message)) => {
                 let ok = result.confirmed();
                 // The editor stays locked for the entire save. If publication
@@ -517,6 +528,14 @@ impl Editor {
                     self.history.checkpoint(self.table.clone().unwrap());
                 }
                 self.file = file;
+                panel.note_file(
+                    &self.file,
+                    if ok {
+                        self.history.checkpoint_table()
+                    } else {
+                        None
+                    },
+                );
                 if ok {
                     self.message = Some(message.clone());
                     if let Some(next) = self.close_after_work.take().or(self.after_save.take()) {
@@ -553,6 +572,7 @@ impl Editor {
                     self.inspection = None;
                 } else {
                     self.file = file;
+                    panel.note_file(&self.file, self.history.checkpoint_table());
                 }
                 self.message = Some(msg!(
                     "已唯讀核對第 {revision} 版",

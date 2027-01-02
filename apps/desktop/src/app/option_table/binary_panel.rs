@@ -212,16 +212,25 @@ impl LayoutForm {
         action
     }
 }
+#[derive(Clone)]
 struct Definition {
     table: Arc<Table>,
-    file: Option<File>,
+    file: File,
     version: Option<bineditor_tool_core::safe_output::FileVersion>,
-    editor: Option<(u64, u64)>,
+    saved_differs: bool,
+    unavailable: bool,
     dirty: bool,
     selected: Option<String>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    Loaded,
+    Editor,
+    Remap,
+}
 struct Draft {
     target: Target,
+    entry: Entry,
     definition: Definition,
     form: LayoutForm,
     prepared: Option<Prepared>,
@@ -239,6 +248,7 @@ struct Applied {
     chosen: Option<String>,
     filter: String,
     page: usize,
+    live_checked: Option<(u64, u64, bool)>,
 }
 type ReadResult = Vec<Option<Vec<u8>>>;
 struct Reading {
@@ -271,6 +281,32 @@ pub(in crate::app) struct Panel {
     budget_override: Option<usize>,
 }
 impl Panel {
+    pub(super) fn note_file(&mut self, file: &File, confirmed: Option<&Arc<Table>>) {
+        for b in self
+            .applied
+            .values_mut()
+            .filter(|b| b.definition.file.owner() == file.owner())
+        {
+            b.definition.file = file.clone();
+            if let Some(saved) = confirmed {
+                b.definition.unavailable = false;
+                b.definition.saved_differs = !same_table(saved, &b.definition.table);
+                if !b.definition.saved_differs {
+                    b.definition.dirty = false;
+                }
+            }
+            b.live_checked = None;
+        }
+    }
+    pub(super) fn note_reopen_failed(&mut self, owner: u64) {
+        for b in self
+            .applied
+            .values_mut()
+            .filter(|b| b.definition.file.owner() == owner)
+        {
+            b.definition.unavailable = true;
+        }
+    }
     fn retained(applied: &BTreeMap<u64, Applied>) -> (usize, Vec<&Arc<Table>>) {
         let mut seen = Vec::<&Arc<Table>>::new();
         let cost = applied
@@ -310,11 +346,12 @@ impl Panel {
         }
         self.draft = None;
     }
-    fn begin(&mut self, target: Target, definition: Definition, layouts: &[Layout]) {
+    fn begin(&mut self, target: Target, definition: Definition, layouts: &[Layout], entry: Entry) {
         self.message = None;
         let form = LayoutForm::new(&definition.table, layouts);
         self.draft = Some(Draft {
             target,
+            entry,
             definition,
             form,
             prepared: None,
@@ -329,17 +366,24 @@ impl Panel {
             return false;
         };
         let layouts = table.layouts.clone();
+        let saved_differs = editor.file.pending().is_none()
+            && editor
+                .history
+                .checkpoint_table()
+                .is_some_and(|saved| !same_table(saved, &table));
         self.begin(
             target,
             Definition {
                 table,
                 version: editor.file.version(),
-                file: Some(editor.file.clone()),
-                editor: Some((editor.document, editor.history.revision())),
+                file: editor.file.clone(),
+                saved_differs,
+                unavailable: false,
                 dirty: editor.dirty(),
                 selected: editor.selected.clone(),
             },
             &layouts,
+            Entry::Editor,
         );
         true
     }
@@ -401,6 +445,38 @@ impl Panel {
         }
         self.poll(ws, ctx);
     }
+    fn source_failed(&mut self, ws: &mut Workspace, target: Target, error: Message) {
+        let same = |t: &crate::workspace::Tab| {
+            t.id == target.id
+                && t.identity() == target.identity
+                && t.content_version() == target.version
+                && t.option_layout_epoch == target.epoch
+                && t.bookmark_epoch() == target.health
+                && !t.can_edit()
+        };
+        if ws.tabs.iter().any(same) {
+            // A known failure retires the mapping even if Retry subsequently
+            // clears the error. A late result cannot use the previous epoch.
+            if self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.target.same_layout(target) && c.target.version == target.version)
+            {
+                self.cache = None;
+            }
+            if let Some(r) = &self.reading
+                && r.target.same_layout(target)
+                && r.target.version == target.version
+            {
+                r.job.cancel();
+            }
+            ws.read_failed(target.id, error, true);
+        } else {
+            // Preserve a real diagnostic without invalidating a different
+            // document or a newly opened/revised source.
+            ws.record_failure(error);
+        }
+    }
     fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
         self.prune(ws);
         if self
@@ -452,12 +528,14 @@ impl Panel {
                             Definition {
                                 table,
                                 version: Some(version),
-                                file: Some(file),
-                                editor: None,
+                                file,
+                                saved_differs: false,
+                                unavailable: false,
                                 dirty: false,
                                 selected: None,
                             },
                             &layouts,
+                            Entry::Loaded,
                         );
                     } else {
                         self.message = Some(msg!(
@@ -492,21 +570,15 @@ impl Panel {
             if let Some(result) = r.job.poll(ws) {
                 let r = self.reading.take().unwrap();
                 let same = current == Some(r.target);
-                let target_exists = ws
-                    .tabs
-                    .iter()
-                    .any(|t| t.id == r.target.id && t.identity() == r.target.identity);
                 match result {
                     Err(e) if e != crate::workspace::option_table::stopped() => {
-                        if target_exists {
-                            ws.read_failed(r.target.id, e, true);
-                        } else {
-                            ws.record_failure(e);
-                        }
+                        self.source_failed(ws, r.target, e);
+                        ctx.request_repaint();
                     }
                     Ok(Done::Edit(values)) if same => {
                         if let Err(e) = ws.verify_option_source(r.target.id) {
-                            ws.read_failed(r.target.id, e, true);
+                            self.source_failed(ws, r.target, e);
+                            ctx.request_repaint();
                         } else if self
                             .applied
                             .get(&r.target.id)
@@ -529,6 +601,10 @@ impl Panel {
             }
         }
     }
+}
+
+fn same_table(a: &Arc<Table>, b: &Arc<Table>) -> bool {
+    Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref()
 }
 
 const TOTAL_BUDGET: usize = 256 << 20;
@@ -881,11 +957,14 @@ impl Panel {
         }
         if confirm && current {
             if let Err(e) = ws.verify_option_source(d.target.id) {
-                d.message = Some(e);
+                let target = d.target;
+                d.message = Some(e.clone());
                 d.prepared = None;
+                self.source_failed(ws, target, e);
+                ctx.request_repaint();
                 return false;
             }
-            if d.definition.editor.is_none()
+            if d.entry == Entry::Loaded
                 && d.definition
                     .version
                     .as_ref()
@@ -899,7 +978,7 @@ impl Panel {
                 return false;
             }
             let d = self.draft.take().unwrap();
-            let from_editor = d.definition.editor.is_some();
+            let from_editor = d.entry == Entry::Editor;
             let chosen = d
                 .definition
                 .selected
@@ -914,6 +993,7 @@ impl Panel {
                     chosen,
                     filter: String::new(),
                     page: 0,
+                    live_checked: None,
                 },
             );
             self.message = None;
@@ -929,6 +1009,25 @@ impl Panel {
             ui.label(m.get(l));
         }
         let Some(target) = Target::current(ws) else {
+            if let Some(t) = ws.active_tab()
+                && let Some(b) = self.applied.get(&t.id)
+            {
+                ui.strong(&b.definition.table.name);
+                ui.label(l.text(
+                    "來源不可用，需重新核對排列",
+                    "Source unavailable; confirm layout again",
+                ));
+                if let Some(e) = &t.error {
+                    ui.label(e.get(l));
+                } else if let Some(notice) = t.external_notice(l) {
+                    ui.label(notice);
+                }
+                if ui.button(l.text("卸載", "Unload")).clicked() {
+                    self.applied.remove(&t.id);
+                    self.cache = None;
+                }
+                return;
+            }
             ui.label(l.text(
                 "開啟有效的 BIN 後載入 Table",
                 "Open a valid BIN before loading a Table",
@@ -966,16 +1065,42 @@ impl Panel {
                     ));
                 }
             });
-        let updated = b.definition.editor.is_some_and(|(doc, rev)| {
-            editor.is_some_and(|e| {
-                e.document == doc && (e.history.revision() != rev || e.forms.dirty())
-            })
-        });
+        let live = editor.filter(|e| e.file.owner() == b.definition.file.owner());
+        let updated = if let Some(e) = live {
+            let doc = e.document;
+            let rev = e.history.revision();
+            let differs = if let Some((_, _, differs)) =
+                b.live_checked.filter(|(d, r, _)| *d == doc && *r == rev)
+            {
+                differs
+            } else {
+                let differs = e
+                    .table
+                    .as_ref()
+                    .is_some_and(|t| !same_table(t, &b.definition.table));
+                b.live_checked = Some((doc, rev, differs));
+                differs
+            };
+            differs || e.forms.dirty()
+        } else {
+            b.definition.saved_differs
+        };
         if updated {
             ui.label(l.text("有更新，可重新套用", "Updated Table available; apply again"));
         }
         if b.definition.dirty {
             ui.label(l.text("未儲存版本", "Unsaved snapshot"));
+        }
+        if live.is_none()
+            && (b.definition.unavailable
+                || b.definition.file.saved().is_none()
+                || b.definition.file.pending().is_some()
+                || b.definition.file.version().is_none())
+        {
+            ui.label(l.text(
+                "原稿已不可直接開啟，請重新載入已存 Table",
+                "Original draft unavailable; reopen a saved Table",
+            ));
         }
         let mut unload = false;
         let mut remap = false;
@@ -991,16 +1116,10 @@ impl Panel {
             return;
         }
         if remap {
-            let definition = Definition {
-                table: b.definition.table.clone(),
-                file: b.definition.file.clone(),
-                version: b.definition.version.clone(),
-                editor: b.definition.editor,
-                dirty: b.definition.dirty,
-                selected: b.chosen.clone(),
-            };
+            let mut definition = b.definition.clone();
+            definition.selected = b.chosen.clone();
             let layouts = b.prepared.layouts.clone();
-            self.begin(target, definition, &layouts);
+            self.begin(target, definition, &layouts, Entry::Remap);
             return;
         }
         if !b.target.same_layout(target) {
@@ -1225,10 +1344,17 @@ impl App {
             .map(|b| &b.definition)
             .chain(self.option_panel.draft.iter().map(|d| &d.definition))
         {
-            if let Some(file) = &definition.file
-                && let Some(v) = &definition.version
-            {
+            let file = &definition.file;
+            if let Some(v) = &definition.version {
                 self.ws.option_files.push((file.owner(), v.clone()));
+            }
+            if let Some(v) = file.version() {
+                self.ws.option_files.push((file.owner(), v));
+            }
+            if let Some((path, _)) = file.pending() {
+                self.ws
+                    .option_pending_paths
+                    .push((file.owner(), path.to_owned()));
             }
         }
         for editor in self.table.iter().chain(self.parked_table.iter()) {
@@ -1296,32 +1422,33 @@ impl App {
                 .ws
                 .active
                 .and_then(|id| self.option_panel.applied.get(&id))
-                .and_then(|a| {
-                    if a.definition.editor.is_none() {
-                        Some((a.definition.table.clone(), a.definition.file.clone()?))
-                    } else {
-                        None
-                    }
-                });
+                .map(|a| a.definition.file.clone());
             let had_parked = self.parked_table.is_some();
             self.start_table(ui.ctx());
-            if !had_parked
-                && let Some((table, file)) = loaded
+            if let Some(file) = loaded
                 && let Some(editor) = &mut self.table
             {
-                if file.version().is_some_and(|v| v.check().is_ok()) {
-                    editor.install(table, file);
-                    if let Some(a) = self
-                        .ws
-                        .active
-                        .and_then(|id| self.option_panel.applied.get_mut(&id))
-                    {
-                        a.definition.editor = Some((editor.document, editor.history.revision()));
+                if had_parked {
+                    if editor.file.owner() != file.owner() {
+                        editor.message = Some(msg!(
+                            "先處理已開啟的另一份 Table 草稿",
+                            "Another Table draft is open; finish it first"
+                        ));
                     }
+                } else if file.saved().is_some()
+                    && file.pending().is_none()
+                    && file.version().is_some()
+                {
+                    editor.file = file;
+                    editor.start(
+                        &mut self.ws,
+                        ui.ctx(),
+                        Work::File(Request::Reopen(History::default().revision())),
+                    );
                 } else {
                     editor.message = Some(msg!(
-                        "Table 已變更，請重新載入",
-                        "Table changed; load again"
+                        "原稿已不可直接開啟，請開啟已存 Table",
+                        "Original draft unavailable; open a saved Table"
                     ));
                 }
             }

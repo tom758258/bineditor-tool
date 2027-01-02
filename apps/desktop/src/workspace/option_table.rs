@@ -63,6 +63,7 @@ impl File {
 
 pub(crate) enum Request {
     Open(PathBuf, u64),
+    Reopen(u64),
     Save(Arc<Table>, u64, Option<PathBuf>),
     SaveTemplate(opt::Template, PathBuf),
     Recheck,
@@ -432,6 +433,37 @@ impl Worker<'_> {
                     return Err(opt::Error::WrongKind.into());
                 };
                 Ok(Done::Opened(Arc::from(t), File::new(b)))
+            }
+            Request::Reopen(revision) => {
+                // The panel may hold an old immutable snapshot. Only restore
+                // editing authority after decoding the latest confirmed
+                // saved version of this same binding.
+                if file.pending().is_some() {
+                    return Err(Failure::Pending);
+                }
+                let expected = file.version().ok_or(Failure::Pending)?;
+                let (doc, binding) =
+                    Binding::open(expected.path(), OptionTable, revision, &cancel)?;
+                let (version, _) = binding.saved().unwrap();
+                version.check_destination(&self.reserved)?;
+                if version != &expected {
+                    return Err(Problem::Changed.into());
+                }
+                version.check()?;
+                let Definition::Table(table) = doc else {
+                    return Err(opt::Error::WrongKind.into());
+                };
+                // Keep the previous binding until UI adoption. Cancellation
+                // after decoding must not consume the panel's only authority.
+                if file.version().as_ref() != Some(&expected) || file.pending().is_some() {
+                    return Err(Failure::Mismatch);
+                }
+                let file = File {
+                    owner: file.owner(),
+                    sources: file.sources.clone(),
+                    ..File::new(binding)
+                };
+                Ok(Done::Opened(Arc::from(table), file))
             }
             Request::Inspect(path) => {
                 let session = self.session.lock().unwrap();
