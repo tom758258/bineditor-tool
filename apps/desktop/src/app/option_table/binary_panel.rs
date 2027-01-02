@@ -542,6 +542,7 @@ impl Panel {
             .index
             .feature_sources(id)
             .map(|s| s.byte)
+            .filter(|&byte| ws.active_tab().is_some_and(|t| t.position.contains(byte)))
             .collect()
     }
     fn validate_location(&self, ws: &Workspace, loc: &Location) -> bool {
@@ -739,6 +740,21 @@ impl Panel {
             }
         }
     }
+}
+
+fn choose_preview(
+    chosen: &mut Option<String>,
+    source: &mut Option<u64>,
+    revision: &mut u64,
+    id: Option<&str>,
+) -> bool {
+    if chosen.as_deref() == id {
+        return false;
+    }
+    *chosen = id.map(str::to_owned);
+    *source = None;
+    *revision = revision.wrapping_add(1);
+    true
 }
 
 fn location_ready(e: &Evaluation) -> bool {
@@ -1382,6 +1398,18 @@ impl Panel {
             .skip(b.page * PAGE)
             .take(PAGE)
             .collect::<Vec<_>>();
+        // A hidden feature is not a valid action target. The first row of a
+        // new nonempty page is a preview only; no result clears the preview.
+        if !visible.iter().any(|f| Some(&f.id) == b.chosen.as_ref())
+            && choose_preview(
+                &mut b.chosen,
+                &mut b.source,
+                &mut b.intent_revision,
+                visible.first().map(|f| f.id.as_str()),
+            )
+        {
+            ui.ctx().request_repaint();
+        }
         let tab = ws.active_tab().unwrap();
         let mut requested = Vec::<ReadUnit>::new();
         if !tab.can_edit() {
@@ -1406,7 +1434,7 @@ impl Panel {
             .cache
             .as_ref()
             .filter(|c| c.target == target && Arc::ptr_eq(&c.index, &b.prepared.index));
-        let mut locate = false;
+        let mut locate = None::<String>;
         if count == 0 {
             ui.label(l.text("沒有對應功能", "No matching features"));
         }
@@ -1414,7 +1442,8 @@ impl Panel {
             .id_salt("option-panel-feature-list")
             .max_height((ui.available_height() * 0.55).max(100.))
             .show(ui, |ui| {
-                for (i, f) in visible.iter().copied().enumerate() {
+                let mut rows = Vec::with_capacity(visible.len());
+                for f in visible.iter().copied() {
                     let e = value_for(&b.prepared.index, &f.id, tab, cache);
                     let label = format!("{} · {}", f.name, result_text(l, e.as_ref(), f));
                     let row = ui
@@ -1430,9 +1459,6 @@ impl Panel {
                         .inner;
                     if row.clicked_by(egui::PointerButton::Primary) || row.double_clicked() {
                         row.request_focus();
-                        // egui recognizes the timing/position of a double
-                        // click across widgets. Require the first click to
-                        // have previewed this very feature and revision.
                         let previous = b.last_row_click.as_ref().is_some_and(
                             |(t, selection, id, revision)| {
                                 *t == target
@@ -1441,12 +1467,17 @@ impl Panel {
                                     && *revision == b.intent_revision
                             },
                         );
-                        if b.chosen.as_ref() != Some(&f.id) {
-                            b.chosen = Some(f.id.clone());
-                            b.source = None;
-                            b.intent_revision = b.intent_revision.wrapping_add(1);
+                        if choose_preview(
+                            &mut b.chosen,
+                            &mut b.source,
+                            &mut b.intent_revision,
+                            Some(&f.id),
+                        ) {
+                            ui.ctx().request_repaint();
                         }
-                        locate |= row.double_clicked() && previous;
+                        if row.double_clicked() && previous {
+                            locate = Some(f.id.clone());
+                        }
                         b.last_row_click = Some((
                             target,
                             tab.position.selection_revision(),
@@ -1454,47 +1485,7 @@ impl Panel {
                             b.intent_revision,
                         ));
                     }
-                    if ui.is_enabled() && row.has_focus() {
-                        ui.memory_mut(|m| {
-                            m.set_focus_lock_filter(
-                                row.id,
-                                egui::EventFilter {
-                                    vertical_arrows: true,
-                                    ..Default::default()
-                                },
-                            )
-                        });
-                        if ui.input(|i| {
-                            i.focused && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
-                        }) {
-                            let i = visible
-                                .iter()
-                                .position(|f| Some(&f.id) == b.chosen.as_ref())
-                                .unwrap_or(i);
-                            let step = ui.input_mut(|input| {
-                                if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                                    Some(i.saturating_sub(1))
-                                } else if input
-                                    .consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
-                                {
-                                    Some((i + 1).min(visible.len() - 1))
-                                } else {
-                                    None
-                                }
-                            });
-                            if let Some(n) = step {
-                                b.chosen = Some(visible[n].id.clone());
-                                b.source = None;
-                                b.intent_revision = b.intent_revision.wrapping_add(1);
-                                // Keep the list focus, and move the preview only.
-                            }
-                            if ui.input_mut(|input| {
-                                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            }) {
-                                locate = true;
-                            }
-                        }
-                    }
+                    rows.push(row);
                     for s in &f.segments {
                         ui.small(format!(
                             "{} {} {:?}",
@@ -1504,9 +1495,74 @@ impl Panel {
                         ));
                     }
                 }
+
+                // Resolve keyboard actions once, from the actual focused row.
+                // Tab and Shift+Tab may move the focus without clicking it.
+                // Arrow keys explicitly hand focus to the same new preview.
+                if ui.is_enabled()
+                    && let Some(i) = rows.iter().position(egui::Response::has_focus)
+                    && ui.input(|i| {
+                        i.focused && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                    })
+                {
+                    let (n, moved, enter) = ui.input_mut(|input| {
+                        let step = if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            Some(i.saturating_sub(1))
+                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            Some((i + 1).min(rows.len() - 1))
+                        } else {
+                            None
+                        };
+                        // A packed traversal/click plus Enter must not use an
+                        // old focus or a new widget from partial input.
+                        let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        (
+                            step.unwrap_or(i),
+                            step.is_some(),
+                            enter
+                                && !input.key_pressed(egui::Key::Tab)
+                                && !input.pointer.any_pressed()
+                                && !input.pointer.any_released(),
+                        )
+                    });
+                    if moved {
+                        // Like the ordinary grid, prevent egui's pending
+                        // directional focus traversal from also moving
+                        // from the explicitly focused destination.
+                        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                        rows[n].request_focus();
+                        if n != i {
+                            rows[n].scroll_to_me(None);
+                        }
+                    }
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            rows[n].id,
+                            egui::EventFilter {
+                                vertical_arrows: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    if choose_preview(
+                        &mut b.chosen,
+                        &mut b.source,
+                        &mut b.intent_revision,
+                        Some(&visible[n].id),
+                    ) {
+                        ui.ctx().request_repaint();
+                    }
+                    if enter {
+                        locate = Some(visible[n].id.clone());
+                    }
+                }
             });
         ui.separator();
-        if let Some(f) = features.iter().find(|f| Some(&f.id) == b.chosen.as_ref()) {
+        if let Some(f) = visible
+            .iter()
+            .copied()
+            .find(|f| Some(&f.id) == b.chosen.as_ref())
+        {
             ui.strong(&f.name);
             ui.label(&f.description);
             let e = value_for(&b.prepared.index, &f.id, tab, cache);
@@ -1625,7 +1681,7 @@ impl Panel {
                             if ui
                                 .add_enabled(ready, egui::Button::new(l.text("定位", "Locate")))
                                 .clicked()
-                                || (ready && locate)
+                                || (ready && locate.as_deref() == Some(f.id.as_str()))
                             {
                                 self.requested = Some((location.clone(), false));
                             }
@@ -1779,11 +1835,11 @@ impl App {
         let id = t.id;
         let path = t.path.clone();
         let l = self.ws.lang;
-        let exists = self
+        let existing = self
             .ws
             .bookmarks
             .marks(id, path.as_deref())
-            .is_some_and(|m| m.contains_key(&byte));
+            .and_then(|m| m.get(&byte));
         let mut close = escape;
         let mut accept = false;
         egui::Modal::new(egui::Id::unique(("option-bookmark", &location))).show(ctx, |ui| {
@@ -1795,19 +1851,25 @@ impl App {
             }
             ui.label(format!("Byte 0x{byte:X} [{}]", bit_label(location.mask)));
             ui.label(l.text("名稱", "Name"));
-            ui.text_edit_singleline(&mut name);
-            if exists {
+            if let Some(original) = existing {
+                ui.label(if original.is_empty() {
+                    l.text("未命名書籤", "Unnamed bookmark")
+                } else {
+                    original.as_str()
+                });
                 ui.label(l.text(
                     "此位置已有書籤，保留原項",
                     "A bookmark already exists; the original is preserved",
                 ));
+            } else {
+                ui.text_edit_singleline(&mut name);
             }
             if ui.button(l.text("取消", "Cancel")).clicked() {
                 close = true;
             }
             if ui
                 .add_enabled(
-                    !exists && crate::layout::bookmarks::clean_name(&name).is_some(),
+                    existing.is_none() && crate::layout::bookmarks::clean_name(&name).is_some(),
                     egui::Button::new(l.text("確認新增", "Confirm add")),
                 )
                 .clicked()

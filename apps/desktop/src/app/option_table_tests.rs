@@ -2174,6 +2174,7 @@ fn option_navigation_preview_add_locate_and_fixed_bookmark() {
     // Existing named or unnamed bookmark must never be toggled or replaced.
     h.app.ws.bookmarks.set(id,src.as_deref(),31,Some(String::new()));
     h.click("Add Byte bookmark");
+    assert!(status_readable(&h.frame(vec![]),"Unnamed bookmark").is_some());
     h.click("Cancel");
     assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&31).map(String::as_str),Some(""));
     for unit in [AddressUnit::Byte,AddressUnit::TwoBytes,AddressUnit::FourBytes] {
@@ -2305,6 +2306,7 @@ fn option_navigation_held_actions_and_readonly_bookmark_revalidation() {
     let src=h.tab().path.clone();
     assert!(h.app.option_panel.modal());
     h.app.ws.bookmarks.set(id,src.as_deref(),1,Some("existing".into()));
+    assert!(status_readable(&h.frame(vec![]),"existing").is_some());
     h.click("Confirm add");
     assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&1).map(String::as_str),Some("existing"));
     h.click("Cancel");
@@ -2373,4 +2375,108 @@ fn option_navigation_complete_sources_choose_the_physical_byte() {
     assert_eq!(h.tab().cell(0),Cell::Data(0x6c));
     assert_eq!(h.tab().cell(1),Cell::Data(0xa9));
     assert_eq!(h.app.ws.history_summary().steps,0);
+}
+
+fn navigation_focus_contains(h: &mut EditUi, label: &str) -> bool {
+    let out = h.frame(vec![]);
+    let focus = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id));
+    focus.zip(find_text(&out,label)).is_some_and(|(r,p)| r.rect.contains(p))
+}
+
+#[test]
+fn option_navigation_distinct_keyboard_rows_and_filters() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let id=h.open("distinct.bin",&[0,0x20,0x80,0x99],false);
+    let path=navigation_table(&mut h,serde_json::json!([
+        navigation_feature("alpha","ALPHA","0x1",&[5],"1","One"),
+        navigation_feature("beta","BETA","0x2",&[7],"1","Two")
+    ]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x3","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    h.app.ws.active_tab_mut().unwrap().position.choose_range(ByteRange::from_len(0,3).unwrap(),10);
+    h.frame(vec![]);
+    h.click("Clear byte filter");
+    let selection=h.tab().position.selection;
+    h.click("ALPHA · 1 → One");
+    h.key(Key::Tab,Modifiers::NONE,None);
+    assert!(navigation_focus_contains(&mut h,"BETA · 1 → Two"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("beta"));
+    assert_eq!(h.tab().position.selection,selection);
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,2);
+    h.click("BETA · 1 → Two");
+    h.key(Key::Tab,Modifiers::SHIFT,None);
+    assert!(navigation_focus_contains(&mut h,"ALPHA · 1 → One"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("alpha"));
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    h.click("ALPHA · 1 → One");
+    let packed_before=h.tab().position.selection;
+    h.frame(vec![
+        comparison_gesture_key(Key::Tab,Modifiers::NONE,true),
+        comparison_gesture_key(Key::Enter,Modifiers::NONE,true),
+        comparison_gesture_key(Key::Tab,Modifiers::NONE,false),
+        comparison_gesture_key(Key::Enter,Modifiers::NONE,false),
+    ]);
+    assert_eq!(h.tab().position.selection,packed_before);
+    h.click("Filter features");
+    h.frame(vec![egui::Event::Text("GAMMA".into())]);
+    let out=h.frame(vec![]);
+    assert!(status_readable(&out,"No matching features").is_some());
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),None);
+    assert!(h.app.option_panel.highlighted_bytes(&h.app.ws).is_empty());
+    assert!(find_text(&out,"Locate").is_none());
+    assert!(find_text(&out,"Add Byte bookmark").is_none());
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    assert!(h.app.ws.bookmarks.marks(id,h.tab().path.as_deref()).is_none_or(|m| m.is_empty()));
+    h.key(Key::A,EditUi::ctrl(),None);
+    h.frame(vec![egui::Event::Text("BETA".into())]);
+    h.key(Key::Tab,Modifiers::NONE,None);
+    assert!(navigation_focus_contains(&mut h,"BETA · 1 → Two"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("beta"));
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,2);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+    assert_eq!(std::fs::read(h.tab().path.as_ref().unwrap()).unwrap(),[0,0x20,0x80,0x99]);
+}
+
+#[test]
+fn option_navigation_paging_updates_preview_without_relocating() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("paged.bin",&[1;25],false);
+    let features=(0..25).map(|i|navigation_feature(&format!("f{i}"),&format!("Feature{i}"),&format!("0x{i:X}"),&[0],"1","On")).collect::<Vec<_>>();
+    let path=navigation_table(&mut h,serde_json::json!(features),serde_json::json!([{"space":"stage","first":"0x0","last":"0x18","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    let selection=h.tab().position.selection;
+    h.click("▶");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("f24"));
+    assert_eq!(h.tab().position.selection,selection);
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,24);
+    h.click("◀");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("f0"));
+    assert_eq!(h.tab().position.selection.unwrap().cursor,24);
+}
+
+#[test]
+fn option_navigation_missing_source_has_no_grid_highlight() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("partial.bin",&[8],false);
+    let mut banner=navigation_feature("banner","BANNER","0x0",&[3,2],"110","Combined");
+    banner["width"]=3.into();
+    banner["segments"].as_array_mut().unwrap().push(serde_json::json!({"space":"stage","address":"0x1","source_bits":[5],"target_bits":[2]}));
+    let path=navigation_table(&mut h,serde_json::json!([banner]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x1","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"banner").as_deref(),Some("?10"));
+    assert_eq!(h.app.option_panel.highlighted_bytes(&h.app.ws).into_iter().collect::<std::collections::BTreeSet<_>>(),[0].into_iter().collect());
+    let selection=h.tab().position.selection;
+    h.click("Locate");
+    h.click("Add Byte bookmark");
+    assert!(!h.app.option_panel.bookmark_open());
+    assert_eq!(h.tab().position.selection,selection);
 }
