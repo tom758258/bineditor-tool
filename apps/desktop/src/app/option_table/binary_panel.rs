@@ -5,9 +5,9 @@ use bineditor_tool_option_table::{
     Endian, Layout,
     binary::{Evaluation, Index, ReadUnit},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub(in crate::app) struct Target {
     id: DocumentId,
     identity: u64,
@@ -249,8 +249,29 @@ struct Applied {
     filter: String,
     page: usize,
     live_checked: Option<(u64, u64, bool)>,
+    generation: u64,
+    reverse: Option<(u64, Option<u8>)>,
+    source: Option<u64>,
+    observed: u64,
+    intent_revision: u64,
+    last_row_click: Option<(Target, u64, String, u64)>,
 }
 type ReadResult = Vec<Option<Vec<u8>>>;
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(in crate::app) struct ByteIntent {
+    target: Target,
+    generation: u64,
+    selection: u64,
+    source_epoch: u64,
+    byte: u64,
+}
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Location {
+    origin: ByteIntent,
+    revision: u64,
+    feature: String,
+    mask: u8,
+}
 struct Reading {
     target: Target,
     index: Arc<Index>,
@@ -267,6 +288,10 @@ pub(in crate::app) struct Panel {
     pub shown: bool,
     pub tab: bool,
     applied: BTreeMap<DocumentId, Applied>,
+    generation: u64,
+    context: Option<ByteIntent>,
+    requested: Option<(Location, bool)>,
+    bookmark: Option<(Location, String)>,
     draft: Option<Draft>,
     picker: Option<(Target, JoinHandle<Option<PathBuf>>)>,
     opening: Option<(Target, Job<()>)>,
@@ -325,14 +350,20 @@ impl Panel {
     pub(super) fn native_picker_active(&self) -> bool {
         self.picker.is_some()
     }
+    pub(in crate::app) fn bookmark_open(&self) -> bool {
+        self.bookmark.is_some()
+    }
     pub fn modal(&self) -> bool {
-        self.draft.is_some()
+        self.bookmark.is_some()
+            || self.draft.is_some()
             || self.picker.is_some()
             || self.opening.is_some()
             || self.preparing.is_some()
             || self.waiting_open.is_some()
     }
     pub fn cancel(&mut self) {
+        self.bookmark = None;
+        self.requested = None;
         self.waiting_open = None;
         self.waiting_preview = false;
         if let Some(reading) = &self.reading {
@@ -431,6 +462,114 @@ impl Panel {
                 Err(e) => self.message = Some(e),
             }
         }
+    }
+    fn byte_intent(&self, ws: &Workspace, byte: u64) -> Option<ByteIntent> {
+        let target = Target::current(ws)?;
+        let b = self.applied.get(&target.id)?;
+        let tab = ws.active_tab()?;
+        (b.target.same_layout(target) && tab.position.contains(byte)).then(|| ByteIntent {
+            target,
+            byte,
+            generation: b.generation,
+            selection: tab.position.selection_revision(),
+            source_epoch: tab.bookmark_epoch(),
+        })
+    }
+    pub(in crate::app) fn capture_context(&mut self, ws: &Workspace, byte: Option<u64>) {
+        self.context = byte.and_then(|b| self.byte_intent(ws, b));
+    }
+    pub(in crate::app) fn context(&self, ws: &Workspace) -> Option<ByteIntent> {
+        self.context
+            .filter(|intent| self.byte_intent(ws, intent.byte) == Some(*intent))
+    }
+    pub(in crate::app) fn reverse_byte(&mut self, ws: &Workspace, intent: ByteIntent) -> bool {
+        if self.byte_intent(ws, intent.byte) != Some(intent) {
+            return false;
+        }
+        let b = self.applied.get_mut(&intent.target.id).unwrap();
+        b.reverse = Some((intent.byte, None));
+        b.filter.clear();
+        b.page = 0;
+        b.chosen = b
+            .prepared
+            .index
+            .reverse(intent.byte, None)
+            .find(|(id, _)| Some(*id) == b.chosen.as_deref())
+            .or_else(|| b.prepared.index.reverse(intent.byte, None).next())
+            .map(|(id, _)| id.to_owned());
+        b.source = Some(intent.byte);
+        b.observed = intent.selection;
+        b.intent_revision = b.intent_revision.wrapping_add(1);
+        true
+    }
+    pub(in crate::app) fn observe_cursor(&mut self, ws: &Workspace, clicked: Option<u64>) {
+        let Some(t) = ws.active_tab() else {
+            return;
+        };
+        let Some(b) = self.applied.get_mut(&t.id) else {
+            return;
+        };
+        let revision = t.position.selection_revision();
+        if b.observed == revision && clicked.is_none() {
+            return;
+        }
+        b.observed = revision;
+        if self.shown
+            && !t.outside_input_blocked
+            && let Some(selection) = t.position.selection
+            && let Some(intent) = self.byte_intent(ws, clicked.unwrap_or(selection.cursor))
+        {
+            self.reverse_byte(ws, intent);
+        }
+    }
+    pub(in crate::app) fn highlighted_bytes(&self, ws: &Workspace) -> Vec<u64> {
+        if !self.shown {
+            return Vec::new();
+        }
+        let Some(target) = Target::current(ws) else {
+            return Vec::new();
+        };
+        let Some(b) = self.applied.get(&target.id) else {
+            return Vec::new();
+        };
+        if !b.target.same_layout(target) {
+            return Vec::new();
+        }
+        let Some(id) = &b.chosen else {
+            return Vec::new();
+        };
+        b.prepared
+            .index
+            .feature_sources(id)
+            .map(|s| s.byte)
+            .filter(|&byte| ws.active_tab().is_some_and(|t| t.position.contains(byte)))
+            .collect()
+    }
+    fn validate_location(&self, ws: &Workspace, loc: &Location) -> bool {
+        if self.byte_intent(ws, loc.origin.byte) != Some(loc.origin)
+            || self
+                .read_cancelled
+                .as_ref()
+                .is_some_and(|(t, _)| *t == loc.origin.target)
+        {
+            return false;
+        }
+        let b = &self.applied[&loc.origin.target.id];
+        if b.intent_revision != loc.revision || b.chosen.as_ref() != Some(&loc.feature) {
+            return false;
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|c| c.target == loc.origin.target && Arc::ptr_eq(&c.index, &b.prepared.index));
+        let evaluation = ws
+            .active_tab()
+            .and_then(|t| value_for(&b.prepared.index, &loc.feature, t, cache));
+        evaluation.as_ref().is_some_and(location_ready)
+            && b.prepared
+                .index
+                .reverse(loc.origin.byte, None)
+                .any(|(id, mask)| id == loc.feature && mask == loc.mask)
     }
     fn prune(&mut self, ws: &Workspace) {
         self.applied.retain(|id, b| {
@@ -601,6 +740,33 @@ impl Panel {
             }
         }
     }
+}
+
+fn choose_preview(
+    chosen: &mut Option<String>,
+    source: &mut Option<u64>,
+    revision: &mut u64,
+    id: Option<&str>,
+) -> bool {
+    if chosen.as_deref() == id {
+        return false;
+    }
+    *chosen = id.map(str::to_owned);
+    *source = None;
+    *revision = revision.wrapping_add(1);
+    true
+}
+
+fn location_ready(e: &Evaluation) -> bool {
+    e.location_ready() && e.value.as_ref().is_some_and(|v| !v.bits.contains('?'))
+}
+fn bit_label(mask: u8) -> String {
+    (0..8)
+        .rev()
+        .filter(|n| mask & (1 << n) != 0)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn same_table(a: &Arc<Table>, b: &Arc<Table>) -> bool {
@@ -984,6 +1150,7 @@ impl Panel {
                 .selected
                 .clone()
                 .or_else(|| d.definition.table.features.first().map(|f| f.id.clone()));
+            self.generation = self.generation.wrapping_add(1);
             self.applied.insert(
                 d.target.id,
                 Applied {
@@ -994,6 +1161,12 @@ impl Panel {
                     filter: String::new(),
                     page: 0,
                     live_checked: None,
+                    generation: self.generation,
+                    reverse: None,
+                    source: None,
+                    observed: ws.active_tab().unwrap().position.selection_revision(),
+                    intent_revision: 0,
+                    last_row_click: None,
                 },
             );
             self.message = None;
@@ -1003,7 +1176,13 @@ impl Panel {
         }
         false
     }
-    fn rows(&mut self, ui: &mut egui::Ui, ws: &mut Workspace, editor: Option<&Editor>) {
+    fn rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        ws: &mut Workspace,
+        editor: Option<&Editor>,
+        actions_allowed: bool,
+    ) {
         let l = ws.lang;
         if let Some(m) = &self.message {
             ui.label(m.get(l));
@@ -1136,13 +1315,69 @@ impl Panel {
         );
         if b.filter != prev_filter {
             b.page = 0;
+            b.intent_revision = b.intent_revision.wrapping_add(1);
+        }
+        if let Some((byte, bit)) = &mut b.reverse {
+            let previous_bit = *bit;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Byte 0x{byte:X}"));
+                if ui
+                    .selectable_label(bit.is_none(), l.text("全部 Bit", "All bits"))
+                    .clicked()
+                {
+                    *bit = None;
+                }
+                for n in 0..8 {
+                    if ui
+                        .selectable_label(*bit == Some(n), format!("Bit {n}"))
+                        .clicked()
+                    {
+                        *bit = Some(n);
+                    }
+                }
+            });
+            if *bit != previous_bit {
+                b.page = 0;
+                b.intent_revision = b.intent_revision.wrapping_add(1);
+            }
+            if ui
+                .button(l.text("清除 Byte 篩選", "Clear byte filter"))
+                .clicked()
+            {
+                b.reverse = None;
+                b.page = 0;
+                b.intent_revision = b.intent_revision.wrapping_add(1);
+            } else if !b
+                .prepared
+                .index
+                .reverse(*byte, *bit)
+                .any(|(id, _)| Some(id) == b.chosen.as_deref())
+            {
+                b.chosen = b
+                    .prepared
+                    .index
+                    .reverse(*byte, *bit)
+                    .next()
+                    .map(|(id, _)| id.to_owned());
+                b.source = Some(*byte);
+                b.intent_revision = b.intent_revision.wrapping_add(1);
+            }
         }
         let filter = b.filter.trim().to_lowercase();
         let features = &b.definition.table.features;
-        let count = features
-            .iter()
-            .filter(|f| f.name.to_lowercase().contains(&filter))
-            .count();
+        // Read the sparse reverse index once per query, not once per feature.
+        let hits = b.reverse.map(|(byte, bit)| {
+            b.prepared
+                .index
+                .reverse(byte, bit)
+                .map(|(id, _)| id)
+                .collect::<BTreeSet<_>>()
+        });
+        let matches = |f: &&opt::Feature| {
+            f.name.to_lowercase().contains(&filter)
+                && hits.as_ref().is_none_or(|ids| ids.contains(f.id.as_str()))
+        };
+        let count = features.iter().filter(matches).count();
         let pages = count.div_ceil(PAGE).max(1);
         b.page = b.page.min(pages - 1);
         ui.horizontal_wrapped(|ui| {
@@ -1159,10 +1394,22 @@ impl Panel {
         });
         let visible = features
             .iter()
-            .filter(|f| f.name.to_lowercase().contains(&filter))
+            .filter(matches)
             .skip(b.page * PAGE)
             .take(PAGE)
             .collect::<Vec<_>>();
+        // A hidden feature is not a valid action target. The first row of a
+        // new nonempty page is a preview only; no result clears the preview.
+        if !visible.iter().any(|f| Some(&f.id) == b.chosen.as_ref())
+            && choose_preview(
+                &mut b.chosen,
+                &mut b.source,
+                &mut b.intent_revision,
+                visible.first().map(|f| f.id.as_str()),
+            )
+        {
+            ui.ctx().request_repaint();
+        }
         let tab = ws.active_tab().unwrap();
         let mut requested = Vec::<ReadUnit>::new();
         if !tab.can_edit() {
@@ -1187,19 +1434,58 @@ impl Panel {
             .cache
             .as_ref()
             .filter(|c| c.target == target && Arc::ptr_eq(&c.index, &b.prepared.index));
+        let mut locate = None::<String>;
+        if count == 0 {
+            ui.label(l.text("沒有對應功能", "No matching features"));
+        }
         egui::ScrollArea::vertical()
             .id_salt("option-panel-feature-list")
             .max_height((ui.available_height() * 0.55).max(100.))
             .show(ui, |ui| {
-                for f in visible {
+                let mut rows = Vec::with_capacity(visible.len());
+                for f in visible.iter().copied() {
                     let e = value_for(&b.prepared.index, &f.id, tab, cache);
                     let label = format!("{} · {}", f.name, result_text(l, e.as_ref(), f));
-                    if ui
-                        .selectable_label(b.chosen.as_ref() == Some(&f.id), label)
-                        .clicked()
-                    {
-                        b.chosen = Some(f.id.clone());
+                    let row = ui
+                        .push_id(
+                            (
+                                target,
+                                b.generation,
+                                tab.position.selection_revision(),
+                                &f.id,
+                            ),
+                            |ui| ui.selectable_label(b.chosen.as_ref() == Some(&f.id), label),
+                        )
+                        .inner;
+                    if row.clicked_by(egui::PointerButton::Primary) || row.double_clicked() {
+                        row.request_focus();
+                        let previous = b.last_row_click.as_ref().is_some_and(
+                            |(t, selection, id, revision)| {
+                                *t == target
+                                    && *selection == tab.position.selection_revision()
+                                    && *id == f.id
+                                    && *revision == b.intent_revision
+                            },
+                        );
+                        if choose_preview(
+                            &mut b.chosen,
+                            &mut b.source,
+                            &mut b.intent_revision,
+                            Some(&f.id),
+                        ) {
+                            ui.ctx().request_repaint();
+                        }
+                        if row.double_clicked() && previous {
+                            locate = Some(f.id.clone());
+                        }
+                        b.last_row_click = Some((
+                            target,
+                            tab.position.selection_revision(),
+                            f.id.clone(),
+                            b.intent_revision,
+                        ));
                     }
+                    rows.push(row);
                     for s in &f.segments {
                         ui.small(format!(
                             "{} {} {:?}",
@@ -1209,9 +1495,74 @@ impl Panel {
                         ));
                     }
                 }
+
+                // Resolve keyboard actions once, from the actual focused row.
+                // Tab and Shift+Tab may move the focus without clicking it.
+                // Arrow keys explicitly hand focus to the same new preview.
+                if ui.is_enabled()
+                    && let Some(i) = rows.iter().position(egui::Response::has_focus)
+                    && ui.input(|i| {
+                        i.focused && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_)))
+                    })
+                {
+                    let (n, moved, enter) = ui.input_mut(|input| {
+                        let step = if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            Some(i.saturating_sub(1))
+                        } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            Some((i + 1).min(rows.len() - 1))
+                        } else {
+                            None
+                        };
+                        // A packed traversal/click plus Enter must not use an
+                        // old focus or a new widget from partial input.
+                        let enter = input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        (
+                            step.unwrap_or(i),
+                            step.is_some(),
+                            enter
+                                && !input.key_pressed(egui::Key::Tab)
+                                && !input.pointer.any_pressed()
+                                && !input.pointer.any_released(),
+                        )
+                    });
+                    if moved {
+                        // Like the ordinary grid, prevent egui's pending
+                        // directional focus traversal from also moving
+                        // from the explicitly focused destination.
+                        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                        rows[n].request_focus();
+                        if n != i {
+                            rows[n].scroll_to_me(None);
+                        }
+                    }
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(
+                            rows[n].id,
+                            egui::EventFilter {
+                                vertical_arrows: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    if choose_preview(
+                        &mut b.chosen,
+                        &mut b.source,
+                        &mut b.intent_revision,
+                        Some(&visible[n].id),
+                    ) {
+                        ui.ctx().request_repaint();
+                    }
+                    if enter {
+                        locate = Some(visible[n].id.clone());
+                    }
+                }
             });
         ui.separator();
-        if let Some(f) = features.iter().find(|f| Some(&f.id) == b.chosen.as_ref()) {
+        if let Some(f) = visible
+            .iter()
+            .copied()
+            .find(|f| Some(&f.id) == b.chosen.as_ref())
+        {
             ui.strong(&f.name);
             ui.label(&f.description);
             let e = value_for(&b.prepared.index, &f.id, tab, cache);
@@ -1260,6 +1611,93 @@ impl Panel {
                 }
                 if b.prepared.index.feature_sources(&f.id).nth(128).is_some() {
                     ui.label(l.text("僅顯示前 128 個來源位元", "Showing first 128 source bits"));
+                }
+                let mut sources = BTreeMap::<u64, u8>::new();
+                for s in b.prepared.index.feature_sources(&f.id) {
+                    *sources.entry(s.byte).or_default() |= 1 << s.bit;
+                }
+                let selected = b
+                    .source
+                    .filter(|byte| sources.contains_key(byte))
+                    .or_else(|| sources.keys().next().copied());
+                ui.label(l.text("實體來源（青色標線）", "Physical sources (teal lines)"));
+                for (&byte, &mask) in &sources {
+                    let bits = bit_label(mask);
+                    if ui
+                        .push_id(
+                            (
+                                target,
+                                b.generation,
+                                tab.position.selection_revision(),
+                                &f.id,
+                                byte,
+                            ),
+                            |ui| {
+                                ui.selectable_label(
+                                    selected == Some(byte),
+                                    if tab.position.unit.bytes() == 1 {
+                                        format!("Byte 0x{byte:X} [{bits}]")
+                                    } else {
+                                        format!(
+                                            "{} [{bits}]",
+                                            crate::app::bookmarks::position_label(
+                                                tab.position.unit,
+                                                byte,
+                                                l
+                                            )
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                        .inner
+                        .clicked()
+                    {
+                        b.source = Some(byte);
+                        b.intent_revision = b.intent_revision.wrapping_add(1);
+                    }
+                }
+                let selected = b
+                    .source
+                    .filter(|byte| sources.contains_key(byte))
+                    .or_else(|| sources.keys().next().copied());
+                if let Some(byte) = selected {
+                    let origin = ByteIntent {
+                        target,
+                        generation: b.generation,
+                        selection: tab.position.selection_revision(),
+                        source_epoch: tab.bookmark_epoch(),
+                        byte,
+                    };
+                    let location = Location {
+                        origin,
+                        revision: b.intent_revision,
+                        feature: f.id.clone(),
+                        mask: sources[&byte],
+                    };
+                    let ready = ui.is_enabled() && actions_allowed && location_ready(&e);
+                    ui.push_id(&location, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(ready, egui::Button::new(l.text("定位", "Locate")))
+                                .clicked()
+                                || (ready && locate.as_deref() == Some(f.id.as_str()))
+                            {
+                                self.requested = Some((location.clone(), false));
+                            }
+                            if ui
+                                .add_enabled(
+                                    ready,
+                                    egui::Button::new(
+                                        l.text("新增 Byte 書籤", "Add Byte bookmark"),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                self.requested = Some((location.clone(), true));
+                            }
+                        });
+                    });
                 }
                 for s in b.prepared.index.feature_sources(&f.id).take(128) {
                     let v = if tab.can_edit() {
@@ -1375,6 +1813,138 @@ impl App {
             }
         }
     }
+    pub(in crate::app) fn option_navigation_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        escape: bool,
+    ) -> bool {
+        let Some((location, mut name)) = self.option_panel.bookmark.take() else {
+            return false;
+        };
+        let valid = self.option_panel.validate_location(&self.ws, &location)
+            && self.bookmark_target().is_some();
+        if !valid {
+            self.ws.record_failure(msg!(
+                "Option 書籤目標已變更",
+                "Option bookmark target changed"
+            ));
+            return true;
+        }
+        let t = self.ws.active_tab().unwrap();
+        let byte = location.origin.byte;
+        let id = t.id;
+        let path = t.path.clone();
+        let l = self.ws.lang;
+        let existing = self
+            .ws
+            .bookmarks
+            .marks(id, path.as_deref())
+            .and_then(|m| m.get(&byte));
+        let mut close = escape;
+        let mut accept = false;
+        egui::Modal::new(egui::Id::unique(("option-bookmark", &location))).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(120., 430.));
+            ui.heading(l.text("新增 Byte 書籤", "Add Byte bookmark"));
+            ui.label(t.name().get(l));
+            if let Some(path) = &path {
+                crate::app::details::location(ui, l, path);
+            }
+            ui.label(format!("Byte 0x{byte:X} [{}]", bit_label(location.mask)));
+            ui.label(l.text("名稱", "Name"));
+            if let Some(original) = existing {
+                ui.label(if original.is_empty() {
+                    l.text("未命名書籤", "Unnamed bookmark")
+                } else {
+                    original.as_str()
+                });
+                ui.label(l.text(
+                    "此位置已有書籤，保留原項",
+                    "A bookmark already exists; the original is preserved",
+                ));
+            } else {
+                ui.text_edit_singleline(&mut name);
+            }
+            if ui.button(l.text("取消", "Cancel")).clicked() {
+                close = true;
+            }
+            if ui
+                .add_enabled(
+                    existing.is_none() && crate::layout::bookmarks::clean_name(&name).is_some(),
+                    egui::Button::new(l.text("確認新增", "Confirm add")),
+                )
+                .clicked()
+            {
+                accept = true;
+            }
+        });
+        if accept && !close && !self.ime && self.option_panel.validate_location(&self.ws, &location)
+        {
+            if let Err(error) = self.ws.verify_option_source(id) {
+                self.option_panel
+                    .source_failed(&mut self.ws, location.origin.target, error);
+                return true;
+            }
+            if !self
+                .ws
+                .bookmarks
+                .marks(id, path.as_deref())
+                .is_some_and(|m| m.contains_key(&byte))
+                && let Some(name) = crate::layout::bookmarks::clean_name(&name)
+            {
+                self.ws.bookmarks.set(id, path.as_deref(), byte, Some(name));
+                self.ws.bookmarks.tick(ctx);
+            }
+            close = true;
+        }
+        if !close {
+            self.option_panel.bookmark = Some((location, name));
+        }
+        true
+    }
+    fn option_actions_allowed(&self, ctx: &egui::Context) -> bool {
+        !self.modal()
+            && !self.ime
+            && self.grid.draft.is_none()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx
+                .input(|i| i.focused && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
+            && self.bookmark_target().is_some()
+    }
+    fn execute_option_navigation(&mut self, ctx: &egui::Context) {
+        let Some((location, bookmark)) = self.option_panel.requested.take() else {
+            return;
+        };
+        if !self.option_actions_allowed(ctx)
+            || !self.option_panel.validate_location(&self.ws, &location)
+        {
+            return;
+        }
+        if let Err(error) = self.ws.verify_option_source(location.origin.target.id) {
+            self.option_panel
+                .source_failed(&mut self.ws, location.origin.target, error);
+            return;
+        }
+        if bookmark {
+            let b = &self.option_panel.applied[&location.origin.target.id];
+            let name = b
+                .definition
+                .table
+                .features
+                .iter()
+                .find(|f| f.id == location.feature)
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            self.option_panel.bookmark = Some((location, name));
+        } else if self.bookmark_jump(location.origin.byte) {
+            let t = self.ws.active_tab().unwrap();
+            self.option_panel
+                .applied
+                .get_mut(&location.origin.target.id)
+                .unwrap()
+                .observed = t.position.selection_revision();
+        }
+        ctx.request_repaint();
+    }
     pub(in crate::app) fn option_panel_frame(&mut self, ctx: &egui::Context) {
         self.option_panel.poll(&mut self.ws, ctx);
         let had_draft = self.option_panel.draft.is_some();
@@ -1408,15 +1978,21 @@ impl App {
             ui.is_enabled(),
         );
         let mut open_editor = false;
+        let actions_allowed = self.option_actions_allowed(ui.ctx());
         egui::ScrollArea::vertical()
             .id_salt("option-panel")
             .show(ui, |ui| {
-                self.option_panel
-                    .rows(ui, &mut self.ws, self.parked_table.as_deref());
+                self.option_panel.rows(
+                    ui,
+                    &mut self.ws,
+                    self.parked_table.as_deref(),
+                    actions_allowed,
+                );
                 open_editor = ui
                     .button(self.ws.lang.text("回到製作視窗", "Open Table editor"))
                     .clicked();
             });
+        self.execute_option_navigation(ui.ctx());
         if open_editor {
             let loaded = self
                 .ws
@@ -1490,6 +2066,9 @@ impl Panel {
         value_for(&b.prepared.index, id, ws.active_tab()?, cache)?
             .value
             .map(|v| v.bits)
+    }
+    pub(in crate::app) fn test_chosen(&self, ws: &Workspace) -> Option<&str> {
+        self.applied.get(&ws.active?)?.chosen.as_deref()
     }
     pub(in crate::app) fn test_count(&self) -> usize {
         self.applied.len()

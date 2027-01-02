@@ -2107,3 +2107,376 @@ fn option_panel_final_readonly_verification_retires_previous_values() {
     h.click("readonly.bin");h.frame(vec![]);
     assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
 }
+
+// Synthetic exact physical-source examples, independent of spreadsheet inference.
+fn navigation_table(h: &mut EditUi, features: serde_json::Value, layouts: serde_json::Value) -> std::path::PathBuf {
+    let path = h.temp.0.join("navigation.bopt.json");
+    let table = serde_json::json!({
+        "kind":"option_table", "format_version":1, "name":"Navigation",
+        "spaces":[{"id":"stage","unit":"byte","valid_bits":8}], "fields":[],
+        "features":features, "regions":[], "batches":[], "evidence":[], "reviews":[],
+        "baselines":[], "removals":[], "layouts":layouts
+    });
+    std::fs::write(&path, serde_json::to_vec(&table).unwrap()).unwrap();
+    path
+}
+
+fn navigation_feature(id: &str, name: &str, address: &str, bits: &[u8], value: &str, choice: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id":id,"name":name,"description":"","width":bits.len(),
+        "segments":[{"space":"stage","address":address,"source_bits":bits,
+            "target_bits":(0..bits.len()).rev().collect::<Vec<_>>()}],
+        "options":[{"id":format!("{id}_choice"),"name":choice,"description":"",
+            "rule":{"raw":value,"kind":"exact","bits":value},"extra":{},"evidence":[]}],
+        "extra":{},"evidence":[]
+    })
+}
+
+fn navigation_load(h: &mut EditUi, path: std::path::PathBuf) {
+    h.app.inspecting = true;
+    h.app.option_panel.tab = true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,path);
+    wait_for_source_data(h, |h| h.app.option_panel.test_draft());
+    h.click("Preview");
+    wait_for_source_data(h, |h| h.app.option_panel.test_prepared());
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft());
+}
+
+#[test]
+fn option_navigation_preview_add_locate_and_fixed_bookmark() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1920.,1080.);
+    let mut data = [0u8;34];
+    data[30] = 0xc9;
+    data[31] = 0x04;
+    let id = h.open("venue.bin", &data, false);
+    let mut venue=navigation_feature("venue","VENUE","0x8CE7",&[5,4,3],"000","Coral");
+    venue["options"].as_array_mut().unwrap().push(serde_json::json!({"id":"amber","name":"Amber","description":"","rule":{"raw":"001","kind":"exact","bits":"001"},"extra":{},"evidence":[]}));
+    let features=serde_json::json!([venue]);
+    let layouts = serde_json::json!([{"space":"stage","first":"0x8CE0","last":"0x8CE8",
+        "file_start":"0x10","step":1,"stride":2,"bytes":2,"endian":"BE","lsb":0}]);
+    let path = navigation_table(&mut h,features,layouts);
+    h.app.ws.active_tab_mut().unwrap().position.choose_range(ByteRange::from_len(1,3).unwrap(),10);
+    let initial = h.tab().position.selection;
+    let version = h.tab().content_version();
+    navigation_load(&mut h,path.clone());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("000"));
+    h.click("VENUE · 000 → Coral");
+    assert_eq!(h.tab().position.selection,initial);
+    h.click("Add Byte bookmark");
+    h.click("Confirm add");
+    assert_eq!(h.tab().position.selection,initial);
+    let src = h.tab().path.clone();
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&31).map(String::as_str),Some("VENUE"));
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().len(),1);
+    // Existing named or unnamed bookmark must never be toggled or replaced.
+    h.app.ws.bookmarks.set(id,src.as_deref(),31,Some(String::new()));
+    h.click("Add Byte bookmark");
+    assert!(status_readable(&h.frame(vec![]),"Unnamed bookmark").is_some());
+    h.click("Cancel");
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&31).map(String::as_str),Some(""));
+    for unit in [AddressUnit::Byte,AddressUnit::TwoBytes,AddressUnit::FourBytes] {
+        h.app.ws.active_tab_mut().unwrap().set_address_unit(unit);
+        h.click("Locate");
+        assert_eq!(h.tab().position.selection.unwrap().cursor,31);
+        assert_eq!(h.tab().position.selection.unwrap().anchor,31);
+    }
+    assert_eq!(h.tab().content_version(),version);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+    // Reverse lookup excludes other bytes in a storage unit. Then remap to
+    // LE: same logical feature now belongs to the low byte at 0x1E.
+    h.click("C9");
+    assert!(status_readable(&h.frame(vec![]),"No matching features").is_some());
+    h.click("Confirm layout again");
+    h.click("LE");
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    h.click("Apply for this session");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("001"));
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,30);
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().keys().copied().collect::<Vec<_>>(),vec![31]);
+    // Disassociation does not move the saved mark.
+    h.click("Unload");
+    h.app.ws.active_tab_mut().unwrap().position.choose(0,false,10);
+    h.app.focus_grid = true;
+    h.frame(vec![]);
+    h.key(Key::F2,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,31);
+    assert_eq!(std::fs::read(src.unwrap()).unwrap(),data);
+}
+
+#[test]
+fn option_navigation_reverse_and_partial_source() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("bits.bin",&[0xa8,0x08],false);
+    let mut banner=navigation_feature("banner","BANNER","0x8C12",&[3,2],"110","Combined");
+    banner["width"]=3.into();
+    banner["segments"].as_array_mut().unwrap().push(serde_json::json!({"space":"stage","address":"0x8C13","source_bits":[5],"target_bits":[2]}));
+    let path=navigation_table(&mut h,serde_json::json!([
+        navigation_feature("aura","AURA_HINT","0x8C11",&[5],"1","Moonbow"),
+        navigation_feature("dome","DOME_TINT","0x8C11",&[3,2],"10","Cobalt"),
+        navigation_feature("lantern","LANTERN","0x8C11",&[7],"1","Mica"),
+        banner
+    ]),serde_json::json!([{"space":"stage","first":"0x8C11","last":"0x8C13","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    h.click("·");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    h.key(Key::F10,Modifiers::SHIFT,None);
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    h.click("View this Byte’s Option");
+    h.click("A8");
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Moonbow").is_some());
+    assert!(status_readable(&frame,"Cobalt").is_some());
+    assert!(status_readable(&frame,"Mica").is_some());
+    h.app.ws.active_tab_mut().unwrap().position.choose_range(ByteRange::from_len(0,2).unwrap(),10);
+    h.frame(vec![]);
+    let selected=h.tab().position.selection;
+    h.open_context("A8");
+    h.click("View this Byte’s Option");
+    assert_eq!(h.tab().position.selection,selected);
+    h.click("Bit 3");
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Cobalt").is_some());
+    assert!(status_readable(&frame,"Moonbow").is_none());
+    h.click("Bit 0");
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"No matching features").is_some());
+    h.click("Clear byte filter");
+    h.click("AURA_HINT · 1 → Moonbow");
+    let unchanged=h.tab().position.selection;
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("aura"));
+    h.key(Key::ArrowDown,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection,unchanged);
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("dome"));
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    assert_eq!(h.tab().position.selection.unwrap().anchor,0);
+    h.click("08");
+    h.click("Clear byte filter");
+    h.time += 1.;
+    h.click("LANTERN · 1 → Mica");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    h.click("LANTERN · 1 → Mica");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"banner").as_deref(),Some("?10"));
+    h.click("BANNER · ?10 · Unconfirmed or incomplete data");
+    let initial=h.tab().position.selection;
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"Byte 0x1").is_some());
+    // The incomplete function cannot contribute a located byte or bookmark.
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection,initial);
+    h.click("Add Byte bookmark");
+    assert!(!h.app.option_panel.modal());
+    assert_eq!(h.tab().cell(0),Cell::Data(0xa8));
+}
+
+#[test]
+fn option_navigation_held_actions_and_readonly_bookmark_revalidation() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let other=h.open("other.bin",&[0,0],false);
+    let id=h.open("readonly.bin",&[0,0xa8],true);
+    let path=navigation_table(&mut h,serde_json::json!([
+        navigation_feature("aura","AURA_HINT","0x8C11",&[5],"1","Moonbow")
+    ]),serde_json::json!([{"space":"stage","first":"0x8C11","last":"0x8C11","file_start":"0x1",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    option_panel_readonly_load(&mut h,path,"readonly navigation");
+    option_panel_readonly_preview(&mut h,"readonly navigation",true);
+    h.click("Apply for this session");
+    option_panel_readonly_wait(&mut h,"readonly value",|h|h.app.option_panel.test_value(&h.app.ws,"aura").as_deref()==Some("1"));
+    let init=h.tab().position.selection;
+    let frame=h.frame(vec![]);
+    let button=find_text(&frame,"Locate").unwrap();
+    let event=|pressed|egui::Event::PointerButton{pos:button,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    h.frame(vec![egui::Event::PointerMoved(button),event(true)]);
+    h.app.ws.switch(other);h.frame(vec![]);
+    h.app.ws.switch(id);h.frame(vec![]);
+    h.frame(vec![event(false)]);
+    assert_eq!(h.tab().position.selection,init);
+    option_panel_readonly_wait(&mut h,"readonly value refresh",|h|h.app.option_panel.test_value(&h.app.ws,"aura").as_deref()==Some("1"));
+    h.click("Add Byte bookmark");
+    let src=h.tab().path.clone();
+    assert!(h.app.option_panel.modal());
+    h.app.ws.bookmarks.set(id,src.as_deref(),1,Some("existing".into()));
+    assert!(status_readable(&h.frame(vec![]),"existing").is_some());
+    h.click("Confirm add");
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&1).map(String::as_str),Some("existing"));
+    h.click("Cancel");
+    h.app.ws.bookmarks.set(id,src.as_deref(),1,None);
+    h.click("Add Byte bookmark");
+    h.click("Confirm add");
+    assert_eq!(h.app.ws.bookmarks.marks(id,src.as_deref()).unwrap().get(&1).map(String::as_str),Some("AURA_HINT"));
+    assert_eq!(h.tab().position.selection,init);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+    assert_eq!(std::fs::read(src.as_ref().unwrap()).unwrap(),[0,0xa8]);
+    // Confirm intent must not survive leaving and returning to the same tab.
+    h.app.ws.bookmarks.set(id,src.as_deref(),1,None);
+    h.click("Add Byte bookmark");
+    h.app.ws.switch(other);h.frame(vec![]);
+    h.app.ws.switch(id);h.frame(vec![]);
+    assert!(!h.app.option_panel.modal());
+    assert!(h.app.ws.bookmarks.marks(id,src.as_deref()).is_none_or(|m|m.is_empty()));
+    option_panel_readonly_wait(&mut h,"readonly refresh after stale confirmation",|h|h.app.option_panel.test_value(&h.app.ws,"aura").as_deref()==Some("1"));
+    h.click("Add Byte bookmark");
+    let pos=find_text(&h.frame(vec![]),"Confirm add").unwrap();
+    // Actual source truncation while the confirmation is on screen.
+    std::fs::write(src.as_ref().unwrap(),[0]).unwrap();
+    let event=|pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    h.frame(vec![egui::Event::PointerMoved(pos),event(true)]);
+    h.frame(vec![event(false)]);
+    assert!(h.app.ws.bookmarks.marks(id,src.as_deref()).is_none_or(|m|m.is_empty()));
+    assert_eq!(std::fs::read(src.unwrap()).unwrap(),[0]);
+}
+
+#[test]
+fn option_navigation_complete_sources_choose_the_physical_byte() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("banner.bin",&[0x08,0x20],false);
+    let mut banner=navigation_feature("banner","BANNER","0x919F",&[3,2],"110","Combined");
+    banner["width"]=3.into();
+    banner["segments"].as_array_mut().unwrap().push(serde_json::json!({"space":"stage","address":"0x91A0","source_bits":[5],"target_bits":[2]}));
+    let path=navigation_table(&mut h,serde_json::json!([banner]),serde_json::json!([
+        {"space":"stage","first":"0x919F","last":"0x91A0","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}
+    ]));
+    navigation_load(&mut h,path);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"banner").as_deref(),Some("110"));
+    h.click("Byte 0x1 [5]");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"banner").as_deref(),Some("110"));
+    h.click("Byte 0x0 [3,2]");
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    h.open("high.bin",&[0x6c,0xa9],false);
+    let path=navigation_table(&mut h,serde_json::json!([navigation_feature("high","HIGH","0x100",&[7,6,5],"010","High example")]),serde_json::json!([
+        {"space":"stage","first":"0x100","last":"0x100","file_start":"0x0","step":1,"stride":2,"bytes":2,"endian":"LE","lsb":2}
+    ]));
+    let mut raw:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["spaces"][0]["valid_bits"]=14.into();
+    std::fs::write(&path,serde_json::to_vec(&raw).unwrap()).unwrap();
+    navigation_load(&mut h,path);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"high").as_deref(),Some("010"));
+    h.click("Byte 0x1 [1,0]");
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    h.click("Byte 0x0 [7]");
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,0);
+    assert_eq!(h.tab().cell(0),Cell::Data(0x6c));
+    assert_eq!(h.tab().cell(1),Cell::Data(0xa9));
+    assert_eq!(h.app.ws.history_summary().steps,0);
+}
+
+fn navigation_focus_contains(h: &mut EditUi, label: &str) -> bool {
+    let out = h.frame(vec![]);
+    let focus = h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id));
+    focus.zip(find_text(&out,label)).is_some_and(|(r,p)| r.rect.contains(p))
+}
+
+#[test]
+fn option_navigation_distinct_keyboard_rows_and_filters() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let id=h.open("distinct.bin",&[0,0x20,0x80,0x99],false);
+    let path=navigation_table(&mut h,serde_json::json!([
+        navigation_feature("alpha","ALPHA","0x1",&[5],"1","One"),
+        navigation_feature("beta","BETA","0x2",&[7],"1","Two")
+    ]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x3","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    h.app.ws.active_tab_mut().unwrap().position.choose_range(ByteRange::from_len(0,3).unwrap(),10);
+    h.frame(vec![]);
+    h.click("Clear byte filter");
+    let selection=h.tab().position.selection;
+    h.click("ALPHA · 1 → One");
+    h.key(Key::Tab,Modifiers::NONE,None);
+    assert!(navigation_focus_contains(&mut h,"BETA · 1 → Two"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("beta"));
+    assert_eq!(h.tab().position.selection,selection);
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,2);
+    h.click("BETA · 1 → Two");
+    h.key(Key::Tab,Modifiers::SHIFT,None);
+    assert!(navigation_focus_contains(&mut h,"ALPHA · 1 → One"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("alpha"));
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    h.click("ALPHA · 1 → One");
+    let packed_before=h.tab().position.selection;
+    h.frame(vec![
+        comparison_gesture_key(Key::Tab,Modifiers::NONE,true),
+        comparison_gesture_key(Key::Enter,Modifiers::NONE,true),
+        comparison_gesture_key(Key::Tab,Modifiers::NONE,false),
+        comparison_gesture_key(Key::Enter,Modifiers::NONE,false),
+    ]);
+    assert_eq!(h.tab().position.selection,packed_before);
+    h.click("Filter features");
+    h.frame(vec![egui::Event::Text("GAMMA".into())]);
+    let out=h.frame(vec![]);
+    assert!(status_readable(&out,"No matching features").is_some());
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),None);
+    assert!(h.app.option_panel.highlighted_bytes(&h.app.ws).is_empty());
+    assert!(find_text(&out,"Locate").is_none());
+    assert!(find_text(&out,"Add Byte bookmark").is_none());
+    assert_eq!(h.tab().position.selection.unwrap().cursor,1);
+    assert!(h.app.ws.bookmarks.marks(id,h.tab().path.as_deref()).is_none_or(|m| m.is_empty()));
+    h.key(Key::A,EditUi::ctrl(),None);
+    h.frame(vec![egui::Event::Text("BETA".into())]);
+    h.key(Key::Tab,Modifiers::NONE,None);
+    assert!(navigation_focus_contains(&mut h,"BETA · 1 → Two"));
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("beta"));
+    h.key(Key::Enter,Modifiers::NONE,None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor,2);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+    assert_eq!(std::fs::read(h.tab().path.as_ref().unwrap()).unwrap(),[0,0x20,0x80,0x99]);
+}
+
+#[test]
+fn option_navigation_paging_updates_preview_without_relocating() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("paged.bin",&[1;25],false);
+    let features=(0..25).map(|i|navigation_feature(&format!("f{i}"),&format!("Feature{i}"),&format!("0x{i:X}"),&[0],"1","On")).collect::<Vec<_>>();
+    let path=navigation_table(&mut h,serde_json::json!(features),serde_json::json!([{"space":"stage","first":"0x0","last":"0x18","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    let selection=h.tab().position.selection;
+    h.click("▶");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("f24"));
+    assert_eq!(h.tab().position.selection,selection);
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor,24);
+    h.click("◀");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("f0"));
+    assert_eq!(h.tab().position.selection.unwrap().cursor,24);
+}
+
+#[test]
+fn option_navigation_missing_source_has_no_grid_highlight() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    h.open("partial.bin",&[8],false);
+    let mut banner=navigation_feature("banner","BANNER","0x0",&[3,2],"110","Combined");
+    banner["width"]=3.into();
+    banner["segments"].as_array_mut().unwrap().push(serde_json::json!({"space":"stage","address":"0x1","source_bits":[5],"target_bits":[2]}));
+    let path=navigation_table(&mut h,serde_json::json!([banner]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x1","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h,path);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"banner").as_deref(),Some("?10"));
+    assert_eq!(h.app.option_panel.highlighted_bytes(&h.app.ws).into_iter().collect::<std::collections::BTreeSet<_>>(),[0].into_iter().collect());
+    let selection=h.tab().position.selection;
+    h.click("Locate");
+    h.click("Add Byte bookmark");
+    assert!(!h.app.option_panel.bookmark_open());
+    assert_eq!(h.tab().position.selection,selection);
+}

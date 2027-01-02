@@ -75,6 +75,7 @@ pub(crate) struct GridState {
     drag_col: u64,
     pub hover: Option<u64>,
     pub context_byte: Option<u64>,
+    pub clicked_byte: Option<u64>,
     pub context_anchor: Option<Pos2>,
     secondary: Option<(u64, u64, u64, u64, u64)>,
     pub draft: Option<(u64, u64, u64, u8)>, // tab, byte, version, high nibble
@@ -89,6 +90,7 @@ impl GridState {
         self.pointer_blocked |= self.pointer_held;
         self.hover = None;
         self.context_byte = None;
+        self.clicked_byte = None;
         self.context_anchor = None;
         self.secondary = None;
         self.draft = None;
@@ -453,7 +455,7 @@ pub(crate) fn draw(
     state: &mut GridState,
     options: &GridOptions,
     (interactive, focus): (bool, bool),
-    marks: Option<&crate::layout::bookmarks::Marks>,
+    (marks, option_highlights): (Option<&crate::layout::bookmarks::Marks>, &[u64]),
 ) -> (Response, u64) {
     let cols = options.row_bytes;
     if tab.position.row_bytes != cols {
@@ -612,6 +614,7 @@ pub(crate) fn draw(
     }
     layout.offset = tab.position.horizontal;
     state.context_anchor = None;
+    state.clicked_byte = None;
     let response = ui.interact(rect, grid_id(), Sense::click_and_drag());
     if focus {
         response.request_focus()
@@ -676,6 +679,7 @@ pub(crate) fn draw(
             tab.search.reset_step();
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
+            state.clicked_byte = Some(byte);
             response.request_focus();
             state.dragging = true;
             state.drag_col = byte % cols;
@@ -694,6 +698,7 @@ pub(crate) fn draw(
             tab.search.reset_step();
             tab.position
                 .choose(byte, ui.input(|i| i.modifiers.shift), rows);
+            state.clicked_byte = Some(byte);
             response.request_focus();
         }
         if response.double_clicked()
@@ -1149,6 +1154,16 @@ pub(crate) fn draw(
                     );
                     paint_bookmark(&data_painter, r, visuals.dark_mode);
                 }
+                if option_highlights.contains(&byte) {
+                    let color = if visuals.dark_mode {
+                        Color32::from_rgb(78, 217, 204)
+                    } else {
+                        Color32::from_rgb(0, 120, 106)
+                    };
+                    let r = area.shrink(4.);
+                    data_painter
+                        .line_segment([r.left_top(), r.right_top()], Stroke::new(2., color));
+                }
                 if cursor == Some(byte) {
                     data_painter.rect_stroke(area, 0.0, Stroke::new(1.5, text), StrokeKind::Inside);
                 }
@@ -1337,7 +1352,15 @@ mod tests {
                     if l.below && ui.available_height() < l.header + l.row + l.footer_height(ui) {
                         l = measure(ui, tab, &options, ui.available_width(), false).0;
                     }
-                    let (r, _) = draw(Lang::En, ui, tab, state, &options, (true, false), None);
+                    let (r, _) = draw(
+                        Lang::En,
+                        ui,
+                        tab,
+                        state,
+                        &options,
+                        (true, false),
+                        (None, &[]),
+                    );
                     l.rect = r.rect;
                     l.offset = tab.position.horizontal;
                     if l.needs_horizontal_scroll() {
@@ -1506,7 +1529,7 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
-                let (r, _) = draw(Lang::En, ui, tab, state, &opts, (true, false), None);
+                let (r, _) = draw(Lang::En, ui, tab, state, &opts, (true, false), (None, &[]));
                 grid_rect = r.rect;
                 width = ui
                     .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), '0'))
@@ -1713,7 +1736,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (r, n) = draw(Lang::En, ui, tab, state, &opts, (true, false), None);
+                    let (r, n) = draw(Lang::En, ui, tab, state, &opts, (true, false), (None, &[]));
                     rect = r.rect;
                     rows = n;
                 },

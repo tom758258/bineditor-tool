@@ -515,6 +515,7 @@ enum Command {
     Save(u64, SaveMode),
     RetrySave,
     Bookmark(bookmarks::Action, bookmarks::Target),
+    OptionByte(option_table::binary_panel::ByteIntent),
     Export,
     Find,
     Replace,
@@ -683,6 +684,7 @@ type ContextCommands = (
     Result<(), Message>,
     Option<crate::workspace::export::Key>,
     Option<(bookmarks::Target, [bool; 4])>,
+    Option<option_table::binary_panel::ByteIntent>,
 );
 
 mod compare;
@@ -1111,6 +1113,14 @@ impl App {
             | Command::CompareList => {}
             Command::RetrySave => self.ws.retry_save(ctx),
             Command::Bookmark(action, target) => self.bookmark_command(action, target, ctx),
+            Command::OptionByte(intent) => {
+                if !self.ime && self.option_panel.reverse_byte(&self.ws, intent) {
+                    self.inspecting = true;
+                    self.option_panel.tab = true;
+                    self.option_panel.shown = true;
+                    ctx.request_repaint();
+                }
+            }
             Command::Save(id, mode) => {
                 if let Some(k) = self.ws.save_key(id) {
                     self.begin_save(k, mode, ctx)
@@ -1372,6 +1382,7 @@ impl App {
                 || self.size_dialog.is_some()
                 || self.transfer.is_some()
                 || self.bookmarks_ui.open()
+                || self.option_panel.bookmark_open()
             {
                 self.route_text_clipboard(ctx);
             }
@@ -1716,7 +1727,7 @@ impl App {
         keyboard_anchor: &mut Option<egui::Pos2>,
         cell: Cell,
         editable: bool,
-        (array, origin, bookmark): ContextCommands,
+        (array, origin, bookmark, option_byte): ContextCommands,
     ) -> (Option<Command>, bool) {
         let has_value = matches!(cell, Cell::Data(_));
         let navigable = has_value || cell == Cell::Gap;
@@ -1757,6 +1768,19 @@ impl App {
                     .clicked()
                 {
                     command = Some(Command::Jump);
+                    ui.close();
+                }
+                if let Some(intent) = option_byte
+                    && ui
+                        .push_id(intent, |ui| {
+                            ui.add(menu_button(
+                                lang.text("查看此 Byte 的 Option", "View this Byte’s Option"),
+                            ))
+                        })
+                        .inner
+                        .clicked()
+                {
+                    command = Some(Command::OptionByte(intent));
                     ui.close();
                 }
                 if let Some((target, enabled)) = bookmark {
@@ -3716,6 +3740,9 @@ impl App {
             self.bit_dialog(ctx, escape);
             return;
         }
+        if self.option_navigation_dialog(ctx, escape) {
+            return;
+        }
         if self.bookmark_dialog(ctx, escape) {
             return;
         }
@@ -5244,6 +5271,7 @@ impl App {
             }
             panel.inner
         });
+        let option_highlights = self.option_panel.highlighted_bytes(&self.ws);
         egui::CentralPanel::default_margins().show(ui, |ui| {
             if self.help.active {
                 self.draw_manual(ui);
@@ -5266,7 +5294,7 @@ impl App {
                         interactive,
                         interactive && std::mem::take(&mut self.focus_grid),
                     ),
-                    marks,
+                    (marks, &option_highlights),
                 );
                 rows = n;
                 let editable = t.editable();
@@ -5290,6 +5318,8 @@ impl App {
                     self.export_context = key;
                     self.array_context = Some(context);
                     self.bookmarks_ui.context = self.bookmark_target();
+                    let byte = self.grid.context_byte;
+                    self.option_panel.capture_context(&self.ws, byte);
                 }
                 let bookmark = self
                     .bookmarks_ui
@@ -5317,6 +5347,7 @@ impl App {
                         },
                         key.filter(|_| key == self.export_context),
                         bookmark,
+                        self.option_panel.context(&self.ws).filter(|_| !self.ime),
                     ),
                 )
                 .0;
@@ -5347,6 +5378,8 @@ impl App {
                 });
             }
         });
+        self.option_panel
+            .observe_cursor(&self.ws, self.grid.clicked_byte.take());
         if let Some(c) = command {
             if c == Command::All {
                 self.context_select_all = self.ws.active_tab().map(|t| (t.id, t.identity()));
@@ -11128,7 +11161,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        (Ok(()), None, None),
+                        (Ok(()), None, None, None),
                     )
                     .1;
                 },
@@ -11293,7 +11326,7 @@ let mono=FontId::monospace(14.0);
                         &mut app.keyboard_anchor,
                         Cell::Data(0),
                         false,
-                        (Ok(()), None, None),
+                        (Ok(()), None, None, None),
                     );
                     if focus_text {
                         ui.memory_mut(|m| m.request_focus(Id::unique("test-text")));
