@@ -564,6 +564,8 @@ impl Workspace {
             .filter_map(|t| t.source.clone())
             .collect();
         let root = self.state_root.clone();
+        let option_files = self.option_files.clone();
+        let option_pending = self.option_pending_paths.clone();
         move || {
             let mut res = disk::Reservations::default();
             if let Some(root) = root {
@@ -573,6 +575,12 @@ impl Workspace {
             }
             for s in sources {
                 res.protect(&s)
+            }
+            for (_, v) in option_files {
+                v.reserve(&mut res);
+            }
+            for (_, path) in option_pending {
+                let _ = res.reserve(&path);
             }
             res
         }

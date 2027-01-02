@@ -1,4 +1,5 @@
 //! Foreground owner. No covered page receives input while this window is alive.
+pub(super) mod binary_panel;
 mod forms;
 mod history;
 mod review_panel;
@@ -50,11 +51,17 @@ enum Intent {
     Recheck,
     Copy,
     CheckCopy,
+    ApplyBinary(binary_panel::Target),
+    SuggestedLayout,
 }
 
 #[derive(Default)]
 pub(super) struct Editor {
     table: Option<Arc<Table>>,
+    bin_target: Option<binary_panel::Target>,
+    bin_name: Option<String>,
+    apply_request: Option<binary_panel::Target>,
+    layout_editor: Option<binary_panel::LayoutForm>,
     spreadsheet: Option<spreadsheet::Panel>,
     file: File,
     history: History,
@@ -81,6 +88,7 @@ pub(super) struct Editor {
     waiting: Option<Work>,
     job: Option<Job<opt::Result<Change>>>,
     checking_copy: bool,
+    reopening: bool,
     after_edit: Option<Intent>,
     leave: Option<Leave>,
     after_save: Option<Leave>,
@@ -194,6 +202,7 @@ impl Editor {
         }
         self.message = None;
         self.checking_copy = matches!(work, Work::CheckCopy);
+        self.reopening = matches!(&work, Work::File(Request::Reopen(_)));
         let result = match work {
             Work::File(request) => {
                 ws.table_file(ctx, &self.file, self.copy_pending.as_ref(), request)
@@ -205,9 +214,10 @@ impl Editor {
                 Request::Recheck,
             ),
             Work::Edit(action) => {
-                let Some(cmd) = self.history.prepare(action) else {
+                let Some(mut cmd) = self.history.prepare(action) else {
                     return;
                 };
+                cmd.limit_shared(ws.option_retained);
                 let table = self.table.clone().unwrap();
                 ws.table_edit(ctx, move |cancel| cmd.run(&table, cancel))
             }
@@ -341,6 +351,12 @@ impl Editor {
             Intent::Recheck => self.start(ws, ctx, Work::File(Request::Recheck)),
             Intent::Copy => self.pick(ws.lang, ctx, Pick::Copy),
             Intent::CheckCopy => self.start(ws, ctx, Work::CheckCopy),
+            Intent::ApplyBinary(target) => self.apply_request = Some(target),
+            Intent::SuggestedLayout => {
+                if let Some(table) = &self.table {
+                    self.layout_editor = Some(binary_panel::LayoutForm::new(table, &table.layouts));
+                }
+            }
         }
         ctx.request_repaint();
     }
@@ -416,7 +432,7 @@ impl Editor {
             self.dispatch(ws, ctx, action);
         }
     }
-    fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+    fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context, panel: &mut binary_panel::Panel) {
         ctx.request_repaint_after(Duration::from_millis(60));
         if self.picker.as_ref().is_some_and(|(_, p)| p.is_finished()) {
             let (kind, picker) = self.picker.take().unwrap();
@@ -455,8 +471,14 @@ impl Editor {
         };
         self.job = None;
         ctx.request_repaint();
+        let reopening = std::mem::take(&mut self.reopening);
         match result {
-            Err(e) => self.stop(e),
+            Err(e) => {
+                if reopening && e != crate::workspace::option_table::stopped() {
+                    panel.note_reopen_failed(self.file.owner());
+                }
+                self.stop(e)
+            }
             Ok(Done::Edit(Err(e))) => self.edit_failed(e),
             Ok(Done::Edit(Ok(change))) => {
                 self.filter_validation = false;
@@ -489,7 +511,10 @@ impl Editor {
                     self.submit(ws, ctx, None, Some(intent));
                 }
             }
-            Ok(Done::Opened(table, file)) => self.install(table, file),
+            Ok(Done::Opened(table, file)) => {
+                panel.note_file(&file, Some(&table));
+                self.install(table, file);
+            }
             Ok(Done::Saved(file, result, message)) => {
                 let ok = result.confirmed();
                 // The editor stays locked for the entire save. If publication
@@ -503,6 +528,14 @@ impl Editor {
                     self.history.checkpoint(self.table.clone().unwrap());
                 }
                 self.file = file;
+                panel.note_file(
+                    &self.file,
+                    if ok {
+                        self.history.checkpoint_table()
+                    } else {
+                        None
+                    },
+                );
                 if ok {
                     self.message = Some(message.clone());
                     if let Some(next) = self.close_after_work.take().or(self.after_save.take()) {
@@ -539,6 +572,7 @@ impl Editor {
                     self.inspection = None;
                 } else {
                     self.file = file;
+                    panel.note_file(&self.file, self.history.checkpoint_table());
                 }
                 self.message = Some(msg!(
                     "已唯讀核對第 {revision} 版",

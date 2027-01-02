@@ -153,6 +153,7 @@ pub(crate) struct Tab {
     pub storage: StorageKind,
     version: u64,
     core_id: u64,
+    pub option_layout_epoch: u64,
     defined: u64,
     pub position: Position,
     doc: Option<Document>,
@@ -193,6 +194,7 @@ impl Tab {
             storage: doc.storage_kind(),
             version: doc.version(),
             core_id: doc.id(),
+            option_layout_epoch: 0,
             defined: doc.defined_bytes(),
             position: Position::new(doc.bounds()),
             doc: Some(doc),
@@ -309,6 +311,9 @@ impl Tab {
     }
     fn edit_committed(&mut self, result: EditResult, placement: &Placement) {
         if result.changed {
+            if result.old_len != result.new_len {
+                self.option_layout_epoch = operation_id();
+            }
             self.pending_save = None;
             let doc = self.doc.as_ref().expect("editable document");
             self.calculator.invalidate();
@@ -934,6 +939,9 @@ pub(crate) struct Workspace {
     pub output: export::Output,
     // The foreground owns its typed handle through collection, including on exit.
     table_job: std::sync::Weak<Signal>,
+    pub option_files: Vec<(u64, bineditor_tool_core::safe_output::FileVersion)>,
+    pub option_pending_paths: Vec<(u64, PathBuf)>,
+    pub option_retained: usize,
     checks: external::Checks,
     #[cfg(test)]
     pub hold_source_checks: bool,

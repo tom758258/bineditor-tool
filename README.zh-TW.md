@@ -22,7 +22,7 @@
 
 ## Option Table 製作視窗
 
-未開啟 BIN 也能由 **工具 → Option Table…** 建立或編輯 `.bopt.json` 定義。可從 XLSX 或 ODS 選區提取新定義，並使用可重複使用的 JSON 模板。可設定位元配對、選項名稱及自訂欄位。可離線校對來源證據、採用提案，並手動試查功能值與位址資料。製作視窗有獨立的復原紀錄、儲存和檔案復原功能。詳見[建立與復原 Table](docs/desktop/USER_GUIDE.zh-TW.md#option-table)。
+未開啟 BIN 也能由 **工具 → Option Table…** 建立或編輯 `.bopt.json` 定義。可從 XLSX 或 ODS 選區提取新定義，並使用可重複使用的 JSON 模板。可設定位元配對、選項名稱及自訂欄位。可離線校對來源證據、採用提案，並手動試查功能值與位址資料。製作視窗有獨立的復原紀錄、儲存和檔案復原功能。可從 **檢視 → Option 面板** 載入已存 Table 並核對 BIN 排列，或在製作視窗選 **在目前 BIN 檢視**。右欄只讀取目前 BIN 資料，不修改檔案或儲存 Table。詳見[建立與復原 Table](docs/desktop/USER_GUIDE.zh-TW.md#option-table)。
 
 ## 全檔與選區校驗
 

@@ -12,6 +12,7 @@ use std::sync::mpsc;
 
 #[derive(Clone)]
 pub(crate) struct File {
+    owner: u64,
     slot: Arc<Mutex<Option<Binding>>>,
     saved: Option<(PathBuf, u64)>,
     pending: Option<(PathBuf, u64)>,
@@ -25,6 +26,7 @@ impl Default for File {
 impl File {
     fn new(binding: Binding) -> Self {
         Self {
+            owner: operation_id(),
             saved: binding.saved().map(|(v, r)| (v.path().to_owned(), r)),
             pending: binding.pending().map(|(p, r)| (p.to_owned(), r)),
             slot: Arc::new(Mutex::new(Some(binding))),
@@ -43,6 +45,17 @@ impl File {
     pub fn pending(&self) -> Option<(&Path, u64)> {
         self.pending.as_ref().map(|(p, r)| (p.as_path(), *r))
     }
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+    pub fn version(&self) -> Option<disk::FileVersion> {
+        self.slot
+            .lock()
+            .ok()?
+            .as_ref()?
+            .saved()
+            .map(|(v, _)| v.clone())
+    }
     pub fn modified(&self, revision: u64) -> bool {
         self.pending.is_some() || self.saved().is_none_or(|(_, r)| r != revision)
     }
@@ -50,6 +63,7 @@ impl File {
 
 pub(crate) enum Request {
     Open(PathBuf, u64),
+    Reopen(u64),
     Save(Arc<Table>, u64, Option<PathBuf>),
     SaveTemplate(opt::Template, PathBuf),
     Recheck,
@@ -227,6 +241,75 @@ impl Workspace {
         })
     }
 
+    pub fn option_read(
+        &mut self,
+        ctx: &egui::Context,
+        id: DocumentId,
+        ranges: Vec<ByteRange>,
+    ) -> Result<Job<Vec<Option<Vec<u8>>>>, Message> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| !t.invalid && t.error.is_none())
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        let source = tab
+            .read_source
+            .clone()
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        let info = tab.source.clone();
+        self.start_table(ctx, false, false, move |r, _| {
+            if let Some(info) = &info {
+                info.verify_snapshot().map_err(|e| Message::error(&e))?;
+            }
+            let result = source.read_small_units(&ranges, r).map_err(|e| {
+                if matches!(e.error, Error::Cancelled) && e.verification.is_none() {
+                    return stopped();
+                }
+                if let Some(v) = e.verification {
+                    msg!(
+                        lang,
+                        "讀取失敗：{}；核對失敗：{}",
+                        "Read failed: {}; verification failed: {}",
+                        lang.error(&e.error),
+                        lang.error(&v)
+                    )
+                } else {
+                    Message::error(&e.error)
+                }
+            });
+            if let Some(info) = &info
+                && let Err(verification) = info.verify_snapshot()
+            {
+                return Err(match result {
+                    Err(primary) if primary != stopped() => msg!(
+                        lang,
+                        "{}；核對失敗：{}",
+                        "{}; verification failed: {}",
+                        primary.get(lang),
+                        lang.error(&verification)
+                    ),
+                    _ => Message::error(&verification),
+                });
+            }
+            result.map(Done::Edit)
+        })
+    }
+    pub fn verify_option_source(&self, id: DocumentId) -> Result<(), Message> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| !t.invalid && t.error.is_none())
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        if !tab.can_edit()
+            && let Some(info) = &tab.source
+        {
+            info.verify_snapshot().map_err(|e| Message::error(&e))?;
+        }
+        Ok(())
+    }
+
     pub fn table_file<T: Send + 'static>(
         &mut self,
         ctx: &egui::Context,
@@ -248,6 +331,36 @@ impl Workspace {
         let file = file.clone();
         let sources: Vec<_> = self.tabs.iter().filter_map(|t| t.source.clone()).collect();
         let mut paths = self.output.frozen.clone();
+        // Only a binding's current Save or its own pending Recheck may
+        // bypass its own exact-path reservation. A copied File keeps the
+        // owner across successful writes, while a separately opened Table
+        // has a different owner even if its contents/path match.
+        let exempt = match &request {
+            Request::Save(_, _, None) => file.saved(),
+            Request::Recheck => file.pending(),
+            _ => None,
+        }
+        .map(|(path, _)| (file.owner(), path.to_owned()));
+        let permitted = |owner: u64, path: &Path| {
+            exempt
+                .as_ref()
+                .is_some_and(|(id, target)| *id == owner && target == path)
+        };
+        let option_versions = if writing || matches!(request, Request::Recheck) {
+            paths.extend(
+                self.option_pending_paths
+                    .iter()
+                    .filter(|(owner, path)| !permitted(*owner, path))
+                    .map(|(_, path)| path.clone()),
+            );
+            self.option_files
+                .iter()
+                .filter(|(owner, v)| !permitted(*owner, v.path()))
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if let Some((path, _)) = copy_pending.and_then(File::pending) {
             paths.push(path.to_owned());
         }
@@ -279,6 +392,9 @@ impl Workspace {
                 }
                 for source in &file.sources {
                     source.reserve(&mut reserved);
+                }
+                for version in option_versions {
+                    version.reserve(&mut reserved);
                 }
                 let mut io = Worker {
                     session,
@@ -317,6 +433,37 @@ impl Worker<'_> {
                     return Err(opt::Error::WrongKind.into());
                 };
                 Ok(Done::Opened(Arc::from(t), File::new(b)))
+            }
+            Request::Reopen(revision) => {
+                // The panel may hold an old immutable snapshot. Only restore
+                // editing authority after decoding the latest confirmed
+                // saved version of this same binding.
+                if file.pending().is_some() {
+                    return Err(Failure::Pending);
+                }
+                let expected = file.version().ok_or(Failure::Pending)?;
+                let (doc, binding) =
+                    Binding::open(expected.path(), OptionTable, revision, &cancel)?;
+                let (version, _) = binding.saved().unwrap();
+                version.check_destination(&self.reserved)?;
+                if version != &expected {
+                    return Err(Problem::Changed.into());
+                }
+                version.check()?;
+                let Definition::Table(table) = doc else {
+                    return Err(opt::Error::WrongKind.into());
+                };
+                // Keep the previous binding until UI adoption. Cancellation
+                // after decoding must not consume the panel's only authority.
+                if file.version().as_ref() != Some(&expected) || file.pending().is_some() {
+                    return Err(Failure::Mismatch);
+                }
+                let file = File {
+                    owner: file.owner(),
+                    sources: file.sources.clone(),
+                    ..File::new(binding)
+                };
+                Ok(Done::Opened(Arc::from(table), file))
             }
             Request::Inspect(path) => {
                 let session = self.session.lock().unwrap();
@@ -432,6 +579,7 @@ impl File {
         match run(&mut b) {
             Ok(result) => Ok((
                 Self {
+                    owner: self.owner,
                     sources: self.sources.clone(),
                     ..Self::new(b)
                 },

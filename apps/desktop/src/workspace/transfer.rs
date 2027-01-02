@@ -1018,8 +1018,13 @@ impl Workspace {
             reason.get(lang)
         );
         let event = self.register_failure(message, None);
-        self.tabs.iter_mut().find(|t| t.id == id).unwrap().error =
-            Some(ReadFailure::Failed(event, reason));
+        let t = self.tabs.iter_mut().find(|t| t.id == id).unwrap();
+        if t.format == Format::Binary && !t.doc.as_ref().is_some_and(Document::can_edit) {
+            // Any verified source failure retires the Option layout, even
+            // when a later ordinary viewport retry clears the read error.
+            t.option_layout_epoch = operation_id();
+        }
+        t.error = Some(ReadFailure::Failed(event, reason));
         if global {
             self.promote_event(event)
         }
