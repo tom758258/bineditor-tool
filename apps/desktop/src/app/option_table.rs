@@ -1,4 +1,5 @@
 //! Foreground owner. No covered page receives input while this window is alive.
+pub(super) mod binary_panel;
 mod forms;
 mod history;
 mod review_panel;
@@ -50,11 +51,17 @@ enum Intent {
     Recheck,
     Copy,
     CheckCopy,
+    ApplyBinary(binary_panel::Target),
+    SuggestedLayout,
 }
 
 #[derive(Default)]
 pub(super) struct Editor {
     table: Option<Arc<Table>>,
+    bin_target: Option<binary_panel::Target>,
+    bin_name: Option<String>,
+    apply_request: Option<binary_panel::Target>,
+    layout_editor: Option<binary_panel::LayoutForm>,
     spreadsheet: Option<spreadsheet::Panel>,
     file: File,
     history: History,
@@ -341,6 +348,12 @@ impl Editor {
             Intent::Recheck => self.start(ws, ctx, Work::File(Request::Recheck)),
             Intent::Copy => self.pick(ws.lang, ctx, Pick::Copy),
             Intent::CheckCopy => self.start(ws, ctx, Work::CheckCopy),
+            Intent::ApplyBinary(target) => self.apply_request = Some(target),
+            Intent::SuggestedLayout => {
+                if let Some(table) = &self.table {
+                    self.layout_editor = Some(binary_panel::LayoutForm::new(table, &table.layouts));
+                }
+            }
         }
         ctx.request_repaint();
     }

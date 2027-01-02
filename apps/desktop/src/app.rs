@@ -694,6 +694,9 @@ use toolbar::Icon;
 mod search;
 pub(crate) struct App {
     table: Option<Box<option_table::Editor>>,
+    parked_table: Option<Box<option_table::Editor>>,
+    table_exit_requested: bool,
+    option_panel: option_table::binary_panel::Panel,
     help: help::Help,
     external_prompt: Option<external_notice::Prompt>,
     layout: crate::layout::Layout,
@@ -832,6 +835,9 @@ impl App {
     fn empty(_ctx: &egui::Context) -> Self {
         Self {
             table: None,
+            parked_table: None,
+            table_exit_requested: false,
+            option_panel: Default::default(),
             help: Default::default(),
             external_prompt: None,
             layout: Default::default(),
@@ -888,6 +894,7 @@ impl App {
     }
     fn modal(&self) -> bool {
         self.table.is_some()
+            || self.option_panel.modal()
             || self.bits.is_some()
             || self.help.front_open()
             || self.external_prompt.is_some()
@@ -1184,6 +1191,12 @@ impl App {
                 self.grid.reset();
             }
             Command::Close(c) => {
+                if c == Close::Exit && self.parked_table.is_some() {
+                    self.table = self.parked_table.take();
+                    self.table_exit_requested = true;
+                    ctx.request_repaint();
+                    return;
+                }
                 self.grid.reset();
                 self.ws.request_close(c);
                 self.focus_grid = true
@@ -2632,6 +2645,7 @@ impl App {
                         check_box(&mut self.inspecting, inspection::title(lang)),
                     );
                     if inspector.changed() && self.inspecting {
+                        self.option_panel.tab = false;
                         self.help.claim_surface(
                             help::Surface::Inspector,
                             self.ws.active,
@@ -2651,6 +2665,16 @@ impl App {
                         inspector
                     };
                     if inspector.clicked() {
+                        ui.close();
+                    }
+                    if !comparing && ui.add_enabled(!self.help.active, check_box(&mut self.option_panel.shown, lang.text("Option 面板", "Option panel"))).changed() {
+                        if self.option_panel.shown {
+                            self.inspecting = true;
+                            self.option_panel.tab = true;
+                            self.help.claim_surface(help::Surface::OptionPanel,self.ws.active,self.ws.tab_revision());
+                        } else if self.option_panel.tab {
+                            self.inspecting = false;
+                        }
                         ui.close();
                     }
                     ui.separator();
@@ -4735,12 +4759,20 @@ impl App {
     }
     fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.refresh_option_protection();
+        self.option_panel.shown = self.inspecting && self.option_panel.tab;
         // A drop received while an earlier interaction owns this frame is
         // rejected even if polling or keys close that interaction in this pass.
         let drop_blocked = self.modal()
             || self.ws.queued.is_some()
             || self.ws.exit_ready
             || ctx.input(|i| i.viewport().close_requested());
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.table.is_none()
+            && self.parked_table.is_some()
+        {
+            self.table = self.parked_table.take();
+        }
         if self.table.is_some() {
             self.table_frame(ui, &ctx);
             return;
@@ -5329,7 +5361,8 @@ impl App {
         if !ctx.memory(|m| m.has_focus(grid::grid_id())) {
             self.cancel_edit();
         }
-        self.ws.set_inspecting(self.inspecting);
+        self.ws
+            .set_inspecting(self.inspecting && !self.option_panel.tab);
         if self.help.active {
         } else if self.ws.comparison_active() {
             self.compare_search_window(&ctx);
@@ -5344,7 +5377,28 @@ impl App {
         self.compare_dispatch_key(&ctx);
         if let Some(mut panel) = panel {
             panel.add_enabled_ui(!self.modal(), |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(
+                        &mut self.option_panel.tab,
+                        false,
+                        inspection::title(self.ws.lang),
+                    );
+                    ui.selectable_value(
+                        &mut self.option_panel.tab,
+                        true,
+                        self.ws.lang.text("Option", "Option"),
+                    );
+                    if self.option_panel.tab && ui.button("×").clicked() {
+                        self.inspecting = false;
+                        self.option_panel.shown = false;
+                    }
+                });
+                if self.option_panel.tab {
+                    self.option_panel.shown = true;
+                    self.draw_option_panel(ui);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui));
+                }
             });
         }
         status_ui.spacing_mut().item_spacing.y = 1.0;
@@ -5442,6 +5496,7 @@ impl App {
             self.read_field_pastes(id, count, &ctx);
         }
         let correct_search = self.ws.poll(&ctx);
+        self.option_panel_frame(&ctx);
         self.poll_picker(&ctx);
         self.collect_recent(&ctx);
         self.sync_replace_tab();

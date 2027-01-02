@@ -1,0 +1,1362 @@
+//! Read-only views of explicitly confirmed Table snapshots beside a BIN.
+use super::*;
+use bineditor_tool_core::ByteRange;
+use bineditor_tool_option_table::{
+    Endian, Layout,
+    binary::{Evaluation, Index, ReadUnit},
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) struct Target {
+    id: DocumentId,
+    identity: u64,
+    version: u64,
+    epoch: u64,
+    health: u64,
+    page_epoch: u64,
+}
+impl Target {
+    pub fn current(ws: &Workspace) -> Option<Self> {
+        let t = ws.active_tab()?;
+        (!ws.comparison_active()
+            && t.format == Format::Binary
+            && !t.invalid
+            && t.error.is_none()
+            && !t.position.bounds.is_empty()
+            && (t.can_edit() || !t.has_external_notice()))
+        .then(|| Self {
+            id: t.id,
+            identity: t.identity(),
+            version: t.content_version(),
+            epoch: t.option_layout_epoch,
+            health: if t.can_edit() { 0 } else { t.bookmark_epoch() },
+            page_epoch: ws.tab_revision(),
+        })
+    }
+    fn same_layout(self, other: Self) -> bool {
+        self.id == other.id
+            && self.identity == other.identity
+            && self.epoch == other.epoch
+            && self.health == other.health
+    }
+}
+
+#[derive(Clone)]
+struct LayoutRow {
+    layout: Layout,
+    enabled: bool,
+    valid_bits: u8,
+    start: String,
+    end: String,
+    file: String,
+}
+pub(super) struct LayoutForm {
+    rows: Vec<LayoutRow>,
+}
+pub(super) enum Suggestion {
+    Keep,
+    Cancel,
+    Edit(Edit),
+}
+impl LayoutForm {
+    pub(super) fn new(table: &Table, layouts: &[Layout]) -> Self {
+        let rows = table
+            .spaces
+            .iter()
+            .map(|space| {
+                let mut addresses = table
+                    .features
+                    .iter()
+                    .flat_map(|f| &f.segments)
+                    .filter(|s| s.space == space.id)
+                    .filter_map(|s| s.address.as_ref())
+                    .filter_map(|s| u64::from_str_radix(s.strip_prefix("0x")?, 16).ok());
+                let first = addresses.next().unwrap_or(0);
+                let (lo, hi) = addresses.fold((first, first), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                let saved = layouts.iter().find(|l| l.space == space.id).cloned();
+                let bytes = space.valid_bits.div_ceil(8);
+                let layout = saved.clone().unwrap_or(Layout {
+                    space: space.id.clone(),
+                    first: format!("0x{lo:X}"),
+                    last: format!("0x{hi:X}"),
+                    file_start: String::new(),
+                    step: 1,
+                    stride: u64::from(bytes),
+                    bytes,
+                    endian: Some(Endian::Le),
+                    lsb: 0,
+                });
+                LayoutRow {
+                    start: layout.first.clone(),
+                    end: layout.last.clone(),
+                    file: layout.file_start.clone(),
+                    layout,
+                    enabled: true,
+                    valid_bits: space.valid_bits,
+                }
+            })
+            .collect();
+        Self { rows }
+    }
+    fn parse(row: &LayoutRow) -> Option<Layout> {
+        let canonical = |s: &str| {
+            let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+            u64::from_str_radix(s, 16).ok().map(|n| format!("0x{n:X}"))
+        };
+        let mut layout = row.layout.clone();
+        layout.first = canonical(&row.start)?;
+        layout.last = canonical(&row.end)?;
+        layout.file_start = canonical(&row.file)?;
+        Some(layout)
+    }
+    fn layouts(&self) -> Option<Vec<Layout>> {
+        self.rows
+            .iter()
+            .filter(|r| r.enabled)
+            .map(Self::parse)
+            .collect()
+    }
+    fn row(ui: &mut egui::Ui, l: Lang, row: &mut LayoutRow) {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut row.enabled, &row.layout.space);
+            ui.label(format!("{} bits", row.valid_bits));
+        });
+        ui.add_enabled_ui(row.enabled, |ui| {
+            for (name, field) in [
+                (
+                    l.text("起始 Address (HEX)", "First address (HEX)"),
+                    &mut row.start,
+                ),
+                (
+                    l.text("末尾 Address (HEX)", "Last address (HEX)"),
+                    &mut row.end,
+                ),
+                (
+                    l.text("BIN 起始 Byte (HEX)", "BIN first byte (HEX)"),
+                    &mut row.file,
+                ),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(name);
+                    ui.add(egui::TextEdit::singleline(field).desired_width(120.));
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(l.text("每址 Byte", "Bytes per address"));
+                if ui
+                    .add(egui::DragValue::new(&mut row.layout.bytes).range(1..=4))
+                    .changed()
+                {
+                    row.layout.stride = u64::from(row.layout.bytes);
+                }
+                if row.layout.bytes > 1 {
+                    ui.selectable_value(&mut row.layout.endian, Some(Endian::Le), "LE");
+                    ui.selectable_value(&mut row.layout.endian, Some(Endian::Be), "BE");
+                }
+            });
+            ui.collapsing(l.text("進階排列", "Advanced layout"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(l.text("有效位元起點", "Least significant bit"));
+                    ui.add(egui::DragValue::new(&mut row.layout.lsb).range(0..=31));
+                    ui.label("step");
+                    ui.add(egui::DragValue::new(&mut row.layout.step).range(1..=u64::MAX));
+                    ui.label("stride");
+                    ui.add(egui::DragValue::new(&mut row.layout.stride).range(1..=u64::MAX));
+                });
+            });
+        });
+    }
+    pub(super) fn suggestion(&mut self, ctx: &egui::Context, l: Lang) -> Suggestion {
+        let mut action = Suggestion::Keep;
+        egui::Modal::new(Id::unique("suggested-layouts")).show(ctx, |ui| {
+            ui.heading(l.text("建議排列", "Suggested layouts"));
+            ui.label(l.text(
+                "每次修改一個空間；儲存 Table 才寫入。",
+                "Change one space at a time; Save writes the Table.",
+            ));
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 120.).max(80.))
+                .show(ui, |ui| {
+                    for row in &mut self.rows {
+                        Self::row(ui, l, row);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    Self::parse(row).is_some(),
+                                    egui::Button::new(l.text("記入 Table", "Remember in Table")),
+                                )
+                                .clicked()
+                            {
+                                action = Suggestion::Edit(Edit::SetLayout {
+                                    space: row.layout.space.clone(),
+                                    layout: Self::parse(row),
+                                });
+                            }
+                            if ui.button(l.text("移除建議", "Remove suggestion")).clicked() {
+                                action = Suggestion::Edit(Edit::SetLayout {
+                                    space: row.layout.space.clone(),
+                                    layout: None,
+                                });
+                            }
+                        });
+                        ui.separator();
+                    }
+                });
+            if ui.button(l.text("取消", "Cancel")).clicked()
+                || edit_dialog::fresh_key(ctx, Key::Escape)
+            {
+                action = Suggestion::Cancel;
+            }
+        });
+        action
+    }
+}
+struct Definition {
+    table: Arc<Table>,
+    file: Option<File>,
+    version: Option<bineditor_tool_core::safe_output::FileVersion>,
+    editor: Option<(u64, u64)>,
+    dirty: bool,
+    selected: Option<String>,
+}
+struct Draft {
+    target: Target,
+    definition: Definition,
+    form: LayoutForm,
+    prepared: Option<Prepared>,
+    message: Option<Message>,
+}
+struct Prepared {
+    index: Arc<Index>,
+    layouts: Vec<Layout>,
+    table_cost: usize,
+}
+struct Applied {
+    target: Target,
+    definition: Definition,
+    prepared: Prepared,
+    chosen: Option<String>,
+    filter: String,
+    page: usize,
+}
+type ReadResult = Vec<Option<Vec<u8>>>;
+struct Reading {
+    target: Target,
+    index: Arc<Index>,
+    units: Vec<ReadUnit>,
+    job: Job<ReadResult>,
+}
+struct Cache {
+    target: Target,
+    index: Arc<Index>,
+    values: Vec<(ReadUnit, Option<Vec<u8>>)>,
+}
+#[derive(Default)]
+pub(in crate::app) struct Panel {
+    pub shown: bool,
+    pub tab: bool,
+    applied: BTreeMap<DocumentId, Applied>,
+    draft: Option<Draft>,
+    picker: Option<(Target, JoinHandle<Option<PathBuf>>)>,
+    opening: Option<(Target, Job<()>)>,
+    waiting_open: Option<(Target, PathBuf)>,
+    waiting_preview: bool,
+    preparing: Option<Job<Result<Prepared, Message>>>,
+    reading: Option<Reading>,
+    cache: Option<Cache>,
+    read_cancelled: Option<(Target, Vec<ReadUnit>)>,
+    message: Option<Message>,
+    #[cfg(test)]
+    budget_override: Option<usize>,
+}
+impl Panel {
+    pub(super) fn native_picker_active(&self) -> bool {
+        self.picker.is_some()
+    }
+    pub fn modal(&self) -> bool {
+        self.draft.is_some()
+            || self.picker.is_some()
+            || self.opening.is_some()
+            || self.preparing.is_some()
+            || self.waiting_open.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.waiting_open = None;
+        self.waiting_preview = false;
+        if let Some(reading) = &self.reading {
+            reading.job.cancel();
+        }
+        if let Some((_, job)) = &self.opening {
+            job.cancel();
+        }
+        if let Some(job) = &self.preparing {
+            job.cancel();
+        }
+        self.draft = None;
+    }
+    fn begin(&mut self, target: Target, definition: Definition, layouts: &[Layout]) {
+        self.message = None;
+        let form = LayoutForm::new(&definition.table, layouts);
+        self.draft = Some(Draft {
+            target,
+            definition,
+            form,
+            prepared: None,
+            message: None,
+        });
+    }
+    pub(super) fn begin_editor(&mut self, target: Target, editor: &Editor, ws: &Workspace) -> bool {
+        if Target::current(ws) != Some(target) {
+            return false;
+        }
+        let Some(table) = editor.table.clone() else {
+            return false;
+        };
+        let layouts = table.layouts.clone();
+        self.begin(
+            target,
+            Definition {
+                table,
+                version: editor.file.version(),
+                file: Some(editor.file.clone()),
+                editor: Some((editor.document, editor.history.revision())),
+                dirty: editor.dirty(),
+                selected: editor.selected.clone(),
+            },
+            &layouts,
+        );
+        true
+    }
+    fn pick(&mut self, ctx: &egui::Context, target: Target, l: Lang) {
+        let repaint = ctx.clone();
+        match std::thread::Builder::new()
+            .name("option-panel-picker".into())
+            .spawn(move || {
+                let path = rfd::FileDialog::new()
+                    .set_title(l.text("載入 Table", "Load Table"))
+                    .add_filter("Option Table", &["bopt.json"])
+                    .pick_file();
+                repaint.request_repaint();
+                path
+            }) {
+            Ok(p) => {
+                self.picker = Some((target, p));
+                self.message = None;
+            }
+            Err(_) => self.message = Some(msg!("無法啟動選檔", "Cannot start file picker")),
+        }
+    }
+    fn open_path(
+        &mut self,
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        target: Target,
+        path: PathBuf,
+    ) {
+        if !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".bopt.json"))
+        {
+            self.message = Some(msg!("需要 .bopt.json", "Expected .bopt.json"));
+        } else if !ws.table_ready() && ws.queued.is_none() && ws.incumbent().is_some() {
+            self.message = None;
+            self.waiting_open = Some((target, path));
+        } else {
+            match ws.table_file(ctx, &File::default(), None, Request::Open(path, 1)) {
+                Ok(job) => {
+                    self.message = None;
+                    self.opening = Some((target, job));
+                }
+                Err(e) => self.message = Some(e),
+            }
+        }
+    }
+    fn prune(&mut self, ws: &Workspace) {
+        self.applied.retain(|id, b| {
+            ws.tabs
+                .iter()
+                .any(|t| t.id == *id && t.identity() == b.target.identity)
+        });
+    }
+    pub(super) fn poll_hidden(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+        if let Some(reading) = &self.reading {
+            reading.job.cancel();
+        }
+        self.poll(ws, ctx);
+    }
+    fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+        self.prune(ws);
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|c| Target::current(ws) != Some(c.target))
+        {
+            self.cache = None;
+        }
+        if self.picker.as_ref().is_some_and(|(_, p)| p.is_finished()) {
+            let (target, p) = self.picker.take().unwrap();
+            match p.join() {
+                Ok(Some(path)) if Target::current(ws) == Some(target) => {
+                    self.open_path(ws, ctx, target, path);
+                }
+                Ok(None) => {}
+                _ => {
+                    self.message = Some(msg!(
+                        "選檔失敗或目標已變更",
+                        "Selection failed or target changed"
+                    ))
+                }
+            }
+        }
+        if let Some((target, _)) = &self.waiting_open
+            && Target::current(ws) != Some(*target)
+        {
+            self.waiting_open = None;
+            self.message = Some(msg!("目標已變更", "Target changed"));
+        }
+        if ws.table_ready()
+            && let Some((target, path)) = self.waiting_open.take()
+        {
+            self.open_path(ws, ctx, target, path);
+        }
+        if let Some((target, job)) = &mut self.opening
+            && let Some(result) = job.poll(ws)
+        {
+            let target = *target;
+            self.opening = None;
+            match result {
+                Ok(Done::Opened(table, file)) if Target::current(ws) == Some(target) => {
+                    if let Some(version) = file.version()
+                        && version.check().is_ok()
+                    {
+                        let layouts = table.layouts.clone();
+                        self.begin(
+                            target,
+                            Definition {
+                                table,
+                                version: Some(version),
+                                file: Some(file),
+                                editor: None,
+                                dirty: false,
+                                selected: None,
+                            },
+                            &layouts,
+                        );
+                    } else {
+                        self.message = Some(msg!(
+                            "Table 已變更，請重新載入",
+                            "Table changed; load again"
+                        ));
+                    }
+                }
+                Err(e) => self.message = Some(e),
+                _ => self.message = Some(msg!("目標已變更", "Target changed")),
+            }
+        }
+        if let Some(job) = &mut self.preparing
+            && let Some(result) = job.poll(ws)
+        {
+            self.preparing = None;
+            if let Some(d) = &mut self.draft {
+                match result {
+                    Ok(Done::Edit(Ok(p))) if Target::current(ws) == Some(d.target) => {
+                        d.prepared = Some(p)
+                    }
+                    Ok(Done::Edit(Err(e))) | Err(e) => d.message = Some(e),
+                    _ => d.message = Some(msg!("目標已變更", "Target changed")),
+                }
+            }
+        }
+        if let Some(r) = &mut self.reading {
+            let current = Target::current(ws);
+            if current != Some(r.target) {
+                r.job.cancel();
+            }
+            if let Some(result) = r.job.poll(ws) {
+                let r = self.reading.take().unwrap();
+                let same = current == Some(r.target);
+                let target_exists = ws
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == r.target.id && t.identity() == r.target.identity);
+                match result {
+                    Err(e) if e != crate::workspace::option_table::stopped() => {
+                        if target_exists {
+                            ws.read_failed(r.target.id, e, true);
+                        } else {
+                            ws.record_failure(e);
+                        }
+                    }
+                    Ok(Done::Edit(values)) if same => {
+                        if let Err(e) = ws.verify_option_source(r.target.id) {
+                            ws.read_failed(r.target.id, e, true);
+                        } else if self
+                            .applied
+                            .get(&r.target.id)
+                            .is_some_and(|a| Arc::ptr_eq(&a.prepared.index, &r.index))
+                            || self
+                                .draft
+                                .as_ref()
+                                .and_then(|d| d.prepared.as_ref())
+                                .is_some_and(|p| Arc::ptr_eq(&p.index, &r.index))
+                        {
+                            self.cache = Some(Cache {
+                                target: r.target,
+                                index: r.index,
+                                values: r.units.into_iter().zip(values).collect(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+const TOTAL_BUDGET: usize = 256 << 20;
+const HISTORY_ALLOWANCE: usize = 64 << 20;
+const PAGE: usize = 24;
+fn unit_bytes(tab: &crate::workspace::Tab, cache: Option<&Cache>, u: ReadUnit) -> Option<Vec<u8>> {
+    if tab.can_edit() {
+        return (0..u64::from(u.bytes))
+            .map(|n| match u.offset.checked_add(n).map(|b| tab.cell(b)) {
+                Some(Cell::Data(v)) => Some(v),
+                _ => None,
+            })
+            .collect();
+    }
+    cache?.values.iter().find(|(key, _)| *key == u)?.1.clone()
+}
+fn value_for(
+    index: &Index,
+    id: &str,
+    tab: &crate::workspace::Tab,
+    cache: Option<&Cache>,
+) -> Option<Evaluation> {
+    let plan = index.evaluate(id, |_| None, &|| false).ok()?;
+    let data = plan
+        .units
+        .iter()
+        .filter_map(|u| u.unit)
+        .map(|u| (u, unit_bytes(tab, cache, u)))
+        .collect::<Vec<_>>();
+    index
+        .evaluate(
+            id,
+            |u| {
+                data.iter()
+                    .find(|(key, _)| *key == u)
+                    .and_then(|(_, v)| v.as_deref())
+                    .or_else(|| {
+                        cache.and_then(|c| {
+                            c.values
+                                .iter()
+                                .find(|(key, _)| *key == u)
+                                .and_then(|(_, v)| v.as_deref())
+                        })
+                    })
+            },
+            &|| false,
+        )
+        .ok()
+}
+fn result_text(l: Lang, e: Option<&Evaluation>, f: &opt::Feature) -> String {
+    let Some(e) = e else {
+        return l.text("讀取中", "Pending").into();
+    };
+    let Some(v) = &e.value else {
+        return l.text("待確認", "Unconfirmed").into();
+    };
+    if v.bits.contains('?') {
+        return format!(
+            "{} · {}",
+            v.bits,
+            l.text("未確認或資料不足", "Unconfirmed or incomplete data")
+        );
+    }
+    let name = v
+        .active
+        .as_ref()
+        .and_then(|id| f.options.iter().find(|c| &c.id == id))
+        .map(|c| c.name.as_str())
+        .unwrap_or_else(|| {
+            if !v.pending.is_empty() {
+                l.text("候選待確認", "Candidate pending")
+            } else {
+                l.text("尚無對應選項", "No active match")
+            }
+        });
+    format!("{} → {}", v.bits, name)
+}
+impl Panel {
+    fn confirm_ui(
+        &mut self,
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        editor: Option<&Editor>,
+    ) -> bool {
+        let Some(d) = &mut self.draft else {
+            if self.opening.is_some() || self.waiting_open.is_some() {
+                egui::Modal::new(Id::unique("option-panel-loading")).show(ctx, |ui| {
+                    let waiting = self.waiting_open.is_some();
+                    ui.label(if waiting {
+                        ws.lang
+                            .text("等候背景操作", "Waiting for background operation")
+                    } else {
+                        ws.lang.text("正在載入 Table", "Loading Table")
+                    });
+                    let label = if waiting {
+                        ws.lang.text("取消等候", "Stop waiting")
+                    } else {
+                        ws.lang.text("取消", "Cancel")
+                    };
+                    if ui.button(label).clicked() || edit_dialog::fresh_key(ctx, Key::Escape) {
+                        self.waiting_open = None;
+                        if let Some((_, j)) = &self.opening {
+                            j.cancel();
+                        }
+                    }
+                });
+            }
+            return false;
+        };
+        let l = ws.lang;
+        let current = Target::current(ws) == Some(d.target);
+        let mut cancel = false;
+        let mut preview = self.waiting_preview && ws.table_ready() && current;
+        if !current {
+            self.waiting_preview = false;
+        }
+        let mut requested_preview = Vec::new();
+        let mut preview_ready = true;
+        let mut confirm = false;
+        egui::Modal::new(Id::unique("option-layout-confirm")).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 48.).clamp(100., 760.));
+            ui.heading(l.text("核對 BIN 排列", "Confirm binary layout"));
+            if let Some(t) = ws.tabs.iter().find(|t| t.id == d.target.id) {
+                ui.strong(t.name().get(l));
+            }
+            ui.strong(&d.definition.table.name);
+            if d.definition.dirty {
+                ui.label(l.text(
+                    "使用目前未儲存的 Table 內容",
+                    "Using the current unsaved Table",
+                ));
+            }
+            if !current {
+                ui.label(l.text("目標已變更，請重新開始", "Target changed; start again"));
+            }
+            if let Some(m) = &d.message {
+                ui.label(m.get(l));
+            }
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 170.).max(80.))
+                .show(ui, |ui| {
+                    if d.prepared.is_none() {
+                        ui.add_enabled_ui(
+                            self.preparing.is_none() && !self.waiting_preview && current,
+                            |ui| {
+                                for row in &mut d.form.rows {
+                                    LayoutForm::row(ui, l, row);
+                                    ui.separator();
+                                }
+                            },
+                        );
+                    } else if let Some(p) = &d.prepared {
+                        ui.label(l.text("試算（尚未套用）", "Preview only (not applied)"));
+                        let t = ws.active_tab().filter(|_| current);
+                        egui::ComboBox::from_id_salt("preview-feature")
+                            .selected_text(
+                                d.definition.selected.as_deref().unwrap_or("First feature"),
+                            )
+                            .show_ui(ui, |ui| {
+                                for f in d.definition.table.features.iter().take(128) {
+                                    ui.selectable_value(
+                                        &mut d.definition.selected,
+                                        Some(f.id.clone()),
+                                        &f.name,
+                                    );
+                                }
+                            });
+                        let feature = d
+                            .definition
+                            .selected
+                            .as_ref()
+                            .and_then(|id| d.definition.table.features.iter().find(|f| &f.id == id))
+                            .or_else(|| d.definition.table.features.first());
+                        if let Some(f) = feature {
+                            ui.strong(&f.name);
+                            let cache = self.cache.as_ref().filter(|c| {
+                                c.target == d.target && Arc::ptr_eq(&c.index, &p.index)
+                            });
+                            if let Some(t) = t
+                                && !t.can_edit()
+                            {
+                                if let Ok(e) = p.index.evaluate(&f.id, |_| None, &|| false) {
+                                    requested_preview = e
+                                        .units
+                                        .into_iter()
+                                        .filter_map(|u| u.unit)
+                                        .filter(|u| {
+                                            u.offset.checked_add(u64::from(u.bytes)).is_some()
+                                        })
+                                        .take(8192)
+                                        .collect();
+                                }
+                                preview_ready = requested_preview.iter().all(|u| {
+                                    cache.is_some_and(|c| c.values.iter().any(|(key, _)| key == u))
+                                });
+                                if preview_ready {
+                                    requested_preview.clear();
+                                }
+                            }
+                            let e = t.and_then(|t| value_for(&p.index, &f.id, t, cache));
+                            ui.label(result_text(l, e.as_ref(), f));
+                            if let Some(t) = t
+                                && let Some(e) = &e
+                            {
+                                for u in e.units.iter().filter_map(|u| u.unit) {
+                                    ui.monospace(format!(
+                                        "Byte 0x{:X}: {}",
+                                        u.offset,
+                                        unit_bytes(t, cache, u)
+                                            .map(|v| v
+                                                .iter()
+                                                .map(|b| format!("{b:02X}"))
+                                                .collect::<Vec<_>>()
+                                                .join(" "))
+                                            .unwrap_or_else(|| "??".into())
+                                    ));
+                                }
+                            }
+                            if p.index.feature_sources(&f.id).nth(128).is_some() {
+                                ui.label(l.text(
+                                    "僅顯示前 128 個來源位元",
+                                    "Showing first 128 source bits",
+                                ));
+                            }
+                            for source in p.index.feature_sources(&f.id).take(128) {
+                                ui.monospace(format!(
+                                    "{}:{}[{}] → Byte 0x{:X}[{}]",
+                                    source.space,
+                                    source.logical_address,
+                                    source.logical_bit,
+                                    source.byte,
+                                    source.bit
+                                ));
+                            }
+                        }
+                    }
+                });
+            ui.horizontal_wrapped(|ui| {
+                if self.preparing.is_some() || self.waiting_preview {
+                    ui.spinner();
+                    if self.waiting_preview {
+                        ui.label(l.text("等候背景操作", "Waiting for background operation"));
+                    } else {
+                        ui.label(l.text("正在準備", "Preparing"));
+                    }
+                }
+                if d.prepared.is_some() {
+                    if ui.button(l.text("返回核對", "Edit layout")).clicked() {
+                        d.prepared = None;
+                    }
+                    confirm = ui
+                        .add_enabled(
+                            current && preview_ready,
+                            egui::Button::new(l.text("套用至本次", "Apply for this session")),
+                        )
+                        .clicked();
+                } else {
+                    preview |= ui
+                        .add_enabled(
+                            current && self.preparing.is_none() && !self.waiting_preview,
+                            egui::Button::new(l.text("試算", "Preview")),
+                        )
+                        .clicked();
+                }
+                cancel = ui.button(l.text("取消", "Cancel")).clicked()
+                    || edit_dialog::fresh_key(ctx, Key::Escape);
+            });
+        });
+        if cancel {
+            self.cancel();
+            return false;
+        }
+        if preview {
+            self.waiting_preview = false;
+            if !ws.table_ready() && ws.queued.is_none() && ws.incumbent().is_some() {
+                self.waiting_preview = true;
+                d.message = None;
+                return false;
+            }
+            if let Some(layouts) = d.form.layouts().filter(|l| !l.is_empty()) {
+                let table = d.definition.table.clone();
+                let mut seen = Vec::<&Arc<Table>>::new();
+                let used = self
+                    .applied
+                    .values()
+                    .map(|b| {
+                        let duplicate = seen.iter().any(|t| Arc::ptr_eq(t, &b.definition.table));
+                        if !duplicate {
+                            seen.push(&b.definition.table);
+                        }
+                        b.prepared.index.allocated_bytes()
+                            + if duplicate { 0 } else { b.prepared.table_cost }
+                    })
+                    .sum::<usize>();
+                let already_charged = seen.iter().any(|t| Arc::ptr_eq(t, &table));
+                let editor_table = editor
+                    .and_then(|e| e.table.clone())
+                    .filter(|t| !Arc::ptr_eq(t, &table) && !seen.iter().any(|s| Arc::ptr_eq(s, t)));
+                #[cfg(test)]
+                let budget = self.budget_override.unwrap_or(TOTAL_BUDGET);
+                #[cfg(not(test))]
+                let budget = TOTAL_BUDGET;
+                let other = budget.saturating_sub(HISTORY_ALLOWANCE + used + 32 * 1024 * 1024);
+                let request = ws.table_edit(ctx, move |cancel| {
+                    let encoded = serde_json::to_vec(&*table)
+                        .map_err(|_| msg!("無法估算 Table", "Cannot estimate Table"))?;
+                    let estimate = encoded.len().saturating_mul(8).saturating_add(128 << 10);
+                    let editor_charge = editor_table
+                        .as_ref()
+                        .map(|t| {
+                            serde_json::to_vec(&**t)
+                                .map(|v| v.len().saturating_mul(8).saturating_add(128 << 10))
+                        })
+                        .transpose()
+                        .map_err(|_| msg!("無法估算 Table", "Cannot estimate Table"))?
+                        .unwrap_or(0);
+                    let charge =
+                        (if already_charged { 0 } else { estimate }).saturating_add(editor_charge);
+                    if charge >= other {
+                        return Err(msg!("Table 超過共用額度", "Table exceeds shared allowance"));
+                    }
+                    let index =
+                        Index::new(table, Arc::from(layouts.clone()), other - charge, cancel)
+                            .map_err(edit_error)?;
+                    Ok(Prepared {
+                        index: Arc::new(index),
+                        layouts,
+                        table_cost: estimate,
+                    })
+                });
+                match request {
+                    Ok(job) => {
+                        d.message = None;
+                        self.preparing = Some(job)
+                    }
+                    Err(e) => d.message = Some(e),
+                }
+            } else {
+                d.message = Some(msg!(
+                    "請填寫有效的十六進位位址",
+                    "Enter valid hexadecimal addresses"
+                ));
+            }
+        }
+        if !requested_preview.is_empty()
+            && self.reading.is_none()
+            && ws.table_ready()
+            && let Some(p) = &d.prepared
+        {
+            let ranges = requested_preview
+                .iter()
+                .filter_map(|u| ByteRange::from_len(u.offset, u64::from(u.bytes)).ok())
+                .collect();
+            if let Ok(job) = ws.option_read(ctx, d.target.id, ranges) {
+                self.reading = Some(Reading {
+                    target: d.target,
+                    index: p.index.clone(),
+                    units: requested_preview,
+                    job,
+                });
+            }
+        }
+        if confirm && current {
+            if let Err(e) = ws.verify_option_source(d.target.id) {
+                d.message = Some(e);
+                d.prepared = None;
+                return false;
+            }
+            if d.definition.editor.is_none()
+                && d.definition
+                    .version
+                    .as_ref()
+                    .is_none_or(|v| v.check().is_err())
+            {
+                d.message = Some(msg!(
+                    "Table 已變更，請重新載入",
+                    "Table changed; load again"
+                ));
+                d.prepared = None;
+                return false;
+            }
+            let d = self.draft.take().unwrap();
+            let from_editor = d.definition.editor.is_some();
+            let chosen = d
+                .definition
+                .selected
+                .clone()
+                .or_else(|| d.definition.table.features.first().map(|f| f.id.clone()));
+            self.applied.insert(
+                d.target.id,
+                Applied {
+                    target: d.target,
+                    definition: d.definition,
+                    prepared: d.prepared.unwrap(),
+                    chosen,
+                    filter: String::new(),
+                    page: 0,
+                },
+            );
+            self.message = None;
+            self.shown = true;
+            self.tab = true;
+            return from_editor;
+        }
+        false
+    }
+    fn rows(&mut self, ui: &mut egui::Ui, ws: &mut Workspace, editor: Option<&Editor>) {
+        let l = ws.lang;
+        if let Some(m) = &self.message {
+            ui.label(m.get(l));
+        }
+        let Some(target) = Target::current(ws) else {
+            ui.label(l.text(
+                "開啟有效的 BIN 後載入 Table",
+                "Open a valid BIN before loading a Table",
+            ));
+            return;
+        };
+        if ui.button(l.text("載入 Table…", "Load Table…")).clicked() {
+            self.pick(ui.ctx(), target, l);
+            return;
+        }
+        let Some(b) = self.applied.get_mut(&target.id) else {
+            ui.label(l.text("尚未套用 Table", "No Table applied"));
+            return;
+        };
+        ui.strong(&b.definition.table.name);
+        let updated = b.definition.editor.is_some_and(|(doc, rev)| {
+            editor.is_some_and(|e| {
+                e.document == doc && (e.history.revision() != rev || e.forms.dirty())
+            })
+        });
+        if updated {
+            ui.label(l.text("有更新，可重新套用", "Updated Table available; apply again"));
+        }
+        if b.definition.dirty {
+            ui.label(l.text("未儲存版本", "Unsaved snapshot"));
+        }
+        let mut unload = false;
+        let mut remap = false;
+        ui.horizontal_wrapped(|ui| {
+            unload = ui.button(l.text("卸載", "Unload")).clicked();
+            remap = ui
+                .button(l.text("重新核對排列", "Confirm layout again"))
+                .clicked();
+        });
+        if unload {
+            self.applied.remove(&target.id);
+            self.cache = None;
+            return;
+        }
+        if remap {
+            let definition = Definition {
+                table: b.definition.table.clone(),
+                file: b.definition.file.clone(),
+                version: b.definition.version.clone(),
+                editor: b.definition.editor,
+                dirty: b.definition.dirty,
+                selected: b.chosen.clone(),
+            };
+            let layouts = b.prepared.layouts.clone();
+            self.begin(target, definition, &layouts);
+            return;
+        }
+        if !b.target.same_layout(target) {
+            ui.label(l.text(
+                "BIN 位置可能已變更，請重新核對排列",
+                "BIN positions may have changed; confirm layout again",
+            ));
+            return;
+        }
+        let prev_filter = b.filter.clone();
+        ui.add(
+            egui::TextEdit::singleline(&mut b.filter)
+                .hint_text(l.text("篩選功能", "Filter features")),
+        );
+        if b.filter != prev_filter {
+            b.page = 0;
+        }
+        let filter = b.filter.trim().to_lowercase();
+        let features = &b.definition.table.features;
+        let count = features
+            .iter()
+            .filter(|f| f.name.to_lowercase().contains(&filter))
+            .count();
+        let pages = count.div_ceil(PAGE).max(1);
+        b.page = b.page.min(pages - 1);
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(b.page > 0, egui::Button::new("◀")).clicked() {
+                b.page -= 1;
+            }
+            ui.label(format!("{} / {} · {}", b.page + 1, pages, count));
+            if ui
+                .add_enabled(b.page + 1 < pages, egui::Button::new("▶"))
+                .clicked()
+            {
+                b.page += 1;
+            }
+        });
+        let visible = features
+            .iter()
+            .filter(|f| f.name.to_lowercase().contains(&filter))
+            .skip(b.page * PAGE)
+            .take(PAGE)
+            .collect::<Vec<_>>();
+        let tab = ws.active_tab().unwrap();
+        let mut requested = Vec::<ReadUnit>::new();
+        if !tab.can_edit() {
+            for f in visible
+                .iter()
+                .copied()
+                .chain(features.iter().filter(|f| Some(&f.id) == b.chosen.as_ref()))
+            {
+                if let Ok(e) = b.prepared.index.evaluate(&f.id, |_| None, &|| false) {
+                    for unit in e.units.into_iter().filter_map(|u| u.unit) {
+                        if unit.offset.checked_add(u64::from(unit.bytes)).is_some()
+                            && !requested.contains(&unit)
+                            && requested.len() < 8192
+                        {
+                            requested.push(unit);
+                        }
+                    }
+                }
+            }
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|c| c.target == target && Arc::ptr_eq(&c.index, &b.prepared.index));
+        egui::ScrollArea::vertical()
+            .id_salt("option-panel-feature-list")
+            .max_height((ui.available_height() * 0.55).max(100.))
+            .show(ui, |ui| {
+                for f in visible {
+                    let e = value_for(&b.prepared.index, &f.id, tab, cache);
+                    let label = format!("{} · {}", f.name, result_text(l, e.as_ref(), f));
+                    if ui
+                        .selectable_label(b.chosen.as_ref() == Some(&f.id), label)
+                        .clicked()
+                    {
+                        b.chosen = Some(f.id.clone());
+                    }
+                    for s in &f.segments {
+                        ui.small(format!(
+                            "{} {} {:?}",
+                            s.space,
+                            s.address.as_deref().unwrap_or("?"),
+                            s.source_bits
+                        ));
+                    }
+                }
+            });
+        ui.separator();
+        if let Some(f) = features.iter().find(|f| Some(&f.id) == b.chosen.as_ref()) {
+            ui.strong(&f.name);
+            ui.label(&f.description);
+            let e = value_for(&b.prepared.index, &f.id, tab, cache);
+            ui.label(result_text(l, e.as_ref(), f));
+            for (key, value) in &f.extra {
+                ui.label(format!("{key}: {value}"));
+            }
+            if let Some(e) = e {
+                if let Some(v) = &e.value {
+                    for id in &v.pending {
+                        if let Some(r) = b.definition.table.reviews.iter().find(|r| &r.id == id) {
+                            let label = match &r.candidate {
+                                Some(opt::Candidate::Option(c)) => c.name.as_str(),
+                                _ => r.reason.as_str(),
+                            };
+                            ui.label(format!(
+                                "{}: {}",
+                                l.text("待確認候選", "Pending candidate"),
+                                label
+                            ));
+                        }
+                    }
+                }
+                for u in &e.units {
+                    if let Some(unit) = u.unit {
+                        ui.label(format!(
+                            "{} {} → Byte 0x{:X} +{}",
+                            u.address.space, u.address.address, unit.offset, unit.bytes
+                        ));
+                    } else {
+                        ui.label(l.text("未映射", "Unmapped"));
+                    }
+                }
+                if b.prepared.index.feature_sources(&f.id).nth(128).is_some() {
+                    ui.label(l.text("僅顯示前 128 個來源位元", "Showing first 128 source bits"));
+                }
+                for s in b.prepared.index.feature_sources(&f.id).take(128) {
+                    let v = if tab.can_edit() {
+                        match tab.cell(s.byte) {
+                            Cell::Data(v) => Some(v),
+                            _ => None,
+                        }
+                    } else {
+                        cache.and_then(|c| {
+                            c.values.iter().find_map(|(u, v)| {
+                                let i = s.byte.checked_sub(u.offset)?;
+                                v.as_ref()?.get(usize::try_from(i).ok()?).copied()
+                            })
+                        })
+                    };
+                    ui.monospace(format!(
+                        "Byte 0x{:X} [{}] · {}",
+                        s.byte,
+                        s.bit,
+                        v.map(|v| format!("{v:08b}"))
+                            .unwrap_or_else(|| "????????".into())
+                    ));
+                }
+            }
+        }
+        if self
+            .read_cancelled
+            .as_ref()
+            .is_some_and(|(t, u)| *t != target || u != &requested)
+        {
+            self.read_cancelled = None;
+        }
+        if self.read_cancelled.is_some() && ui.button(l.text("重新讀取", "Retry read")).clicked()
+        {
+            self.read_cancelled = None;
+        }
+        let need_read = self.read_cancelled.is_none()
+            && !requested.is_empty()
+            && cache.is_none_or(|c| {
+                requested
+                    .iter()
+                    .any(|u| !c.values.iter().any(|(key, _)| key == u))
+            });
+        if need_read && self.reading.is_none() && ws.table_ready() {
+            let index = b.prepared.index.clone();
+            let units = requested
+                .into_iter()
+                .filter(|u| u.offset.checked_add(u64::from(u.bytes)).is_some())
+                .collect::<Vec<_>>();
+            let ranges = units
+                .iter()
+                .filter_map(|u| ByteRange::from_len(u.offset, u64::from(u.bytes)).ok())
+                .collect();
+            if let Ok(job) = ws.option_read(ui.ctx(), target.id, ranges) {
+                self.reading = Some(Reading {
+                    target,
+                    index,
+                    units,
+                    job,
+                });
+            }
+        }
+        if let Some(r) = &self.reading {
+            ui.spinner();
+            if ui.button(l.text("取消讀取", "Cancel read")).clicked() {
+                r.job.cancel();
+                self.cache = None;
+                self.read_cancelled = Some((r.target, r.units.clone()));
+            }
+        }
+    }
+}
+impl App {
+    pub(in crate::app) fn refresh_option_protection(&mut self) {
+        self.ws.option_files.clear();
+        self.ws.option_pending_paths.clear();
+        for b in self.option_panel.applied.values() {
+            if let Some(v) = &b.definition.version {
+                self.ws.option_files.push(v.clone());
+            }
+        }
+        for editor in self.table.iter().chain(self.parked_table.iter()) {
+            if let Some(v) = editor.file.version() {
+                self.ws.option_files.push(v);
+            }
+            if let Some((path, _)) = editor.file.pending() {
+                self.ws.option_pending_paths.push(path.to_owned());
+            }
+            if let Some((path, _)) = editor.copy_pending.as_ref().and_then(File::pending) {
+                self.ws.option_pending_paths.push(path.to_owned());
+            }
+        }
+    }
+    pub(in crate::app) fn option_panel_frame(&mut self, ctx: &egui::Context) {
+        self.option_panel.poll(&mut self.ws, ctx);
+        let had_draft = self.option_panel.draft.is_some();
+        let from_editor = self.option_panel.confirm_ui(
+            &mut self.ws,
+            ctx,
+            self.table.as_deref().or(self.parked_table.as_deref()),
+        );
+        if from_editor && self.table.is_some() && self.option_panel.draft.is_none() {
+            self.parked_table = self.table.take();
+            self.inspecting = true;
+            self.ime = false;
+            self.focus_grid = true;
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            ctx.request_repaint();
+        } else if had_draft && self.option_panel.draft.is_none() && self.option_panel.tab {
+            self.inspecting = true;
+        }
+    }
+    pub(in crate::app) fn draw_option_panel(&mut self, ui: &mut egui::Ui) {
+        self.help.see_surface(
+            help::Surface::OptionPanel,
+            self.ws.active,
+            self.ws.tab_revision(),
+            ui.ctx(),
+            (ui.max_rect().intersect(ui.clip_rect()), ui.layer_id()),
+            ui.is_enabled(),
+        );
+        let mut open_editor = false;
+        egui::ScrollArea::vertical()
+            .id_salt("option-panel")
+            .show(ui, |ui| {
+                self.option_panel
+                    .rows(ui, &mut self.ws, self.parked_table.as_deref());
+                open_editor = ui
+                    .button(self.ws.lang.text("回到製作視窗", "Open Table editor"))
+                    .clicked();
+            });
+        if open_editor {
+            let loaded = self
+                .ws
+                .active
+                .and_then(|id| self.option_panel.applied.get(&id))
+                .and_then(|a| {
+                    if a.definition.editor.is_none() {
+                        Some((a.definition.table.clone(), a.definition.file.clone()?))
+                    } else {
+                        None
+                    }
+                });
+            let had_parked = self.parked_table.is_some();
+            self.start_table(ui.ctx());
+            if !had_parked
+                && let Some((table, file)) = loaded
+                && let Some(editor) = &mut self.table
+            {
+                if file.version().is_some_and(|v| v.check().is_ok()) {
+                    editor.install(table, file);
+                    if let Some(a) = self
+                        .ws
+                        .active
+                        .and_then(|id| self.option_panel.applied.get_mut(&id))
+                    {
+                        a.definition.editor = Some((editor.document, editor.history.revision()));
+                    }
+                } else {
+                    editor.message = Some(msg!(
+                        "Table 已變更，請重新載入",
+                        "Table changed; load again"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Panel {
+    pub(in crate::app) fn test_load(
+        &mut self,
+        ws: &mut Workspace,
+        ctx: &egui::Context,
+        path: PathBuf,
+    ) {
+        if let Some(target) = Target::current(ws) {
+            self.open_path(ws, ctx, target, path);
+        }
+    }
+    pub(in crate::app) fn test_file_start(&mut self, start: &str) {
+        self.draft.as_mut().unwrap().form.rows[0].file = start.to_owned();
+    }
+    pub(in crate::app) fn test_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+    pub(in crate::app) fn test_prepared(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.prepared.is_some())
+    }
+    pub(in crate::app) fn test_value(&self, ws: &Workspace, id: &str) -> Option<String> {
+        let target = Target::current(ws)?;
+        let b = self.applied.get(&target.id)?;
+        if !b.target.same_layout(target) {
+            return None;
+        }
+        let cache = self
+            .cache
+            .as_ref()
+            .filter(|c| c.target == target && Arc::ptr_eq(&c.index, &b.prepared.index));
+        value_for(&b.prepared.index, id, ws.active_tab()?, cache)?
+            .value
+            .map(|v| v.bits)
+    }
+    pub(in crate::app) fn test_count(&self) -> usize {
+        self.applied.len()
+    }
+}
+
+#[cfg(test)]
+impl Editor {
+    pub(in crate::app) fn test_suggestion_start(&mut self, start: &str) {
+        self.layout_editor.as_mut().unwrap().rows[0].file = start.into();
+    }
+    pub(in crate::app) fn test_suggestion_count(&self) -> usize {
+        self.table.as_ref().unwrap().layouts.len()
+    }
+}
+#[cfg(test)]
+impl Panel {
+    pub(in crate::app) fn test_message(&self, l: Lang) -> Option<&str> {
+        self.message.as_ref().map(|m| m.get(l))
+    }
+    pub(in crate::app) fn test_limit(&mut self, limit: usize) {
+        self.budget_override = Some(limit);
+    }
+    pub(in crate::app) fn test_loading(&self) -> bool {
+        self.opening.is_some() || self.waiting_open.is_some()
+    }
+    pub(in crate::app) fn test_waiting(&self) -> bool {
+        self.waiting_open.is_some() || self.waiting_preview
+    }
+    pub(in crate::app) fn test_preview_ready(&self, ws: &Workspace) -> bool {
+        let Some(d) = &self.draft else {
+            return false;
+        };
+        let Some(p) = &d.prepared else {
+            return false;
+        };
+        ws.active_tab().is_some_and(|t| t.can_edit())
+            || self
+                .cache
+                .as_ref()
+                .is_some_and(|c| c.target == d.target && Arc::ptr_eq(&p.index, &c.index))
+    }
+}
+
+#[cfg(test)]
+impl Panel {
+    pub(in crate::app) fn test_draft_error(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.message.is_some())
+    }
+}

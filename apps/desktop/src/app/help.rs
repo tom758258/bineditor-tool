@@ -859,6 +859,7 @@ struct Front {
 pub(super) enum Surface {
     Checksum,
     Inspector,
+    OptionPanel,
     Differences,
 }
 impl Surface {
@@ -866,6 +867,7 @@ impl Surface {
         match self {
             Self::Checksum => "checksum",
             Self::Inspector => "inspector",
+            Self::OptionPanel => "option-table",
             Self::Differences => "compare",
         }
     }
@@ -1101,7 +1103,10 @@ impl App {
             .current_surface(self.ws.active, self.ws.tab_revision())
             .filter(|surface| match surface {
                 Surface::Checksum => self.show_checksum && self.ws.active_tab().is_some(),
-                Surface::Inspector => self.inspecting,
+                Surface::Inspector => self.inspecting && !self.option_panel.tab,
+                Surface::OptionPanel => {
+                    self.inspecting && self.option_panel.tab && !self.ws.comparison_active()
+                }
                 Surface::Differences => {
                     self.ws.comparison_active() && self.ws.comparison().is_some_and(|c| c.list_open)
                 }
@@ -1141,7 +1146,7 @@ impl App {
         }
     }
     fn context_topic(&self, ctx: &egui::Context) -> Option<&'static str> {
-        if self.table.is_some() {
+        if self.table.is_some() || self.option_panel.modal() {
             return Some("option-table");
         }
         if self.help.active && !self.modal() {

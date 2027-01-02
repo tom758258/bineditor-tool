@@ -48,7 +48,7 @@ impl App {
         self.gesture_epoch = self.gesture_epoch.wrapping_add(1);
         self.keyboard_menu = false;
         self.keyboard_anchor = None;
-        self.table = Some(Box::default());
+        self.table = Some(self.parked_table.take().unwrap_or_default());
         ctx.request_repaint();
     }
 
@@ -60,10 +60,26 @@ impl App {
     }
 
     pub(in crate::app) fn table_frame(&mut self, ui: &Ui, ctx: &Context) {
-        let exit = ctx.input(|i| i.viewport().close_requested());
+        let exit = std::mem::take(&mut self.table_exit_requested)
+            || ctx.input(|i| i.viewport().close_requested());
+        if self.option_panel.modal() && !exit {
+            self.ws.poll(ctx);
+            if !self.option_panel.native_picker_active() {
+                self.help_f1(ctx);
+            }
+            if self.help.front_open() {
+                self.draw_help_front(ctx);
+                return;
+            }
+            self.option_panel_frame(ctx);
+            return;
+        } else if exit {
+            self.option_panel.cancel();
+        }
         if exit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        self.option_panel.poll_hidden(&mut self.ws, ctx);
         self.help.paint_backdrop(ui);
         ui.painter()
             .rect_filled(ctx.content_rect(), 0., egui::Color32::from_black_alpha(74));
@@ -402,7 +418,15 @@ impl App {
             ctx.memory_mut(|m| m.request_focus(id));
         }
         ctx.data_mut(|d| d.remove::<forms::FilterTransfer>(Id::unique("option-filter-transfer")));
-        if std::mem::take(&mut editor.inspect) {
+        if let Some(target) = editor.apply_request.take() {
+            if !self.option_panel.begin_editor(target, editor, &self.ws) {
+                editor.message = Some(msg!(
+                    "目標已變更，請重新套用",
+                    "Target changed; apply again"
+                ));
+            }
+            ctx.request_repaint();
+        } else if std::mem::take(&mut editor.inspect) {
             self.inspect_destination();
         } else if let Some(leave) = editor.closed {
             self.ws.cancel_field_paste();
@@ -544,6 +568,21 @@ impl Editor {
             return;
         }
         let l = ws.lang;
+        self.bin_target = binary_panel::Target::current(ws);
+        self.bin_name = ws.active_tab().map(|t| t.name().get(l).to_owned());
+        if exit {
+            self.layout_editor = None;
+        }
+        if let Some(mut form) = self.layout_editor.take() {
+            match form.suggestion(ctx, l) {
+                binary_panel::Suggestion::Keep => self.layout_editor = Some(form),
+                binary_panel::Suggestion::Cancel => {}
+                binary_panel::Suggestion::Edit(edit) => {
+                    self.start(ws, ctx, Work::Edit(Action::Apply(edit)))
+                }
+            }
+            return;
+        }
         let screen = ctx.content_rect();
         let mut open = true;
         let escape = keys && edit_dialog::fresh_key(ctx, Key::Escape);
@@ -836,6 +875,28 @@ impl Editor {
                 *intent = Some(Intent::Leave(Leave::Open));
             }
             if self.table.is_some() {
+                if let Some(target) = self.bin_target {
+                    if let Some(name) = &self.bin_name {
+                        ui.label(name);
+                    }
+                    if ui
+                        .button(l.text("在目前 BIN 檢視", "View in current BIN"))
+                        .clicked()
+                    {
+                        *intent = Some(Intent::ApplyBinary(target));
+                    }
+                } else {
+                    ui.label(l.text(
+                        "先儲存 Table，開啟 BIN 後從檢視載入。",
+                        "Save Table, then open a BIN and load it from View.",
+                    ));
+                }
+                if ui
+                    .button(l.text("建議排列…", "Suggested layouts…"))
+                    .clicked()
+                {
+                    *intent = Some(Intent::SuggestedLayout);
+                }
                 let save = !self.forms.busy() || self.forms.dirty();
                 let history = !self.forms.busy() && !self.forms.dirty();
                 if ui

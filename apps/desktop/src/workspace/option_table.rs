@@ -43,6 +43,14 @@ impl File {
     pub fn pending(&self) -> Option<(&Path, u64)> {
         self.pending.as_ref().map(|(p, r)| (p.as_path(), *r))
     }
+    pub fn version(&self) -> Option<disk::FileVersion> {
+        self.slot
+            .lock()
+            .ok()?
+            .as_ref()?
+            .saved()
+            .map(|(v, _)| v.clone())
+    }
     pub fn modified(&self, revision: u64) -> bool {
         self.pending.is_some() || self.saved().is_none_or(|(_, r)| r != revision)
     }
@@ -225,6 +233,75 @@ impl Workspace {
         self.start_table(ctx, false, false, move |r, _| {
             Ok(Done::Edit(work(&|| r.signal.cancelled())))
         })
+    }
+
+    pub fn option_read(
+        &mut self,
+        ctx: &egui::Context,
+        id: DocumentId,
+        ranges: Vec<ByteRange>,
+    ) -> Result<Job<Vec<Option<Vec<u8>>>>, Message> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| !t.invalid && t.error.is_none())
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        let source = tab
+            .read_source
+            .clone()
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        let info = tab.source.clone();
+        self.start_table(ctx, false, false, move |r, _| {
+            if let Some(info) = &info {
+                info.verify_snapshot().map_err(|e| Message::error(&e))?;
+            }
+            let result = source.read_small_units(&ranges, r).map_err(|e| {
+                if matches!(e.error, Error::Cancelled) && e.verification.is_none() {
+                    return stopped();
+                }
+                if let Some(v) = e.verification {
+                    msg!(
+                        lang,
+                        "讀取失敗：{}；核對失敗：{}",
+                        "Read failed: {}; verification failed: {}",
+                        lang.error(&e.error),
+                        lang.error(&v)
+                    )
+                } else {
+                    Message::error(&e.error)
+                }
+            });
+            if let Some(info) = &info
+                && let Err(verification) = info.verify_snapshot()
+            {
+                return Err(match result {
+                    Err(primary) if primary != stopped() => msg!(
+                        lang,
+                        "{}；核對失敗：{}",
+                        "{}; verification failed: {}",
+                        primary.get(lang),
+                        lang.error(&verification)
+                    ),
+                    _ => Message::error(&verification),
+                });
+            }
+            result.map(Done::Edit)
+        })
+    }
+    pub fn verify_option_source(&self, id: DocumentId) -> Result<(), Message> {
+        let tab = self
+            .tabs
+            .iter()
+            .find(|t| t.id == id)
+            .filter(|t| !t.invalid && t.error.is_none())
+            .ok_or_else(|| msg!("來源失效", "Source invalid"))?;
+        if !tab.can_edit()
+            && let Some(info) = &tab.source
+        {
+            info.verify_snapshot().map_err(|e| Message::error(&e))?;
+        }
+        Ok(())
     }
 
     pub fn table_file<T: Send + 'static>(

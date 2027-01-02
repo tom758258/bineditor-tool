@@ -141,6 +141,35 @@ impl SearchSource {
         }
     }
 
+    /// Read bounded, exact units from the same verified snapshot. A missing
+    /// unit stays absent instead of being padded with zeros.
+    pub fn read_small_units(
+        &self,
+        ranges: &[ByteRange],
+        c: &mut dyn Control,
+    ) -> Result<Vec<Option<Vec<u8>>>, SearchFailure> {
+        self.verified_scan(c, |mut file, c| {
+            if ranges.len() > 8192 || ranges.iter().any(|r| r.len() > 4) {
+                return Err(Error::InvalidRange);
+            }
+            let mut values = Vec::with_capacity(ranges.len());
+            let mut buffer = [0; 4];
+            for range in ranges {
+                check_cancel(c)?;
+                let value = if range.within(self.bounds).is_err() {
+                    None
+                } else {
+                    match self.read_chunk(*range, file.as_deref_mut(), &mut buffer, c)? {
+                        ReadChunk::Bytes { bytes, .. } => Some(bytes.to_vec()),
+                        ReadChunk::Fragments(_) => None,
+                    }
+                };
+                values.push(value);
+            }
+            Ok(values)
+        })
+    }
+
     pub fn search(
         &self,
         range: ByteRange,
@@ -437,6 +466,60 @@ mod tests {
     use super::*;
     use crate::test_support::Temp;
     use SearchRequest::*;
+
+    #[test]
+    fn small_unit_reads_are_exact_bounded_and_verified() {
+        let tmp = Temp::new();
+        let path = tmp.write("units.bin", [0x10, 0x20, 0x30, 0x40, 0x50]);
+        let d = Document::open_limited(
+            &path,
+            OpenOptions::default(),
+            &mut NoControl,
+            Limits {
+                edit: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let source = d.search_source();
+        let units = [
+            ByteRange::from_len(1, 2).unwrap(),
+            ByteRange::from_len(4, 2).unwrap(),
+            ByteRange::from_len(0, 1).unwrap(),
+        ];
+        assert_eq!(
+            source.read_small_units(&units, &mut NoControl).unwrap(),
+            vec![Some(vec![0x20, 0x30]), None, Some(vec![0x10])]
+        );
+        assert!(matches!(
+            source
+                .read_small_units(&[ByteRange::from_len(0, 5).unwrap()], &mut NoControl)
+                .unwrap_err()
+                .error,
+            Error::InvalidRange
+        ));
+        struct Cancel;
+        impl Control for Cancel {
+            fn cancelled(&mut self) -> bool {
+                true
+            }
+        }
+        assert!(matches!(
+            source
+                .read_small_units(&units, &mut Cancel)
+                .unwrap_err()
+                .error,
+            Error::Cancelled
+        ));
+        std::fs::write(path, [0x10]).unwrap();
+        assert!(matches!(
+            source
+                .read_small_units(&units, &mut NoControl)
+                .unwrap_err()
+                .error,
+            Error::SourceChanged | Error::SourceCheck(_)
+        ));
+    }
 
     #[test]
     fn search_sparse_records_edits_gaps_and_high_end() {

@@ -1643,3 +1643,239 @@ fn option_table_spreadsheet_cancel_keeps_old_draft_and_background_document() {
     table_wait(&mut h);
     assert!(status_readable(&h.frame(vec![]), "*Untitled").is_some());
 }
+
+fn option_panel_confirm(h: &mut EditUi) {
+    h.frame(vec![]);
+    assert!(h.app.option_panel.test_draft());
+    h.app.option_panel.test_file_start("0");
+    h.click("Preview");
+    wait_for_source_data(h, |h| h.app.option_panel.test_prepared());
+    wait_for_source_data(h, |h|h.app.option_panel.test_preview_ready(&h.app.ws));
+    // Give a native-read equivalent worker a chance to fetch the preview.
+    for _ in 0..4 {h.frame(vec![]);}
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft());
+}
+
+#[test]
+fn option_panel_applies_editor_snapshot_and_restores_draft() {
+    let mut h=EditUi::new();
+    let id=h.open("routes.bin",&[0x10,0],false);
+    let initial=h.tab().position.selection;
+    let source=table_routes(&mut h);
+    table_text(&mut h,"Routes","My Routes");
+    h.click("View in current BIN");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    assert!(h.app.table.is_none() && h.app.parked_table.is_some());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    assert_eq!(h.app.ws.active,Some(id));
+    assert_eq!(h.tab().position.selection,initial);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+    // BIN edits and Undo are independent of the parked draft.
+    h.click("10");
+    h.typing(Key::Num0,"0");
+    h.typing(Key::Num0,"0");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("0"));
+    h.key(Key::Z,EditUi::ctrl(),None);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    open_table_tool(&mut h);
+    assert!(status_readable(&h.frame(vec![]),"*My Routes").is_some() || status_readable(&h.frame(vec![]),"My Routes").is_some());
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(source).unwrap()).unwrap()["name"],"Routes");
+}
+
+#[test]
+fn option_panel_loads_independently_and_rejects_other_document() {
+    let mut h=EditUi::new();
+    let id=h.open("routes.bin",&[0x10],false);
+    let file=h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;
+    h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    assert!(h.app.table.is_none());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    let other=h.open("other.bin",&[0],false);
+    assert_ne!(id,other);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    assert_eq!(h.app.option_panel.test_count(),1);
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.click("Cancel");
+    h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_count(),1);
+}
+
+#[test]
+fn option_panel_layout_suggestions_are_explicit_history_steps() {
+    let mut h=EditUi::new();
+    let path=table_routes(&mut h);
+    h.click("Suggested layouts…");
+    h.frame(vec![]);
+    h.app.table.as_mut().unwrap().test_suggestion_start("0");
+    h.click("Remember in Table");
+    table_wait(&mut h);
+    assert_eq!(h.app.table.as_ref().unwrap().test_suggestion_count(),1);
+    h.key(Key::Z,EditUi::ctrl(),None);table_wait(&mut h);
+    assert_eq!(h.app.table.as_ref().unwrap().test_suggestion_count(),0);
+    h.key(Key::Y,EditUi::ctrl(),None);table_wait(&mut h);
+    assert_eq!(h.app.table.as_ref().unwrap().test_suggestion_count(),1);
+    h.click("Save");table_wait(&mut h);
+    let value:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(value["layouts"][0]["file_start"],"0x0");
+    h.click("Suggested layouts…");h.frame(vec![]);
+    h.click("Remove suggestion");table_wait(&mut h);
+    assert_eq!(h.app.table.as_ref().unwrap().test_suggestion_count(),0);
+    h.key(Key::Z,EditUi::ctrl(),None);table_wait(&mut h);
+    assert_eq!(h.app.table.as_ref().unwrap().test_suggestion_count(),1);
+}
+
+#[test]
+fn option_panel_protects_stale_table_confirmation_and_wrong_kind() {
+    let mut h=EditUi::new();
+    h.open("current.bin",&[0x10],false);
+    let file=h.temp.0.join("routes.bopt.json");
+    let fixture=include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json");
+    std::fs::write(&file,fixture).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.app.option_panel.test_file_start("0");
+    h.click("Preview");wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    std::fs::write(&file,b"bad").unwrap();
+    h.click("Apply for this session");
+    assert!(h.app.option_panel.test_draft());
+    assert_eq!(h.app.option_panel.test_count(),0);
+    h.click("Cancel");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|!h.app.option_panel.test_loading());
+    assert!(h.app.option_panel.test_message(Lang::En).is_some());
+    assert_eq!(h.app.option_panel.test_count(),0);
+    std::fs::write(&file,fixture).unwrap();
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    assert!(h.app.option_panel.test_message(Lang::En).is_none());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+}
+
+#[test]
+fn option_panel_reads_read_only_bin_without_editing_or_losing_selection() {
+    let mut h=EditUi::new();
+    let bin=h.temp.0.join("readonly.bin");
+    h.open("readonly.bin",&[0x10,0x20],true);
+    let selected=h.tab().position.selection;
+    let file=h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"arc").as_deref()==Some("1"));
+    assert_eq!(h.tab().position.selection,selected);
+    assert_eq!(std::fs::read(bin).unwrap(),[0x10,0x20]);
+    h.screen=egui::vec2(680.,440.);
+    h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    assert_eq!(h.tab().position.selection,selected);
+    assert_eq!(h.app.ws.history_summary().steps,0);
+}
+
+#[test]
+fn option_panel_rejects_low_budget_and_switch_back_confirmation() {
+    let mut h=EditUi::new();
+    let a=h.open("a.bin",&[0x10,0],false);
+    let b=h.open("b.bin",&[0],false);
+    h.app.ws.switch(a);
+    h.frame(vec![]);
+    let file=h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.app.option_panel.test_file_start("0");
+    h.app.option_panel.test_limit(1);
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft_error());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+    h.app.option_panel.test_limit(256<<20);
+    h.click("Cancel");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.app.option_panel.test_file_start("0");
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    h.app.ws.switch(b);
+    h.app.ws.switch(a);
+    h.frame(vec![]);
+    // Even the original document at the original revision is a new intent.
+    h.click("Apply for this session");
+    assert!(h.app.option_panel.test_draft());
+    h.click("Cancel");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+}
+
+#[test]
+fn option_panel_requires_reconfirmation_after_insert_and_undo() {
+    let mut h=EditUi::new();
+    h.open("resize.bin",&[0x10,0],false);
+    let file=h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    h.click("Edit");h.click("Append at EOF");h.frame(vec![]);
+    h.frame(vec![egui::Event::Text("AA".into())]);
+    h.click("Insert 1 Byte");
+    phase3b_wait(&mut h,|h|h.app.pattern_dialog.is_none() && !h.app.ws.busy());
+    assert_eq!(h.tab().position.bounds.len(),3);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    h.key(Key::Z,EditUi::ctrl(),None);
+    assert_eq!(h.tab().position.bounds.len(),2);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc"),None);
+    h.click("Confirm layout again");option_panel_confirm(&mut h);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+}
+
+#[test]
+fn option_panel_waiting_cancels_only_its_own_intent() {
+    use std::sync::atomic::{AtomicBool,Ordering};
+    let mut h=EditUi::new();
+    h.open("routes.bin",&[0x10,0],false);
+    let file=h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file,include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    // A completed, not-yet-adopted worker still owns the shared lane.
+    let called=std::sync::Arc::new(AtomicBool::new(false));
+    let witness=called.clone();
+    let mut incumbent=h.app.ws.table_edit(&h.ctx,move|cancel|{
+        witness.store(true,Ordering::SeqCst);
+        !cancel()
+    }).unwrap();
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    h.frame(vec![]);
+    assert!(h.app.option_panel.test_waiting());
+    h.click("Stop waiting");
+    assert!(!h.app.option_panel.test_waiting());
+    assert!(!incumbent.cancelling());
+    wait_for_source_data(&mut h,|_|called.load(Ordering::SeqCst));
+    loop { if let Some(result)=incumbent.poll(&mut h.app.ws) {assert!(matches!(result,Ok(crate::workspace::option_table::Done::Edit(true))));break;} std::thread::yield_now(); }
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.app.option_panel.test_file_start("0");
+    let mut incumbent=h.app.ws.table_edit(&h.ctx,move|cancel|!cancel()).unwrap();
+    h.click("Preview");
+    assert!(h.app.option_panel.test_waiting());
+    assert!(!h.app.option_panel.test_prepared());
+    loop { if let Some(result)=incumbent.poll(&mut h.app.ws) {assert!(matches!(result,Ok(crate::workspace::option_table::Done::Edit(true))));break;} std::thread::yield_now(); }
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared());
+    h.click("Apply for this session");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
+}
