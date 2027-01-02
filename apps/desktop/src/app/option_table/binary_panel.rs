@@ -2085,6 +2085,24 @@ impl App {
                 self.bookmark_target().is_some()
             }
     }
+    fn focus_option_location(&mut self, ctx: &egui::Context, grid: egui::Id) {
+        // The right panel renders after the grid. Hand off actual keyboard
+        // ownership now, before the next frame processes its first event;
+        // keep the normal redraw focus request and directional lock.
+        self.focus_grid = true;
+        ctx.memory_mut(|m| {
+            m.request_focus(grid);
+            m.set_focus_lock_filter(
+                grid,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
     fn execute_option_navigation(&mut self, ctx: &egui::Context) {
         let Some((location, bookmark)) = self.option_panel.requested.take() else {
             return;
@@ -2131,7 +2149,7 @@ impl App {
                         .unwrap()
                         .observed = selection;
                     self.ws.compare_changed_manually(prior.0, prior.1, prior.2);
-                    self.focus_grid = true;
+                    self.focus_option_location(ctx, crate::compare_grid::grid_id(target.side));
                 }
             }
         } else if self.bookmark_jump(location.origin.byte) {
@@ -2141,6 +2159,7 @@ impl App {
                 .get_mut(&location.origin.target.key())
                 .unwrap()
                 .observed = t.position.selection_revision();
+            self.focus_option_location(ctx, crate::grid::grid_id());
         }
         ctx.request_repaint();
     }

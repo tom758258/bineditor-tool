@@ -2749,3 +2749,72 @@ fn option_comparison_small_budget_and_unload_return_resources() {
     h.click("Unload");h.frame(vec![]);
     assert_eq!(h.app.option_panel.test_retained(),0);
 }
+
+#[test]
+fn option_locate_hands_off_keyboard_to_exact_data_grid() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1920., 1080.);
+    let left = [0x11, 0x20, 0x80];
+    let right = [0x21, 0x40, 0x90];
+    let a = h.open("ordinary.bin", &left, false);
+    let path = navigation_table(&mut h, serde_json::json!([
+        navigation_feature("beta","BETA","0x1",&[5],"1","Two"),
+        navigation_feature("gamma","GAMMA","0x2",&[7],"1","Three")
+    ]), serde_json::json!([{"space":"stage","first":"0x0","last":"0x2","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h, path.clone());
+
+    // The actual next input frame must work without a synthetic repaint.
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::grid::grid_id())));
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 2);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::grid::grid_id())));
+    h.key(Key::F10, Modifiers::SHIFT, None);
+    assert!(find_text(&h.frame(vec![]), "View this Byte’s Option").is_some());
+    h.click("View this Byte’s Option");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("gamma"));
+
+    // Both comparison sides have their own focused grid and exact address.
+    let b = h.open("other.bin", &right, false);
+    h.app.ws.accept_pair(crate::workspace::Pair {
+        ids: [a, b], bases: [0x100, 0x101],
+    }, &h.ctx).unwrap();
+    wait_for_source_data(&mut h, |h| h.app.ws.compare_valid());
+    h.click("A");
+    navigation_load(&mut h, path.clone());
+    // Let the preceding Apply click expire; egui otherwise counts the
+    // second row click as a triple click (including recent clicks elsewhere).
+    for _ in 0..9 {
+        h.frame(vec![]);
+    }
+    let before = h.app.ws.comparison().unwrap().view.cursor;
+    h.click("BETA · 1 → Two");
+    // A single click is preview-only; a genuine second click locates.
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("beta"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, before);
+    assert_ne!(before, Some(0x101));
+    h.click("BETA · 1 → Two");
+    assert!(h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x101));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(0))));
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(0))));
+
+    h.click("B");
+    navigation_load(&mut h, path);
+    h.click("BETA · 0 → No active match");
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(1))));
+    h.key(Key::F10, Modifiers::SHIFT, None);
+    assert!(find_text(&h.frame(vec![]), "View this Byte’s Option").is_some());
+    h.click("View this Byte’s Option");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("beta"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(std::fs::read(h.temp.0.join("ordinary.bin")).unwrap(), left);
+    assert_eq!(std::fs::read(h.temp.0.join("other.bin")).unwrap(), right);
+}
