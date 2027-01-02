@@ -89,6 +89,7 @@ pub(super) struct Command {
     checkpoint: Option<Arc<Table>>,
     work: Work,
     budget: usize,
+    retained: usize,
     available: usize,
 }
 
@@ -107,6 +108,9 @@ enum Movement {
 }
 
 impl Command {
+    pub(super) fn limit_shared(&mut self, retained: usize) {
+        self.available = self.available.saturating_sub(retained);
+    }
     pub(super) fn run(self, table: &Table, cancel: &dyn Fn() -> bool) -> Result<Change> {
         if cancel() {
             return Err(Error::Cancelled);
@@ -115,7 +119,10 @@ impl Command {
         // 96 bytes per node plus text, two encodings and a temporary delta.
         let codec = Codec::default();
         let work = 2 * 96 * codec.nodes + 6 * codec.bytes;
-        if self.budget + work > self.available {
+        // The working reserve already includes the candidate delta. Count
+        // retained history, not fictitious unoccupied capacity. The full
+        // history limit still applies to a committed delta and eviction.
+        if self.retained.saturating_add(work) > self.available {
             return Err(Error::Limit("budget"));
         }
         let draft = Document::Table(Box::new(table.clone()));
@@ -203,6 +210,7 @@ impl History {
             checkpoint: self.checkpoint.clone(),
             work,
             budget: self.budget,
+            retained: self.used,
             // Keep room for caches and for validating and saving the draft.
             available: (256 - 32 - 64) << 20,
         })
@@ -407,6 +415,27 @@ mod tests {
     }
 
     #[test]
+    fn shared_retained_bytes_leave_small_draft_editable_but_reject_exhaustion() {
+        let mut h = History::default();
+        let mut t = Box::new(Table::new("Original"));
+        let mut cmd = h.prepare(rename("Revised")).unwrap();
+        cmd.limit_shared(8 << 20);
+        t = h.commit(cmd.run(&t, &|| false).unwrap()).unwrap();
+        assert_eq!(t.name, "Revised");
+        let revision = h.revision();
+        let mut blocked = h.prepare(Action::Undo).unwrap();
+        blocked.limit_shared(usize::MAX);
+        assert!(matches!(
+            blocked.run(&t, &|| false),
+            Err(Error::Limit("budget"))
+        ));
+        assert_eq!(h.revision(), revision);
+        assert!(h.can_undo());
+        step(&mut h, &mut t, Action::Undo);
+        assert_eq!(t.name, "Original");
+    }
+
+    #[test]
     fn one_byte_over_or_cancelled_keeps_both_sides_of_the_timeline() {
         let mut t = Box::new(Table::new("A"));
         let mut h = History {
@@ -428,7 +457,7 @@ mod tests {
             Err(Error::Cancelled)
         ));
         let mut constrained = h.prepare(Action::Undo).unwrap();
-        constrained.available = h.budget;
+        constrained.limit_shared(usize::MAX);
         assert!(matches!(
             constrained.run(&t, &|| false),
             Err(Error::Limit("budget"))

@@ -212,9 +212,10 @@ impl Editor {
                 Request::Recheck,
             ),
             Work::Edit(action) => {
-                let Some(cmd) = self.history.prepare(action) else {
+                let Some(mut cmd) = self.history.prepare(action) else {
                     return;
                 };
+                cmd.limit_shared(ws.option_retained);
                 let table = self.table.clone().unwrap();
                 ws.table_edit(ctx, move |cancel| cmd.run(&table, cancel))
             }

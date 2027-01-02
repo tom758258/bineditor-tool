@@ -576,10 +576,10 @@ impl Workspace {
             for s in sources {
                 res.protect(&s)
             }
-            for v in option_files {
+            for (_, v) in option_files {
                 v.reserve(&mut res);
             }
-            for path in option_pending {
+            for (_, path) in option_pending {
                 let _ = res.reserve(&path);
             }
             res

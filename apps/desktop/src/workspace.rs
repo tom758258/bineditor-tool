@@ -939,8 +939,9 @@ pub(crate) struct Workspace {
     pub output: export::Output,
     // The foreground owns its typed handle through collection, including on exit.
     table_job: std::sync::Weak<Signal>,
-    pub option_files: Vec<bineditor_tool_core::safe_output::FileVersion>,
-    pub option_pending_paths: Vec<PathBuf>,
+    pub option_files: Vec<(u64, bineditor_tool_core::safe_output::FileVersion)>,
+    pub option_pending_paths: Vec<(u64, PathBuf)>,
+    pub option_retained: usize,
     checks: external::Checks,
     #[cfg(test)]
     pub hold_source_checks: bool,

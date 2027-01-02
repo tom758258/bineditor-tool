@@ -271,6 +271,21 @@ pub(in crate::app) struct Panel {
     budget_override: Option<usize>,
 }
 impl Panel {
+    fn retained(applied: &BTreeMap<u64, Applied>) -> (usize, Vec<&Arc<Table>>) {
+        let mut seen = Vec::<&Arc<Table>>::new();
+        let cost = applied
+            .values()
+            .map(|b| {
+                let duplicate = seen.iter().any(|t| Arc::ptr_eq(t, &b.definition.table));
+                if !duplicate {
+                    seen.push(&b.definition.table);
+                }
+                b.prepared.index.allocated_bytes()
+                    + if duplicate { 0 } else { b.prepared.table_cost }
+            })
+            .sum();
+        (cost, seen)
+    }
     pub(super) fn native_picker_active(&self) -> bool {
         self.picker.is_some()
     }
@@ -795,19 +810,7 @@ impl Panel {
             }
             if let Some(layouts) = d.form.layouts().filter(|l| !l.is_empty()) {
                 let table = d.definition.table.clone();
-                let mut seen = Vec::<&Arc<Table>>::new();
-                let used = self
-                    .applied
-                    .values()
-                    .map(|b| {
-                        let duplicate = seen.iter().any(|t| Arc::ptr_eq(t, &b.definition.table));
-                        if !duplicate {
-                            seen.push(&b.definition.table);
-                        }
-                        b.prepared.index.allocated_bytes()
-                            + if duplicate { 0 } else { b.prepared.table_cost }
-                    })
-                    .sum::<usize>();
+                let (used, seen) = Self::retained(&self.applied);
                 let already_charged = seen.iter().any(|t| Arc::ptr_eq(t, &table));
                 let editor_table = editor
                     .and_then(|e| e.table.clone())
@@ -941,6 +944,28 @@ impl Panel {
             return;
         };
         ui.strong(&b.definition.table.name);
+        egui::CollapsingHeader::new(l.text("本次排列", "Current layout"))
+            .default_open(true)
+            .show(ui, |ui| {
+                for layout in &b.prepared.layouts {
+                    ui.label(format!(
+                        "{}: {}–{} → BIN Byte {}",
+                        layout.space, layout.first, layout.last, layout.file_start
+                    ));
+                    ui.small(format!(
+                        "{} B · {} · step {} · stride {} · lsb {}",
+                        layout.bytes,
+                        match layout.endian {
+                            Some(Endian::Le) => "LE",
+                            Some(Endian::Be) => "BE",
+                            None => "—",
+                        },
+                        layout.step,
+                        layout.stride,
+                        layout.lsb
+                    ));
+                }
+            });
         let updated = b.definition.editor.is_some_and(|(doc, rev)| {
             editor.is_some_and(|e| {
                 e.document == doc && (e.history.revision() != rev || e.forms.dirty())
@@ -1077,6 +1102,19 @@ impl Panel {
             }
             if let Some(e) = e {
                 if let Some(v) = &e.value {
+                    if let Some(option) = v
+                        .active
+                        .as_ref()
+                        .and_then(|id| f.options.iter().find(|o| &o.id == id))
+                    {
+                        ui.strong(&option.name);
+                        if !option.description.is_empty() {
+                            ui.label(&option.description);
+                        }
+                        for (key, value) in &option.extra {
+                            ui.label(format!("{key}: {value}"));
+                        }
+                    }
                     for id in &v.pending {
                         if let Some(r) = b.definition.table.reviews.iter().find(|r| &r.id == id) {
                             let label = match &r.candidate {
@@ -1179,20 +1217,35 @@ impl App {
     pub(in crate::app) fn refresh_option_protection(&mut self) {
         self.ws.option_files.clear();
         self.ws.option_pending_paths.clear();
-        for b in self.option_panel.applied.values() {
-            if let Some(v) = &b.definition.version {
-                self.ws.option_files.push(v.clone());
+        self.ws.option_retained = Panel::retained(&self.option_panel.applied).0;
+        for definition in self
+            .option_panel
+            .applied
+            .values()
+            .map(|b| &b.definition)
+            .chain(self.option_panel.draft.iter().map(|d| &d.definition))
+        {
+            if let Some(file) = &definition.file
+                && let Some(v) = &definition.version
+            {
+                self.ws.option_files.push((file.owner(), v.clone()));
             }
         }
         for editor in self.table.iter().chain(self.parked_table.iter()) {
             if let Some(v) = editor.file.version() {
-                self.ws.option_files.push(v);
+                self.ws.option_files.push((editor.file.owner(), v));
             }
             if let Some((path, _)) = editor.file.pending() {
-                self.ws.option_pending_paths.push(path.to_owned());
+                self.ws
+                    .option_pending_paths
+                    .push((editor.file.owner(), path.to_owned()));
             }
-            if let Some((path, _)) = editor.copy_pending.as_ref().and_then(File::pending) {
-                self.ws.option_pending_paths.push(path.to_owned());
+            if let Some(copy) = &editor.copy_pending
+                && let Some((path, _)) = copy.pending()
+            {
+                self.ws
+                    .option_pending_paths
+                    .push((copy.owner(), path.to_owned()));
             }
         }
     }

@@ -12,6 +12,7 @@ use std::sync::mpsc;
 
 #[derive(Clone)]
 pub(crate) struct File {
+    owner: u64,
     slot: Arc<Mutex<Option<Binding>>>,
     saved: Option<(PathBuf, u64)>,
     pending: Option<(PathBuf, u64)>,
@@ -25,6 +26,7 @@ impl Default for File {
 impl File {
     fn new(binding: Binding) -> Self {
         Self {
+            owner: operation_id(),
             saved: binding.saved().map(|(v, r)| (v.path().to_owned(), r)),
             pending: binding.pending().map(|(p, r)| (p.to_owned(), r)),
             slot: Arc::new(Mutex::new(Some(binding))),
@@ -42,6 +44,9 @@ impl File {
     }
     pub fn pending(&self) -> Option<(&Path, u64)> {
         self.pending.as_ref().map(|(p, r)| (p.as_path(), *r))
+    }
+    pub fn owner(&self) -> u64 {
+        self.owner
     }
     pub fn version(&self) -> Option<disk::FileVersion> {
         self.slot
@@ -325,6 +330,36 @@ impl Workspace {
         let file = file.clone();
         let sources: Vec<_> = self.tabs.iter().filter_map(|t| t.source.clone()).collect();
         let mut paths = self.output.frozen.clone();
+        // Only a binding's current Save or its own pending Recheck may
+        // bypass its own exact-path reservation. A copied File keeps the
+        // owner across successful writes, while a separately opened Table
+        // has a different owner even if its contents/path match.
+        let exempt = match &request {
+            Request::Save(_, _, None) => file.saved(),
+            Request::Recheck => file.pending(),
+            _ => None,
+        }
+        .map(|(path, _)| (file.owner(), path.to_owned()));
+        let permitted = |owner: u64, path: &Path| {
+            exempt
+                .as_ref()
+                .is_some_and(|(id, target)| *id == owner && target == path)
+        };
+        let option_versions = if writing || matches!(request, Request::Recheck) {
+            paths.extend(
+                self.option_pending_paths
+                    .iter()
+                    .filter(|(owner, path)| !permitted(*owner, path))
+                    .map(|(_, path)| path.clone()),
+            );
+            self.option_files
+                .iter()
+                .filter(|(owner, v)| !permitted(*owner, v.path()))
+                .map(|(_, v)| v.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         if let Some((path, _)) = copy_pending.and_then(File::pending) {
             paths.push(path.to_owned());
         }
@@ -356,6 +391,9 @@ impl Workspace {
                 }
                 for source in &file.sources {
                     source.reserve(&mut reserved);
+                }
+                for version in option_versions {
+                    version.reserve(&mut reserved);
                 }
                 let mut io = Worker {
                     session,
@@ -509,6 +547,7 @@ impl File {
         match run(&mut b) {
             Ok(result) => Ok((
                 Self {
+                    owner: self.owner,
                     sources: self.sources.clone(),
                     ..Self::new(b)
                 },

@@ -1879,3 +1879,44 @@ fn option_panel_waiting_cancels_only_its_own_intent() {
     h.click("Apply for this session");
     assert_eq!(h.app.option_panel.test_value(&h.app.ws,"arc").as_deref(),Some("1"));
 }
+
+#[test]
+fn option_panel_current_editor_can_save_twice_and_shows_layout_and_choice_details() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1600.,1100.);
+    h.open("routes.bin",&[0x10,0],false);
+    let path=table_routes(&mut h);
+    // The public Routes fixture has no active choice description/custom value;
+    // enter those values in an isolated copy then reload it.
+    let mut raw:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["fields"]=serde_json::json!([{"id":"zone","title":"Zone","level":"option"}]);
+    raw["features"][0]["options"][0]["description"]="North option description".into();
+    raw["features"][0]["options"][0]["extra"]=serde_json::json!({"zone":"Harbor"});
+    std::fs::write(&path,serde_json::to_vec(&raw).unwrap()).unwrap();
+    h.app.table.as_mut().unwrap().selected_file(false,Some(path.clone()));
+    table_wait(&mut h);
+    h.click("View in current BIN");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    let frame=h.frame(vec![]);
+    assert!(status_readable(&frame,"0x8C3D").is_some());
+    assert!(status_readable(&frame,"BIN Byte 0x0").is_some());
+    assert!(status_readable(&frame,"LE").is_some());
+    assert!(status_readable(&frame,"North option description").is_some());
+    assert!(status_readable(&frame,"Harbor").is_some());
+    open_table_tool(&mut h);
+    for (old,new) in [("Routes","Routes revised"),("Routes revised","Routes second")] {
+        let frame=h.frame(vec![]);
+        let field=*find_texts(&frame,old).last().expect("foreground Table name field");
+        status_click(&mut h,field);
+        h.key(Key::A,EditUi::ctrl(),None);
+        h.frame(vec![egui::Event::Text(new.into())]);
+        h.key(Key::S,EditUi::ctrl(),None);
+        table_wait(&mut h);
+        let val:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let frame=h.frame(vec![]);
+        assert_eq!(val["name"],new,"visible status: {:?}",status_texts(&frame).iter().map(|(s,_,_)|s).collect::<Vec<_>>());
+    }
+    // Save does not replace the previously applied version.
+    assert!(h.app.option_panel.test_count()==1);
+}
