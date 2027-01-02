@@ -34,6 +34,10 @@ assert_eq!(draft, copy);
 
 Use `edit::Edit::apply` on a disposable table copy. Only a validated table and its encoded bytes are returned on success. `RuleInput::preview` shows normalized bits before explicit pattern approval. Editing current values preserves source baselines. Removing a sourced item retains its original structural key where available. Desktop owns pending text, history and file selection. Offline review decisions use the same edit entry point; verified source ownership is separate from current manual content. The lookup module combines explicit source-to-destination bit pairs and matches confirmed rules without reading a binary file.
 
+## Binary layout evaluation
+
+Use `binary::Index::new` with shared immutable Table and explicitly confirmed layout snapshots (Arc) and a caller-provided index allocation allowance. It reports sparse physical byte/bit sources and complete storage units; `evaluate` accepts exact unit slices from the caller and combines them via the existing option lookup. Missing units remain unknown rather than zero. Check `location_ready` before using a feature location. Reverse lookup groups masks by stable feature ID, including distinct logical spaces. The index does not retain file contents or bind a file; the caller must discard outdated reads and confirm new layouts. `Edit::SetLayout` changes an optional suggested layout in a validated disposable copy, not the active binary. Desktop integration is separate.
+
 ## Templates and limits
 
 Offsets count from zero at the first selected column, including hidden columns. Assign address, bit, name, value and option once each. Description is optional. Custom columns carry title, level and selection. Radix, display or stored source and blank handling belong to each assignment. Only addresses can carry within a block.
