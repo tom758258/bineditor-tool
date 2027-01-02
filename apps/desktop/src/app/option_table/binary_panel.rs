@@ -37,23 +37,33 @@ impl Target {
         }
     }
     pub fn current(ws: &Workspace) -> Option<Self> {
-        let (t, comparison) = if ws.comparison_active() {
-            let c = ws.comparison()?;
-            let side = c.view.side;
-            (
-                ws.option_compare_tab(side)?,
-                Some(CompareTarget {
-                    page: c.page_id,
-                    side,
-                    base: c.base(side),
-                    revision: c.revision(),
-                    freshness: c.gesture_freshness(),
-                    selection: c.view.selection_epoch,
-                }),
-            )
+        if ws.comparison_active() {
+            Self::from_comparison(ws, ws.option_compare_tab(ws.comparison()?.view.side)?)
         } else {
-            (ws.active_tab()?, None)
-        };
+            Self::from_tab(ws, ws.active_tab()?, None)
+        }
+    }
+    fn from_comparison(ws: &Workspace, t: &crate::workspace::Tab) -> Option<Self> {
+        let c = ws.comparison()?;
+        let side = c.view.side;
+        Self::from_tab(
+            ws,
+            t,
+            Some(CompareTarget {
+                page: c.page_id,
+                side,
+                base: c.base(side),
+                revision: c.revision(),
+                freshness: c.gesture_freshness(),
+                selection: c.view.selection_epoch,
+            }),
+        )
+    }
+    fn from_tab(
+        ws: &Workspace,
+        t: &crate::workspace::Tab,
+        comparison: Option<CompareTarget>,
+    ) -> Option<Self> {
         (t.format == Format::Binary
             && !t.invalid
             && t.error.is_none()
@@ -68,6 +78,22 @@ impl Target {
             page_epoch: ws.tab_revision(),
             comparison,
         })
+    }
+    // Compare stable ownership only for an unconsumed picker choice. All
+    // subsequent jobs still receive a new, fully verified Target.
+    fn owns_comparison_picker(self, ws: &Workspace) -> bool {
+        let Some(old) = self.comparison else {
+            return false;
+        };
+        let Some(mut now) = ws
+            .comparison()
+            .and_then(|c| ws.option_compare_picker_tab(c.view.side))
+            .and_then(|t| Self::from_comparison(ws, t))
+        else {
+            return false;
+        };
+        now.comparison.as_mut().unwrap().freshness = old.freshness;
+        now == self
     }
     fn key(self) -> ApplicationKey {
         (self.id, self.comparison.map(|c| c.page))
@@ -357,6 +383,11 @@ struct Cache {
     index: Arc<Index>,
     values: Vec<(ReadUnit, Option<Vec<u8>>)>,
 }
+#[derive(Clone, Copy)]
+enum OpenIntent {
+    Exact(Target),
+    ComparisonPicker(Target),
+}
 #[derive(Default)]
 pub(in crate::app) struct Panel {
     pub shown: bool,
@@ -368,8 +399,9 @@ pub(in crate::app) struct Panel {
     bookmark: Option<(Location, String)>,
     draft: Option<Draft>,
     picker: Option<(Target, JoinHandle<Option<PathBuf>>)>,
+    picker_ignored: bool,
     opening: Option<(Target, Job<()>)>,
-    waiting_open: Option<(Target, PathBuf)>,
+    waiting_open: Option<(OpenIntent, PathBuf)>,
     waiting_preview: bool,
     preparing: Option<Job<Result<Prepared, Message>>>,
     reading: Option<Reading>,
@@ -439,6 +471,12 @@ impl Panel {
         self.bookmark = None;
         self.requested = None;
         self.waiting_open = None;
+        // Keep the native handle until it returns, but never adopt a
+        // selection from an explicitly cancelled operation.
+        self.picker_ignored |= self
+            .picker
+            .as_ref()
+            .is_some_and(|(target, _)| target.comparison.is_some());
         self.waiting_preview = false;
         if let Some(reading) = &self.reading {
             reading.job.cancel();
@@ -506,6 +544,7 @@ impl Panel {
             }) {
             Ok(p) => {
                 self.picker = Some((target, p));
+                self.picker_ignored = false;
                 self.message = None;
             }
             Err(_) => self.message = Some(msg!("無法啟動選檔", "Cannot start file picker")),
@@ -526,7 +565,7 @@ impl Panel {
             self.message = Some(msg!("需要 .bopt.json", "Expected .bopt.json"));
         } else if !ws.table_ready() && ws.queued.is_none() && ws.incumbent().is_some() {
             self.message = None;
-            self.waiting_open = Some((target, path));
+            self.waiting_open = Some((OpenIntent::Exact(target), path));
         } else {
             match ws.table_file(ctx, &File::default(), None, Request::Open(path, 1)) {
                 Ok(job) => {
@@ -724,6 +763,41 @@ impl Panel {
             ws.record_failure(error);
         }
     }
+    fn admit_comparison_picker(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
+        let Some((OpenIntent::ComparisonPicker(previous), _)) = &self.waiting_open else {
+            return;
+        };
+        if !previous.owns_comparison_picker(ws) {
+            self.waiting_open = None;
+            self.message = Some(msg!("目標已變更", "Target changed"));
+        } else if ws.queued.is_some() {
+            // Do not displace another request's waiting position.
+            self.waiting_open = None;
+            self.message = Some(msg!(
+                "工作進行中，請於完成後重試",
+                "Work in progress. Retry when complete."
+            ));
+        } else if ctx.input(|i| i.focused && !i.pointer.primary_down())
+            && ws.option_compare_picker_verified()
+        {
+            if ws.table_ready() {
+                let (_, path) = self.waiting_open.take().unwrap();
+                if let Some(target) = Target::current(ws) {
+                    self.open_path(ws, ctx, target, path);
+                } else {
+                    self.message = Some(msg!("目標已變更", "Target changed"));
+                }
+            } else if !ws.busy() && ws.incumbent().is_none() {
+                // No pending work could make this request available.
+                self.waiting_open = None;
+                self.message = Some(msg!(
+                    "工作進行中，請於完成後重試",
+                    "Work in progress. Retry when complete."
+                ));
+            }
+        }
+    }
+
     fn poll(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
         self.prune(ws);
         if self
@@ -733,9 +807,23 @@ impl Panel {
         {
             self.cache = None;
         }
+        // A true ownership change observed while the native picker is still
+        // open retires its choice, even if the user later returns to the side.
+        if self.picker.as_ref().is_some_and(|(target, _)| {
+            target.comparison.is_some() && !target.owns_comparison_picker(ws)
+        }) && !self.picker_ignored
+        {
+            self.picker_ignored = true;
+            self.message = Some(msg!("目標已變更", "Target changed"));
+        }
         if self.picker.as_ref().is_some_and(|(_, p)| p.is_finished()) {
             let (target, p) = self.picker.take().unwrap();
+            let ignored = std::mem::take(&mut self.picker_ignored);
             match p.join() {
+                Ok(_) if ignored => {}
+                Ok(Some(path)) if target.comparison.is_some() => {
+                    self.waiting_open = Some((OpenIntent::ComparisonPicker(target), path));
+                }
                 Ok(Some(path)) if Target::current(ws) == Some(target) => {
                     self.open_path(ws, ctx, target, path);
                 }
@@ -748,16 +836,21 @@ impl Panel {
                 }
             }
         }
-        if let Some((target, _)) = &self.waiting_open
-            && Target::current(ws) != Some(*target)
-        {
-            self.waiting_open = None;
-            self.message = Some(msg!("目標已變更", "Target changed"));
-        }
-        if ws.table_ready()
-            && let Some((target, path)) = self.waiting_open.take()
-        {
-            self.open_path(ws, ctx, target, path);
+        if let Some((intent, _)) = &self.waiting_open {
+            let intent = *intent;
+            let owned = match intent {
+                OpenIntent::Exact(target) => Target::current(ws) == Some(target),
+                OpenIntent::ComparisonPicker(target) => target.owns_comparison_picker(ws),
+            };
+            if !owned {
+                self.waiting_open = None;
+                self.message = Some(msg!("目標已變更", "Target changed"));
+            } else if matches!(intent, OpenIntent::Exact(_))
+                && ws.table_ready()
+                && let Some((OpenIntent::Exact(target), path)) = self.waiting_open.take()
+            {
+                self.open_path(ws, ctx, target, path);
+            }
         }
         if let Some((target, job)) = &mut self.opening
             && let Some(result) = job.poll(ws)
@@ -967,9 +1060,33 @@ impl Panel {
             if self.opening.is_some() || self.waiting_open.is_some() {
                 egui::Modal::new(Id::unique("option-panel-loading")).show(ctx, |ui| {
                     let waiting = self.waiting_open.is_some();
+                    if let Some((OpenIntent::ComparisonPicker(target), _)) = &self.waiting_open {
+                        // Keep the cancellation control stable when the reason
+                        // changes from verification to a ready background slot.
+                        ui.set_width((ctx.content_rect().width() - 48.).clamp(100., 340.));
+                        if let Some(label) = target.label(ws) {
+                            ui.strong(label);
+                        }
+                    }
                     ui.label(if waiting {
-                        ws.lang
-                            .text("等候背景操作", "Waiting for background operation")
+                        if matches!(
+                            self.waiting_open,
+                            Some((OpenIntent::ComparisonPicker(_), _))
+                        ) {
+                            if !ctx.input(|i| i.focused) {
+                                ws.lang
+                                    .text("等候視窗重新取得焦點", "Waiting for window focus")
+                            } else if !ws.option_compare_picker_verified() {
+                                ws.lang
+                                    .text("正在查驗比較來源", "Verifying comparison sources")
+                            } else {
+                                ws.lang
+                                    .text("等候背景操作", "Waiting for background operation")
+                            }
+                        } else {
+                            ws.lang
+                                .text("等候背景操作", "Waiting for background operation")
+                        }
                     } else {
                         ws.lang.text("正在載入 Table", "Loading Table")
                     });
@@ -2171,6 +2288,9 @@ impl App {
             ctx,
             self.table.as_deref().or(self.parked_table.as_deref()),
         );
+        // A waiting cancellation (including a held button's release or
+        // Escape in the delivery frame) takes precedence over admission.
+        self.option_panel.admit_comparison_picker(&mut self.ws, ctx);
         if had_draft
             && self.option_panel.draft.is_none()
             && self.ws.comparison_active()
@@ -2260,6 +2380,31 @@ impl App {
 
 #[cfg(test)]
 impl Panel {
+    // Replace only the OS picker boundary; poll and all admission checks are
+    // the real application paths.
+    pub(in crate::app) fn test_pick(
+        &mut self,
+        ws: &Workspace,
+    ) -> std::sync::mpsc::Sender<Option<PathBuf>> {
+        let target = Target::current(ws).unwrap();
+        assert!(self.picker.is_none());
+        let (send, recv) = std::sync::mpsc::channel();
+        self.picker = Some((
+            target,
+            std::thread::spawn(move || recv.recv().unwrap_or(None)),
+        ));
+        self.picker_ignored = false;
+        self.message = None;
+        send
+    }
+    pub(in crate::app) fn test_picker_ready(&self) -> bool {
+        self.picker.as_ref().is_some_and(|(_, p)| p.is_finished())
+    }
+    pub(in crate::app) fn test_current_draft(&self, ws: &Workspace) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|d| Target::current(ws) == Some(d.target))
+    }
     pub(in crate::app) fn test_load(
         &mut self,
         ws: &mut Workspace,
