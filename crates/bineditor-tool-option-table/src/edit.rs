@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Edit {
     TableName(String),
+    /// Store or remove a suggested layout; callers explicitly apply it separately.
+    SetLayout {
+        space: String,
+        layout: Option<Layout>,
+    },
     Review(Vec<review::Resolution>),
     Text {
         target: String,
@@ -357,6 +362,22 @@ impl Edit {
         poll(cancel)?;
         match self {
             Self::TableName(name) => table.name = name,
+            Self::SetLayout { space, layout } => {
+                check(table.spaces.iter().any(|s| s.id == space), "layouts.space")?;
+                check(
+                    layout.as_ref().is_none_or(|l| l.space == space),
+                    "layouts.space",
+                )?;
+                let position = table.layouts.iter().position(|l| l.space == space);
+                match (position, layout) {
+                    (Some(i), Some(layout)) => table.layouts[i] = layout,
+                    (Some(i), None) => {
+                        table.layouts.remove(i);
+                    }
+                    (None, Some(layout)) => table.layouts.push(layout),
+                    (None, None) => {}
+                }
+            }
             Self::Review(actions) => review::apply(&mut table, &actions, cancel)?,
             Self::Text {
                 target,

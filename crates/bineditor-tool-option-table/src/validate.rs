@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 fn named(s: &str) -> bool {
     !s.trim().is_empty()
 }
-fn address(s: &str) -> Result<u64> {
+pub(crate) fn address(s: &str) -> Result<u64> {
     let n = s
         .strip_prefix("0x")
         .and_then(|s| u64::from_str_radix(s, 16).ok())
@@ -14,7 +14,7 @@ fn address(s: &str) -> Result<u64> {
 }
 
 impl Layout {
-    fn validate(&self, valid: u8) -> Result<()> {
+    pub(crate) fn validate(&self, valid: u8) -> Result<()> {
         let a = address(&self.first)?;
         let b = address(&self.last)?;
         let start = address(&self.file_start)?;
