@@ -15,6 +15,7 @@ pub(crate) struct File {
     slot: Arc<Mutex<Option<Binding>>>,
     saved: Option<(PathBuf, u64)>,
     pending: Option<(PathBuf, u64)>,
+    sources: Vec<disk::FileVersion>,
 }
 impl Default for File {
     fn default() -> Self {
@@ -27,6 +28,13 @@ impl File {
             saved: binding.saved().map(|(v, r)| (v.path().to_owned(), r)),
             pending: binding.pending().map(|(p, r)| (p.to_owned(), r)),
             slot: Arc::new(Mutex::new(Some(binding))),
+            sources: vec![],
+        }
+    }
+    pub fn extracted(source: disk::FileVersion) -> Self {
+        Self {
+            sources: vec![source],
+            ..Self::default()
         }
     }
     pub fn saved(&self) -> Option<(&Path, u64)> {
@@ -43,6 +51,7 @@ impl File {
 pub(crate) enum Request {
     Open(PathBuf, u64),
     Save(Arc<Table>, u64, Option<PathBuf>),
+    SaveTemplate(opt::Template, PathBuf),
     Recheck,
     Inspect(PathBuf),
     Copy(Arc<Candidate>, PathBuf),
@@ -79,6 +88,7 @@ struct Monitor {
     ticket: Option<disk::Cancellation>,
     question: Option<(PathBuf, mpsc::Sender<bool>)>,
     progress: Option<disk::Progress>,
+    template_changes: Option<(String, String)>,
 }
 
 struct Watch(Arc<Mutex<Monitor>>);
@@ -96,6 +106,10 @@ pub(crate) struct Job<T> {
 }
 
 impl<T> Job<T> {
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| task.finished())
+    }
     pub fn cancellable(&self) -> bool {
         !self.recheck
             && self.task.as_ref().is_some_and(|t| !t.signal.cancelled())
@@ -120,6 +134,9 @@ impl<T> Job<T> {
             .question
             .as_ref()
             .map(|(p, _)| p.clone())
+    }
+    pub fn template_changes(&self) -> Option<(String, String)> {
+        self.monitor.lock().unwrap().template_changes.clone()
     }
     pub fn answer(&self, yes: bool) {
         if let Some((_, tx)) = self.monitor.lock().unwrap().question.take() {
@@ -217,7 +234,10 @@ impl Workspace {
         copy_pending: Option<&File>,
         request: Request,
     ) -> Result<Job<T>, Message> {
-        let writing = matches!(request, Request::Save(..) | Request::Copy(..));
+        let writing = matches!(
+            request,
+            Request::Save(..) | Request::Copy(..) | Request::SaveTemplate(..)
+        );
         if writing && self.output.disabled {
             return Err(msg!(
                 "工作中斷，已停用寫入",
@@ -256,6 +276,9 @@ impl Workspace {
                             "Cannot reserve protected path: {e}"
                         )
                     })?;
+                }
+                for source in &file.sources {
+                    source.reserve(&mut reserved);
                 }
                 let mut io = Worker {
                     session,
@@ -314,11 +337,31 @@ impl Worker<'_> {
                 {
                     v.reserve(&mut self.reserved);
                 }
-                let mut copy = Binding::new(OptionTable);
+                let mut copy = Binding::new(match candidate.preview() {
+                    Definition::Table(_) => OptionTable,
+                    Definition::Template(_) => opt::Kind::ParseTemplate,
+                });
                 let save = candidate.copy(&mut copy, 1, &path, &self.reserved)?;
                 let out = self.run(save)?;
                 let (result, msg) = saved(&out);
                 Ok(Done::Copied(File::new(copy), result, msg))
+            }
+            Request::SaveTemplate(template, path) => {
+                let mut binding = Binding::new(opt::Kind::ParseTemplate);
+                let doc = Definition::Template(template);
+                let dest = if path.try_exists().map_err(Problem::Io)? {
+                    Destination::Replace(&path)
+                } else {
+                    Destination::New(&path)
+                };
+                let save = binding.prepare(&doc, 1, dest, &self.reserved, |q| {
+                    self.watch.0.lock().unwrap().template_changes =
+                        Some((format!("{:#?}", q.previous), format!("{:#?}", q.proposed)));
+                    self.confirm(q.target.path())
+                })?;
+                let out = self.run(save)?;
+                let (result, msg) = saved(&out);
+                Ok(Done::Saved(File::new(binding), result, msg))
             }
             Request::Save(table, revision, to) => {
                 let doc = Definition::Table(Box::new((*table).clone()));
@@ -387,7 +430,13 @@ impl File {
     ) -> Result<(Self, T), Failure> {
         let mut b = self.slot.lock().unwrap().take().ok_or(Failure::Pending)?;
         match run(&mut b) {
-            Ok(result) => Ok((Self::new(b), result)),
+            Ok(result) => Ok((
+                Self {
+                    sources: self.sources.clone(),
+                    ..Self::new(b)
+                },
+                result,
+            )),
             Err(e) => {
                 *self.slot.lock().unwrap() = Some(b);
                 Err(e)
@@ -396,7 +445,7 @@ impl File {
     }
 }
 
-fn stopped() -> Message {
+pub(crate) fn stopped() -> Message {
     msg!("已取消", "Cancelled")
 }
 fn failure(e: &Failure) -> Message {
@@ -526,7 +575,13 @@ fn inspect(
     if cancel() {
         return Err(opt::Error::Cancelled.into());
     }
-    let candidate = match Candidate::inspect(session, path, OptionTable) {
+    let found = match Candidate::inspect(session, path, OptionTable) {
+        Err(Failure::Data(opt::Error::WrongKind)) => {
+            Candidate::inspect(session, path, opt::Kind::ParseTemplate)
+        }
+        other => other,
+    };
+    let candidate = match found {
         Ok(Some(c)) => c,
         Ok(None) => {
             return empty(if view.published() {
@@ -551,12 +606,14 @@ fn inspect(
             ));
         }
     };
-    let Definition::Table(to) = candidate.preview() else {
-        return Err(opt::Error::WrongKind.into());
+    let to = candidate.preview();
+    let kind = match to {
+        Definition::Table(_) => OptionTable,
+        Definition::Template(_) => opt::Kind::ParseTemplate,
     };
     let main = if let Some(expected) = view.target() {
-        match Binding::open(path, OptionTable, 0, cancel) {
-            Ok((Definition::Table(t), b)) if b.saved().unwrap().0.version() == expected => Ok(t),
+        match Binding::open(path, kind, 0, cancel) {
+            Ok((t, b)) if b.saved().unwrap().0.version() == expected => Ok(t),
             Err(Failure::Data(opt::Error::Cancelled)) => return Err(opt::Error::Cancelled.into()),
             Err(e) => Err(failure(&e)),
             _ => return Err(Problem::Changed.into()),
@@ -568,7 +625,19 @@ fn inspect(
         return Err(Problem::Changed.into());
     }
     let summary = Message::new(|l| {
-        let describe = |t: &Table| {
+        let describe = |doc: &Definition| {
+            let Definition::Table(t) = doc else {
+                let Definition::Template(t) = doc else {
+                    unreachable!()
+                };
+                return tr!(
+                    l,
+                    "{} · 模板欄位 {}",
+                    "{} · Template columns {}",
+                    t.name,
+                    t.columns.len()
+                );
+            };
             let mut chars = t.name.chars().map(|c| if c.is_control() { ' ' } else { c });
             let mut name: String = chars.by_ref().take(80).collect();
             if chars.next().is_some() {

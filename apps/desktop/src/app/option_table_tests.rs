@@ -1012,8 +1012,9 @@ fn option_table_review_address_base_only_prefills_the_explicit_correction() {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         // A mapping editor has an independent details scroll area. Verify
         // the real confirmation remains reachable below its advanced fields.
-        let pos = find_text(&out, "Add segment")
-            .unwrap_or_else(|| find_text(&out, "Feature width").unwrap());
+        // Point inside the details viewport, not a clipped Add segment
+        // label (visible shapes can extend beyond the scroll clip).
+        let pos = status_readable(&out, "Feature width").expect("visible mapping details");
         for _ in 0..12 {
             if find_text(&h.frame(vec![]), "Done").is_some() {
                 break;
@@ -1499,4 +1500,146 @@ fn option_table_batch_source_choices_survive_switch_and_cancel() {
         .selected_file(false, Some(copy));
     table_wait(&mut reopened);
     assert!(status_readable(&reopened.frame(vec![]), "Review issues (0)").is_some());
+}
+
+fn spreadsheet_click(h: &mut EditUi, label: &str) {
+    let point =
+        find_text(&h.frame(vec![]), "Return to previous Table").unwrap_or(egui::pos2(75., 100.));
+    for _ in 0..50 {
+        let out = h.frame(vec![]);
+        if let Some((_, rect, _)) = status_texts(&out)
+            .into_iter()
+            .find(|(s, r, c)| s == label && c.contains_rect(*r))
+        {
+            status_click(h, rect.center());
+            return;
+        }
+        h.frame(vec![
+            egui::Event::PointerMoved(point + egui::vec2(0., 160.)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -80.),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    panic!("spreadsheet action not visible: {label}");
+}
+fn spreadsheet_wait(h: &mut EditUi) {
+    wait_for_source_data(h, |h| {
+        h.app.table.as_ref().is_none_or(|e| e.spreadsheet_idle())
+    });
+    h.frame(vec![]);
+    h.frame(vec![]);
+}
+#[test]
+fn option_table_spreadsheet_creates_new_table_and_protects_source() {
+    let mut h = EditUi::new();
+    open_table_tool(&mut h);
+    let path = h.temp.0.join("demo.xlsx");
+    let original = include_bytes!("../../../../tests/fixtures/option-table/demo.xlsx");
+    std::fs::write(&path, original).unwrap();
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_spreadsheet(Some(path.clone()));
+    spreadsheet_wait(&mut h);
+    assert!(h.app.table.as_ref().unwrap().spreadsheet_active());
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .spreadsheet_set_area(0, 1, 2, 3, 1, 6);
+    h.frame(vec![]);
+    h.click("Inspect range");
+    spreadsheet_wait(&mut h);
+    spreadsheet_click(&mut h, "Preview extraction");
+    spreadsheet_wait(&mut h);
+    let t = h
+        .app
+        .table
+        .as_ref()
+        .unwrap()
+        .spreadsheet_result()
+        .expect("preview");
+    assert_eq!(t.features.len(), 1);
+    assert_eq!(t.features[0].options.len(), 2);
+    assert_eq!(t.features[0].options[1].name, "Loud");
+    spreadsheet_click(&mut h, "Confirm this batch and formula caches");
+    spreadsheet_click(&mut h, "Finish new Table");
+    spreadsheet_wait(&mut h);
+    assert!(!h.app.table.as_ref().unwrap().spreadsheet_active());
+    // The imported source cannot become an output even if explicitly named.
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(path.clone()));
+    table_wait(&mut h);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let to = h.temp.0.join("out.bopt.json");
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_file(true, Some(to.clone()));
+    table_wait(&mut h);
+    assert_eq!(
+        read_table_json(&to)["features"][0]["options"][1]["name"],
+        "Loud"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+}
+
+#[test]
+fn option_table_spreadsheet_cancel_keeps_old_draft_and_background_document() {
+    let mut h = EditUi::new();
+    h.open("background.bin", &[0, 1], false);
+    let version = h.tab().content_version();
+    let selection = h.tab().position.selection;
+    let steps = h.app.ws.history_summary().steps;
+    open_table_tool(&mut h);
+    h.click("New blank");
+    h.frame(vec![]);
+    table_text(&mut h, "Untitled", "Kept");
+    h.key(Key::Enter, Modifiers::NONE, None);
+    table_wait(&mut h);
+    let path = h.temp.0.join("demo.xlsx");
+    std::fs::write(
+        &path,
+        include_bytes!("../../../../tests/fixtures/option-table/demo.xlsx"),
+    )
+    .unwrap();
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .selected_spreadsheet(Some(path));
+    spreadsheet_wait(&mut h);
+    h.app
+        .table
+        .as_mut()
+        .unwrap()
+        .spreadsheet_set_area(0, 1, 2, 3, 1, 6);
+    h.frame(vec![]);
+    h.click("Inspect range");
+    spreadsheet_wait(&mut h);
+    spreadsheet_click(&mut h, "Preview extraction");
+    spreadsheet_wait(&mut h);
+    assert!(h.app.table.as_ref().unwrap().spreadsheet_result().is_some());
+    h.key(Key::S, EditUi::ctrl(), None);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    h.key(Key::W, EditUi::ctrl(), None);
+    spreadsheet_wait(&mut h);
+    assert!(!h.app.table.as_ref().unwrap().spreadsheet_active());
+    assert!(status_readable(&h.frame(vec![]), "*Kept").is_some());
+    assert_eq!(h.tab().content_version(), version);
+    assert_eq!(h.tab().position.selection, selection);
+    assert_eq!(h.app.ws.history_summary().steps, steps);
+    h.key(Key::Z, EditUi::ctrl(), None);
+    table_wait(&mut h);
+    assert!(status_readable(&h.frame(vec![]), "*Untitled").is_some());
 }

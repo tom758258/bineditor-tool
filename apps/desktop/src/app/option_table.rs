@@ -2,6 +2,7 @@
 mod forms;
 mod history;
 mod review_panel;
+mod spreadsheet;
 mod window;
 
 use super::*;
@@ -23,6 +24,7 @@ enum Leave {
 #[derive(Clone, Copy)]
 enum Pick {
     Open,
+    Spreadsheet,
     Save,
     Copy,
 }
@@ -34,6 +36,7 @@ enum Work {
 }
 enum Intent {
     Leave(Leave),
+    Spreadsheet,
     Save(bool),
     Undo,
     Redo,
@@ -52,6 +55,7 @@ enum Intent {
 #[derive(Default)]
 pub(super) struct Editor {
     table: Option<Arc<Table>>,
+    spreadsheet: Option<spreadsheet::Panel>,
     file: File,
     history: History,
     document: u64,
@@ -111,6 +115,7 @@ impl Editor {
                     && !self.history.matches_checkpoint()))
     }
     fn install(&mut self, table: Arc<Table>, file: File) {
+        self.spreadsheet = None;
         self.document = operation_id();
         self.history = History::default();
         if file.saved().is_some() {
@@ -227,6 +232,11 @@ impl Editor {
             .file
             .saved()
             .and_then(|(path, _)| path.parent().map(PathBuf::from));
+        let template_recovery = self
+            .inspection
+            .as_ref()
+            .and_then(|i| i.candidate.as_ref())
+            .is_some_and(|c| matches!(c.preview(), opt::Document::Template(_)));
         let repaint = ctx.clone();
         match thread::Builder::new()
             .name("table-picker".into())
@@ -235,6 +245,10 @@ impl Editor {
                 let selected = match kind {
                     Pick::Open => dialog
                         .set_title(lang.text("開啟 Table", "Open Table"))
+                        .pick_file(),
+                    Pick::Spreadsheet => dialog
+                        .set_title(lang.text("從試算表提取", "Extract from spreadsheet"))
+                        .add_filter("XLSX / ODS", &["xlsx", "ods"])
                         .pick_file(),
                     Pick::Save => dialog
                         .set_title(lang.text("另存 Table", "Save Table As"))
@@ -245,7 +259,11 @@ impl Editor {
                             "另存完整副本至新名稱",
                             "Save a verified copy under a new name",
                         ))
-                        .set_file_name("Recovered.bopt.json")
+                        .set_file_name(if template_recovery {
+                            "Recovered.bopt-template.json"
+                        } else {
+                            "Recovered.bopt.json"
+                        })
                         .save_file(),
                 };
                 repaint.request_repaint();
@@ -278,6 +296,7 @@ impl Editor {
                     self.save(ws, ctx, None);
                 }
             }
+            Intent::Spreadsheet => self.pick(ws.lang, ctx, Pick::Spreadsheet),
             Intent::Undo => self.start(ws, ctx, Work::Edit(Action::Undo)),
             Intent::Redo => self.start(ws, ctx, Work::Edit(Action::Redo)),
             Intent::Select(id) => {
@@ -334,6 +353,10 @@ impl Editor {
         edit: Option<Edit>,
         intent: Option<Intent>,
     ) {
+        if matches!(intent, Some(Intent::Spreadsheet)) {
+            self.dispatch(ws, ctx, Intent::Spreadsheet);
+            return;
+        }
         // A text event preceding a review click can create a draft later in
         // the same frame. Commit it normally, but never replay a decision
         // captured from the prior version.
@@ -406,6 +429,11 @@ impl Editor {
                         ctx,
                         Work::File(Request::Open(path, History::default().revision())),
                     ),
+                    Pick::Spreadsheet => {
+                        let mut panel = spreadsheet::Panel::default();
+                        panel.open(ws, ctx, path);
+                        self.spreadsheet = Some(panel);
+                    }
                     Pick::Save => self.save(ws, ctx, Some(path)),
                     Pick::Copy => {
                         if let Some(c) = self.inspection.as_ref().and_then(|i| i.candidate.clone())
