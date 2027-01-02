@@ -569,7 +569,7 @@ impl Editor {
         }
         let l = ws.lang;
         self.bin_target = binary_panel::Target::current(ws);
-        self.bin_name = ws.active_tab().map(|t| t.name().get(l).to_owned());
+        self.bin_name = self.bin_target.and_then(|t| t.label(ws));
         if exit {
             self.layout_editor = None;
         }

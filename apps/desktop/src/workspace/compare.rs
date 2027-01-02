@@ -902,6 +902,37 @@ impl Workspace {
         }
         self.supersede_compare_copy();
     }
+    // Option reads use the existing verified comparison source, never
+    // the ordinary active tab or another side's bytes.
+    pub(crate) fn option_compare_tab(&self, side: usize) -> Option<&Tab> {
+        let c = self
+            .comparison
+            .as_ref()
+            .filter(|_| self.comparison_active())?;
+        let key = *c.keys.get(side)?;
+        if self.checking_pair()
+            || !c.source_ready(side)
+            || c.read_failed[side]
+            || c.suspended_read[side].is_some()
+        {
+            return None;
+        }
+        self.tabs.iter().find(|t| key.matches(t))
+    }
+
+    pub(crate) fn retire_option_compare_source(&mut self, id: DocumentId) {
+        if let Some(c) = &mut self.comparison
+            && let Some(side) = c.pair.ids.iter().position(|&source| source == id)
+        {
+            c.read_failed[side] = true;
+            c.verified[side] = false;
+            c.view_cache[side] = None;
+            c.cursor_cache[side] = None;
+            c.needs_retry = true;
+            c.refresh_summary();
+        }
+    }
+
     pub fn compare_cell(&self, side: usize, byte: u64) -> Cell {
         if self.checking_pair() {
             return Cell::Unavailable;

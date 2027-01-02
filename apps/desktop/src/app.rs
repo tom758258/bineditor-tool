@@ -2691,10 +2691,11 @@ impl App {
                     if inspector.clicked() {
                         ui.close();
                     }
-                    if !comparing && ui.add_enabled(!self.help.active, check_box(&mut self.option_panel.shown, lang.text("Option 面板", "Option panel"))).changed() {
+                    if ui.add_enabled(!self.help.active, check_box(&mut self.option_panel.shown, lang.text("Option 面板", "Option panel"))).changed() {
                         if self.option_panel.shown {
                             self.inspecting = true;
                             self.option_panel.tab = true;
+                            if comparing { self.comparison_ui.dock_choice = compare_layout::Aux::Inspector; }
                             self.help.claim_surface(help::Surface::OptionPanel,self.ws.active,self.ws.tab_revision());
                         } else if self.option_panel.tab {
                             self.inspecting = false;
@@ -4787,7 +4788,9 @@ impl App {
     fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.refresh_option_protection();
-        self.option_panel.shown = self.inspecting && self.option_panel.tab;
+        if !self.ws.comparison_active() {
+            self.option_panel.shown = self.inspecting && self.option_panel.tab;
+        }
         // A drop received while an earlier interaction owns this frame is
         // rejected even if polling or keys close that interaction in this pass.
         let drop_blocked = self.modal()
@@ -5378,8 +5381,10 @@ impl App {
                 });
             }
         });
-        self.option_panel
-            .observe_cursor(&self.ws, self.grid.clicked_byte.take());
+        if !self.ws.comparison_active() {
+            self.option_panel
+                .observe_cursor(&self.ws, self.grid.clicked_byte.take());
+        }
         if let Some(c) = command {
             if c == Command::All {
                 self.context_select_all = self.ws.active_tab().map(|t| (t.id, t.identity()));

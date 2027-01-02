@@ -15,12 +15,46 @@ pub(in crate::app) struct Target {
     epoch: u64,
     health: u64,
     page_epoch: u64,
+    comparison: Option<CompareTarget>,
 }
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct CompareTarget {
+    page: DocumentId,
+    side: usize,
+    base: u64,
+    revision: u64,
+    freshness: u64,
+    selection: u64,
+}
+type ApplicationKey = (DocumentId, Option<DocumentId>);
 impl Target {
+    fn active_key(ws: &Workspace) -> Option<ApplicationKey> {
+        if ws.comparison_active() {
+            let c = ws.comparison()?;
+            Some((c.pair.ids[c.view.side], Some(c.page_id)))
+        } else {
+            Some((ws.active_tab()?.id, None))
+        }
+    }
     pub fn current(ws: &Workspace) -> Option<Self> {
-        let t = ws.active_tab()?;
-        (!ws.comparison_active()
-            && t.format == Format::Binary
+        let (t, comparison) = if ws.comparison_active() {
+            let c = ws.comparison()?;
+            let side = c.view.side;
+            (
+                ws.option_compare_tab(side)?,
+                Some(CompareTarget {
+                    page: c.page_id,
+                    side,
+                    base: c.base(side),
+                    revision: c.revision(),
+                    freshness: c.gesture_freshness(),
+                    selection: c.view.selection_epoch,
+                }),
+            )
+        } else {
+            (ws.active_tab()?, None)
+        };
+        (t.format == Format::Binary
             && !t.invalid
             && t.error.is_none()
             && !t.position.bounds.is_empty()
@@ -32,13 +66,53 @@ impl Target {
             epoch: t.option_layout_epoch,
             health: if t.can_edit() { 0 } else { t.bookmark_epoch() },
             page_epoch: ws.tab_revision(),
+            comparison,
         })
     }
+    fn key(self) -> ApplicationKey {
+        (self.id, self.comparison.map(|c| c.page))
+    }
+    pub(in crate::app) fn tab(self, ws: &Workspace) -> Option<&crate::workspace::Tab> {
+        ws.tabs
+            .iter()
+            .find(|t| t.id == self.id && t.identity() == self.identity)
+    }
+    pub(super) fn label(self, ws: &Workspace) -> Option<String> {
+        let tab = self.tab(ws)?;
+        Some(if let Some(c) = self.comparison {
+            format!(
+                "{} · {} · 0x{:X}",
+                if c.side == 0 { "A" } else { "B" },
+                tab.name().get(ws.lang),
+                c.base
+            )
+        } else {
+            tab.name().get(ws.lang).to_owned()
+        })
+    }
+    fn selection(self, ws: &Workspace) -> Option<u64> {
+        if let Some(c) = self.comparison {
+            Some(c.selection)
+        } else {
+            Some(self.tab(ws)?.position.selection_revision())
+        }
+    }
+    fn original(self, ws: &Workspace, byte: u64) -> Option<u64> {
+        if let Some(c) = self.comparison {
+            ws.comparison()?.original_address(c.side, byte)
+        } else {
+            Some(byte)
+        }
+    }
+    fn aligned(self, byte: u64) -> Option<u64> {
+        byte.checked_add(self.comparison.map_or(0, |c| c.base))
+    }
     fn same_layout(self, other: Self) -> bool {
-        self.id == other.id
+        self.key() == other.key()
             && self.identity == other.identity
             && self.epoch == other.epoch
             && self.health == other.health
+            && self.comparison.map(|c| c.base) == other.comparison.map(|c| c.base)
     }
 }
 
@@ -287,7 +361,7 @@ struct Cache {
 pub(in crate::app) struct Panel {
     pub shown: bool,
     pub tab: bool,
-    applied: BTreeMap<DocumentId, Applied>,
+    applied: BTreeMap<ApplicationKey, Applied>,
     generation: u64,
     context: Option<ByteIntent>,
     requested: Option<(Location, bool)>,
@@ -332,7 +406,7 @@ impl Panel {
             b.definition.unavailable = true;
         }
     }
-    fn retained(applied: &BTreeMap<u64, Applied>) -> (usize, Vec<&Arc<Table>>) {
+    fn retained(applied: &BTreeMap<ApplicationKey, Applied>) -> (usize, Vec<&Arc<Table>>) {
         let mut seen = Vec::<&Arc<Table>>::new();
         let cost = applied
             .values()
@@ -465,13 +539,14 @@ impl Panel {
     }
     fn byte_intent(&self, ws: &Workspace, byte: u64) -> Option<ByteIntent> {
         let target = Target::current(ws)?;
-        let b = self.applied.get(&target.id)?;
-        let tab = ws.active_tab()?;
+        let b = self.applied.get(&target.key())?;
+        let tab = target.tab(ws)?;
+        let selection = target.selection(ws)?;
         (b.target.same_layout(target) && tab.position.contains(byte)).then(|| ByteIntent {
             target,
             byte,
             generation: b.generation,
-            selection: tab.position.selection_revision(),
+            selection,
             source_epoch: tab.bookmark_epoch(),
         })
     }
@@ -486,7 +561,7 @@ impl Panel {
         if self.byte_intent(ws, intent.byte) != Some(intent) {
             return false;
         }
-        let b = self.applied.get_mut(&intent.target.id).unwrap();
+        let b = self.applied.get_mut(&intent.target.key()).unwrap();
         b.reverse = Some((intent.byte, None));
         b.filter.clear();
         b.page = 0;
@@ -503,24 +578,47 @@ impl Panel {
         true
     }
     pub(in crate::app) fn observe_cursor(&mut self, ws: &Workspace, clicked: Option<u64>) {
-        let Some(t) = ws.active_tab() else {
+        let Some(target) = Target::current(ws) else {
             return;
         };
-        let Some(b) = self.applied.get_mut(&t.id) else {
+        let Some(t) = target.tab(ws) else {
             return;
         };
-        let revision = t.position.selection_revision();
+        let Some(b) = self.applied.get_mut(&target.key()) else {
+            return;
+        };
+        let Some(revision) = target.selection(ws) else {
+            return;
+        };
         if b.observed == revision && clicked.is_none() {
             return;
         }
         b.observed = revision;
-        if self.shown
-            && !t.outside_input_blocked
-            && let Some(selection) = t.position.selection
-            && let Some(intent) = self.byte_intent(ws, clicked.unwrap_or(selection.cursor))
-        {
-            self.reverse_byte(ws, intent);
+        let cursor = if target.comparison.is_some() {
+            ws.comparison().and_then(|c| c.view.cursor)
+        } else {
+            (!t.outside_input_blocked)
+                .then(|| t.position.selection.map(|s| s.cursor))
+                .flatten()
+        };
+        if self.shown {
+            if let Some(byte) = clicked.or(cursor).and_then(|b| target.original(ws, b))
+                && let Some(intent) = self.byte_intent(ws, byte)
+            {
+                self.reverse_byte(ws, intent);
+            } else if target.comparison.is_some()
+                && let Some(b) = self.applied.get_mut(&target.key())
+            {
+                b.reverse = None;
+                b.chosen = None;
+                b.source = None;
+                b.intent_revision = b.intent_revision.wrapping_add(1);
+            }
         }
+    }
+    pub(in crate::app) fn capture_comparison_context(&mut self, ws: &Workspace, byte: Option<u64>) {
+        let original = Target::current(ws).and_then(|t| t.original(ws, byte?));
+        self.capture_context(ws, original);
     }
     pub(in crate::app) fn highlighted_bytes(&self, ws: &Workspace) -> Vec<u64> {
         if !self.shown {
@@ -529,7 +627,7 @@ impl Panel {
         let Some(target) = Target::current(ws) else {
             return Vec::new();
         };
-        let Some(b) = self.applied.get(&target.id) else {
+        let Some(b) = self.applied.get(&target.key()) else {
             return Vec::new();
         };
         if !b.target.same_layout(target) {
@@ -542,7 +640,10 @@ impl Panel {
             .index
             .feature_sources(id)
             .map(|s| s.byte)
-            .filter(|&byte| ws.active_tab().is_some_and(|t| t.position.contains(byte)))
+            .filter(|&byte| target.tab(ws).is_some_and(|t| t.position.contains(byte)))
+            .filter_map(|byte| target.aligned(byte))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
     fn validate_location(&self, ws: &Workspace, loc: &Location) -> bool {
@@ -554,7 +655,7 @@ impl Panel {
         {
             return false;
         }
-        let b = &self.applied[&loc.origin.target.id];
+        let b = &self.applied[&loc.origin.target.key()];
         if b.intent_revision != loc.revision || b.chosen.as_ref() != Some(&loc.feature) {
             return false;
         }
@@ -562,8 +663,10 @@ impl Panel {
             .cache
             .as_ref()
             .filter(|c| c.target == loc.origin.target && Arc::ptr_eq(&c.index, &b.prepared.index));
-        let evaluation = ws
-            .active_tab()
+        let evaluation = loc
+            .origin
+            .target
+            .tab(ws)
             .and_then(|t| value_for(&b.prepared.index, &loc.feature, t, cache));
         evaluation.as_ref().is_some_and(location_ready)
             && b.prepared
@@ -572,10 +675,14 @@ impl Panel {
                 .any(|(id, mask)| id == loc.feature && mask == loc.mask)
     }
     fn prune(&mut self, ws: &Workspace) {
-        self.applied.retain(|id, b| {
+        self.applied.retain(|(id, page), b| {
             ws.tabs
                 .iter()
                 .any(|t| t.id == *id && t.identity() == b.target.identity)
+                && page.is_none_or(|page| {
+                    ws.comparison()
+                        .is_some_and(|c| c.page_id == page && c.pair.ids.contains(id))
+                })
         });
     }
     pub(super) fn poll_hidden(&mut self, ws: &mut Workspace, ctx: &egui::Context) {
@@ -610,6 +717,7 @@ impl Panel {
                 r.job.cancel();
             }
             ws.read_failed(target.id, error, true);
+            ws.retire_option_compare_source(target.id);
         } else {
             // Preserve a real diagnostic without invalidating a different
             // document or a newly opened/revised source.
@@ -720,7 +828,7 @@ impl Panel {
                             ctx.request_repaint();
                         } else if self
                             .applied
-                            .get(&r.target.id)
+                            .get(&r.target.key())
                             .is_some_and(|a| Arc::ptr_eq(&a.prepared.index, &r.index))
                             || self
                                 .draft
@@ -893,8 +1001,17 @@ impl Panel {
         egui::Modal::new(Id::unique("option-layout-confirm")).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.).clamp(100., 760.));
             ui.heading(l.text("核對 BIN 排列", "Confirm binary layout"));
-            if let Some(t) = ws.tabs.iter().find(|t| t.id == d.target.id) {
-                ui.strong(t.name().get(l));
+            if let Some(t) = d.target.tab(ws) {
+                if let Some(c) = d.target.comparison {
+                    ui.strong(format!(
+                        "{} · {} · 0x{:X}",
+                        if c.side == 0 { "A" } else { "B" },
+                        t.name().get(l),
+                        c.base
+                    ));
+                } else {
+                    ui.strong(t.name().get(l));
+                }
             }
             ui.strong(&d.definition.table.name);
             if d.definition.dirty {
@@ -924,7 +1041,7 @@ impl Panel {
                         );
                     } else if let Some(p) = &d.prepared {
                         ui.label(l.text("試算（尚未套用）", "Preview only (not applied)"));
-                        let t = ws.active_tab().filter(|_| current);
+                        let t = d.target.tab(ws).filter(|_| current);
                         egui::ComboBox::from_id_salt("preview-feature")
                             .selected_text(
                                 d.definition.selected.as_deref().unwrap_or("First feature"),
@@ -996,14 +1113,28 @@ impl Panel {
                                 ));
                             }
                             for source in p.index.feature_sources(&f.id).take(128) {
-                                ui.monospace(format!(
+                                let physical = format!(
                                     "{}:{}[{}] → Byte 0x{:X}[{}]",
                                     source.space,
                                     source.logical_address,
                                     source.logical_bit,
                                     source.byte,
                                     source.bit
-                                ));
+                                );
+                                if d.target.comparison.is_some() {
+                                    let aligned = t
+                                        .filter(|t| t.position.contains(source.byte))
+                                        .and_then(|_| d.target.aligned(source.byte));
+                                    ui.monospace(match aligned {
+                                        Some(byte) => format!("{physical} → 0x{byte:X}"),
+                                        None => format!(
+                                            "{physical} · {}",
+                                            l.text("來源不存在", "Source absent")
+                                        ),
+                                    });
+                                } else {
+                                    ui.monospace(physical);
+                                }
                             }
                         }
                     }
@@ -1152,7 +1283,7 @@ impl Panel {
                 .or_else(|| d.definition.table.features.first().map(|f| f.id.clone()));
             self.generation = self.generation.wrapping_add(1);
             self.applied.insert(
-                d.target.id,
+                d.target.key(),
                 Applied {
                     target: d.target,
                     definition: d.definition,
@@ -1164,7 +1295,7 @@ impl Panel {
                     generation: self.generation,
                     reverse: None,
                     source: None,
-                    observed: ws.active_tab().unwrap().position.selection_revision(),
+                    observed: d.target.selection(ws).unwrap_or_default(),
                     intent_revision: 0,
                     last_row_click: None,
                 },
@@ -1187,37 +1318,73 @@ impl Panel {
         if let Some(m) = &self.message {
             ui.label(m.get(l));
         }
+        if ws.comparison_active() {
+            let c = ws.comparison().unwrap();
+            let side = c.view.side;
+            if let Some(t) = ws.tabs.iter().find(|t| t.id == c.pair.ids[side]) {
+                ui.strong(format!(
+                    "{} · {} · 0x{:X}",
+                    if side == 0 { "A" } else { "B" },
+                    t.name().get(l),
+                    c.base(side)
+                ));
+            }
+            ui.label(l.text(
+                "比較僅供查閱與定位",
+                "Read-only comparison: inspect and locate",
+            ));
+        }
         let Some(target) = Target::current(ws) else {
-            if let Some(t) = ws.active_tab()
-                && let Some(b) = self.applied.get(&t.id)
+            if let Some(key) = Target::active_key(ws)
+                && let Some(b) = self.applied.get(&key)
             {
                 ui.strong(&b.definition.table.name);
                 ui.label(l.text(
                     "來源不可用，需重新核對排列",
                     "Source unavailable; confirm layout again",
                 ));
-                if let Some(e) = &t.error {
-                    ui.label(e.get(l));
-                } else if let Some(notice) = t.external_notice(l) {
-                    ui.label(notice);
+                if let Some(t) = ws.tabs.iter().find(|t| t.id == key.0) {
+                    if let Some(e) = &t.error {
+                        ui.label(e.get(l));
+                    } else if let Some(notice) = t.external_notice(l) {
+                        ui.label(notice);
+                    }
                 }
                 if ui.button(l.text("卸載", "Unload")).clicked() {
-                    self.applied.remove(&t.id);
+                    self.applied.remove(&key);
                     self.cache = None;
                 }
                 return;
             }
-            ui.label(l.text(
-                "開啟有效的 BIN 後載入 Table",
-                "Open a valid BIN before loading a Table",
-            ));
+            if ws.comparison_active() {
+                ui.label(l.text(
+                    "選取已查驗的 BIN 來源後載入 Table",
+                    "Select a verified BIN source before loading a Table",
+                ));
+            } else {
+                ui.label(l.text(
+                    "開啟有效的 BIN 後載入 Table",
+                    "Open a valid BIN before loading a Table",
+                ));
+            }
             return;
         };
         if ui.button(l.text("載入 Table…", "Load Table…")).clicked() {
             self.pick(ui.ctx(), target, l);
             return;
         }
-        let Some(b) = self.applied.get_mut(&target.id) else {
+        if target.comparison.is_some()
+            && ws
+                .comparison()
+                .and_then(|c| c.view.cursor)
+                .is_some_and(|byte| target.original(ws, byte).is_none())
+        {
+            ui.label(l.text(
+                "目前比較游標沒有此側來源 Byte",
+                "No source Byte on this side at the comparison cursor",
+            ));
+        }
+        let Some(b) = self.applied.get_mut(&target.key()) else {
             ui.label(l.text("尚未套用 Table", "No Table applied"));
             return;
         };
@@ -1290,7 +1457,7 @@ impl Panel {
                 .clicked();
         });
         if unload {
-            self.applied.remove(&target.id);
+            self.applied.remove(&target.key());
             self.cache = None;
             return;
         }
@@ -1410,7 +1577,8 @@ impl Panel {
         {
             ui.ctx().request_repaint();
         }
-        let tab = ws.active_tab().unwrap();
+        let tab = target.tab(ws).unwrap();
+        let selection = target.selection(ws).unwrap_or_default();
         let mut requested = Vec::<ReadUnit>::new();
         if !tab.can_edit() {
             for f in visible
@@ -1447,22 +1615,16 @@ impl Panel {
                     let e = value_for(&b.prepared.index, &f.id, tab, cache);
                     let label = format!("{} · {}", f.name, result_text(l, e.as_ref(), f));
                     let row = ui
-                        .push_id(
-                            (
-                                target,
-                                b.generation,
-                                tab.position.selection_revision(),
-                                &f.id,
-                            ),
-                            |ui| ui.selectable_label(b.chosen.as_ref() == Some(&f.id), label),
-                        )
+                        .push_id((target, b.generation, selection, &f.id), |ui| {
+                            ui.selectable_label(b.chosen.as_ref() == Some(&f.id), label)
+                        })
                         .inner;
                     if row.clicked_by(egui::PointerButton::Primary) || row.double_clicked() {
                         row.request_focus();
                         let previous = b.last_row_click.as_ref().is_some_and(
-                            |(t, selection, id, revision)| {
+                            |(t, prior_selection, id, revision)| {
                                 *t == target
-                                    && *selection == tab.position.selection_revision()
+                                    && *prior_selection == selection
                                     && *id == f.id
                                     && *revision == b.intent_revision
                             },
@@ -1478,12 +1640,8 @@ impl Panel {
                         if row.double_clicked() && previous {
                             locate = Some(f.id.clone());
                         }
-                        b.last_row_click = Some((
-                            target,
-                            tab.position.selection_revision(),
-                            f.id.clone(),
-                            b.intent_revision,
-                        ));
+                        b.last_row_click =
+                            Some((target, selection, f.id.clone(), b.intent_revision));
                     }
                     rows.push(row);
                     for s in &f.segments {
@@ -1601,10 +1759,18 @@ impl Panel {
                 }
                 for u in &e.units {
                     if let Some(unit) = u.unit {
-                        ui.label(format!(
+                        let label = format!(
                             "{} {} → Byte 0x{:X} +{}",
                             u.address.space, u.address.address, unit.offset, unit.bytes
-                        ));
+                        );
+                        if target.comparison.is_some() && u.unavailable.is_some() {
+                            ui.label(format!(
+                                "{label} · {}",
+                                l.text("儲存單位未完整讀取", "Incomplete storage unit")
+                            ));
+                        } else {
+                            ui.label(label);
+                        }
                     } else {
                         ui.label(l.text("未映射", "Unmapped"));
                     }
@@ -1624,32 +1790,34 @@ impl Panel {
                 for (&byte, &mask) in &sources {
                     let bits = bit_label(mask);
                     if ui
-                        .push_id(
-                            (
-                                target,
-                                b.generation,
-                                tab.position.selection_revision(),
-                                &f.id,
-                                byte,
-                            ),
-                            |ui| {
-                                ui.selectable_label(
-                                    selected == Some(byte),
-                                    if tab.position.unit.bytes() == 1 {
-                                        format!("Byte 0x{byte:X} [{bits}]")
+                        .push_id((target, b.generation, selection, &f.id, byte), |ui| {
+                            ui.selectable_label(
+                                selected == Some(byte),
+                                if target.comparison.is_some() {
+                                    if let Some(aligned) =
+                                        target.aligned(byte).filter(|_| tab.position.contains(byte))
+                                    {
+                                        format!("Byte 0x{byte:X} [{bits}] → 0x{aligned:X}")
                                     } else {
                                         format!(
-                                            "{} [{bits}]",
-                                            crate::app::bookmarks::position_label(
-                                                tab.position.unit,
-                                                byte,
-                                                l
-                                            )
+                                            "Byte 0x{byte:X} [{bits}] · {}",
+                                            l.text("來源不存在", "Source absent")
                                         )
-                                    },
-                                )
-                            },
-                        )
+                                    }
+                                } else if tab.position.unit.bytes() == 1 {
+                                    format!("Byte 0x{byte:X} [{bits}]")
+                                } else {
+                                    format!(
+                                        "{} [{bits}]",
+                                        crate::app::bookmarks::position_label(
+                                            tab.position.unit,
+                                            byte,
+                                            l
+                                        )
+                                    )
+                                },
+                            )
+                        })
                         .inner
                         .clicked()
                     {
@@ -1665,7 +1833,7 @@ impl Panel {
                     let origin = ByteIntent {
                         target,
                         generation: b.generation,
-                        selection: tab.position.selection_revision(),
+                        selection,
                         source_epoch: tab.bookmark_epoch(),
                         byte,
                     };
@@ -1685,14 +1853,15 @@ impl Panel {
                             {
                                 self.requested = Some((location.clone(), false));
                             }
-                            if ui
-                                .add_enabled(
-                                    ready,
-                                    egui::Button::new(
-                                        l.text("新增 Byte 書籤", "Add Byte bookmark"),
-                                    ),
-                                )
-                                .clicked()
+                            if target.comparison.is_none()
+                                && ui
+                                    .add_enabled(
+                                        ready,
+                                        egui::Button::new(
+                                            l.text("新增 Byte 書籤", "Add Byte bookmark"),
+                                        ),
+                                    )
+                                    .clicked()
                             {
                                 self.requested = Some((location.clone(), true));
                             }
@@ -1821,7 +1990,9 @@ impl App {
         let Some((location, mut name)) = self.option_panel.bookmark.take() else {
             return false;
         };
-        let valid = self.option_panel.validate_location(&self.ws, &location)
+        let valid = !self.ws.comparison_active()
+            && location.origin.target.comparison.is_none()
+            && self.option_panel.validate_location(&self.ws, &location)
             && self.bookmark_target().is_some();
         if !valid {
             self.ws.record_failure(msg!(
@@ -1908,13 +2079,19 @@ impl App {
             && !egui::Popup::is_any_open(ctx)
             && ctx
                 .input(|i| i.focused && !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))))
-            && self.bookmark_target().is_some()
+            && if self.ws.comparison_active() {
+                self.compare_pointer_allowed() && Target::current(&self.ws).is_some()
+            } else {
+                self.bookmark_target().is_some()
+            }
     }
     fn execute_option_navigation(&mut self, ctx: &egui::Context) {
         let Some((location, bookmark)) = self.option_panel.requested.take() else {
             return;
         };
-        if !self.option_actions_allowed(ctx)
+        if (bookmark
+            && (self.ws.comparison_active() || location.origin.target.comparison.is_some()))
+            || !self.option_actions_allowed(ctx)
             || !self.option_panel.validate_location(&self.ws, &location)
         {
             return;
@@ -1925,7 +2102,7 @@ impl App {
             return;
         }
         if bookmark {
-            let b = &self.option_panel.applied[&location.origin.target.id];
+            let b = &self.option_panel.applied[&location.origin.target.key()];
             let name = b
                 .definition
                 .table
@@ -1935,11 +2112,33 @@ impl App {
                 .map(|f| f.name.clone())
                 .unwrap_or_default();
             self.option_panel.bookmark = Some((location, name));
+        } else if let Some(target) = location.origin.target.comparison {
+            if let Some(byte) = location.origin.target.aligned(location.origin.byte)
+                && let Some(c) = self.ws.comparison.as_mut()
+                && c.page_id == target.page
+                && c.view.side == target.side
+            {
+                let prior = (
+                    c.view.selection_epoch,
+                    c.view.manual_epoch,
+                    c.view.location_epoch,
+                );
+                if c.view.choose(byte, false) {
+                    let selection = c.view.selection_epoch;
+                    self.option_panel
+                        .applied
+                        .get_mut(&location.origin.target.key())
+                        .unwrap()
+                        .observed = selection;
+                    self.ws.compare_changed_manually(prior.0, prior.1, prior.2);
+                    self.focus_grid = true;
+                }
+            }
         } else if self.bookmark_jump(location.origin.byte) {
             let t = self.ws.active_tab().unwrap();
             self.option_panel
                 .applied
-                .get_mut(&location.origin.target.id)
+                .get_mut(&location.origin.target.key())
                 .unwrap()
                 .observed = t.position.selection_revision();
         }
@@ -1953,6 +2152,13 @@ impl App {
             ctx,
             self.table.as_deref().or(self.parked_table.as_deref()),
         );
+        if had_draft
+            && self.option_panel.draft.is_none()
+            && self.ws.comparison_active()
+            && self.option_panel.tab
+        {
+            self.comparison_ui.dock_choice = crate::app::compare_layout::Aux::Inspector;
+        }
         if from_editor && self.table.is_some() && self.option_panel.draft.is_none() {
             self.parked_table = self.table.take();
             self.inspecting = true;
@@ -1981,6 +2187,9 @@ impl App {
         let actions_allowed = self.option_actions_allowed(ui.ctx());
         egui::ScrollArea::vertical()
             .id_salt("option-panel")
+            .max_height(ui.available_height())
+            .min_scrolled_height(0.)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 self.option_panel.rows(
                     ui,
@@ -1994,10 +2203,8 @@ impl App {
             });
         self.execute_option_navigation(ui.ctx());
         if open_editor {
-            let loaded = self
-                .ws
-                .active
-                .and_then(|id| self.option_panel.applied.get(&id))
+            let loaded = Target::active_key(&self.ws)
+                .and_then(|key| self.option_panel.applied.get(&key))
                 .map(|a| a.definition.file.clone());
             let had_parked = self.parked_table.is_some();
             self.start_table(ui.ctx());
@@ -2055,7 +2262,7 @@ impl Panel {
     }
     pub(in crate::app) fn test_value(&self, ws: &Workspace, id: &str) -> Option<String> {
         let target = Target::current(ws)?;
-        let b = self.applied.get(&target.id)?;
+        let b = self.applied.get(&target.key())?;
         if !b.target.same_layout(target) {
             return None;
         }
@@ -2063,15 +2270,21 @@ impl Panel {
             .cache
             .as_ref()
             .filter(|c| c.target == target && Arc::ptr_eq(&c.index, &b.prepared.index));
-        value_for(&b.prepared.index, id, ws.active_tab()?, cache)?
+        value_for(&b.prepared.index, id, target.tab(ws)?, cache)?
             .value
             .map(|v| v.bits)
     }
     pub(in crate::app) fn test_chosen(&self, ws: &Workspace) -> Option<&str> {
-        self.applied.get(&ws.active?)?.chosen.as_deref()
+        self.applied
+            .get(&Target::active_key(ws)?)?
+            .chosen
+            .as_deref()
     }
     pub(in crate::app) fn test_count(&self) -> usize {
         self.applied.len()
+    }
+    pub(in crate::app) fn test_retained(&self) -> usize {
+        Self::retained(&self.applied).0
     }
 }
 
@@ -2095,6 +2308,11 @@ impl Panel {
     pub(in crate::app) fn test_loading(&self) -> bool {
         self.opening.is_some() || self.waiting_open.is_some()
     }
+    pub(in crate::app) fn test_open_ready(&self) -> bool {
+        self.opening
+            .as_ref()
+            .is_some_and(|(_, job)| job.ready_for_test())
+    }
     pub(in crate::app) fn test_waiting(&self) -> bool {
         self.waiting_open.is_some() || self.waiting_preview
     }
@@ -2105,7 +2323,7 @@ impl Panel {
         let Some(p) = &d.prepared else {
             return false;
         };
-        ws.active_tab().is_some_and(|t| t.can_edit())
+        d.target.tab(ws).is_some_and(|t| t.can_edit())
             || self
                 .cache
                 .as_ref()

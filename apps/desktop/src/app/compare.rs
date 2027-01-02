@@ -734,6 +734,14 @@ impl App {
         });
         let lang = self.ws.lang;
         match command {
+            Command::OptionByte(intent) => {
+                if !self.ime && self.option_panel.reverse_byte(&self.ws, intent) {
+                    self.inspecting = true;
+                    self.option_panel.tab = true;
+                    self.option_panel.shown = true;
+                    self.comparison_ui.dock_choice = Aux::Inspector;
+                }
+            }
             Command::CompareReturn => {
                 self.ws.leave_comparison();
                 self.comparison_ui.search_open = false;
@@ -1366,7 +1374,11 @@ impl App {
         let requests = (self.inspecting, c.list_open);
         if self.comparison_ui.dock_key != Some(key) {
             self.comparison_ui.dock_key = Some(key);
-            self.comparison_ui.dock_choice = Aux::Differences;
+            self.comparison_ui.dock_choice = if self.inspecting && self.option_panel.tab {
+                Aux::Inspector
+            } else {
+                Aux::Differences
+            };
         } else {
             let previous = self.comparison_ui.dock_requests;
             if requests.0 && !previous.0 {
@@ -1655,6 +1667,11 @@ impl App {
         if view.side != side || view.selection_epoch != old.0 || view.manual_epoch != old.1 {
             self.comparison_ui.grid.reset();
         }
+        self.option_panel.shown = self.option_panel.tab && inspector_ui.is_some();
+        self.comparison_ui.grid.option_highlights = self
+            .option_panel
+            .shown
+            .then(|| (side, self.option_panel.highlighted_bytes(&self.ws)));
         let grid_interactive = layout_interactive && !self.ime && !egui::Popup::is_any_open(&ctx);
         let focus = grid_interactive && std::mem::take(&mut self.focus_grid);
         let output = self.comparison_ui.grid.draw(
@@ -1674,6 +1691,8 @@ impl App {
         // selection, and commands recheck the same committed view.
         self.ws.comparison.as_mut().unwrap().view = view;
         self.ws.compare_changed_manually(old.0, old.1, old.2);
+        self.option_panel
+            .observe_cursor(&self.ws, output.clicked.map(|(_, byte)| byte));
         // Only the grid's own committed movement updates its retained owner.
         // Navigation/search/worker results after this point are external.
         self.comparison_ui.grid_authority = self.grid_authority();
@@ -1693,6 +1712,12 @@ impl App {
                     .map(|hit| (Some(hit.hit), hit.anchor))
             };
             if let Some((hit, anchor)) = target {
+                let byte = match hit {
+                    Some(ContextHit::InUnion(byte)) => Some(byte),
+                    Some(ContextHit::Outside(_)) => None,
+                    None => self.ws.comparison().and_then(|c| c.view.cursor),
+                };
+                self.option_panel.capture_comparison_context(&self.ws, byte);
                 self.close_comparison_context(&ctx, false);
                 self.comparison_ui.context_serial =
                     self.comparison_ui.context_serial.wrapping_add(1);
@@ -1836,6 +1861,22 @@ impl App {
                             ui.close();
                         }
                     }
+                    if let Some(intent) = self.option_panel.context(&self.ws) {
+                        let response = ui
+                            .push_id(intent, |ui| {
+                                ui.add_enabled(
+                                    interactive && !self.ime,
+                                    menu_button(
+                                        l.text("查看此 Byte 的 Option", "View this Byte’s Option"),
+                                    ),
+                                )
+                            })
+                            .inner;
+                        if response.clicked() {
+                            context = Some(Command::OptionByte(intent));
+                            ui.close();
+                        }
+                    }
                 }))
                 .is_some();
             if !shown || !egui::Popup::is_id_open(&ctx, menu.id) {
@@ -1865,11 +1906,24 @@ impl App {
         }
         if let Some(mut panel) = inspector_ui {
             panel.add_enabled_ui(layout_interactive && !self.modal(), |ui| {
-                egui::ScrollArea::vertical()
-                    .min_scrolled_height(0.)
-                    .max_height(ui.available_height())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.inspector(ui));
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.option_panel.tab, false, inspection::title(l));
+                    ui.selectable_value(
+                        &mut self.option_panel.tab,
+                        true,
+                        l.text("Option", "Option"),
+                    );
+                });
+                self.option_panel.shown = self.option_panel.tab;
+                if self.option_panel.tab {
+                    self.draw_option_panel(ui);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(0.)
+                        .max_height(ui.available_height())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.inspector(ui));
+                }
             });
         }
         self.observe_comparison_targets();
