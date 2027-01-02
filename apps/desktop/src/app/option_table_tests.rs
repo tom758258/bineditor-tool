@@ -2705,6 +2705,84 @@ fn option_comparison_readonly_source_failure_and_mixed_format() {
     h.click("Locate");
     assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0));
 }
+// The resource test exercises retained layout accounting, not rejection of
+// Table requests while a passive viewport reader is still outstanding.
+// Like the ordinary read-only verification, wait for actual admission and
+// report a rejected operation immediately rather than waiting for a result
+// which was never scheduled. Keep its existing ten-second wait limit.
+fn option_comparison_resource_wait(
+    h: &mut EditUi,
+    stage: &str,
+    ready: impl Fn(&EditUi) -> bool,
+) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready(h) {
+        h.frame(vec![]);
+        assert!(
+            std::time::Instant::now() < end,
+            "{stage}: source not ready (comparison_valid={}, busy={}, table_ready={}, loading={}, draft={}, prepared={}, draft_error={}, panel_message={:?})",
+            h.app.ws.compare_valid(),
+            h.app.ws.busy(),
+            h.app.ws.table_ready(),
+            h.app.option_panel.test_loading(),
+            h.app.option_panel.test_draft(),
+            h.app.option_panel.test_prepared(),
+            h.app.option_panel.test_draft_error(),
+            h.app.option_panel.test_message(Lang::En)
+        );
+    }
+}
+
+fn option_comparison_resource_apply(h: &mut EditUi, path: std::path::PathBuf, stage: &str) {
+    let healthy = |h: &EditUi| {
+        let ws = &h.app.ws;
+        let tab = if let Some(c) = ws.comparison().filter(|_| ws.comparison_active()) {
+            ws.tabs.iter().find(|t| t.id == c.pair.ids[c.view.side])
+        } else {
+            ws.active_tab()
+        }.expect("resource source exists");
+        assert!(
+            tab.error.is_none() && !tab.invalid && !tab.has_external_notice(),
+            "{stage}: source unavailable: {:?}",
+            tab.error.as_ref().map(|e| e.get(Lang::En))
+        );
+    };
+    let ready = |h: &EditUi| {
+        healthy(h);
+        h.app.ws.table_ready()
+            && (!h.app.ws.comparison_active() || h.app.ws.compare_valid())
+            && option_table::binary_panel::Target::current(&h.app.ws).is_some()
+    };
+    h.frame(vec![]);
+    option_comparison_resource_wait(h, &format!("{stage}: load admission"), ready);
+    assert!(!h.app.option_panel.test_draft(), "{stage}: unexpected old draft");
+    h.app.option_panel.test_load(&mut h.app.ws, &h.ctx, path);
+    option_comparison_resource_wait(h, &format!("{stage}: load"), |h| {
+        healthy(h);
+        let draft = h.app.option_panel.test_draft();
+        assert!(
+            draft || h.app.option_panel.test_loading(),
+            "{stage}: Table load rejected: {:?}",
+            h.app.option_panel.test_message(Lang::En)
+        );
+        draft
+    });
+    h.frame(vec![]);
+    option_comparison_resource_wait(h, &format!("{stage}: preview admission"), ready);
+    h.click("Preview");
+    option_comparison_resource_wait(h, &format!("{stage}: preview"), |h| {
+        healthy(h);
+        assert!(
+            h.app.option_panel.test_draft() && !h.app.option_panel.test_draft_error(),
+            "{stage}: Preview rejected"
+        );
+        h.app.option_panel.test_preview_ready(&h.app.ws)
+    });
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft(), "{stage}: Apply did not finish");
+}
+
 // Budget accounting includes each independently confirmed comparison layout.
 #[test]
 fn option_comparison_small_budget_and_unload_return_resources() {
@@ -2718,26 +2796,22 @@ fn option_comparison_small_budget_and_unload_return_resources() {
     drop(doc);
     h.app.ws.switch(a);h.frame(vec![]);
     h.app.inspecting=true;h.app.option_panel.tab=true;
-    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft() || h.app.option_panel.test_message(Lang::En).is_some());
-    assert!(h.app.option_panel.test_draft(),"{:?}",h.app.option_panel.test_message(Lang::En));
-    h.click("Preview");
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_prepared() || h.app.option_panel.test_draft_error());
-    assert!(h.app.option_panel.test_prepared(),"{:?}",status_texts(&h.frame(vec![])).into_iter().map(|(s,_,_)|s).collect::<Vec<_>>());
-    h.click("Apply for this session");h.frame(vec![]);
+    option_comparison_resource_apply(&mut h,file.clone(),"ordinary");
     let initial=h.app.option_panel.test_retained();
     assert!(initial>0);
     h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0,1]},&h.ctx).unwrap();
-    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
-    h.click("A");navigation_load(&mut h,file.clone());
+    option_comparison_resource_wait(&mut h,"comparison",|h|h.app.ws.compare_valid());
+    h.click("A");
+    option_comparison_resource_apply(&mut h,file.clone(),"comparison A");
     let both=h.app.option_panel.test_retained(); assert!(both>initial);
     h.click("B");
-    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
-    h.click("Preview");
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_preview_ready(&h.app.ws));
-    h.click("Apply for this session");h.frame(vec![]);
-    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"f0").as_deref()==Some("0"));
+    option_comparison_resource_apply(&mut h,file,"comparison B");
+    option_comparison_resource_wait(&mut h,"comparison B live value",|h|{
+        let t=h.app.ws.tabs.iter().find(|t|t.id==b).unwrap();
+        assert!(t.error.is_none() && !t.invalid && !t.has_external_notice(),
+            "comparison B live read failed: {:?}",t.error.as_ref().map(|e|e.get(Lang::En)));
+        h.app.option_panel.test_value(&h.app.ws,"f0").as_deref()==Some("0")
+    });
     let all=h.app.option_panel.test_retained();
     assert!(all>both && all<160<<20);
     for _ in 0..10{h.frame(vec![]);}
