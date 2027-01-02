@@ -315,6 +315,7 @@ pub(crate) struct CompareGrid {
     horizontal_grab: Option<f32>,
     press: Option<GridPress>,
     pub options: GridOptions,
+    pub option_highlights: Option<(usize, Vec<u64>)>,
 }
 /// Spatial result of a secondary click, independently of the old selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,6 +332,7 @@ pub(crate) struct GridContext {
 pub(crate) struct GridOutput {
     pub responses: [Response; 2],
     pub hover: Option<(usize, u64)>,
+    pub clicked: Option<(usize, u64)>,
     pub context: Option<GridContext>,
     pub scroll_owned: [bool; 2],
 }
@@ -468,6 +470,7 @@ impl CompareGrid {
             return GridOutput {
                 responses,
                 hover: None,
+                clicked: None,
                 context: None,
                 scroll_owned: [false; 2],
             };
@@ -583,6 +586,7 @@ impl CompareGrid {
             self.reset();
         }
         let mut context = None;
+        let mut clicked = None;
         let mut scroll_owned = [false; 2];
         // Process both panes before painting either. Native Response owns
         // interaction/click classification; raw events supply the actual
@@ -840,6 +844,7 @@ impl CompareGrid {
                                 && let Some(byte) = layouts[side].hit(pos, view)
                             {
                                 self.press = Some(GridPress::Data(side));
+                                clicked = Some((side, byte));
                                 view.set_side(side);
                                 if view.choose(byte, modifiers.shift) {
                                     let selected = view.effective_selection().unwrap();
@@ -1118,6 +1123,10 @@ impl CompareGrid {
                 digits,
                 &self.options,
                 &values,
+                self.option_highlights
+                    .as_ref()
+                    .filter(|(s, _)| *s == side && view.side == side)
+                    .map_or(&[], |(_, bytes)| bytes.as_slice()),
             );
         }
         for side in 0..2 {
@@ -1147,6 +1156,8 @@ impl CompareGrid {
         GridOutput {
             responses,
             hover,
+            clicked: clicked
+                .filter(|(side, byte)| *side == view.side && view.cursor == Some(*byte)),
             context,
             scroll_owned,
         }
@@ -1436,6 +1447,7 @@ fn paint(
     digits: usize,
     options: &GridOptions,
     values: &[(u64, u64, u64, [Cell; 2])],
+    option_highlights: &[u64],
 ) {
     let v = ui.visuals();
     let p = ui.painter_at(l.rect);
@@ -1630,6 +1642,15 @@ fn paint(
                         data.circle_filled(a.lerp(b, i as f32 / n as f32), 0.9, hit);
                     }
                 }
+            }
+            if view.contains(side, byte) && option_highlights.contains(&byte) {
+                let color = if v.dark_mode {
+                    Color32::from_rgb(78, 217, 204)
+                } else {
+                    Color32::from_rgb(0, 120, 106)
+                };
+                let rect = area.shrink(4.);
+                data.line_segment([rect.left_top(), rect.right_top()], Stroke::new(2., color));
             }
             if view.cursor == Some(byte) {
                 data.rect_stroke(area, 0., Stroke::new(1.5, text), StrokeKind::Inside);

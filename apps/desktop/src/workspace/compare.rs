@@ -902,6 +902,62 @@ impl Workspace {
         }
         self.supersede_compare_copy();
     }
+    // Option reads use the existing verified comparison source, never
+    // the ordinary active tab or another side's bytes.
+    pub(crate) fn option_compare_tab(&self, side: usize) -> Option<&Tab> {
+        let c = self
+            .comparison
+            .as_ref()
+            .filter(|_| self.comparison_active())?;
+        let key = *c.keys.get(side)?;
+        if self.checking_pair()
+            || !c.source_ready(side)
+            || c.read_failed[side]
+            || c.suspended_read[side].is_some()
+        {
+            return None;
+        }
+        self.tabs.iter().find(|t| key.matches(t))
+    }
+
+    // Picker ownership may survive a temporary focus recheck, but never a
+    // failed, cancelled or replaced comparison. This is not read authority.
+    pub(crate) fn option_compare_picker_tab(&self, side: usize) -> Option<&Tab> {
+        let c = self.comparison().filter(|_| self.comparison_active())?;
+        if self.edit_blocked()
+            || !self.compare_round_valid()
+            || c.retry_needed()
+            || c.read_failed.iter().any(|failed| *failed)
+            || c.keys.iter().any(|key| {
+                !self.tabs.iter().any(|t| {
+                    key.matches(t)
+                        && t.error.is_none()
+                        && (t.can_edit() || !t.has_external_notice())
+                })
+            })
+        {
+            return None;
+        }
+        self.tabs.iter().find(|t| c.keys[side].matches(t))
+    }
+
+    pub(crate) fn option_compare_picker_verified(&self) -> bool {
+        self.compare_valid() && !self.comparison_rechecking()
+    }
+
+    pub(crate) fn retire_option_compare_source(&mut self, id: DocumentId) {
+        if let Some(c) = &mut self.comparison
+            && let Some(side) = c.pair.ids.iter().position(|&source| source == id)
+        {
+            c.read_failed[side] = true;
+            c.verified[side] = false;
+            c.view_cache[side] = None;
+            c.cursor_cache[side] = None;
+            c.needs_retry = true;
+            c.refresh_summary();
+        }
+    }
+
     pub fn compare_cell(&self, side: usize, byte: u64) -> Cell {
         if self.checking_pair() {
             return Cell::Unavailable;

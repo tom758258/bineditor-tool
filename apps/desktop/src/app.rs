@@ -2691,10 +2691,11 @@ impl App {
                     if inspector.clicked() {
                         ui.close();
                     }
-                    if !comparing && ui.add_enabled(!self.help.active, check_box(&mut self.option_panel.shown, lang.text("Option 面板", "Option panel"))).changed() {
+                    if ui.add_enabled(!self.help.active, check_box(&mut self.option_panel.shown, lang.text("Option 面板", "Option panel"))).changed() {
                         if self.option_panel.shown {
                             self.inspecting = true;
                             self.option_panel.tab = true;
+                            if comparing { self.comparison_ui.dock_choice = compare_layout::Aux::Inspector; }
                             self.help.claim_surface(help::Surface::OptionPanel,self.ws.active,self.ws.tab_revision());
                         } else if self.option_panel.tab {
                             self.inspecting = false;
@@ -3722,7 +3723,7 @@ impl App {
                     })
             })
     }
-    fn dialogs(&mut self, ctx: &egui::Context) {
+    fn dialogs(&mut self, ctx: &egui::Context, comparison_escape: &mut bool) {
         let lang = self.ws.lang;
         // consume_key includes auto-repeat. Only a new Escape press may close
         // a modal; drain repeats too so lower controls cannot see them.
@@ -4470,7 +4471,11 @@ impl App {
             } else {
                 self.number = Some(d)
             }
+            return;
         }
+        // All higher-priority dialog owners returned above. Settings handles
+        // its own keys separately; do not forward its Escape.
+        *comparison_escape = escape && self.preferences.draft.is_none();
     }
     fn collect_edit_completion(&mut self) {
         // A report belongs to the operation, not the visibility of its window.
@@ -4787,7 +4792,9 @@ impl App {
     fn frame_body(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.refresh_option_protection();
-        self.option_panel.shown = self.inspecting && self.option_panel.tab;
+        if !self.ws.comparison_active() {
+            self.option_panel.shown = self.inspecting && self.option_panel.tab;
+        }
         // A drop received while an earlier interaction owns this frame is
         // rejected even if polling or keys close that interaction in this pass.
         let drop_blocked = self.modal()
@@ -5378,8 +5385,10 @@ impl App {
                 });
             }
         });
-        self.option_panel
-            .observe_cursor(&self.ws, self.grid.clicked_byte.take());
+        if !self.ws.comparison_active() {
+            self.option_panel
+                .observe_cursor(&self.ws, self.grid.clicked_byte.take());
+        }
         if let Some(c) = command {
             if c == Command::All {
                 self.context_select_all = self.ws.active_tab().map(|t| (t.id, t.identity()));
@@ -5475,6 +5484,7 @@ impl App {
             .auto_shrink([false, false])
             .show(&mut status_ui, |ui| self.work_status(ui))
             .inner;
+        let mut comparison_escape = false;
         if self.modal()
             && !self
                 .comparison_ui
@@ -5482,7 +5492,7 @@ impl App {
                 .as_ref()
                 .is_some_and(|p| !p.suspended)
         {
-            self.dialogs(&ctx)
+            self.dialogs(&ctx, &mut comparison_escape)
         }
         self.pair_window(&ctx);
         if before_input != position(&self.ws) {
@@ -5529,7 +5539,7 @@ impl App {
             self.read_field_pastes(id, count, &ctx);
         }
         let correct_search = self.ws.poll(&ctx);
-        self.option_panel_frame(&ctx);
+        self.option_panel_frame_with_escape(&ctx, comparison_escape);
         self.poll_picker(&ctx);
         self.collect_recent(&ctx);
         self.sync_replace_tab();

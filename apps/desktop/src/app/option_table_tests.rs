@@ -2480,3 +2480,815 @@ fn option_navigation_missing_source_has_no_grid_highlight() {
     assert!(!h.app.option_panel.bookmark_open());
     assert_eq!(h.tab().position.selection,selection);
 }
+
+#[test]
+fn option_comparison_independent_side_and_exact_location() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1920.,1080.);
+    let mut data = [0u8;34];
+    data[30..].copy_from_slice(&[0xc9,0x04,0x04,0xa0]);
+    let a = h.open("left.bin", &data, false);
+    let b = h.open("right.bin", &data, false);
+    let mut venue=navigation_feature("venue","VENUE","0x8CE7",&[5,4,3],"000","Coral");
+    venue["options"].as_array_mut().unwrap().push(serde_json::json!({"id":"amber","name":"Amber","description":"","rule":{"raw":"001","kind":"exact","bits":"001"},"extra":{},"evidence":[]}));
+    let path = navigation_table(&mut h,serde_json::json!([venue]),serde_json::json!([{
+        "space":"stage","first":"0x8CE0","last":"0x8CE8","file_start":"0x10",
+        "step":1,"stride":2,"bytes":2,"endian":"BE","lsb":0}]));
+    let before = h.app.ws.tabs.iter().map(|t| (t.id,t.content_version(),t.position.selection)).collect::<Vec<_>>();
+    let history = h.app.ws.history_summary();
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0x4000,0x4001]}, &h.ctx).unwrap();
+    wait_for_source_data(&mut h, |h| h.app.ws.compare_valid());
+    h.click("A");
+    navigation_load(&mut h,path.clone());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("000"));
+    assert_eq!(h.app.option_panel.highlighted_bytes(&h.app.ws),vec![0x401f]);
+    assert!(status_readable(&h.frame(vec![]),"Add Byte bookmark").is_none());
+    let initial_selection = h.app.ws.comparison().unwrap().view.selection;
+    h.click("VENUE · 000 → Coral");
+    assert_eq!(h.app.ws.comparison().unwrap().view.selection,initial_selection);
+    for unit in [AddressUnit::Byte, AddressUnit::TwoBytes, AddressUnit::FourBytes] {
+        h.app.ws.comparison.as_mut().unwrap().view.unit=unit;
+        h.frame(vec![]);
+        h.click("Locate");
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x401f));
+    }
+    h.key(Key::F2, EditUi::ctrl(), None);
+    h.typing(Key::A,"A");h.typing(Key::A,"A");
+    assert_eq!(h.app.ws.history_summary(),history);
+    h.click("B");
+    assert!(h.app.option_panel.test_value(&h.app.ws,"venue").is_none());
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,path);
+    wait_for_source_data(&mut h, |h| h.app.option_panel.test_draft());
+    h.click("LE");
+    h.click("Preview");
+    wait_for_source_data(&mut h, |h| h.app.option_panel.test_preview_ready(&h.app.ws));
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("001"));
+    assert_eq!(h.app.option_panel.highlighted_bytes(&h.app.ws),vec![0x401f]);
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x401f));
+    // Search and difference controls retain their old comparison authority
+    // while the Option panel is visible.
+    h.key(Key::F7,Modifiers::NONE,None);
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x4000));
+    h.key(Key::F,EditUi::ctrl(),None);
+    assert!(h.app.comparison_ui.search_open);
+    h.app.ws.comparison.as_mut().unwrap().searches[1].text="C9".into();
+    h.key(Key::F3,Modifiers::NONE,None);
+    wait_for_source_data(&mut h,|h|h.app.ws.comparison().unwrap().view.cursor==Some(0x401f));
+    h.key(Key::Escape,Modifiers::NONE,None);
+    assert!(h.app.ws.comparison_active());
+    h.click("A");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("000"));
+    assert_eq!(h.app.ws.tabs.iter().map(|t| (t.id,t.content_version(),t.position.selection)).collect::<Vec<_>>(),before);
+    assert_eq!(h.app.ws.history_summary(),history);
+    assert!(h.app.ws.bookmarks.marks(a,h.app.ws.tabs.iter().find(|t|t.id==a).unwrap().path.as_deref()).is_none_or(|m| m.is_empty()));
+}
+
+#[test]
+fn option_comparison_stale_confirmation_short_source_swap_and_rebase() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let mut data=[0u8;34]; data[30..].copy_from_slice(&[0xc9,4,4,0xa0]);
+    let a=h.open("left.bin",&data,false);
+    let b=h.open("short.bin",&data[..31],false);
+    let file=navigation_table(&mut h,serde_json::json!([navigation_feature("venue","VENUE","0x8CE7",&[5,4,3],"000","Coral")]),serde_json::json!([{"space":"stage","first":"0x8CE0","last":"0x8CE8","file_start":"0x10","step":1,"stride":2,"bytes":2,"endian":"BE","lsb":0}]));
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0x4000,0x4001]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
+    h.click("A");
+    navigation_load(&mut h,file.clone());
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.app.option_panel.test_limit(1);
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft_error());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("000"));
+    h.app.option_panel.test_limit(256<<20);
+    h.click("Cancel");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_preview_ready(&h.app.ws));
+    h.app.ws.switch(b);
+    h.app.ws.enter_comparison();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
+    h.click("Apply for this session");
+    assert!(h.app.option_panel.test_draft(),"late confirmation must not apply");
+    h.click("Cancel");
+    h.click("B");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.click("LE");
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_preview_ready(&h.app.ws));
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("???"));
+    let cursor=h.app.ws.comparison().unwrap().view.cursor;
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,cursor);
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[b,a],bases:[0x4001,0x4000]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
+    h.click("B");
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("000"));
+    h.click("Clear byte filter");
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x401f));
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[b,a],bases:[0x4001,0x5000]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
+    assert!(h.app.option_panel.test_value(&h.app.ws,"venue").is_none());
+    assert!(status_readable(&h.frame(vec![]),"BIN positions may have changed; confirm layout again").is_some());
+    h.click("Confirm layout again");
+    h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_preview_ready(&h.app.ws));
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x501f));
+    h.app.ws.leave_comparison();
+    let absent=h.open("absent.bin",&data[..30],false);
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,absent],bases:[0x4000,0x4001]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());h.click("B");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    h.click("LE");h.click("Preview");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_preview_ready(&h.app.ws));
+    h.click("Apply for this session");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"venue").as_deref(),Some("???"));
+    assert!(h.app.option_panel.highlighted_bytes(&h.app.ws).is_empty(),"missing physical byte has no marker");
+}
+
+#[test]
+fn option_comparison_context_exact_byte_and_late_open() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let a=h.open("left.bin",&[0x10,0x20,0x30],false);
+    let b=h.open("right.bin",&[0x11,0x21,0x31],false);
+    let file=navigation_table(&mut h,serde_json::json!([
+        navigation_feature("alpha","ALPHA","0x0",&[4],"1","One"),
+        navigation_feature("beta","BETA","0x1",&[5],"1","Two")
+    ]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x1","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0x100,0x101]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());h.click("A");
+    navigation_load(&mut h,file.clone());
+    h.app.ws.comparison.as_mut().unwrap().view.choose_range(ByteRange::new(0x100,0x103).unwrap());
+    h.frame(vec![]);
+    let first=h.app.ws.comparison().unwrap().view.selection[0];
+    let pos=find_text(&h.frame(vec![]),"20").unwrap();
+    let out=comparison_context_right(&mut h,pos);
+    assert!(find_text(&out,"View this Byte’s Option").is_some());
+    h.click("View this Byte’s Option");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws),Some("beta"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.selection[0],first);
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x101));
+    // Capture a full read result before its owner accepts it. Changing sides
+    // even twice cannot grant the old operation authority again.
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    let end=std::time::Instant::now()+Duration::from_secs(5);
+    while !h.app.option_panel.test_open_ready(){std::thread::yield_now();assert!(std::time::Instant::now()<end);}
+    h.app.ws.comparison.as_mut().unwrap().view.set_side(1);
+    h.app.ws.comparison.as_mut().unwrap().view.set_side(0);
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"beta").as_deref(),Some("1"));
+    // Cancel another completed, unaccepted job. A subsequent real operation
+    // still works, and no old completion replays afterwards.
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    let end=std::time::Instant::now()+Duration::from_secs(5);
+    while !h.app.option_panel.test_open_ready(){std::thread::yield_now();assert!(std::time::Instant::now()<end);}
+    h.app.option_panel.cancel();h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft());
+    h.click("B");navigation_load(&mut h,file);
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x101));
+    assert_eq!(h.app.ws.history_summary().steps,0);
+}
+
+#[test]
+fn option_comparison_readonly_source_failure_and_mixed_format() {
+    let mut h=EditUi::new();h.screen=egui::vec2(1920.,1080.);
+    let a=h.open("readonly.bin",&[0x10,0x20],true);
+    let b=h.open("other.bin",&[0x10,0x30],false);
+    let file=navigation_table(&mut h,serde_json::json!([navigation_feature("alpha","ALPHA","0x0",&[4],"1","One")]),serde_json::json!([{"space":"stage","first":"0x0","last":"0x0","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0x100,0x101]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());h.click("A");
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_draft());
+    option_panel_confirm(&mut h);
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"alpha").as_deref()==Some("1"));
+    // Source invalidation between cached data and execution must reject
+    // the cached value as well as the action on that side.
+    std::fs::write(h.temp.0.join("readonly.bin"),[]).unwrap();
+    h.click("Locate");
+    wait_for_source_data(&mut h,|h|h.app.option_panel.test_value(&h.app.ws,"alpha").is_none());
+    let t=h.app.ws.tabs.iter().find(|t|t.id==a).unwrap();
+    assert!(t.error.is_some() || t.invalid || t.has_external_notice());
+    h.click("B");
+    navigation_load(&mut h,file.clone());
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws,"alpha").as_deref(),Some("1"));
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0x101));
+    h.app.ws.leave_comparison();
+    let hex=h.open("mixed.hex",b":0100000010EF\n:00000001FF\n",false);
+    assert_eq!(h.tab().format,Format::IntelHex);
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[b,hex],bases:[0,0]},&h.ctx).unwrap();
+    wait_for_source_data(&mut h,|h|h.app.ws.compare_valid());
+    h.click("B");
+    h.app.option_panel.test_load(&mut h.app.ws,&h.ctx,file.clone());h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft());
+    assert!(h.app.option_panel.test_value(&h.app.ws,"alpha").is_none());
+    h.click("A");
+    navigation_load(&mut h,file);
+    h.click("Locate");
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor,Some(0));
+}
+// The resource test exercises retained layout accounting, not rejection of
+// Table requests while a passive viewport reader is still outstanding.
+// Like the ordinary read-only verification, wait for actual admission and
+// report a rejected operation immediately rather than waiting for a result
+// which was never scheduled. Keep its existing ten-second wait limit.
+fn option_comparison_resource_wait(
+    h: &mut EditUi,
+    stage: &str,
+    ready: impl Fn(&EditUi) -> bool,
+) {
+    let end = std::time::Instant::now() + Duration::from_secs(10);
+    while !ready(h) {
+        h.frame(vec![]);
+        assert!(
+            std::time::Instant::now() < end,
+            "{stage}: source not ready (comparison_valid={}, busy={}, table_ready={}, loading={}, draft={}, prepared={}, draft_error={}, panel_message={:?})",
+            h.app.ws.compare_valid(),
+            h.app.ws.busy(),
+            h.app.ws.table_ready(),
+            h.app.option_panel.test_loading(),
+            h.app.option_panel.test_draft(),
+            h.app.option_panel.test_prepared(),
+            h.app.option_panel.test_draft_error(),
+            h.app.option_panel.test_message(Lang::En)
+        );
+    }
+}
+
+fn option_comparison_resource_apply(h: &mut EditUi, path: std::path::PathBuf, stage: &str) {
+    let healthy = |h: &EditUi| {
+        let ws = &h.app.ws;
+        let tab = if let Some(c) = ws.comparison().filter(|_| ws.comparison_active()) {
+            ws.tabs.iter().find(|t| t.id == c.pair.ids[c.view.side])
+        } else {
+            ws.active_tab()
+        }.expect("resource source exists");
+        assert!(
+            tab.error.is_none() && !tab.invalid && !tab.has_external_notice(),
+            "{stage}: source unavailable: {:?}",
+            tab.error.as_ref().map(|e| e.get(Lang::En))
+        );
+    };
+    let ready = |h: &EditUi| {
+        healthy(h);
+        h.app.ws.table_ready()
+            && (!h.app.ws.comparison_active() || h.app.ws.compare_valid())
+            && option_table::binary_panel::Target::current(&h.app.ws).is_some()
+    };
+    h.frame(vec![]);
+    option_comparison_resource_wait(h, &format!("{stage}: load admission"), ready);
+    assert!(!h.app.option_panel.test_draft(), "{stage}: unexpected old draft");
+    h.app.option_panel.test_load(&mut h.app.ws, &h.ctx, path);
+    option_comparison_resource_wait(h, &format!("{stage}: load"), |h| {
+        healthy(h);
+        let draft = h.app.option_panel.test_draft();
+        assert!(
+            draft || h.app.option_panel.test_loading(),
+            "{stage}: Table load rejected: {:?}",
+            h.app.option_panel.test_message(Lang::En)
+        );
+        draft
+    });
+    h.frame(vec![]);
+    option_comparison_resource_wait(h, &format!("{stage}: preview admission"), ready);
+    h.click("Preview");
+    option_comparison_resource_wait(h, &format!("{stage}: preview"), |h| {
+        healthy(h);
+        assert!(
+            h.app.option_panel.test_draft() && !h.app.option_panel.test_draft_error(),
+            "{stage}: Preview rejected"
+        );
+        h.app.option_panel.test_preview_ready(&h.app.ws)
+    });
+    h.click("Apply for this session");
+    h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft(), "{stage}: Apply did not finish");
+}
+
+// Budget accounting includes each independently confirmed comparison layout.
+#[test]
+fn option_comparison_small_budget_and_unload_return_resources() {
+    let mut h=EditUi::new();
+    h.screen=egui::vec2(1920.,1080.);
+    let a=h.open("a.bin",&[0x10;8],false);
+    let b=h.open("b.bin",&[0;8],true);
+    let features=(0..8).map(|i| navigation_feature(&format!("f{i}"),&format!("Feature {i}"),&format!("0x{:X}",i),&[4],"1","North arc with synthetic description")).collect::<Vec<_>>();
+    let file=navigation_table(&mut h,serde_json::json!(features),serde_json::json!([{"space":"stage","first":"0x0","last":"0x7","file_start":"0x0","step":1,"stride":1,"bytes":1,"endian":"LE","lsb":0}]));
+    let doc=bineditor_tool_option_table::Codec::default().read(&std::fs::read(&file).unwrap(),bineditor_tool_option_table::Kind::OptionTable,&||false).expect("8 feature fixture must meet real Codec limits");
+    drop(doc);
+    h.app.ws.switch(a);h.frame(vec![]);
+    h.app.inspecting=true;h.app.option_panel.tab=true;
+    option_comparison_resource_apply(&mut h,file.clone(),"ordinary");
+    let initial=h.app.option_panel.test_retained();
+    assert!(initial>0);
+    h.app.ws.accept_pair(crate::workspace::Pair{ids:[a,b],bases:[0,1]},&h.ctx).unwrap();
+    option_comparison_resource_wait(&mut h,"comparison",|h|h.app.ws.compare_valid());
+    h.click("A");
+    option_comparison_resource_apply(&mut h,file.clone(),"comparison A");
+    let both=h.app.option_panel.test_retained(); assert!(both>initial);
+    h.click("B");
+    option_comparison_resource_apply(&mut h,file,"comparison B");
+    option_comparison_resource_wait(&mut h,"comparison B live value",|h|{
+        let t=h.app.ws.tabs.iter().find(|t|t.id==b).unwrap();
+        assert!(t.error.is_none() && !t.invalid && !t.has_external_notice(),
+            "comparison B live read failed: {:?}",t.error.as_ref().map(|e|e.get(Lang::En)));
+        h.app.option_panel.test_value(&h.app.ws,"f0").as_deref()==Some("0")
+    });
+    let all=h.app.option_panel.test_retained();
+    assert!(all>both && all<160<<20);
+    for _ in 0..10{h.frame(vec![]);}
+    h.click("Unload");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_retained(),both);
+    h.click("A");h.click("Unload");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_retained(),initial);
+    h.app.ws.leave_comparison();h.app.ws.switch(a);h.frame(vec![]);
+    h.click("Unload");h.frame(vec![]);
+    assert_eq!(h.app.option_panel.test_retained(),0);
+}
+
+#[test]
+fn option_locate_hands_off_keyboard_to_exact_data_grid() {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1920., 1080.);
+    let left = [0x11, 0x20, 0x80];
+    let right = [0x21, 0x40, 0x90];
+    let a = h.open("ordinary.bin", &left, false);
+    let path = navigation_table(&mut h, serde_json::json!([
+        navigation_feature("beta","BETA","0x1",&[5],"1","Two"),
+        navigation_feature("gamma","GAMMA","0x2",&[7],"1","Three")
+    ]), serde_json::json!([{"space":"stage","first":"0x0","last":"0x2","file_start":"0x0",
+        "step":1,"stride":1,"bytes":1,"endian":null,"lsb":0}]));
+    navigation_load(&mut h, path.clone());
+
+    // The actual next input frame must work without a synthetic repaint.
+    h.click("Locate");
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 1);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::grid::grid_id())));
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    assert_eq!(h.tab().position.selection.unwrap().cursor, 2);
+    assert!(h.ctx.memory(|m| m.has_focus(crate::grid::grid_id())));
+    h.key(Key::F10, Modifiers::SHIFT, None);
+    assert!(find_text(&h.frame(vec![]), "View this Byte’s Option").is_some());
+    h.click("View this Byte’s Option");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("gamma"));
+
+    // Both comparison sides have their own focused grid and exact address.
+    let b = h.open("other.bin", &right, false);
+    h.app.ws.accept_pair(crate::workspace::Pair {
+        ids: [a, b], bases: [0x100, 0x101],
+    }, &h.ctx).unwrap();
+    wait_for_source_data(&mut h, |h| h.app.ws.compare_valid());
+    h.click("A");
+    navigation_load(&mut h, path.clone());
+    // Let the preceding Apply click expire; egui otherwise counts the
+    // second row click as a triple click (including recent clicks elsewhere).
+    for _ in 0..9 {
+        h.frame(vec![]);
+    }
+    let before = h.app.ws.comparison().unwrap().view.cursor;
+    h.click("BETA · 1 → Two");
+    // A single click is preview-only; a genuine second click locates.
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("beta"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, before);
+    assert_ne!(before, Some(0x101));
+    h.click("BETA · 1 → Two");
+    assert!(h.ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x101));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(0))));
+    h.key(Key::ArrowRight, Modifiers::NONE, None);
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(0))));
+
+    h.click("B");
+    navigation_load(&mut h, path);
+    h.click("BETA · 0 → No active match");
+    h.key(Key::Enter, Modifiers::NONE, None);
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert!(h.ctx.memory(|m| m.has_focus(crate::compare_grid::grid_id(1))));
+    h.key(Key::F10, Modifiers::SHIFT, None);
+    assert!(find_text(&h.frame(vec![]), "View this Byte’s Option").is_some());
+    h.click("View this Byte’s Option");
+    assert_eq!(h.app.option_panel.test_chosen(&h.app.ws), Some("beta"));
+    assert_eq!(h.app.ws.comparison().unwrap().view.cursor, Some(0x102));
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(std::fs::read(h.temp.0.join("ordinary.bin")).unwrap(), left);
+    assert_eq!(std::fs::read(h.temp.0.join("other.bin")).unwrap(), right);
+}
+
+// Picker tests use a real comparison, source verification, and application
+// frames. Only the OS chooser's result is controlled by a channel.
+fn comparison_picker_pair(side: usize, readonly: bool) -> (EditUi, std::path::PathBuf) {
+    let mut h = EditUi::new();
+    h.screen = egui::vec2(1888., 984.);
+    let mut data = [0u8; 34];
+    data[30..].copy_from_slice(&[0xc9, 4, 4, 0xa0]);
+    let a = h.open("left.bin", &data, readonly);
+    let b = h.open("right.bin", &data, false);
+    let path = navigation_table(&mut h, serde_json::json!([
+        navigation_feature("venue","VENUE","0x8CE7",&[5,4,3],"000","Coral")
+    ]), serde_json::json!([{"space":"stage","first":"0x8CE0","last":"0x8CE8",
+        "file_start":"0x10","step":1,"stride":2,"bytes":2,"endian":"BE","lsb":0}]));
+    h.app.ws.accept_pair(crate::workspace::Pair { ids: [a, b], bases: [0x4000, 0x4001] }, &h.ctx).unwrap();
+    comparison_picker_settle(&mut h);
+    h.click(if side == 0 {"A"} else {"B"});
+    h.app.inspecting = true;
+    h.app.option_panel.tab = true;
+    h.frame(vec![]);
+    comparison_picker_settle(&mut h);
+    (h, path)
+}
+
+fn comparison_picker_settle(h: &mut EditUi) {
+    option_comparison_resource_wait(h, "picker source", |h| {
+        h.app.ws.option_compare_picker_verified() && h.app.ws.table_ready()
+            && option_table::binary_panel::Target::current(&h.app.ws).is_some()
+    });
+}
+
+fn comparison_picker_return(
+    h: &mut EditUi,
+    send: std::sync::mpsc::Sender<Option<std::path::PathBuf>>,
+    path: Option<std::path::PathBuf>,
+) {
+    send.send(path).unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while !h.app.option_panel.test_picker_ready() {
+        std::thread::yield_now();
+        assert!(std::time::Instant::now() < end);
+    }
+}
+
+fn comparison_picker_apply(h: &mut EditUi, side: usize) {
+    let history = h.app.ws.history_summary();
+    option_comparison_resource_wait(h, "picker draft", |h| {
+        assert!(h.app.option_panel.test_draft() || h.app.option_panel.test_loading(),
+            "picker rejected: {:?}", h.app.option_panel.test_message(Lang::En));
+        h.app.option_panel.test_draft()
+    });
+    assert!(h.app.option_panel.test_current_draft(&h.app.ws));
+    if side == 1 {
+        h.click("LE");
+    }
+    h.click("Preview");
+    wait_for_source_data(h, |h| h.app.option_panel.test_preview_ready(&h.app.ws));
+    // Collect the read and settle the preview layout as in option_panel_confirm.
+    for _ in 0..4 { h.frame(vec![]); }
+    h.click("Apply for this session");
+    let out = h.frame(vec![]);
+    assert!(!h.app.option_panel.test_draft(), "preview/apply: {:?}",
+        status_texts(&out).into_iter().map(|(s,_,_)|s).collect::<Vec<_>>());
+    wait_for_source_data(h, |h| h.app.option_panel.test_value(&h.app.ws, "venue").as_deref()
+        == Some(if side == 0 {"000"} else {"001"}));
+    let c = h.app.ws.comparison().unwrap();
+    let physical_byte = if side == 0 { 0x1f } else { 0x1e };
+    assert_eq!(h.app.option_panel.highlighted_bytes(&h.app.ws), vec![c.base(side) + physical_byte]);
+    assert_eq!(c.view.side, side);
+    assert_eq!(h.app.ws.history_summary(), history);
+    for name in ["left.bin", "right.bin"] {
+        let mut expected = [0u8; 34]; expected[30..].copy_from_slice(&[0xc9, 4, 4, 0xa0]);
+        assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), expected);
+    }
+}
+
+#[test]
+fn option_comparison_picker_keeps_only_the_same_verified_choice() {
+    // A/B: steady, after recheck, while unfocused, and on the regain frame.
+    for side in 0..2 {
+        for timing in ["steady", "verified", "unfocused", "regain"] {
+            let (mut h, path) = comparison_picker_pair(side, false);
+            let bytes = std::fs::read(&path).unwrap();
+            let send = h.app.option_panel.test_pick(&h.app.ws);
+            if timing != "steady" {
+                h.frame_with_focus(vec![], false);
+                if timing == "verified" {
+                    h.frame_with_focus(vec![], true);
+                    comparison_picker_settle(&mut h);
+                }
+            }
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            if timing == "unfocused" {
+                h.frame_with_focus(vec![], false);
+                let out = h.frame_with_focus(vec![], false);
+                assert!(h.app.option_panel.test_waiting());
+                assert!(!h.app.option_panel.test_draft());
+                assert!(find_text(&out, "Waiting for window focus").is_some(), "{:?}",
+                    status_texts(&out).into_iter().map(|(s,_,_)|s).collect::<Vec<_>>());
+            }
+            h.frame_with_focus(vec![], true);
+            comparison_picker_apply(&mut h, side);
+            assert_eq!(h.app.option_panel.test_count(), 1);
+            for _ in 0..3 { h.frame(vec![]); }
+            assert!(!h.app.option_panel.test_loading() && !h.app.option_panel.test_draft());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            eprintln!("picker accepted side={side} timing={timing}; exact physical location and value");
+        }
+    }
+}
+
+#[test]
+fn option_comparison_picker_passive_read_and_wait_cancellation() {
+    // A direct Load at the exact passive-read boundary is NOT a previously
+    // accepted chooser result; it must still reject the request.
+    let (mut h, path) = comparison_picker_pair(0, true);
+    h.app.ws.comparison.as_mut().unwrap().view.visible_rows = 1;
+    h.app.ws.demand_comparison_view(&h.ctx);
+    assert!(h.app.ws.compare_valid() && h.app.ws.busy() && !h.app.ws.table_ready());
+    assert!(h.app.ws.incumbent().is_none());
+    h.app.option_panel.test_load(&mut h.app.ws, &h.ctx, path.clone());
+    assert!(!h.app.option_panel.test_loading());
+    assert!(h.app.option_panel.test_message(Lang::En).unwrap().contains("Work in progress"));
+    comparison_picker_settle(&mut h);
+    eprintln!("direct busy load rejected without replay");
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    comparison_picker_return(&mut h, send, Some(path.clone()));
+    h.app.ws.comparison.as_mut().unwrap().view.visible_rows = 1;
+    h.app.ws.demand_comparison_view(&h.ctx);
+    assert!(h.app.ws.compare_valid() && h.app.ws.busy() && !h.app.ws.table_ready());
+    assert!(h.app.ws.incumbent().is_none());
+    h.app.option_panel_frame(&h.ctx);
+    assert!(h.app.option_panel.test_waiting() && !h.app.option_panel.test_draft());
+    comparison_picker_apply(&mut h, 0);
+    eprintln!("accepted selection survived passive read; first layout verified");
+
+    // Keep a real source check outstanding so the visible Stop waiting
+    // button can be held through readiness. Use a separate editable fixture:
+    // this tests retaining an old snapshot without conflating the existing
+    // read-only re-preview cache interaction.
+    let (mut h, path) = comparison_picker_pair(0, false);
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    comparison_picker_return(&mut h, send, Some(path.clone()));
+    h.frame(vec![]);
+    comparison_picker_apply(&mut h, 0);
+    comparison_picker_settle(&mut h);
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    h.app.ws.hold_source_checks = true;
+    h.frame_with_focus(vec![], false);
+    comparison_picker_return(&mut h, send, Some(path.clone()));
+    h.frame_with_focus(vec![], true);
+    h.frame(vec![]);
+    let out = h.frame(vec![]);
+    assert!(h.app.option_panel.test_waiting());
+    assert!(find_text(&out, "Verifying comparison sources").is_some(), "{:?}",
+        status_texts(&out).into_iter().map(|(s,_,_)|s).collect::<Vec<_>>());
+    let stop = find_text(&out, "Stop waiting").unwrap();
+    h.frame(vec![egui::Event::PointerMoved(stop), egui::Event::PointerButton {
+        pos: stop, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+    }]);
+    h.app.ws.hold_source_checks = false;
+    comparison_picker_settle(&mut h);
+    assert!(h.app.option_panel.test_waiting() && !h.app.option_panel.test_draft());
+    h.frame(vec![egui::Event::PointerButton {
+        pos: stop, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+    }]);
+    assert!(!h.app.option_panel.test_loading() && !h.app.option_panel.test_draft());
+    comparison_picker_settle(&mut h);
+    assert_eq!(h.app.option_panel.test_count(), 1);
+    assert_eq!(h.app.option_panel.test_value(&h.app.ws, "venue").as_deref(), Some("000"));
+    eprintln!("held cancellation retained the previous layout and discarded the picker choice");
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    comparison_picker_return(&mut h, send, Some(path));
+    h.frame(vec![]);
+    comparison_picker_apply(&mut h, 0);
+    assert_eq!(h.app.option_panel.test_count(), 1);
+    eprintln!("next independent same-side choice accepted");
+}
+
+#[test]
+fn option_comparison_picker_rejects_retired_choices_without_replay() {
+    for mode in ["side-return", "page-return", "rebase", "version", "closed", "cancel-dialog", "cancel-late", "truncated", "truncated-waiting", "draft-then-focus"] {
+        let invalid = matches!(mode, "truncated" | "truncated-waiting");
+        let (mut h, path) = comparison_picker_pair(0, invalid);
+        let pair = h.app.ws.comparison().unwrap().pair;
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        match mode {
+            "side-return" => {
+                h.app.ws.comparison.as_mut().unwrap().view.set_side(1);
+                h.app.ws.comparison.as_mut().unwrap().view.set_side(0);
+            }
+            "page-return" => {
+                h.app.ws.leave_comparison();
+                h.app.ws.enter_comparison();
+                comparison_picker_settle(&mut h);
+            }
+            "rebase" => {
+                h.app.ws.accept_pair(crate::workspace::Pair { ids: pair.ids, bases: [0x5000, 0x4001] }, &h.ctx).unwrap();
+                comparison_picker_settle(&mut h);
+            }
+            "version" => {
+                h.app.ws.leave_comparison();
+                h.app.ws.switch(pair.ids[0]);
+                let t = h.app.ws.active_tab_mut().unwrap();
+                t.position.choose(0, false, t.visible_rows);
+                let before = t.content_version();
+                assert!(h.app.ws.type_byte(0, 0xa5, 1, &h.ctx));
+                assert_ne!(h.app.ws.active_tab().unwrap().content_version(), before);
+                h.app.ws.enter_comparison();
+                comparison_picker_settle(&mut h);
+            }
+            "closed" => {
+                h.app.ws.request_close(crate::workspace::Close::Page(pair.ids[0]));
+                if h.app.ws.close_prompt.is_some() {
+                    h.app.ws.answer_close(Some(true));
+                }
+                option_comparison_resource_wait(&mut h, "close source", |h| {
+                    h.app.ws.tabs.iter().all(|t| t.id != pair.ids[0])
+                });
+            }
+            "cancel-late" => h.app.option_panel.cancel(),
+            "truncated-waiting" => {
+                h.frame_with_focus(vec![], false);
+            }
+            "truncated" => {
+                h.frame_with_focus(vec![], false);
+                std::fs::write(h.temp.0.join("left.bin"), []).unwrap();
+                h.frame_with_focus(vec![], true);
+                option_comparison_resource_wait(&mut h, "source failure", |h| {
+                    let t = h.app.ws.tabs.iter().find(|t| t.id == pair.ids[0]).unwrap();
+                    t.invalid || t.error.is_some() || t.has_external_notice()
+                });
+            }
+            _ => {}
+        }
+        comparison_picker_return(&mut h, send, (mode != "cancel-dialog").then_some(path.clone()));
+        if mode == "truncated-waiting" {
+            h.frame_with_focus(vec![], false);
+            assert!(h.app.option_panel.test_waiting());
+            std::fs::write(h.temp.0.join("left.bin"), []).unwrap();
+            h.frame_with_focus(vec![], true);
+            option_comparison_resource_wait(&mut h, "retire waiting source", |h| {
+                let t = h.app.ws.tabs.iter().find(|t| t.id == pair.ids[0]).unwrap();
+                (t.invalid || t.error.is_some() || t.has_external_notice()) && !h.app.option_panel.test_loading()
+            });
+        } else {
+            h.frame(vec![]);
+        }
+        if mode == "draft-then-focus" {
+            wait_for_source_data(&mut h, |h| h.app.option_panel.test_draft());
+            h.frame_with_focus(vec![], false);
+            h.frame_with_focus(vec![], true);
+            comparison_picker_settle(&mut h);
+            assert!(!h.app.option_panel.test_current_draft(&h.app.ws));
+            h.click("Cancel");
+        }
+        if !invalid && mode != "closed" {
+            comparison_picker_settle(&mut h);
+        }
+        assert!(!h.app.option_panel.test_loading() && !h.app.option_panel.test_draft(), "{mode}");
+        assert_eq!(h.app.option_panel.test_count(), 0, "{mode}");
+        assert_eq!(h.app.ws.history_summary().steps, usize::from(mode == "version"));
+        if invalid {
+            assert_eq!(std::fs::read(h.temp.0.join("left.bin")).unwrap().len(), 0);
+        } else {
+            if mode == "closed" {
+                let mut data = [0u8;34]; data[30..].copy_from_slice(&[0xc9,4,4,0xa0]);
+                let a = h.open("left.bin", &data, false);
+                assert_ne!(a, pair.ids[0]);
+                h.app.ws.accept_pair(crate::workspace::Pair { ids: [a, pair.ids[1]], bases: pair.bases }, &h.ctx).unwrap();
+                comparison_picker_settle(&mut h);
+                h.click("A");
+                h.app.inspecting = true; h.app.option_panel.tab = true;
+                h.frame(vec![]); comparison_picker_settle(&mut h);
+            }
+            let send = h.app.option_panel.test_pick(&h.app.ws);
+            comparison_picker_return(&mut h, send, Some(path));
+            h.frame(vec![]);
+            comparison_picker_apply(&mut h, 0);
+        }
+        eprintln!("picker retired mode={mode}");
+    }
+}
+
+#[test]
+fn option_comparison_picker_escape_is_owned_once_in_full_frames() {
+    for mode in ["visible", "delivery", "late", "ime", "upper", "layout"] {
+        let (mut h, path) = comparison_picker_pair(0, false);
+        let bytes = std::fs::read(&path).unwrap();
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        comparison_picker_return(&mut h, send, Some(path.clone()));
+        h.frame(vec![]);
+        comparison_picker_apply(&mut h, 0);
+        comparison_picker_settle(&mut h);
+        let history = h.app.ws.history_summary();
+        let cursor = h.app.ws.comparison().unwrap().view.cursor;
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        if mode == "late" {
+            h.key(Key::Escape, Modifiers::NONE, None);
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame(vec![]);
+        } else if mode == "delivery" {
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.key(Key::Escape, Modifiers::NONE, None);
+        } else if mode == "layout" {
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame(vec![]);
+            wait_for_source_data(&mut h, |h| h.app.option_panel.test_current_draft(&h.app.ws));
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, "Confirm binary layout").is_some());
+            assert!(find_text(&out, "Stop waiting").is_none());
+            h.click("Preview");
+            wait_for_source_data(&mut h, |h| h.app.option_panel.test_preview_ready(&h.app.ws));
+            h.click("First feature");
+            assert!(egui::Popup::is_any_open(&h.ctx));
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!egui::Popup::is_any_open(&h.ctx));
+            assert!(h.app.option_panel.test_draft());
+            h.key(Key::Escape, Modifiers::NONE, None);
+        } else {
+            h.app.ws.hold_source_checks = true;
+            h.frame_with_focus(vec![], false);
+            comparison_picker_return(&mut h, send, Some(path.clone()));
+            h.frame_with_focus(vec![], true);
+            h.frame(vec![]);
+            let out = h.frame(vec![]);
+            assert!(find_text(&out, "Stop waiting").is_some());
+            assert!(find_text(&out, "Verifying comparison sources").is_some());
+            assert!(h.app.option_panel.test_waiting());
+            if mode == "ime" {
+                h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "編".into(), active_range_chars: None,
+                })]);
+                h.key(Key::Escape, Modifiers::NONE, None);
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: String::new(), active_range_chars: None,
+                }), comparison_gesture_key(Key::Escape, Modifiers::NONE, true),
+                    comparison_gesture_key(Key::Escape, Modifiers::NONE, false)]);
+                assert!(h.app.option_panel.test_waiting());
+            } else if mode == "upper" {
+                h.app.open_options = Some(OpenOptions::default());
+                h.frame(vec![]);
+                h.frame(vec![comparison_gesture_key(Key::Escape, Modifiers::NONE, true)]);
+                assert!(h.app.open_options.is_none());
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![egui::Event::Key { key: Key::Escape,
+                    physical_key: Some(Key::Escape), pressed: true,
+                    repeat: true, modifiers: Modifiers::NONE }]);
+                assert!(h.app.option_panel.test_waiting());
+                h.frame(vec![comparison_gesture_key(Key::Escape, Modifiers::NONE, false)]);
+            }
+            h.key(Key::Escape, Modifiers::NONE, None);
+            assert!(!h.app.option_panel.test_waiting(), "{mode}");
+            h.app.ws.hold_source_checks = false;
+        }
+        comparison_picker_settle(&mut h);
+        for _ in 0..4 {
+            let out = h.frame(vec![]);
+            assert!(!h.app.option_panel.test_loading() && !h.app.option_panel.test_draft(), "{mode}");
+            assert!(find_text(&out, "Confirm binary layout").is_none(), "{mode}");
+        }
+        assert_eq!(h.app.option_panel.test_count(), 1, "{mode}");
+        assert_eq!(h.app.option_panel.test_value(&h.app.ws, "venue").as_deref(), Some("000"));
+        assert_eq!(h.app.ws.comparison().unwrap().view.cursor, cursor);
+        assert_eq!(h.app.ws.history_summary(), history);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        for name in ["left.bin", "right.bin"] {
+            let mut expected = [0u8; 34];
+            expected[30..].copy_from_slice(&[0xc9, 4, 4, 0xa0]);
+            assert_eq!(std::fs::read(h.temp.0.join(name)).unwrap(), expected);
+        }
+        let send = h.app.option_panel.test_pick(&h.app.ws);
+        comparison_picker_return(&mut h, send, Some(path));
+        h.frame(vec![]);
+        comparison_picker_apply(&mut h, 0);
+        assert_eq!(h.app.option_panel.test_count(), 1);
+        eprintln!("full frame Escape owner: {mode}; prior value/bytes/history intact, next picker passed");
+    }
+}
+
+#[test]
+fn option_comparison_escape_handoff_does_not_change_ordinary_picker() {
+    let mut h = EditUi::new();
+    h.open("ordinary.bin", &[0x10], false);
+    let file = h.temp.0.join("routes.bopt.json");
+    std::fs::write(&file, include_bytes!("../../../../crates/bineditor-tool-option-table/samples/routes.bopt.json")).unwrap();
+    h.app.inspecting = true;
+    h.app.option_panel.tab = true;
+    let send = h.app.option_panel.test_pick(&h.app.ws);
+    comparison_picker_return(&mut h, send, Some(file));
+    h.key(Key::Escape, Modifiers::NONE, None);
+    wait_for_source_data(&mut h, |h| h.app.option_panel.test_current_draft(&h.app.ws));
+    assert!(!h.app.ws.comparison_active());
+    assert_eq!(h.app.option_panel.test_count(), 0);
+    h.click("Cancel");
+    assert!(!h.app.option_panel.test_draft());
+    assert_eq!(h.app.ws.history_summary().steps, 0);
+    assert_eq!(std::fs::read(h.temp.0.join("ordinary.bin")).unwrap(), [0x10]);
+}
